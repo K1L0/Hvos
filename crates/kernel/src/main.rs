@@ -5,6 +5,7 @@ mod boot;
 mod panic;
 
 use arch_x86_64::cpu::qemu_exit;
+use limine::memmap;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
@@ -14,5 +15,40 @@ pub extern "C" fn _start() -> ! {
         boot::BASE_REVISION.is_supported(),
         "Limine base revision not supported"
     );
+
+    // HHDM offset (16 hex digits).
+    let hhdm = match boot::HHDM.response() {
+        Some(r) => r,
+        None => panic!("HHDM response missing from Limine"),
+    };
+    arch_x86_64::serial_print!("[hvos] HHDM offset = 0x{:016x}\n", hhdm.offset);
+
+    // Memory map: one line per entry, plus a usable total.
+    let mm = match boot::MEMMAP.response() {
+        Some(r) => r,
+        None => panic!("memory map response missing from Limine"),
+    };
+    let mut usable_bytes: u64 = 0;
+    for entry in mm.entries() {
+        let end = entry.base + entry.length;
+        let ty = match entry.type_ {
+            memmap::MEMMAP_USABLE => "USABLE",
+            memmap::MEMMAP_RESERVED => "RESERVED",
+            memmap::MEMMAP_ACPI_RECLAIMABLE => "ACPI_RECLAIMABLE",
+            memmap::MEMMAP_ACPI_NVS => "ACPI_NVS",
+            memmap::MEMMAP_BAD_MEMORY => "BAD_MEMORY",
+            memmap::MEMMAP_BOOTLOADER_RECLAIMABLE => "BOOTLOADER_RECLAIMABLE",
+            memmap::MEMMAP_EXECUTABLE_AND_MODULES => "EXECUTABLE_AND_MODULES",
+            memmap::MEMMAP_FRAMEBUFFER => "FRAMEBUFFER",
+            _ => "UNKNOWN",
+        };
+        if entry.type_ == memmap::MEMMAP_USABLE {
+            usable_bytes += entry.length;
+        }
+        arch_x86_64::serial_print!("[mm] 0x{:x}..0x{:x} {}\n", entry.base, end, ty);
+    }
+    let usable_mib = usable_bytes / (1024 * 1024);
+    arch_x86_64::serial_print!("[mm] usable total = {} MiB\n", usable_mib);
+
     qemu_exit(0x10);
 }
