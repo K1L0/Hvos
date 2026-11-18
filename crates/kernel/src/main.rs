@@ -1,7 +1,11 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod boot;
+mod heap;
+mod memory;
 mod panic;
 
 use arch_x86_64::cpu::qemu_exit;
@@ -62,6 +66,73 @@ pub extern "C" fn _start() -> ! {
         core::arch::asm!("int3", options(nomem, nostack));
     }
     arch_x86_64::serial_println!("[hvos] IDT breakpoint ok");
+
+    // Physical memory manager + kernel heap.
+    let (heap_virt, heap_size) = memory::init(hhdm.offset, mm.entries());
+    unsafe {
+        // SAFETY: `heap_virt` is the HHDM-mapped address of the physical heap
+        // region reserved by `memory::init`; that region is not used for
+        // anything else, and this is the first (and only) allocator init.
+        heap::init(heap_virt as usize, heap_size as usize);
+    }
+
+    // Frame test: alloc 3 frames, check them, free them, verify the free count
+    // is restored.
+    let heap_phys = heap_virt - hhdm.offset;
+    let free_before = memory::FRAMES
+        .lock()
+        .as_ref()
+        .expect("FRAMES not initialized")
+        .free_frames();
+    let mut frames = [0u64; 3];
+    for i in 0..3 {
+        let f = memory::FRAMES
+            .lock()
+            .as_mut()
+            .expect("FRAMES not initialized")
+            .alloc()
+            .expect("no free frames");
+        assert!(f % 4096 == 0, "frame {f:#x} not 4096-aligned");
+        assert!(f >= 0x10_0000, "frame {f:#x} below 0x10_0000");
+        assert!(
+            f + 4096 <= heap_phys || f >= heap_phys + heap_size,
+            "frame {f:#x} inside the heap range"
+        );
+        frames[i] = f;
+    }
+    assert!(
+        frames[0] != frames[1] && frames[1] != frames[2] && frames[0] != frames[2],
+        "allocated frames are not distinct"
+    );
+    for &f in &frames {
+        memory::FRAMES
+            .lock()
+            .as_mut()
+            .expect("FRAMES not initialized")
+            .free(f)
+            .expect("free failed");
+    }
+    let free_after = memory::FRAMES
+        .lock()
+        .as_ref()
+        .expect("FRAMES not initialized")
+        .free_frames();
+    assert_eq!(
+        free_before, free_after,
+        "free_frames changed after alloc/free"
+    );
+    arch_x86_64::serial_println!("[mm] frame alloc ok (free frames = {})", free_after);
+
+    // Heap test: build a Vec, check the sum, and round-trip a Box.
+    let mut v = alloc::vec::Vec::new();
+    for i in 0..1000u64 {
+        v.push(i);
+    }
+    let sum: u64 = v.iter().sum();
+    assert_eq!(sum, 499500, "Vec sum mismatch");
+    let b = alloc::boxed::Box::new(0xdead_beef_u64);
+    assert_eq!(*b, 0xdead_beef, "Box round trip failed");
+    arch_x86_64::serial_println!("[mm] heap ok (sum={})", sum);
 
     // Fault self-tests (only active under their respective features; the
     // default build skips both and behaves exactly as before).

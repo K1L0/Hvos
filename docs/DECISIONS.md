@@ -29,3 +29,7 @@
     compile; use positional args (`{:?}`, frame) instead.
 - 1.6: `crates/mm` must be a workspace member for `cargo test -p mm` to resolve; added `crates/mm` to
   the root `Cargo.toml` members (not in the card's Files list, so recorded here per AGENTS.md).
+- 1.7: `mm::frame_alloc::BitmapFrameAllocator::new` now takes `&'a mut [u64]` (was `&'a mut Vec<u64>`)
+  so the kernel can back it with a `static mut [u64; 131072]` bitmap (no heap exists yet at init time,
+  so a `Vec` cannot be allocated). Existing mm tests still pass via `&mut Vec<u64>` -> `&mut [u64]`
+  deref coercion. (mm crate is not in the card's Files list; recorded here per AGENTS.md.)

@@ -9,8 +9,6 @@
 //! freshly created allocator hands out nothing until ranges are added via
 //! [`BitmapFrameAllocator::add_free_range`].
 
-use alloc::vec::Vec;
-
 /// Size of a frame in bytes (4 KiB).
 const PAGE: u64 = 4096;
 
@@ -47,7 +45,7 @@ impl<'a> BitmapFrameAllocator<'a> {
     /// All frames start allocated (nothing is free). `bitmap` must have at
     /// least [`Self::bitmap_words_needed`](`total_frames`) words; this panics
     /// otherwise.
-    pub fn new(bitmap: &'a mut Vec<u64>, base: u64, total_frames: u64) -> Self {
+    pub fn new(bitmap: &'a mut [u64], base: u64, total_frames: u64) -> Self {
         let needed = Self::bitmap_words_needed(total_frames);
         assert!(
             bitmap.len() >= needed,

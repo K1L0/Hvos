@@ -13,6 +13,9 @@ bench = false
 [dependencies]
 arch-x86_64 = { path = "../arch-x86_64" }
 limine = "0.6.5"
+mm = { path = "../mm" }
+spin = { version = "0.9", default-features = false, features = ["once", "lazy", "spin_mutex", "mutex"] }
+linked_list_allocator = "0.10"
 
 [features]
 selftest-ud = []

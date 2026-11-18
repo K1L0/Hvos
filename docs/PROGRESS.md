@@ -12,6 +12,6 @@
 | 1.4 | GDT/TSS/IDT + IST | done | gate-1.4 exit 0; GDT/TSS/IDT loaded, #BP self-test ok, no #DF/panic |
 | 1.5 | Fault self-tests (#UD, #DF) | done | gate-1.5 exit 0; #UD handler ok, #DF on IST stack, no panic |
 | 1.6 | Frame allocator (mm crate, host tests) | done | gate-1.6 exit 0; 13 integration tests pass, no_std build ok |
-| 1.7 | PMM + kernel heap | todo | card: docs/cards/1.7.md |
+| 1.7 | PMM + kernel heap | done | gate-1.7 exit 0; frame alloc + heap ok (sum=499500), 127617 free frames |
 | 1.8 | CPU report (Intel+AMD) + ACPI tables | todo | card: docs/cards/1.8.md |
 | 1.9 | Phase 1 marker; BIOS+UEFI boot | todo | card: docs/cards/1.9.md |
