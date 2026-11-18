@@ -13,3 +13,17 @@
   Statics use `#[used]` + `#[unsafe(link_section=".requests")]` (edition 2024 unsafe wrapper).
 - ENV: host CPU is AMD Ryzen 9 7900X (AMD-V). Phase 2 must use SVM (VMCB, VMRUN, NPT), NOT Intel VMX.
   xtask --kvm currently adds "+vmx"; change to "+svm" on AMD hosts when Batch 2 starts.
+- 1.4: x86_64 crate is 0.15.5 (card said 0.15). Real API differs from the card's sketch:
+  * IDT handlers take `InterruptStackFrame` BY VALUE (no `&InterruptHandlerFrame` type exists in 0.15.5).
+  * Install handlers with the SAFE `Entry::set_handler_fn(fn)` (not `set_handler_addr`, which is unsafe
+    and takes a `VirtAddr`). `set_stack_index` is UNSAFE and lives on `EntryOptions` (chain it off
+    `set_handler_fn(...)`).
+  * Field types: `breakpoint`/`invalid_opcode` = `Entry<HandlerFunc>` (non-diverging),
+    `general_protection_fault` = `Entry<HandlerFuncWithErrCode>`, `page_fault` = `Entry<PageFaultHandlerFunc>`;
+    only `double_fault` = `Entry<DivergingHandlerFuncWithErrCode>` (-> !). So #UD/#GP/#PF handlers must be
+    non-diverging in signature (call `qemu_exit` as the last stmt) even though they never return.
+  * Segment regs: trait is `Segment` (NOT `SegmentRegister`); `load_tss` is in `instructions::tables`
+    (NOT `segmentation`). Import: `x86_64::instructions::segmentation::{CS,DS,ES,SS,Segment}` +
+    `x86_64::instructions::tables::load_tss`.
+  * `serial_println!` builds its format string via `concat!`, so inline captures (`{frame:#?}`) do NOT
+    compile; use positional args (`{:?}`, frame) instead.

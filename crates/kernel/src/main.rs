@@ -50,5 +50,18 @@ pub extern "C" fn _start() -> ! {
     let usable_mib = usable_bytes / (1024 * 1024);
     arch_x86_64::serial_print!("[mm] usable total = {} MiB\n", usable_mib);
 
+    // Load the GDT/TSS/IDT, then exercise the breakpoint handler as a
+    // self-test: `int3` raises `#BP`, the handler prints and returns.
+    arch_x86_64::gdt::init();
+    arch_x86_64::idt::init();
+    arch_x86_64::serial_println!("[hvos] GDT/TSS/IDT loaded");
+    unsafe {
+        // SAFETY: `int3` is a breakpoint instruction. It raises `#BP`, which
+        // is handled by the breakpoint handler installed above (it prints and
+        // returns). It has no other side effects and clobbers no registers.
+        core::arch::asm!("int3", options(nomem, nostack));
+    }
+    arch_x86_64::serial_println!("[hvos] IDT breakpoint ok");
+
     qemu_exit(0x10);
 }
