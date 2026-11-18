@@ -33,3 +33,12 @@
   so the kernel can back it with a `static mut [u64; 131072]` bitmap (no heap exists yet at init time,
   so a `Vec` cannot be allocated). Existing mm tests still pass via `&mut Vec<u64>` -> `&mut [u64]`
   deref coercion. (mm crate is not in the card's Files list; recorded here per AGENTS.md.)
+- 1.8: Limine RSDP request (real API, limine 0.6.5): `limine::request::RsdpRequest::new()` (const);
+  response `RsdpResponse = Response<RsdpRespData>` where `RsdpRespData{address: *mut ()}`.
+  `response()` -> `Option<&Response<...>>`; deref to `.address`. WARNING in the crate: base revision 3
+  returns a PHYSICAL address, other revisions a VIRTUAL (HHDM) address — `acpi::list_tables` normalizes
+  with `if addr < hhdm { addr += hhdm }`. CPUID via `core::arch::x86_64::{__cpuid, __cpuid_count,
+  CpuidResult}` (no extra crate; the return type is the struct `CpuidResult{eax,ebx,ecx,edx}`,
+  NOT a tuple). NOTE: on this toolchain (nightly 1.102, target x86_64-unknown-none) `__cpuid`/
+  `__cpuid_count` are SAFE intrinsics — do NOT wrap them in `unsafe` (triggers `unused_unsafe`).
+  `rdmsr` via inline asm (still needs `unsafe` + SAFETY comment).

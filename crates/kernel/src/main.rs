@@ -134,6 +134,23 @@ pub extern "C" fn _start() -> ! {
     assert_eq!(*b, 0xdead_beef, "Box round trip failed");
     arch_x86_64::serial_println!("[mm] heap ok (sum={})", sum);
 
+    // CPU feature report (Intel + AMD) and ACPI table listing.
+    arch_x86_64::cpu::report();
+    match boot::RSDP.response() {
+        Some(r) => {
+            let rsdp_addr = r.address as u64;
+            unsafe {
+                // SAFETY: `rsdp_addr` is the RSDP address from Limine (physical
+                // or HHDM-virtual); `hhdm.offset` is the HHDM offset. The
+                // memory is mapped and readable through the HHDM.
+                arch_x86_64::acpi::list_tables(rsdp_addr, hhdm.offset);
+            }
+        }
+        None => {
+            arch_x86_64::serial_println!("[acpi] no rsdp");
+        }
+    }
+
     // Fault self-tests (only active under their respective features; the
     // default build skips both and behaves exactly as before).
     #[cfg(feature = "selftest-ud")]

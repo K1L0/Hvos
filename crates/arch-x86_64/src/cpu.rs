@@ -1,6 +1,7 @@
-//! x86_64 CPU primitives: I/O port access and QEMU control.
+//! x86_64 CPU primitives: I/O port access, QEMU control, and CPU/feature reporting.
 
 use core::arch::asm;
+use core::arch::x86_64::{__cpuid, __cpuid_count, CpuidResult};
 
 /// Write a byte to an I/O port.
 pub unsafe fn outb(port: u16, v: u8) {
@@ -26,6 +27,161 @@ pub unsafe fn inb(port: u16) -> u8 {
         );
     }
     ret
+}
+
+/// Read an MSR.
+///
+/// # Safety
+///
+/// The caller must ensure `msr` is a valid, readable MSR index on this CPU
+/// (i.e. the corresponding feature bit is set). Reading an invalid MSR
+/// raises `#GP`.
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        // SAFETY: `rdmsr` reads the MSR indexed by `ecx` into `eax:edx`. The
+        // caller guarantees `msr` is a valid, readable MSR (see the function
+        // docs). It clobbers `eax` and `edx` (captured) and has no other
+        // side effects.
+        asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack)
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Execute `cpuid` with the given leaf (eax) and subleaf 0.
+fn cpuid(leaf: u32) -> CpuidResult {
+    // `__cpuid_count` is a safe intrinsic on this target (x86_64-unknown-none);
+    // it is a read-only instruction that clobbers eax/ebx/ecx/edx (captured into
+    // the returned `CpuidResult`) and has no other side effects.
+    __cpuid_count(leaf, 0)
+}
+
+/// Test a bit in a u32.
+#[inline]
+fn bit(v: u32, n: u32) -> bool {
+    v & (1 << n) != 0
+}
+
+/// Print the CPU vendor, brand, feature flags, and (if present) SVM/VMX details.
+pub fn report() {
+    // Vendor: leaf 0, EBX:EDX:ECX order (12 chars).
+    // `__cpuid` is a safe intrinsic on this target; it is a read-only instruction
+    // that clobbers eax/ebx/ecx/edx (captured into the returned `CpuidResult`).
+    let v = __cpuid(0);
+    let vendor_bytes = [
+        (v.ebx & 0xff) as u8,
+        (v.ebx >> 8) as u8,
+        (v.ebx >> 16) as u8,
+        (v.ebx >> 24) as u8,
+        (v.edx & 0xff) as u8,
+        (v.edx >> 8) as u8,
+        (v.edx >> 16) as u8,
+        (v.edx >> 24) as u8,
+        (v.ecx & 0xff) as u8,
+        (v.ecx >> 8) as u8,
+        (v.ecx >> 16) as u8,
+        (v.ecx >> 24) as u8,
+    ];
+    let vendor = core::str::from_utf8(&vendor_bytes).unwrap_or("<invalid>");
+    crate::serial_println!("[cpu] vendor: {}", vendor);
+
+    // Max extended leaf.
+    let max_ext = cpuid(0x8000_0000).eax;
+
+    // Brand: leaves 0x80000002..=0x80000004 (16 bytes each), trimmed.
+    if max_ext >= 0x8000_0004 {
+        let mut brand = [0u8; 48];
+        for (i, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
+            let r = cpuid(leaf);
+            let bytes = [
+                (r.eax & 0xff) as u8,
+                (r.eax >> 8) as u8,
+                (r.eax >> 16) as u8,
+                (r.eax >> 24) as u8,
+                (r.ebx & 0xff) as u8,
+                (r.ebx >> 8) as u8,
+                (r.ebx >> 16) as u8,
+                (r.ebx >> 24) as u8,
+                (r.ecx & 0xff) as u8,
+                (r.ecx >> 8) as u8,
+                (r.ecx >> 16) as u8,
+                (r.ecx >> 24) as u8,
+                (r.edx & 0xff) as u8,
+                (r.edx >> 8) as u8,
+                (r.edx >> 16) as u8,
+                (r.edx >> 24) as u8,
+            ];
+            brand[i * 16..i * 16 + 16].copy_from_slice(&bytes);
+        }
+        // Trim trailing padding (CPUID pads the brand with NUL and/or spaces).
+        let len = brand
+            .iter()
+            .rposition(|b| *b != b' ' && *b != 0)
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let brand = core::str::from_utf8(&brand[..len]).unwrap_or("<invalid>");
+        crate::serial_println!("[cpu] brand: {}", brand);
+    }
+
+    // Features.
+    let leaf1 = cpuid(1);
+    let vmx = bit(leaf1.ecx, 5);
+    let hypervisor = bit(leaf1.ecx, 31);
+    let x2apic = bit(leaf1.ecx, 21);
+    let pcid = bit(leaf1.ecx, 17);
+
+    let (svm, nx, g1g) = if max_ext >= 0x8000_0001 {
+        let ext1 = cpuid(0x8000_0001);
+        (bit(ext1.ecx, 2), bit(ext1.edx, 20), bit(ext1.edx, 26))
+    } else {
+        (false, false, false)
+    };
+
+    crate::serial_println!(
+        "[cpu] features: vmx={} svm={} hypervisor={} x2apic={} nx={} 1gib={} pcid={}",
+        vmx,
+        svm,
+        hypervisor,
+        x2apic,
+        nx,
+        g1g,
+        pcid
+    );
+
+    // Max physical address bits.
+    if max_ext >= 0x8000_0008 {
+        let ext8 = cpuid(0x8000_0008);
+        crate::serial_println!("[cpu] maxphyaddr: {}", ext8.eax & 0xff);
+    }
+
+    // SVM details.
+    if svm {
+        let ext_a = cpuid(0x8000_000A);
+        let asids = ext_a.ebx;
+        let npt = bit(ext_a.edx, 0);
+        let vm_cr = unsafe { rdmsr(0xC001_0114) };
+        let efer = unsafe { rdmsr(0xC000_0080) };
+        crate::serial_println!(
+            "[svm] asids={} npt={} vm_cr={:#x} efer={:#x}",
+            asids,
+            npt,
+            vm_cr,
+            efer
+        );
+    }
+
+    // VMX details.
+    if vmx {
+        let fc = unsafe { rdmsr(0x3A) };
+        crate::serial_println!("[vmx] feature_control={:#x}", fc);
+    }
 }
 
 /// Exit QEMU with the given status code.

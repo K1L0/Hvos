@@ -3,7 +3,7 @@
 //! The statics are placed in the `.requests` section (bounded by the start/end
 //! markers) so Limine can find and fill them in before jumping to `_start`.
 
-use limine::request::{HhdmRequest, MemmapRequest};
+use limine::request::{HhdmRequest, MemmapRequest, RsdpRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 /// Request base revision 6 (the crate's `MAX_SUPPORTED`).
@@ -20,6 +20,14 @@ pub static HHDM: HhdmRequest = HhdmRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 pub static MEMMAP: MemmapRequest = MemmapRequest::new();
+
+/// Request the ACPI RSDP address.
+///
+/// NOTE: For base revision 3 only, the response is a physical address; other
+/// revisions use a virtual (HHDM) address. `acpi::list_tables` handles both.
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static RSDP: RsdpRequest = RsdpRequest::new();
 
 /// Limine must ignore requests before this marker.
 #[used]
