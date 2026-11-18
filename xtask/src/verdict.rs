@@ -26,7 +26,11 @@ pub fn check(log: &str, expects: &[String], nots: &[String]) -> Verdict {
         .collect();
 
     let ok = missing.is_empty() && forbidden.is_empty();
-    Verdict { ok, missing, forbidden }
+    Verdict {
+        ok,
+        missing,
+        forbidden,
+    }
 }
 
 #[cfg(test)]

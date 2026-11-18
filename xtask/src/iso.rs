@@ -81,8 +81,8 @@ pub fn run(args: &[String]) -> i32 {
 
     // ---- Ensure Limine is cloned + built ----
     if !Path::new(LIMINE_DIR).exists() {
-        let branch = std::env::var("LIMINE_BRANCH")
-            .unwrap_or_else(|_| DEFAULT_LIMINE_BRANCH.to_string());
+        let branch =
+            std::env::var("LIMINE_BRANCH").unwrap_or_else(|_| DEFAULT_LIMINE_BRANCH.to_string());
         eprintln!("cloning Limine ({branch}) into {LIMINE_DIR} ...");
         if let Err(e) = run_cmd(
             "git",
@@ -122,17 +122,30 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("error: {e}");
         return 1;
     }
-    if let Err(e) = copy_or_fail("boot/limine.conf", &format!("{ISO_ROOT}/boot/limine/limine.conf")) {
+    if let Err(e) = copy_or_fail(
+        "boot/limine.conf",
+        &format!("{ISO_ROOT}/boot/limine/limine.conf"),
+    ) {
         eprintln!("error: {e}");
         return 1;
     }
-    for f in ["limine-bios.sys", "limine-bios-cd.bin", "limine-uefi-cd.bin"] {
-        if let Err(e) = copy_or_fail(&format!("{LIMINE_DIR}/{f}"), &format!("{ISO_ROOT}/boot/limine/{f}")) {
+    for f in [
+        "limine-bios.sys",
+        "limine-bios-cd.bin",
+        "limine-uefi-cd.bin",
+    ] {
+        if let Err(e) = copy_or_fail(
+            &format!("{LIMINE_DIR}/{f}"),
+            &format!("{ISO_ROOT}/boot/limine/{f}"),
+        ) {
             eprintln!("error: {e}");
             return 1;
         }
     }
-    if let Err(e) = copy_or_fail(&format!("{LIMINE_DIR}/BOOTX64.EFI"), &format!("{ISO_ROOT}/EFI/BOOT/BOOTX64.EFI")) {
+    if let Err(e) = copy_or_fail(
+        &format!("{LIMINE_DIR}/BOOTX64.EFI"),
+        &format!("{ISO_ROOT}/EFI/BOOT/BOOTX64.EFI"),
+    ) {
         eprintln!("error: {e}");
         return 1;
     }
@@ -142,20 +155,28 @@ pub fn run(args: &[String]) -> i32 {
     if let Err(e) = run_cmd(
         "xorriso",
         &[
-            "-as", "mkisofs",
-            "-R", "-r", "-J",
-            "-b", "boot/limine/limine-bios-cd.bin",
+            "-as",
+            "mkisofs",
+            "-R",
+            "-r",
+            "-J",
+            "-b",
+            "boot/limine/limine-bios-cd.bin",
             "-no-emul-boot",
-            "-boot-load-size", "4",
+            "-boot-load-size",
+            "4",
             "-boot-info-table",
             "-hfsplus",
-            "-apm-block-size", "2048",
-            "--efi-boot", "boot/limine/limine-uefi-cd.bin",
+            "-apm-block-size",
+            "2048",
+            "--efi-boot",
+            "boot/limine/limine-uefi-cd.bin",
             "-efi-boot-part",
             "--efi-boot-image",
             "--protective-msdos-label",
             ISO_ROOT,
-            "-o", ISO_OUT,
+            "-o",
+            ISO_OUT,
         ],
     ) {
         eprintln!("error: xorriso failed: {e}");
