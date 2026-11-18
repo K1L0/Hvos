@@ -3,5 +3,16 @@
 version = 4
 
 [[package]]
+name = "arch-x86_64"
+version = "0.1.0"
+
+[[package]]
+name = "hvos-kernel"
+version = "0.1.0"
+dependencies = [
+ "arch-x86_64",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"

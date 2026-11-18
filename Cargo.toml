@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["xtask"]
+members = ["xtask", "crates/kernel", "crates/arch-x86_64"]
 
 [workspace.package]
 edition = "2024"

@@ -1,0 +1,11 @@
+[package]
+name = "arch-x86_64"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
