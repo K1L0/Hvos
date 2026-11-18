@@ -33,3 +33,6 @@
 - API names in snippets may be outdated. Check the real crate source in ~/.cargo/registry/src/*/
   and record the real API in docs/DECISIONS.md.
 - Pure logic goes in host-testable crates with unit tests; add the crate to scripts/host-crates.txt.
+
+## Before every commit
+- Run `cargo fmt --all` first. CI fails on unformatted code.
