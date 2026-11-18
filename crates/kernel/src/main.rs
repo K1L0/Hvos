@@ -170,5 +170,6 @@ pub extern "C" fn _start() -> ! {
         let _ = core::ptr::read_volatile(0xffff_9000_0000_0000u64 as *const u8);
     }
 
+    arch_x86_64::serial_println!("[hvos] Phase 1 complete");
     qemu_exit(0x10);
 }

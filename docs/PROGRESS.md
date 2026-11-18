@@ -14,4 +14,4 @@
 | 1.6 | Frame allocator (mm crate, host tests) | done | gate-1.6 exit 0; 13 integration tests pass, no_std build ok |
 | 1.7 | PMM + kernel heap | done | gate-1.7 exit 0; frame alloc + heap ok (sum=499500), 127617 free frames |
 | 1.8 | CPU report (Intel+AMD) + ACPI tables | done | gate-1.8 exit 0; vendor/brand/features/svm + RSDP rev=0, 5 tables (FACP/APIC/HPET/MCFG/WAET) |
-| 1.9 | Phase 1 marker; BIOS+UEFI boot | todo | card: docs/cards/1.9.md |
+| 1.9 | Phase 1 marker; BIOS+UEFI boot | done | gate-1.9 exit 0; BIOS (SeaBIOS) + UEFI (OVMF) both PASS, "[hvos] Phase 1 complete" seen |
