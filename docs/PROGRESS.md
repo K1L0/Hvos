@@ -16,7 +16,7 @@
 | 1.8 | CPU report (Intel+AMD) + ACPI tables | done | gate-1.8 exit 0; vendor/brand/features/svm + RSDP rev=0, 5 tables (FACP/APIC/HPET/MCFG/WAET) |
 | 1.9 | Phase 1 marker; BIOS+UEFI boot | done | gate-1.9 exit 0; BIOS (SeaBIOS) + UEFI (OVMF) both PASS, "[hvos] Phase 1 complete" seen |
 | 2.0 | xtask --kvm for AMD + env gate | done | gate-2.0 exit 0; -cpu host (no +vmx); TCG svm=true, KVM npt=true |
-| 2.1 | svm-defs crate (VMCB layout, decoders) | todo | card: docs/cards/2.1.md |
+| 2.1 | svm-defs crate (VMCB layout, decoders) | done | gate-2.1 exit 0; 19 tests pass, no_std build ok |
 | 2.2 | Contiguous frame allocation (mm) | todo | card: docs/cards/2.2.md |
 | 2.3 | SVM probe + enable | todo | card: docs/cards/2.3.md |
 | 2.4 | Build VMCB (controls + flat guest) | todo | card: docs/cards/2.4.md |

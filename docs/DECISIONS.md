@@ -43,5 +43,10 @@
   `__cpuid_count` are SAFE intrinsics — do NOT wrap them in `unsafe` (triggers `unused_unsafe`).
   `rdmsr` via inline asm (still needs `unsafe` + SAFETY comment).
 - 2.0: --kvm uses -cpu host (AMD host).
+- 2.1: crates/svm-defs/tests/layout.rs is intentionally NOT rustfmt-clean (long lines) and is
+  sha256-pinned in gate-2.1.sh. This rustfmt nightly (1.12.0) does NOT support the `exclude`
+  config option, so `cargo fmt --all` reformats it and breaks the pin. After EVERY `cargo fmt --all`,
+  restore the fixed test files from the stage commit: `git checkout ecfd160 -- crates/svm-defs/tests/layout.rs`.
+  (contig.rs / frame_alloc.rs are already rustfmt-clean, so only layout.rs actually changes.)
 - BATCH2: SVM (AMD) hypervisor. Gates run under plain QEMU TCG (SVM emulated, no NPT) except 2.7B and 2.9 (KVM).
   Reference facts: docs/SVM.md. VMCB layout is pinned by crates/svm-defs/tests/layout.rs (fixed).
