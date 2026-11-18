@@ -1,3 +1,4 @@
+mod iso;
 mod qemu;
 mod selftest;
 mod verdict;
@@ -13,8 +14,8 @@ fn main() {
             std::process::exit(code);
         }
         Some("iso") => {
-            eprintln!("iso subcommand not implemented yet (card 0.3)");
-            std::process::exit(2);
+            let code = iso::run(&args[1..]);
+            std::process::exit(code);
         }
         Some(other) => {
             eprintln!("unknown subcommand: {other}");
