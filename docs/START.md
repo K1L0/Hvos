@@ -1,4 +1,4 @@
-Read AGENTS.md and docs/PROGRESS.md. Execute ONLY card 1.9 (docs/cards/1.9.md).
-Never edit gate scripts. Run cargo fmt --all before committing.
-If UEFI fails but BIOS passes, record findings in docs/DECISIONS.md, do not edit the gate.
-Stop after 1.9 and report the gate output. If the gate fails 3 times, mark it blocked and stop.
+Read AGENTS.md and docs/PROGRESS.md. Execute cards 2.0, 2.1, 2.2 in order from docs/cards/.
+Read docs/SVM.md before 2.1. Follow AGENTS.md exactly. Never edit gate scripts or files marked fixed in a card
+(crates/svm-defs/tests/layout.rs, crates/mm/tests/contig.rs, crates/mm/tests/frame_alloc.rs). Run cargo fmt --all before each commit.
+Stop after 2.2 and report the gate output for each. If a gate fails 3 times, mark the task blocked and stop.

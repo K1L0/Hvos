@@ -15,7 +15,7 @@
 | 1.7 | PMM + kernel heap | done | gate-1.7 exit 0; frame alloc + heap ok (sum=499500), 127617 free frames |
 | 1.8 | CPU report (Intel+AMD) + ACPI tables | done | gate-1.8 exit 0; vendor/brand/features/svm + RSDP rev=0, 5 tables (FACP/APIC/HPET/MCFG/WAET) |
 | 1.9 | Phase 1 marker; BIOS+UEFI boot | done | gate-1.9 exit 0; BIOS (SeaBIOS) + UEFI (OVMF) both PASS, "[hvos] Phase 1 complete" seen |
-| 2.0 | xtask --kvm for AMD + env gate | todo | card: docs/cards/2.0.md |
+| 2.0 | xtask --kvm for AMD + env gate | done | gate-2.0 exit 0; -cpu host (no +vmx); TCG svm=true, KVM npt=true |
 | 2.1 | svm-defs crate (VMCB layout, decoders) | todo | card: docs/cards/2.1.md |
 | 2.2 | Contiguous frame allocation (mm) | todo | card: docs/cards/2.2.md |
 | 2.3 | SVM probe + enable | todo | card: docs/cards/2.3.md |

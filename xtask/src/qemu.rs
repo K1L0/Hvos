@@ -51,7 +51,7 @@ fn build_args(opts: &Opts, log_path: &str) -> Vec<String> {
         args.push("-accel".into());
         args.push("kvm".into());
         args.push("-cpu".into());
-        args.push("host,+vmx".into());
+        args.push("host".into());
         args.push("-smp".into());
         args.push("1".into());
     }
