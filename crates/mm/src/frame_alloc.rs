@@ -107,6 +107,75 @@ impl<'a> BitmapFrameAllocator<'a> {
         Ok(())
     }
 
+    /// Allocate a run of `frames` physically contiguous free frames whose start
+    /// address is a multiple of `align_frames * PAGE`.
+    ///
+    /// Lowest-address first fit. Returns `None` if `frames == 0`,
+    /// `align_frames == 0`, `frames > total_frames`, or no such run exists.
+    /// On success all `frames` frames are marked allocated and the free count
+    /// is decremented; on failure nothing changes. Never hands out frames
+    /// beyond the tracked count (tail bits).
+    pub fn alloc_contiguous(&mut self, frames: u64, align_frames: u64) -> Option<u64> {
+        if frames == 0 || align_frames == 0 || frames > self.total_frames {
+            return None;
+        }
+        let align_bytes = align_frames * PAGE;
+        let mut start = 0u64;
+        while start + frames <= self.total_frames {
+            if (self.base + start * PAGE) % align_bytes == 0 {
+                let mut all_free = true;
+                for i in start..start + frames {
+                    if self.is_allocated(i) {
+                        all_free = false;
+                        break;
+                    }
+                }
+                if all_free {
+                    for i in start..start + frames {
+                        self.set_allocated(i, true);
+                    }
+                    self.free_count -= frames;
+                    return Some(self.base + start * PAGE);
+                }
+            }
+            start += 1;
+        }
+        None
+    }
+
+    /// Free a run of `frames` contiguous frames starting at `addr`.
+    ///
+    /// Validates everything first — `Unaligned`, then `OutOfRange` for the
+    /// whole run, then `NotAllocated` if any frame in the run is not
+    /// allocated — and only if all checks pass frees every frame. On any error
+    /// nothing changes (atomic).
+    pub fn free_contiguous(&mut self, addr: u64, frames: u64) -> Result<(), FreeError> {
+        if addr % PAGE != 0 {
+            return Err(FreeError::Unaligned);
+        }
+        let end = self.base + self.total_frames * PAGE;
+        if addr < self.base {
+            return Err(FreeError::OutOfRange);
+        }
+        let run_end = addr
+            .checked_add(frames * PAGE)
+            .ok_or(FreeError::OutOfRange)?;
+        if run_end > end {
+            return Err(FreeError::OutOfRange);
+        }
+        let first_frame = (addr - self.base) / PAGE;
+        for i in first_frame..first_frame + frames {
+            if !self.is_allocated(i) {
+                return Err(FreeError::NotAllocated);
+            }
+        }
+        for i in first_frame..first_frame + frames {
+            self.set_allocated(i, false);
+        }
+        self.free_count += frames;
+        Ok(())
+    }
+
     /// Mark the frames that lie *fully* inside `[start, end)` as free.
     ///
     /// Rounding is inward: a frame is only freed if it is entirely within the
