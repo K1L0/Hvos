@@ -42,3 +42,5 @@
   NOT a tuple). NOTE: on this toolchain (nightly 1.102, target x86_64-unknown-none) `__cpuid`/
   `__cpuid_count` are SAFE intrinsics — do NOT wrap them in `unsafe` (triggers `unused_unsafe`).
   `rdmsr` via inline asm (still needs `unsafe` + SAFETY comment).
+- BATCH2: SVM (AMD) hypervisor. Gates run under plain QEMU TCG (SVM emulated, no NPT) except 2.7B and 2.9 (KVM).
+  Reference facts: docs/SVM.md. VMCB layout is pinned by crates/svm-defs/tests/layout.rs (fixed).
