@@ -13,3 +13,5 @@
   Statics use `#[used]` + `#[unsafe(link_section=".requests")]` (edition 2024 unsafe wrapper).
 - ENV: host CPU is AMD Ryzen 9 7900X (AMD-V). Phase 2 must use SVM (VMCB, VMRUN, NPT), NOT Intel VMX.
   xtask --kvm currently adds "+vmx"; change to "+svm" on AMD hosts when Batch 2 starts.
+- ENV: host CPU is AMD Ryzen 9 7900X (AMD-V). Phase 2 must use SVM (VMCB, VMRUN, NPT), NOT Intel VMX.
+  xtask --kvm currently adds "+vmx"; change to "+svm" on AMD hosts when Batch 2 starts.
