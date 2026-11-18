@@ -27,3 +27,5 @@
     `x86_64::instructions::tables::load_tss`.
   * `serial_println!` builds its format string via `concat!`, so inline captures (`{frame:#?}`) do NOT
     compile; use positional args (`{:?}`, frame) instead.
+- 1.6: `crates/mm` must be a workspace member for `cargo test -p mm` to resolve; added `crates/mm` to
+  the root `Cargo.toml` members (not in the card's Files list, so recorded here per AGENTS.md).
