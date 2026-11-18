@@ -13,3 +13,7 @@ bench = false
 [dependencies]
 arch-x86_64 = { path = "../arch-x86_64" }
 limine = "0.6.5"
+
+[features]
+selftest-ud = []
+selftest-df = ["arch-x86_64/selftest-df"]

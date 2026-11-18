@@ -63,5 +63,24 @@ pub extern "C" fn _start() -> ! {
     }
     arch_x86_64::serial_println!("[hvos] IDT breakpoint ok");
 
+    // Fault self-tests (only active under their respective features; the
+    // default build skips both and behaves exactly as before).
+    #[cfg(feature = "selftest-ud")]
+    unsafe {
+        // SAFETY: `ud2` is an undefined-opcode instruction. It raises `#UD`,
+        // which is handled by the invalid_opcode handler (it prints and exits
+        // QEMU). It has no other side effects and clobbers no registers.
+        core::arch::asm!("ud2", options(nomem, nostack));
+    }
+    #[cfg(feature = "selftest-df")]
+    unsafe {
+        // SAFETY: reading the canonical-but-unmapped address
+        // 0xffff_9000_0000_0000 raises a page fault. With no #PF handler
+        // installed (selftest-df), the CPU raises a contributory exception
+        // while delivering it, escalating to a double fault (#DF) on the IST
+        // stack. The read never completes; the #DF handler exits QEMU.
+        let _ = core::ptr::read_volatile(0xffff_9000_0000_0000u64 as *const u8);
+    }
+
     qemu_exit(0x10);
 }

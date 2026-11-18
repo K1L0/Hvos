@@ -11,12 +11,17 @@
 
 use core::arch::asm;
 use spin::lazy::Lazy;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+#[cfg(not(feature = "selftest-df"))]
+use x86_64::structures::idt::PageFaultErrorCode;
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 use crate::cpu::qemu_exit;
 use crate::gdt;
 
 /// Read the current value of CR2 (the linear address that caused a page fault).
+///
+/// Only used by the `#PF` handler, which is excluded under `selftest-df`.
+#[cfg(not(feature = "selftest-df"))]
 fn cr2() -> u64 {
     let value: u64;
     unsafe {
