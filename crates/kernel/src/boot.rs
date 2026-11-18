@@ -1,0 +1,32 @@
+//! Limine boot-protocol requests.
+//!
+//! The statics are placed in the `.requests` section (bounded by the start/end
+//! markers) so Limine can find and fill them in before jumping to `_start`.
+
+use limine::request::{HhdmRequest, MemmapRequest};
+use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
+
+/// Request base revision 6 (the crate's `MAX_SUPPORTED`).
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static BASE_REVISION: BaseRevision = BaseRevision::new();
+
+/// Request the Higher-Half Direct Map offset.
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static HHDM: HhdmRequest = HhdmRequest::new();
+
+/// Request the physical memory map.
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static MEMMAP: MemmapRequest = MemmapRequest::new();
+
+/// Limine must ignore requests before this marker.
+#[used]
+#[unsafe(link_section = ".requests_start_marker")]
+pub static REQUESTS_START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
+
+/// Limine must ignore requests after this marker.
+#[used]
+#[unsafe(link_section = ".requests_end_marker")]
+pub static REQUESTS_END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
