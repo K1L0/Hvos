@@ -18,7 +18,7 @@
 | 2.0 | xtask --kvm for AMD + env gate | done | gate-2.0 exit 0; -cpu host (no +vmx); TCG svm=true, KVM npt=true |
 | 2.1 | svm-defs crate (VMCB layout, decoders) | done | gate-2.1 exit 0; 19 tests pass, no_std build ok |
 | 2.2 | Contiguous frame allocation (mm) | done | gate-2.2 exit 0; alloc/free_contiguous, 9 contig + 13 frame_alloc tests pass |
-| 2.3 | SVM probe + enable | todo | card: docs/cards/2.3.md |
+| 2.3 | SVM probe + enable | done | gate-2.3 exit 0; probe nrips/npt/asids, EFER 0xd00->0x1d00 (SVME), hsave=0x900000; bp self-test now opt-in (selftest-bp) |
 | 2.4 | Build VMCB (controls + flat guest) | todo | card: docs/cards/2.4.md |
 | 2.5 | VMRUN asm stub + first exit | todo | card: docs/cards/2.5.md |
 | 2.6 | Exit handler + run loop | todo | card: docs/cards/2.6.md |

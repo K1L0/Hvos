@@ -16,7 +16,9 @@ limine = "0.6.5"
 mm = { path = "../mm" }
 spin = { version = "0.9", default-features = false, features = ["once", "lazy", "spin_mutex", "mutex"] }
 linked_list_allocator = "0.10"
+svm-defs = { path = "../svm-defs" }
 
 [features]
+selftest-bp = []
 selftest-ud = []
 selftest-df = ["arch-x86_64/selftest-df"]

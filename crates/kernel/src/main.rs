@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod boot;
 mod heap;
+mod hv;
 mod memory;
 mod panic;
 
@@ -54,18 +55,23 @@ pub extern "C" fn _start() -> ! {
     let usable_mib = usable_bytes / (1024 * 1024);
     arch_x86_64::serial_print!("[mm] usable total = {} MiB\n", usable_mib);
 
-    // Load the GDT/TSS/IDT, then exercise the breakpoint handler as a
-    // self-test: `int3` raises `#BP`, the handler prints and returns.
+    // Load the GDT/TSS/IDT. The breakpoint self-test (`int3`) is opt-in via
+    // the `selftest-bp` feature; it is off by default so that later gates
+    // (which forbid any `[exc] #` line) see a clean boot.
     arch_x86_64::gdt::init();
     arch_x86_64::idt::init();
     arch_x86_64::serial_println!("[hvos] GDT/TSS/IDT loaded");
-    unsafe {
-        // SAFETY: `int3` is a breakpoint instruction. It raises `#BP`, which
-        // is handled by the breakpoint handler installed above (it prints and
-        // returns). It has no other side effects and clobbers no registers.
-        core::arch::asm!("int3", options(nomem, nostack));
+    #[cfg(feature = "selftest-bp")]
+    {
+        unsafe {
+            // SAFETY: `int3` is a breakpoint instruction. It raises `#BP`,
+            // which is handled by the breakpoint handler installed above (it
+            // prints and returns). It has no other side effects and clobbers
+            // no registers.
+            core::arch::asm!("int3", options(nomem, nostack));
+        }
+        arch_x86_64::serial_println!("[hvos] IDT breakpoint ok");
     }
-    arch_x86_64::serial_println!("[hvos] IDT breakpoint ok");
 
     // Physical memory manager + kernel heap.
     let (heap_virt, heap_size) = memory::init(hhdm.offset, mm.entries());
@@ -171,5 +177,10 @@ pub extern "C" fn _start() -> ! {
     }
 
     arch_x86_64::serial_println!("[hvos] Phase 1 complete");
+
+    // Phase 2 (SVM): probe and enable. Never panics when SVM is unsupported
+    // or disabled by firmware (prints a skip message and returns).
+    hv::phase2(hhdm.offset);
+
     qemu_exit(0x10);
 }

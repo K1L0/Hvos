@@ -55,6 +55,136 @@ pub unsafe fn rdmsr(msr: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+/// Write a 64-bit value to an MSR.
+///
+/// # Safety
+///
+/// The caller must ensure `msr` is a valid, writable MSR index on this CPU
+/// (i.e. the corresponding feature bit is set). Writing an invalid MSR
+/// raises `#GP`.
+pub unsafe fn wrmsr(msr: u32, v: u64) {
+    unsafe {
+        // SAFETY: `wrmsr` writes the value in `eax:edx` to the MSR indexed by
+        // `ecx`. The caller guarantees `msr` is a valid, writable MSR (see the
+        // function docs). It clobbers no registers other than the inputs and
+        // has no other side effects.
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") (v & 0xFFFF_FFFF),
+            in("edx") (v >> 32),
+            options(nomem, nostack)
+        );
+    }
+}
+
+/// Read CR0.
+///
+/// # Safety
+///
+/// Reading CR0 is a read-only operation with no side effects; it is safe on
+/// any x86_64 CPU. Marked `unsafe` only to match the other control-register
+/// accessors.
+pub unsafe fn read_cr0() -> u64 {
+    let v: u64;
+    unsafe {
+        // SAFETY: `mov rax, cr0` reads CR0 into RAX. It clobbers no other
+        // registers and has no side effects.
+        asm!("mov rax, cr0", out("rax") v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Read CR3.
+///
+/// # Safety
+///
+/// Reading CR3 is a read-only operation with no side effects.
+pub unsafe fn read_cr3() -> u64 {
+    let v: u64;
+    unsafe {
+        // SAFETY: `mov rax, cr3` reads CR3 into RAX. It clobbers no other
+        // registers and has no side effects.
+        asm!("mov rax, cr3", out("rax") v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Read CR4.
+///
+/// # Safety
+///
+/// Reading CR4 is a read-only operation with no side effects.
+pub unsafe fn read_cr4() -> u64 {
+    let v: u64;
+    unsafe {
+        // SAFETY: `mov rax, cr4` reads CR4 into RAX. It clobbers no other
+        // registers and has no side effects.
+        asm!("mov rax, cr4", out("rax") v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Read the CS segment selector.
+///
+/// # Safety
+///
+/// Reading a segment selector is a read-only operation with no side effects.
+pub unsafe fn read_cs() -> u16 {
+    let v: u16;
+    unsafe {
+        // SAFETY: `mov ax, cs` reads the CS selector into AX. It clobbers no
+        // other registers and has no side effects.
+        asm!("mov ax, cs", out("ax") v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Read the DS segment selector.
+///
+/// # Safety
+///
+/// Reading a segment selector is a read-only operation with no side effects.
+pub unsafe fn read_ds() -> u16 {
+    let v: u16;
+    unsafe {
+        // SAFETY: `mov ax, ds` reads the DS selector into AX. It clobbers no
+        // other registers and has no side effects.
+        asm!("mov ax, ds", out("ax") v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Read the SS segment selector.
+///
+/// # Safety
+///
+/// Reading a segment selector is a read-only operation with no side effects.
+pub unsafe fn read_ss() -> u16 {
+    let v: u16;
+    unsafe {
+        // SAFETY: `mov ax, ss` reads the SS selector into AX. It clobbers no
+        // other registers and has no side effects.
+        asm!("mov ax, ss", out("ax") v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Read the ES segment selector.
+///
+/// # Safety
+///
+/// Reading a segment selector is a read-only operation with no side effects.
+pub unsafe fn read_es() -> u16 {
+    let v: u16;
+    unsafe {
+        // SAFETY: `mov ax, es` reads the ES selector into AX. It clobbers no
+        // other registers and has no side effects.
+        asm!("mov ax, es", out("ax") v, options(nomem, nostack));
+    }
+    v
+}
+
 /// Execute `cpuid` with the given leaf (eax) and subleaf 0.
 fn cpuid(leaf: u32) -> CpuidResult {
     // `__cpuid_count` is a safe intrinsic on this target (x86_64-unknown-none);

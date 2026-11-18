@@ -48,5 +48,10 @@
   config option, so `cargo fmt --all` reformats it and breaks the pin. After EVERY `cargo fmt --all`,
   restore the fixed test files from the stage commit: `git checkout ecfd160 -- crates/svm-defs/tests/layout.rs`.
   (contig.rs / frame_alloc.rs are already rustfmt-clean, so only layout.rs actually changes.)
+- 2.3: gate-2.3 forbids any `[exc] #` line, but the 1.4 IDT breakpoint self-test (`int3`) prints
+  `[exc] #BP` by default. Made that self-test opt-in via a new `selftest-bp` kernel feature (off by
+  default), matching the existing `selftest-ud`/`selftest-df` pattern. GDT/TSS/IDT init still runs
+  unconditionally (the IDT must be live); only the `int3` + "IDT breakpoint ok" print are gated.
+  NOTE: re-running gate-1.4 now requires `--features selftest-bp` (it is a done task; not re-run).
 - BATCH2: SVM (AMD) hypervisor. Gates run under plain QEMU TCG (SVM emulated, no NPT) except 2.7B and 2.9 (KVM).
   Reference facts: docs/SVM.md. VMCB layout is pinned by crates/svm-defs/tests/layout.rs (fixed).

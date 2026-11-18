@@ -1,0 +1,93 @@
+//! Phase 2 (SVM) entry point: probe for SVM, enable it, and (in later cards)
+//! build the VMCB and run a guest.
+//!
+//! This module owns the `FrameSource` adapter over the kernel's global frame
+//! allocator and the HHDM offset used to map physical frames to kernel
+//! virtual addresses.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use arch_x86_64::svm::{self, FrameSource};
+
+/// The HHDM offset, set once by [`phase2`] before any frame is mapped.
+static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
+
+/// `FrameSource` backed by the kernel's global frame allocator
+/// (`crate::memory::FRAMES`) and the HHDM offset.
+pub struct KernelFrames;
+
+impl FrameSource for KernelFrames {
+    fn alloc_zeroed_frame(&mut self) -> Option<u64> {
+        let pa = crate::memory::FRAMES.lock().as_mut()?.alloc()?;
+        zero_range(pa, 4096);
+        Some(pa)
+    }
+
+    fn alloc_zeroed_contiguous(&mut self, frames: u64, align_frames: u64) -> Option<u64> {
+        let pa = crate::memory::FRAMES
+            .lock()
+            .as_mut()?
+            .alloc_contiguous(frames, align_frames)?;
+        zero_range(pa, frames * 4096);
+        Some(pa)
+    }
+
+    fn phys_to_virt(&self, pa: u64) -> *mut u8 {
+        (HHDM_OFFSET.load(Ordering::Relaxed) + pa) as *mut u8
+    }
+}
+
+/// Zero `len` bytes at physical address `pa` through the HHDM.
+fn zero_range(pa: u64, len: u64) {
+    let va = (HHDM_OFFSET.load(Ordering::Relaxed) + pa) as *mut u8;
+    unsafe {
+        // SAFETY: `va` is the HHDM-mapped address of a physical frame range we
+        // just allocated from the global allocator; it is valid for `len`
+        // bytes, properly aligned, and not aliased by any other reference.
+        // Writing zeros is well-defined.
+        core::ptr::write_bytes(va, 0, len as usize);
+    }
+}
+
+/// Phase 2: probe for SVM and enable it.
+///
+/// Never panics when SVM is unsupported or disabled by firmware: in that case
+/// it prints a skip message and returns.
+pub fn phase2(hhdm: u64) {
+    HHDM_OFFSET.store(hhdm, Ordering::Relaxed);
+
+    let caps = match svm::probe() {
+        Ok(c) => c,
+        Err(svm::SvmError::Unsupported) | Err(svm::SvmError::DisabledByFirmware) => {
+            arch_x86_64::serial_println!("[svm] unsupported, skipping Phase 2");
+            return;
+        }
+        Err(e) => {
+            arch_x86_64::serial_println!("[svm] probe error: {:?}, skipping Phase 2", e);
+            return;
+        }
+    };
+    arch_x86_64::serial_println!(
+        "[svm] probe: nrips={} npt={} asids={} flush_by_asid={} vmcb_clean={} decode_assists={}",
+        caps.nrips,
+        caps.npt,
+        caps.asids,
+        caps.flush_by_asid,
+        caps.vmcb_clean,
+        caps.decode_assists
+    );
+
+    let mut src = KernelFrames;
+    let hsave = match svm::enable(&mut src) {
+        Ok(r) => r,
+        Err(e) => {
+            arch_x86_64::serial_println!("[svm] enable failed: {:?}, skipping Phase 2", e);
+            return;
+        }
+    };
+    let efer = unsafe {
+        // SAFETY: EFER (0xC0000080) is a valid, readable MSR on x86_64.
+        arch_x86_64::cpu::rdmsr(svm::MSR_EFER)
+    };
+    arch_x86_64::serial_println!("[svm] enabled (efer={:#x}, hsave={:#x})", efer, hsave.pa);
+}
