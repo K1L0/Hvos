@@ -55,3 +55,4 @@
   NOTE: re-running gate-1.4 now requires `--features selftest-bp` (it is a done task; not re-run).
 - BATCH2: SVM (AMD) hypervisor. Gates run under plain QEMU TCG (SVM emulated, no NPT) except 2.7B and 2.9 (KVM).
   Reference facts: docs/SVM.md. VMCB layout is pinned by crates/svm-defs/tests/layout.rs (fixed).
+- 2.7: nested KVM reports VMEXIT_INVALID as 0xffffffff (low 32 bits); SvmVcpu::run() normalizes to EXIT_INVALID.

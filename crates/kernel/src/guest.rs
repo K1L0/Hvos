@@ -40,3 +40,14 @@ pub extern "C" fn guest_entry() -> ! {
         "jmp 4b"
     );
 }
+
+/// A guest payload whose first instruction is `ud2` (undefined opcode).
+///
+/// `ud2` raises `#UD` (vector 6) immediately on entry. Used by the
+/// `selftest-svm-ud` negative test, which expects the VMCB's exception
+/// intercept to turn that `#UD` into a `#VMEXIT` the hypervisor reports as
+/// `Fatal`.
+#[unsafe(naked)]
+pub extern "C" fn guest_entry_ud2() -> ! {
+    core::arch::naked_asm!("ud2");
+}

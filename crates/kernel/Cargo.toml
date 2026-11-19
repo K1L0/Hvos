@@ -22,3 +22,5 @@ svm-defs = { path = "../svm-defs" }
 selftest-bp = []
 selftest-ud = []
 selftest-df = ["arch-x86_64/selftest-df"]
+selftest-svm-ud = []
+selftest-svm-badvmcb = []

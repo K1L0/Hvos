@@ -99,15 +99,20 @@ pub fn phase2(hhdm: u64) {
             return;
         }
     };
+    // Select the guest entry point. The `selftest-svm-ud` negative test uses a
+    // payload whose first instruction is `ud2` (raises `#UD`, vector 6).
+    let guest_rip = if cfg!(feature = "selftest-svm-ud") {
+        crate::guest::guest_entry_ud2 as *const () as u64
+    } else {
+        crate::guest::guest_entry as *const () as u64
+    };
+
     unsafe {
         // SAFETY: we are at CPL 0 with SVM enabled, and the VMCB page is valid.
         vcpu.setup_controls();
         // SAFETY: as above; `vmsave` snapshots the host's segment/sysenter state
         // into the VMCB. `rip`/`rsp` point into the guest's own code/stack.
-        vcpu.setup_guest_flat64(
-            crate::guest::guest_entry as *const () as u64,
-            crate::guest::guest_stack_top() - 8,
-        );
+        vcpu.setup_guest_flat64(guest_rip, crate::guest::guest_stack_top() - 8);
     }
 
     // Read back the VMCB fields and run the VMRUN consistency precheck.
@@ -122,6 +127,16 @@ pub fn phase2(hhdm: u64) {
         Ok(()) => {
             use arch_x86_64::svm::exit::Action;
             arch_x86_64::serial_println!("[svm] vmcb ready");
+            // `selftest-svm-badvmcb`: clear the VMRUN intercept bit so the
+            // first `VMRUN` is rejected (exit code -1 / EXIT_INVALID). Done
+            // after the precheck (which requires the bit set) and right before
+            // the first `run()`.
+            #[cfg(feature = "selftest-svm-badvmcb")]
+            {
+                let mut v = vcpu.view();
+                let w4 = v.u32_at(svm_defs::OFF_INTERCEPT_W4);
+                v.set_u32(svm_defs::OFF_INTERCEPT_W4, w4 & !svm_defs::W4_VMRUN);
+            }
             // Run the guest in a loop, handling each exit.
             loop {
                 unsafe {
@@ -136,7 +151,22 @@ pub fn phase2(hhdm: u64) {
                 } {
                     Action::Resume => continue,
                     Action::Halt => break,
-                    Action::Fatal => panic!("guest died"),
+                    Action::Fatal => {
+                        // In the negative-test builds the guest dying is the
+                        // expected outcome: report it and exit QEMU cleanly
+                        // (code 0x10) instead of panicking. The default build
+                        // still panics on a Fatal exit.
+                        if cfg!(feature = "selftest-svm-ud")
+                            || cfg!(feature = "selftest-svm-badvmcb")
+                        {
+                            arch_x86_64::serial_println!(
+                                "[hvos] guest died (expected in selftest)"
+                            );
+                            arch_x86_64::cpu::qemu_exit(0x10);
+                        } else {
+                            panic!("guest died");
+                        }
+                    }
                 }
             }
             arch_x86_64::serial_println!("[hvos] guest halted cleanly");
