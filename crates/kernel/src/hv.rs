@@ -170,6 +170,20 @@ pub fn phase2(hhdm: u64) {
                 }
             }
             arch_x86_64::serial_println!("[hvos] guest halted cleanly");
+
+            // Teardown: disable SVM (clear EFER.SVME), verify the bit is
+            // actually clear, and mark Phase 2 complete. `qemu_exit(0x10)`
+            // remains the last statement of `_start` (see main.rs).
+            svm::disable();
+            let efer = unsafe {
+                // SAFETY: EFER (0xC0000080) is a valid, readable MSR on x86_64.
+                arch_x86_64::cpu::rdmsr(svm::MSR_EFER)
+            };
+            if ((efer >> 12) & 1) != 0 {
+                panic!("[svm] EFER.SVME still set after disable (efer={:#x})", efer);
+            }
+            arch_x86_64::serial_println!("[svm] disabled (efer={:#x})", efer);
+            arch_x86_64::serial_println!("[hvos] Phase 2 complete");
         }
         Err(e) => {
             arch_x86_64::serial_println!("[svm] vmcb precheck failed: {}", e);
