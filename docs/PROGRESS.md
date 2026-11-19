@@ -20,7 +20,7 @@
 | 2.2 | Contiguous frame allocation (mm) | done | gate-2.2 exit 0; alloc/free_contiguous, 9 contig + 13 frame_alloc tests pass |
 | 2.3 | SVM probe + enable | done | gate-2.3 exit 0; probe nrips/npt/asids, EFER 0xd00->0x1d00 (SVME), hsave=0x900000; bp self-test now opt-in (selftest-bp) |
 | 2.4 | Build VMCB (controls + flat guest) | done | gate-2.4 exit 0; VMCB controls+flat64 guest state, vmrun_precheck ok, "[svm] vmcb ready" |
-| 2.5 | VMRUN asm stub + first exit | todo | card: docs/cards/2.5.md |
+| 2.5 | VMRUN asm stub + first exit | done | gate-2.5 exit 0; first VMRUN exit=0x72 (CPUID), "first exit seen" |
 | 2.6 | Exit handler + run loop | todo | card: docs/cards/2.6.md |
 | 2.7 | Negative tests (#UD, bad VMCB) | todo | card: docs/cards/2.7.md |
 | 2.8 | Teardown + Phase 2 marker | todo | card: docs/cards/2.8.md |

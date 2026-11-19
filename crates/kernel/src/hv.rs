@@ -121,6 +121,18 @@ pub fn phase2(hhdm: u64) {
     match svm_defs::vmrun_precheck(efer, cr0, cr4, cs_attrib, intercept_w4, asid) {
         Ok(()) => {
             arch_x86_64::serial_println!("[svm] vmcb ready");
+            // Run the guest once and report the first exit (no loop yet).
+            let exit = unsafe {
+                // SAFETY: SVM is enabled, we are at CPL 0, and the VMCB is
+                // valid and consistent (the precheck just passed).
+                vcpu.run()
+            };
+            arch_x86_64::serial_println!(
+                "[svm] vmrun returned, exit={:#x} ({})",
+                exit,
+                svm_defs::exit_name(exit)
+            );
+            arch_x86_64::serial_println!("[hvos] first exit seen");
         }
         Err(e) => {
             arch_x86_64::serial_println!("[svm] vmcb precheck failed: {}", e);
