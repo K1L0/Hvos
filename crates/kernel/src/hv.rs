@@ -90,4 +90,41 @@ pub fn phase2(hhdm: u64) {
         arch_x86_64::cpu::rdmsr(svm::MSR_EFER)
     };
     arch_x86_64::serial_println!("[svm] enabled (efer={:#x}, hsave={:#x})", efer, hsave.pa);
+
+    // Build the VMCB (controls + flat 64-bit guest state). No VMRUN yet.
+    let mut vcpu = match svm::vmcb::SvmVcpu::new(&mut src, caps) {
+        Ok(v) => v,
+        Err(e) => {
+            arch_x86_64::serial_println!("[svm] vcpu alloc failed: {:?}, skipping VMCB", e);
+            return;
+        }
+    };
+    unsafe {
+        // SAFETY: we are at CPL 0 with SVM enabled, and the VMCB page is valid.
+        vcpu.setup_controls();
+        // SAFETY: as above; `vmsave` snapshots the host's segment/sysenter state
+        // into the VMCB. `rip`/`rsp` point into the guest's own code/stack.
+        vcpu.setup_guest_flat64(
+            crate::guest::guest_entry as *const () as u64,
+            crate::guest::guest_stack_top() - 8,
+        );
+    }
+
+    // Read back the VMCB fields and run the VMRUN consistency precheck.
+    let v = vcpu.view();
+    let efer = v.u64_at(svm_defs::OFF_EFER);
+    let cr0 = v.u64_at(svm_defs::OFF_CR0);
+    let cr4 = v.u64_at(svm_defs::OFF_CR4);
+    let cs_attrib = v.seg(svm_defs::OFF_CS).1;
+    let intercept_w4 = v.u32_at(svm_defs::OFF_INTERCEPT_W4);
+    let asid = v.u32_at(svm_defs::OFF_ASID);
+    match svm_defs::vmrun_precheck(efer, cr0, cr4, cs_attrib, intercept_w4, asid) {
+        Ok(()) => {
+            arch_x86_64::serial_println!("[svm] vmcb ready");
+        }
+        Err(e) => {
+            arch_x86_64::serial_println!("[svm] vmcb precheck failed: {}", e);
+            panic!("[svm] vmcb precheck failed: {}", e);
+        }
+    }
 }

@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod boot;
+mod guest;
 mod heap;
 mod hv;
 mod memory;
