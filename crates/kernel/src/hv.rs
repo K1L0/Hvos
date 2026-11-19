@@ -120,19 +120,26 @@ pub fn phase2(hhdm: u64) {
     let asid = v.u32_at(svm_defs::OFF_ASID);
     match svm_defs::vmrun_precheck(efer, cr0, cr4, cs_attrib, intercept_w4, asid) {
         Ok(()) => {
+            use arch_x86_64::svm::exit::Action;
             arch_x86_64::serial_println!("[svm] vmcb ready");
-            // Run the guest once and report the first exit (no loop yet).
-            let exit = unsafe {
-                // SAFETY: SVM is enabled, we are at CPL 0, and the VMCB is
-                // valid and consistent (the precheck just passed).
-                vcpu.run()
-            };
-            arch_x86_64::serial_println!(
-                "[svm] vmrun returned, exit={:#x} ({})",
-                exit,
-                svm_defs::exit_name(exit)
-            );
-            arch_x86_64::serial_println!("[hvos] first exit seen");
+            // Run the guest in a loop, handling each exit.
+            loop {
+                unsafe {
+                    // SAFETY: SVM is enabled, we are at CPL 0, and the VMCB is
+                    // valid and consistent (the precheck just passed).
+                    vcpu.run();
+                }
+                match unsafe {
+                    // SAFETY: a VMRUN has just returned, so the VMCB holds a
+                    // valid exit code; SVM is enabled and we are at CPL 0.
+                    vcpu.handle_exit()
+                } {
+                    Action::Resume => continue,
+                    Action::Halt => break,
+                    Action::Fatal => panic!("guest died"),
+                }
+            }
+            arch_x86_64::serial_println!("[hvos] guest halted cleanly");
         }
         Err(e) => {
             arch_x86_64::serial_println!("[svm] vmcb precheck failed: {}", e);

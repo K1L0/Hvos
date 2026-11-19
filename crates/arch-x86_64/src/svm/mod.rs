@@ -5,6 +5,7 @@
 //! (CPUID + MSRs); the VMCB byte layout and decoders live in the `svm-defs`
 //! crate.
 
+pub mod exit;
 pub mod run;
 pub mod vmcb;
 
