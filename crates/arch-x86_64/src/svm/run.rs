@@ -96,6 +96,6 @@ impl SvmVcpu {
         unsafe {
             svm_vmrun(&mut self.regs, self.vmcb.pa, self.host_save.pa);
         }
-        self.view().u64_at(svm_defs::OFF_EXIT_CODE)
+        svm_defs::normalize_exit_code(self.view().u64_at(svm_defs::OFF_EXIT_CODE))
     }
 }

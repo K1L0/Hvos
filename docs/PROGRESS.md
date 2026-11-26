@@ -22,6 +22,6 @@
 | 2.4 | Build VMCB (controls + flat guest) | done | gate-2.4 exit 0; VMCB controls+flat64 guest state, vmrun_precheck ok, "[svm] vmcb ready" |
 | 2.5 | VMRUN asm stub + first exit | done | gate-2.5 exit 0; first VMRUN exit=0x72 (CPUID), "first exit seen" |
 | 2.6 | Exit handler + run loop | done | gate-2.6 exit 0; CPUID/VMMCALL/HLT handled, guest halted cleanly |
-| 2.7 | Negative tests (#UD, bad VMCB) | done | gate-2.7 exit 0; #UD + bad VMCB negative tests (committed 10bc344) |
+| 2.7 | Negative tests (#UD, bad VMCB) | done | gate-2.7 exit 0 this session (TCG #UD + KVM invalid VMCB); shared normalization at both exit-code reads; 2 unit + 19 fixed tests pass |
 | 2.8 | Teardown + Phase 2 marker | done | gate-2.8 exit 0; teardown + Phase 2 marker; NOTE gate-2.5 stale (pre-existing, fails on clean HEAD) |
 | 2.9 | KVM parity | todo | card: docs/cards/2.9.md |

@@ -57,3 +57,7 @@
   Reference facts: docs/SVM.md. VMCB layout is pinned by crates/svm-defs/tests/layout.rs (fixed).
 - 2.7: nested KVM reports VMEXIT_INVALID as 0xffffffff (low 32 bits); SvmVcpu::run() normalizes to EXIT_INVALID.
 - 2.5: gate-2.5 now expects the first CPUID exit line; card 2.6 removed the "vmrun returned"/"first exit seen" lines it used to check.
+- 2.7: AUTORUN requires shared exit-code normalization. Extend the card's Files list to
+  crates/svm-defs/src/lib.rs and crates/arch-x86_64/src/svm/{run,exit}.rs, with unit tests
+  inside lib.rs; fixed tests remain untouched. Baseline inspection found neither read normalized.
+  Normalize any exit whose low 32 bits are all ones to EXIT_INVALID, preserving other codes.

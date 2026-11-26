@@ -33,7 +33,7 @@ impl SvmVcpu {
     /// The caller must ensure a `VMRUN` has just returned (so the VMCB holds a
     /// valid exit code), that SVM is enabled, and that we are at CPL 0.
     pub unsafe fn handle_exit(&mut self) -> Action {
-        let code = self.view().u64_at(defs::OFF_EXIT_CODE);
+        let code = defs::normalize_exit_code(self.view().u64_at(defs::OFF_EXIT_CODE));
         match code {
             defs::EXIT_CPUID => self.handle_cpuid(),
             defs::EXIT_VMMCALL => self.handle_vmmcall(),

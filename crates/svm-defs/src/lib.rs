@@ -133,6 +133,43 @@ pub const EXIT_NPF: u64 = 0x400;
 /// Invalid-VMCB exit (code -1).
 pub const EXIT_INVALID: u64 = u64::MAX;
 
+pub const fn normalize_exit_code(raw: u64) -> u64 {
+    // Nested KVM may report VMEXIT_INVALID using only the low 32 bits.
+    if raw as u32 == u32::MAX {
+        EXIT_INVALID
+    } else {
+        raw
+    }
+}
+
+#[cfg(test)]
+mod normalize_exit_tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_invalid_exit_encodings() {
+        for raw in [u64::MAX, u32::MAX as u64, 0x1234_5678_ffff_ffff] {
+            assert_eq!(normalize_exit_code(raw), EXIT_INVALID);
+        }
+    }
+
+    #[test]
+    fn preserves_other_exit_codes() {
+        for raw in [
+            0,
+            EXIT_EXCP_BASE + 6,
+            EXIT_CPUID,
+            EXIT_VMMCALL,
+            EXIT_HLT,
+            EXIT_NPF,
+            0xffff_fffe,
+            0xffff_ffff_0000_0072,
+        ] {
+            assert_eq!(normalize_exit_code(raw), raw);
+        }
+    }
+}
+
 /// Human-readable name for an exit code.
 pub fn exit_name(code: u64) -> &'static str {
     match code {
