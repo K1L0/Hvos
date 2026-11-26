@@ -209,3 +209,8 @@ and tests that define an API are committed first as fixed files whose sha256 is 
 > HANDOFF.md section 5 and report: git status, the first failing gate from `ci.sh`, and whether
 > `normalize_exit_code` is in place. Do not write code until you have reported. Then finish task 2.7 as described
 > in section 4, run `bash scripts/ci.sh`, and stop.
+
+## Update at handoff time
+- `normalize_exit_code` is NOT applied yet (grep finds nothing). Applying it is the first task (section 4).
+- gate-2.5 was obsolete after card 2.6 and was updated by a human; gates 1.4 and 2.5 are the only gates edited this way, both logged in DECISIONS.md.
+- `ci.sh` is expected to stop at gate-2.7.sh until the fix is in.
