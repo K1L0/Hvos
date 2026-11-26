@@ -56,3 +56,4 @@
 - BATCH2: SVM (AMD) hypervisor. Gates run under plain QEMU TCG (SVM emulated, no NPT) except 2.7B and 2.9 (KVM).
   Reference facts: docs/SVM.md. VMCB layout is pinned by crates/svm-defs/tests/layout.rs (fixed).
 - 2.7: nested KVM reports VMEXIT_INVALID as 0xffffffff (low 32 bits); SvmVcpu::run() normalizes to EXIT_INVALID.
+- 2.5: gate-2.5 now expects the first CPUID exit line; card 2.6 removed the "vmrun returned"/"first exit seen" lines it used to check.
