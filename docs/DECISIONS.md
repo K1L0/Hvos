@@ -61,3 +61,5 @@
   crates/svm-defs/src/lib.rs and crates/arch-x86_64/src/svm/{run,exit}.rs, with unit tests
   inside lib.rs; fixed tests remain untouched. Baseline inspection found neither read normalized.
   Normalize any exit whose low 32 bits are all ones to EXIT_INVALID, preserving other codes.
+- 2.9: gate passed under KVM (verified by ci.sh). Marked done by a human after the AUTORUN run stopped on an over-strict
+  "expected first failure" self-check (2.8 had already been completed earlier).

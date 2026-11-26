@@ -24,4 +24,4 @@
 | 2.6 | Exit handler + run loop | done | gate-2.6 exit 0; CPUID/VMMCALL/HLT handled, guest halted cleanly |
 | 2.7 | Negative tests (#UD, bad VMCB) | done | gate-2.7 exit 0 this session (TCG #UD + KVM invalid VMCB); shared normalization at both exit-code reads; 2 unit + 19 fixed tests pass |
 | 2.8 | Teardown + Phase 2 marker | done | gate-2.8 exit 0; teardown + Phase 2 marker; NOTE gate-2.5 stale (pre-existing, fails on clean HEAD) |
-| 2.9 | KVM parity | todo | card: docs/cards/2.9.md |
+| 2.9 | KVM parity | done | card: docs/cards/2.9.md |
