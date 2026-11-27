@@ -214,3 +214,11 @@ and tests that define an API are committed first as fixed files whose sha256 is 
 - `normalize_exit_code` is NOT applied yet (grep finds nothing). Applying it is the first task (section 4).
 - gate-2.5 was obsolete after card 2.6 and was updated by a human; gates 1.4 and 2.5 are the only gates edited this way, both logged in DECISIONS.md.
 - `ci.sh` is expected to stop at gate-2.7.sh until the fix is in.
+
+## Update: Batch 3 staged
+- Batch 2 is done (tag batch2-done). Batch 3 cards are docs/cards/3.0.md .. 3.6.md, queue in docs/AUTORUN.md
+  (the Batch 2 queue is kept as docs/AUTORUN-batch2.md). Reference facts: docs/NPT.md.
+- Fixed tests (never edit): crates/npt/tests/npt.rs, crates/gmem/tests/gmem.rs, crates/hv-abi/tests/hv_abi.rs;
+  provided guest payloads: crates/kernel/src/payloads.rs. scripts/guard.sh protects them.
+- Batch 3 gates 3.3 to 3.6 run under KVM (nested paging does not exist in plain QEMU).
+- Known untested: the CPL != 0 hypercall path (#GP injection); IOPM/MSRPM only partly exercised (cards 3.4).
