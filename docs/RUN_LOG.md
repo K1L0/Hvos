@@ -80,3 +80,20 @@ TASKS: 3.0 blocked (no commit); 3.1-3.6 todo (not started).
 CHECKS: protection guard PASS; clean guard not run (existing doc changes); CI not rerun; KVM accessible.
 OPEN ISSUES: npt remains absent from the protected host-crate list; prior CI first failure was gate-3.0.sh.
 NEXT: human must resolve the protected host-crate registration conflict before resuming.
+
+START 3.0 2026-11-27T13:07:51Z
+Baseline HEAD=a72a9bf; clean guard PASS; KVM readable/writable; host-crate exception now authorized.
+Verified unchanged handoff/rules/reference files against prior reads; reviewed current decisions/progress.
+Read all fixed npt tests before implementation; reviewing card/API and running baseline CI.
+Baseline CI: first failure gate-3.0.sh; all earlier gates pass, including KVM parity.
+Attempt 1 (baseline):
+Symptom: gate requires npt in host-crates.txt.
+Hypothesis: crate registration is not yet implemented.
+Change: append npt under the newly authorized exception while implementing the crate.
+Read card 3.0 completely; fixed-test rustfmt --check PASS without edits; source directory absent.
+Next implementation step groups workspace registration, manifest and complete host-testable NPT API.
+Implemented no_std allocation-free NPT API, registered workspace/host crate, and recorded Cargo.lock scope.
+cargo test -p npt PASS: 21 fixed tests; covers mappings, permissions, large pages, overlap, range, unmap/remap.
+Next: format, verify protected files unchanged, run gate-3.0.
+cargo fmt --all complete; protection guard PASS; gate-3.0 PASS (21 tests and no_std release build).
+Marked 3.0 done; requested independent read-only correctness review before continuing the queue.

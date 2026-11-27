@@ -63,3 +63,5 @@
   Normalize any exit whose low 32 bits are all ones to EXIT_INVALID, preserving other codes.
 - 2.9: gate passed under KVM (verified by ci.sh). Marked done by a human after the AUTORUN run stopped on an over-strict
   "expected first failure" self-check (2.8 had already been completed earlier).
+- 3.0: include Cargo.lock in the card's allowed files for Cargo's local workspace-package registration.
+  The npt crate has no dependencies; host-crates.txt receives only the card-required npt line.
