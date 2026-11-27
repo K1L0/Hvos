@@ -27,7 +27,7 @@
 | 2.9 | KVM parity | done | card: docs/cards/2.9.md |
 | 3.0 | npt crate (NPT builder, host tests) | done | gate-3.0 PASS; 21 fixed tests; no_std build; protected files unchanged |
 | 3.1 | gmem crate (extents, bounded copies) | done | gate-3.1 PASS; 9 fixed tests and no_std build; bounded copies and atomic fault rejection |
-| 3.2 | hv-abi crate (hypercalls, errno, structs) | todo | card: docs/cards/3.2.md |
+| 3.2 | hv-abi crate (hypercalls, errno, structs) | done | gate-3.2 PASS; 6 fixed tests, no_std build; ABI documented |
 | 3.3 | Own address space under NPT + NPF | todo | card: docs/cards/3.3.md |
 | 3.4 | IOIO and MSR intercepts on hardware | todo | card: docs/cards/3.4.md |
 | 3.5 | Domains, hypercalls, cooperative scheduler | todo | card: docs/cards/3.5.md |

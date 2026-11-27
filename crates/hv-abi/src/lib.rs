@@ -1,0 +1,171 @@
+#![no_std]
+
+pub const ABI_VERSION: u32 = 1;
+pub const HV_VERSION: u32 = 1;
+
+pub const fn version_word(abi: u32, hv: u32) -> u64 {
+    ((abi as u64) << 16) | hv as u64
+}
+
+pub const fn split_version(w: u64) -> (u32, u32) {
+    ((w >> 16) as u32, (w & 0xffff) as u32)
+}
+
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hc {
+    Version = 0,
+    ConsoleWrite = 1,
+    ConsoleRead = 2,
+    SchedYield = 3,
+    SysInfo = 4,
+    DomCreate = 16,
+    DomBuild = 17,
+    DomUnpause = 18,
+    DomPause = 19,
+    DomDestroy = 20,
+    DomList = 21,
+    Shutdown = 31,
+}
+
+impl Hc {
+    pub fn from_u64(v: u64) -> Option<Self> {
+        Some(match v {
+            0 => Self::Version,
+            1 => Self::ConsoleWrite,
+            2 => Self::ConsoleRead,
+            3 => Self::SchedYield,
+            4 => Self::SysInfo,
+            16 => Self::DomCreate,
+            17 => Self::DomBuild,
+            18 => Self::DomUnpause,
+            19 => Self::DomPause,
+            20 => Self::DomDestroy,
+            21 => Self::DomList,
+            31 => Self::Shutdown,
+            _ => return None,
+        })
+    }
+}
+
+#[repr(i64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Errno {
+    Perm = -1,
+    NoEnt = -2,
+    NoMem = -12,
+    Fault = -14,
+    Busy = -16,
+    Exist = -17,
+    Inval = -22,
+    NoSys = -38,
+}
+
+impl Errno {
+    pub fn from_i64(v: i64) -> Option<Self> {
+        Some(match v {
+            -1 => Self::Perm,
+            -2 => Self::NoEnt,
+            -12 => Self::NoMem,
+            -14 => Self::Fault,
+            -16 => Self::Busy,
+            -17 => Self::Exist,
+            -22 => Self::Inval,
+            -38 => Self::NoSys,
+            _ => return None,
+        })
+    }
+}
+
+pub type HvResult = Result<u64, Errno>;
+
+pub fn encode(r: HvResult) -> i64 {
+    match r {
+        Ok(v) => v as i64,
+        Err(e) => e as i64,
+    }
+}
+
+pub fn decode(v: i64) -> HvResult {
+    if v >= 0 {
+        Ok(v as u64)
+    } else {
+        Err(Errno::from_i64(v).unwrap_or(Errno::Inval))
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    Elf64 = 0,
+    Flat = 1,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomState {
+    Created = 0,
+    Running = 1,
+    Paused = 2,
+    Dying = 3,
+}
+
+impl DomState {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        Some(match v {
+            0 => Self::Created,
+            1 => Self::Running,
+            2 => Self::Paused,
+            3 => Self::Dying,
+            _ => return None,
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysInfo {
+    pub abi: u32,
+    pub hv_version: u32,
+    pub nr_cpus: u32,
+    pub nr_domains: u32,
+    pub total_pages: u64,
+    pub pool_free_pages: u64,
+    pub tsc_khz: u64,
+    pub vendor: [u8; 12],
+    pub _pad: u32,
+    pub brand: [u8; 48],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DomInfo {
+    pub id: u32,
+    pub state: u32,
+    pub flags: u32,
+    pub nr_vcpus: u32,
+    pub mem_pages: u64,
+    pub cpu_time_ns: u64,
+    pub name: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DomCreate {
+    pub abi: u32,
+    pub flags: u32,
+    pub mem_pages: u64,
+    pub nr_vcpus: u32,
+    pub _pad: u32,
+    pub name: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DomBuild {
+    pub domid: u32,
+    pub kind: u32,
+    pub src_gpa: u64,
+    pub src_len: u64,
+    pub load_gpa: u64,
+}

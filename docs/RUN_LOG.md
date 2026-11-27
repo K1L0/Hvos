@@ -142,3 +142,13 @@ Next: dependency-free extent validation and bounded copy/zero API.
 Implemented fixed-capacity extents, ordered validation, single-extent translation, copy and chunked zero.
 cargo test -p gmem PASS (9 tests); cargo fmt --all; protection guard PASS; gate-3.1 PASS including no_std.
 Marked 3.1 done; next commit and post-commit self-checks.
+Committed 39c9f80; clean guard PASS; CI first failure gate-3.2.sh (todo); KVM parity passed.
+DONE 3.1 39c9f80 checks: guard=ok ci=ok
+
+START 3.2 2026-11-27T13:57:37Z
+Next: read fixed ABI tests and complete card before implementation.
+Read all ABI tests/card; fixed-test formatting checked without edits.
+Registered hv-abi; implemented numbers, errno codecs, version helpers, enums and repr(C) structs.
+cargo test -p hv-abi PASS (6 fixed tests). Next: document ABI, format and run gate.
+Documented register/errno/version convention and struct offsets in ABI.md; cargo fmt --all complete.
+Protection guard PASS; gate-3.2 PASS (6 tests, no_std build); marked 3.2 done.

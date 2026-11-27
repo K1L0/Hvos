@@ -67,3 +67,5 @@
   The npt crate has no dependencies; host-crates.txt receives only the card-required npt line.
 - 3.1: include Cargo.lock for workspace registration. Translation rejects host-address overflow before
   physical-memory access; GPA validation retains the card's specified ordering.
+- 3.2: include Cargo.lock for workspace registration. Version components use the documented 16-bit
+  packing; callers must keep hv version within 16 bits for an unambiguous inverse.

@@ -1,5 +1,40 @@
 # ABI (single source of truth)
 ## Hypercalls
+VMMCALL at CPL 0: RAX = number; RDI, RSI, RDX, R10, R8 = arguments; RAX = result.
+CPL != 0 injects #GP(0) without advancing RIP (not yet automatically tested).
+Results are nonnegative values or negative errno; unknown negative results decode as Inval.
+ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16 bits.
+
+| Number | Name |
+|---|---|
+| 0 | Version |
+| 1 | ConsoleWrite |
+| 2 | ConsoleRead |
+| 3 | SchedYield |
+| 4 | SysInfo |
+| 16 | DomCreate |
+| 17 | DomBuild |
+| 18 | DomUnpause |
+| 19 | DomPause |
+| 20 | DomDestroy |
+| 21 | DomList |
+| 31 | Shutdown |
+
+Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
+Reserved numbers decode to None; defining a number does not imply its handler is implemented.
+
 ## Structs
+All structures use repr(C), little-endian integer fields and 8-byte alignment on x86_64.
+Offsets below are bytes; buffers in calls are guest-physical addresses, never host pointers.
+
+| Structure | Size | Fields in order (offset:type) |
+|---|---|---|
+| SysInfo | 104 | abi 0:u32, hv_version 4:u32, nr_cpus 8:u32, nr_domains 12:u32, total_pages 16:u64, pool_free_pages 24:u64, tsc_khz 32:u64, vendor 40:[u8;12], _pad 52:u32, brand 56:[u8;48] |
+| DomInfo | 48 | id 0:u32, state 4:u32, flags 8:u32, nr_vcpus 12:u32, mem_pages 16:u64, cpu_time_ns 24:u64, name 32:[u8;16] |
+| DomCreate | 40 | abi 0:u32, flags 4:u32, mem_pages 8:u64, nr_vcpus 16:u32, _pad 20:u32, name 24:[u8;16] |
+| DomBuild | 32 | domid 0:u32, kind 4:u32, src_gpa 8:u64, src_len 16:u64, load_gpa 24:u64 |
+
+ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
+Padding must be initialized before copying a structure to a guest.
 ## GPA map
 ## hvgui protocol
