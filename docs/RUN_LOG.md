@@ -97,3 +97,35 @@ cargo test -p npt PASS: 21 fixed tests; covers mappings, permissions, large page
 Next: format, verify protected files unchanged, run gate-3.0.
 cargo fmt --all complete; protection guard PASS; gate-3.0 PASS (21 tests and no_std release build).
 Marked 3.0 done; requested independent read-only correctness review before continuing the queue.
+Committed 521646f; review found no actionable correctness issues.
+Post-commit clean guard PASS; CI first failure gate-3.1.sh (todo), all completed gates pass.
+DONE 3.0 521646f checks: guard=ok ci=ok
+
+START 3.1 2026-11-27T13:10:23Z
+Next: read the full gmem card and fixed tests; no guest execution introduced by this task.
+Read full card 3.1, fixed gmem tests and gate; fixed-test rustfmt --check PASS without edits.
+STOP: fixed-test contradiction found before gmem implementation (AUTORUN stop condition line 27).
+Exact assertions in crates/gmem/tests/gmem.rs:
+  line 168: assert!(ram.bytes[0x4100..0x5900].iter().all(|&b| b == 0));
+  line 175: assert_eq!(ram.bytes[0x5000], 0xAA);
+The first zero_guest call maps GPA 0x100..0x1900 to HPA 0x4100..0x5900, which includes 0x5000.
+The next call requests GPA 0x1000..0x3000 outside the first extent (0..0x2000), so it must Fault.
+Card 3.1 lines 24-25 requires no partial write on Fault: byte 0x5000 must remain zero, not 0xAA.
+Satisfying line 175 would violate both the earlier zero assertion and the card's no-write-on-Fault rule.
+Marked 3.1 blocked; no gmem implementation or host-crate registration performed; no gate attempt needed.
+Task 3.0 remains committed and verified; tasks 3.2-3.6 were not started. No task 3.1 source edits to revert.
+Final audit: protection guard PASS; git diff --check clean; KVM accessible; only progress/run log uncommitted.
+Completion checklist:
+- Queue 3.0-3.6: 3.0 done at 521646f; 3.1 blocked by fixed-test contradiction; 3.2-3.6 todo.
+- Task 3.0: complete card API implemented; 21 fixed tests and no_std gate PASS; static review clear.
+- Post-commit guard --clean PASS; CI first failure gate-3.1.sh (then todo); no completed-task regression.
+- Full-success branch (a) not reached: later tasks incomplete; final documentation updates leave tree dirty.
+- Stop branch (b): AUTORUN line 27 applies; exact conflicting assertions documented and RESULT appended below.
+- Protected files unchanged; only scripts change is the authorized npt host-crate line; no Batch 4 work.
+- KVM Phase 2 parity passed in full CI; no new guest code; CPL != 0 hypercall path remains untested.
+
+RESULT: stopped at 3.1: fixed zeroing test contradicts the no-write-on-Fault contract.
+TASKS: 3.0 done 521646f; 3.1 blocked (no commit); 3.2-3.6 todo.
+CHECKS: post-commit clean guard PASS; final protection guard PASS; CI first failure gate-3.1.sh; KVM parity PASS.
+OPEN ISSUES: gmem test line 175 expects 0xAA where line 168 required zero; CPL != 0 path untested; stop docs uncommitted.
+NEXT: human corrects the fixed test and its pinned hash/baseline, then resume 3.1.

@@ -172,6 +172,6 @@ fn zeroing() {
         zero_guest(&e, &mut ram, 0x1000, 0x2000),
         Err(GmemError::Fault)
     );
-    assert_eq!(ram.bytes[0x5000], 0xAA);
+    assert_eq!(ram.bytes[0x5a00], 0xAA);
     assert_eq!(zero_guest(&e, &mut ram, 0x1000, 0), Ok(()));
 }

@@ -32,6 +32,8 @@ After 3.6 passes: STOP. Do NOT write Batch 4 cards or start any other work.
 - You notice yourself repeating text or looping -> write your status to RUN_LOG.md and STOP.
 - Context nearly full -> write a RESUME note (done, next, exact next command) to RUN_LOG.md and STOP.
 
+- If a task ends up blocked, you MAY continue with a later task in the queue, but ONLY if every task in its `Depends:` line is marked done (a blocked task is not done). If no such task exists, STOP. Never start a task whose dependency is blocked.
+
 ## Hard prohibitions
 - Exception to every "do not edit scripts/" rule: scripts/host-crates.txt may be edited, ONLY to append the crate line a card tells you to add (guard.sh ignores that one file).
 - No `git reset --hard`, `git clean`, `git rebase`, `git commit --amend`, `git push --force`, no deleting tags (esp. handoff-baseline).
