@@ -26,7 +26,7 @@
 | 2.8 | Teardown + Phase 2 marker | done | gate-2.8 exit 0; teardown + Phase 2 marker; NOTE gate-2.5 stale (pre-existing, fails on clean HEAD) |
 | 2.9 | KVM parity | done | card: docs/cards/2.9.md |
 | 3.0 | npt crate (NPT builder, host tests) | done | gate-3.0 PASS; 21 fixed tests; no_std build; protected files unchanged |
-| 3.1 | gmem crate (extents, bounded copies) | todo | card: docs/cards/3.1.md |
+| 3.1 | gmem crate (extents, bounded copies) | done | gate-3.1 PASS; 9 fixed tests and no_std build; bounded copies and atomic fault rejection |
 | 3.2 | hv-abi crate (hypercalls, errno, structs) | todo | card: docs/cards/3.2.md |
 | 3.3 | Own address space under NPT + NPF | todo | card: docs/cards/3.3.md |
 | 3.4 | IOIO and MSR intercepts on hardware | todo | card: docs/cards/3.4.md |

@@ -65,3 +65,5 @@
   "expected first failure" self-check (2.8 had already been completed earlier).
 - 3.0: include Cargo.lock in the card's allowed files for Cargo's local workspace-package registration.
   The npt crate has no dependencies; host-crates.txt receives only the card-required npt line.
+- 3.1: include Cargo.lock for workspace registration. Translation rejects host-address overflow before
+  physical-memory access; GPA validation retains the card's specified ordering.

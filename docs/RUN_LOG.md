@@ -129,3 +129,16 @@ TASKS: 3.0 done 521646f; 3.1 blocked (no commit); 3.2-3.6 todo.
 CHECKS: post-commit clean guard PASS; final protection guard PASS; CI first failure gate-3.1.sh; KVM parity PASS.
 OPEN ISSUES: gmem test line 175 expects 0xAA where line 168 required zero; CPL != 0 path untested; stop docs uncommitted.
 NEXT: human corrects the fixed test and its pinned hash/baseline, then resume 3.1.
+
+START 3.1 2026-11-27T13:55:55Z
+HEAD=9d1eaaf; human corrected fixed zeroing assertion and hash; clean guard PASS; KVM accessible.
+Verified prior handoff/rules/NPT/ABI/decisions/card reads unchanged; reread current AUTORUN and corrected test.
+Baseline CI passes completed gates including 3.0; FIRST FAILURE gate-3.1.sh.
+Attempt 1 (baseline):
+Symptom: gmem absent from host-crates.txt.
+Hypothesis: task 3.1 registration and implementation remain absent.
+Change: implement card 3.1 and append only gmem to host-crates.txt.
+Next: dependency-free extent validation and bounded copy/zero API.
+Implemented fixed-capacity extents, ordered validation, single-extent translation, copy and chunked zero.
+cargo test -p gmem PASS (9 tests); cargo fmt --all; protection guard PASS; gate-3.1 PASS including no_std.
+Marked 3.1 done; next commit and post-commit self-checks.
