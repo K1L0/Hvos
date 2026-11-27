@@ -33,6 +33,7 @@ After 3.6 passes: STOP. Do NOT write Batch 4 cards or start any other work.
 - Context nearly full -> write a RESUME note (done, next, exact next command) to RUN_LOG.md and STOP.
 
 ## Hard prohibitions
+- Exception to every "do not edit scripts/" rule: scripts/host-crates.txt may be edited, ONLY to append the crate line a card tells you to add (guard.sh ignores that one file).
 - No `git reset --hard`, `git clean`, `git rebase`, `git commit --amend`, `git push --force`, no deleting tags (esp. handoff-baseline).
 - No `rm -rf` outside target/. No sudo. No installing packages. No network downloads.
 - Discard your own uncommitted work only with `git checkout -- <specific files you changed in this task>`.

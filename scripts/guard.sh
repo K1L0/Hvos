@@ -3,12 +3,12 @@
 source "$(dirname "$0")/lib.sh"
 BASE=handoff-baseline
 git rev-parse -q --verify "refs/tags/$BASE" >/dev/null || fail "missing tag $BASE"
-PROT="scripts crates/mm/tests crates/svm-defs/tests crates/kernel/linker.ld crates/kernel/build.rs AGENTS.md crates/npt/tests crates/gmem/tests crates/hv-abi/tests crates/kernel/src/payloads.rs"
+PROT="scripts :^scripts/host-crates.txt crates/mm/tests crates/svm-defs/tests crates/kernel/linker.ld crates/kernel/build.rs AGENTS.md crates/npt/tests crates/gmem/tests crates/hv-abi/tests crates/kernel/src/payloads.rs"
 if ! git diff --quiet "$BASE" -- $PROT; then
   git diff --stat "$BASE" -- $PROT
   fail "protected files changed since $BASE"
 fi
-[ -z "$(git ls-files --others --exclude-standard -- scripts crates/mm/tests crates/svm-defs/tests crates/npt/tests crates/gmem/tests crates/hv-abi/tests)" ] \
+[ -z "$(git ls-files --others --exclude-standard -- scripts :^scripts/host-crates.txt crates/mm/tests crates/svm-defs/tests crates/npt/tests crates/gmem/tests crates/hv-abi/tests)" ] \
   || fail "untracked files in protected directories"
 if [ "${1:-}" = "--clean" ]; then
   [ -z "$(git status --short)" ] || { git status --short; fail "working tree not clean (commit your work)"; }

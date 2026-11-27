@@ -38,3 +38,45 @@ TASKS: 2.7 done c98fce8; 2.8 previously done 7d50293; 2.9 todo (not started).
 CHECKS: guard PASS before report; CI first failure: none, ALL GATES PASSED / PASS: ci; KVM PASS.
 OPEN ISSUES: expected-failure rule conflicts with completed later code; stop report remains uncommitted.
 NEXT: clarify AUTORUN's expected-failure rule, then resume at 2.8 verification and 2.9 sign-off.
+
+RESUME 2026-11-27T03:59:36Z: current AUTORUN queues Batch 3 (3.0 through 3.6).
+Read current HANDOFF, AGENTS, PROGRESS, NPT, ABI and recent DECISIONS; Batch 2 tagged complete.
+Baseline HEAD=5f0cd3b; working tree initially clean; guard --clean PASS; KVM readable/writable.
+No stray QEMU; local target and Limine available. Next: baseline CI, then task 3.0.
+Baseline CI exit 1; Batch 2 gates pass, including KVM parity; FIRST FAILURE: gate-3.0.sh.
+Verified both production exit-code reads still normalize; reviewed protected-file staging history.
+Baseline failure 1 for 3.0:
+Symptom: gate-3.0.sh reports: add 'npt' to scripts/host-crates.txt.
+Hypothesis: the Batch 3 stage omitted the host-crate entry required by its fixed gate.
+Change: none; inspect the card and protected-file rules before implementation.
+Read card 3.0 completely, gate-3.0.sh, and scripts/host-crates.txt.
+Card 3.0 lines 2/6 requires the host-crate edit; gate line 6 requires an exact npt entry.
+The current host-crate list contains only xtask, mm, svm-defs.
+AUTORUN lines 28-29 requires STOP when scripts/* must change; guard line 6 protects all scripts.
+STOP at 3.0: cannot satisfy both the card/gate and the explicit protection rule.
+Marked 3.0 blocked; no implementation task started and no later task attempted.
+No source/protected-file edits to revert; preserve append-only run-log evidence.
+Final audit: only PROGRESS and RUN_LOG modified; git diff --check clean; guard (protection-only) PASS.
+Protected-file diff against handoff-baseline empty; KVM still readable/writable.
+
+RESULT: stopped at 3.0: required host-crate registration conflicts with AUTORUN's scripts protection.
+TASKS: 3.0 blocked (no commit); 3.1-3.6 todo (not started).
+CHECKS: initial guard --clean PASS; final protection guard PASS; CI first failure gate-3.0.sh; KVM parity PASS.
+OPEN ISSUES: host-crate list lacks npt; required scripts edit is forbidden. Report/progress remain uncommitted.
+NEXT: have a human reconcile host-crate registration with the protection policy and baseline, then resume 3.0.
+
+GOAL RECHECK 2026-11-27T12:54:35Z (300-turn budget): HEAD remains 5f0cd3b.
+Read current AUTORUN, PROGRESS, RUN_LOG, AGENTS, NPT, ABI, recent DECISIONS and Batch 3 handoff.
+Existing uncommitted PROGRESS/RUN_LOG changes preserved; task 3.0 remains blocked.
+Rechecked gate-3.0.sh line 6 and host-crates.txt: required npt entry still absent.
+AUTORUN lines 28-29 and the explicit goal prohibit the required scripts edit; STOP still applies.
+Protection guard PASS; diff --check clean; KVM readable/writable. No task or gate retry performed.
+Completion audit: branch (a) not met (3.0 blocked, 3.1-3.6 todo, tree not clean).
+Branch (b) met by current protected-file stop evidence and the RESULT below.
+No protected files changed; this run only appends this report. No changes require reverting.
+
+RESULT: stopped at 3.0: gate requires a scripts edit forbidden by AUTORUN and the goal.
+TASKS: 3.0 blocked (no commit); 3.1-3.6 todo (not started).
+CHECKS: protection guard PASS; clean guard not run (existing doc changes); CI not rerun; KVM accessible.
+OPEN ISSUES: npt remains absent from the protected host-crate list; prior CI first failure was gate-3.0.sh.
+NEXT: human must resolve the protected host-crate registration conflict before resuming.
