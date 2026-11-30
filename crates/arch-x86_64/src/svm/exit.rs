@@ -111,7 +111,9 @@ impl SvmVcpu {
         self.regs.rdx = edx as u64;
 
         crate::serial_println!("[svm] exit CPUID leaf={:#x}", leaf);
-        if !self.advance_rip() {
+        // SAFETY: Phase 2 guests share the host mappings (no NPT), which is the
+        // only case the byte-decoding fallback relies on.
+        if !unsafe { self.advance_rip() } {
             return Action::Fatal;
         }
         Action::Resume
@@ -122,7 +124,9 @@ impl SvmVcpu {
         let nr = self.view().u64_at(defs::OFF_RAX);
         crate::serial_println!("[svm] exit VMMCALL nr={}", nr);
         self.view().set_u64(defs::OFF_RAX, 0);
-        if !self.advance_rip() {
+        // SAFETY: Phase 2 guests share the host mappings (no NPT), which is the
+        // only case the byte-decoding fallback relies on.
+        if !unsafe { self.advance_rip() } {
             return Action::Fatal;
         }
         Action::Resume
@@ -134,7 +138,12 @@ impl SvmVcpu {
     /// otherwise decodes the instruction length from the guest bytes at the
     /// current RIP. Returns `false` (and prints the failing bytes) when the
     /// length cannot be determined.
-    fn advance_rip(&mut self) -> bool {
+    ///
+    /// # Safety
+    ///
+    /// Without a valid `nRIP` the fallback dereferences the guest RIP as a host
+    /// virtual address; it is refused when nested paging is enabled.
+    pub unsafe fn advance_rip(&mut self) -> bool {
         let cur_rip = self.view().u64_at(defs::OFF_RIP);
         if self.caps.nrips {
             let next = self.view().u64_at(defs::OFF_NEXT_RIP);
@@ -142,6 +151,10 @@ impl SvmVcpu {
                 self.view().set_u64(defs::OFF_RIP, next);
                 return true;
             }
+        }
+        if self.view().u64_at(defs::OFF_NESTED_CTL) & defs::NESTED_CTL_NP_ENABLE != 0 {
+            crate::serial_println!("[svm] advance_rip needs nRIP under NPT rip={:#x}", cur_rip);
+            return false;
         }
         // Read up to 3 guest bytes at the current RIP. The guest shares the
         // host page tables, so `cur_rip` is a valid host virtual address.

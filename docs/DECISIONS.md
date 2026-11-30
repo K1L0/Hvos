@@ -69,3 +69,6 @@
   physical-memory access; GPA validation retains the card's specified ordering.
 - 3.2: include Cargo.lock for workspace registration. Version components use the documented 16-bit
   packing; callers must keep hv version within 16 bits for an unambiguous inverse.
+- 3.3: include Cargo.lock for kernel path dependencies. Own-address-space setup reuses the Phase 2
+  snapshot then overwrites only required guest fields; Phase 2 setup stays unchanged. RIP fallback
+  is restricted to shared host mappings; NPT guests require a valid NRIP for instruction advancement.

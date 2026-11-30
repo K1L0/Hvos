@@ -7,8 +7,10 @@ mod boot;
 mod guest;
 mod heap;
 mod hv;
+mod mem3;
 mod memory;
 mod panic;
+mod payloads;
 
 use arch_x86_64::cpu::qemu_exit;
 use limine::memmap;
@@ -182,6 +184,7 @@ pub extern "C" fn _start() -> ! {
     // Phase 2 (SVM): probe and enable. Never panics when SVM is unsupported
     // or disabled by firmware (prints a skip message and returns).
     hv::phase2(hhdm.offset);
+    hv::phase3(hhdm.offset);
 
     qemu_exit(0x10);
 }

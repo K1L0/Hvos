@@ -191,3 +191,99 @@ pub fn phase2(hhdm: u64) {
         }
     }
 }
+
+/// Phase 3: nested paging. Runs only when the CPU reports NPT (KVM); skips otherwise.
+pub fn phase3(hhdm: u64) {
+    let caps = match svm::probe() {
+        Ok(c) if c.npt => c,
+        _ => {
+            arch_x86_64::serial_println!("[npt] unsupported, skipping Phase 3");
+            return;
+        }
+    };
+    let mut src = KernelFrames;
+    if let Err(e) = svm::enable(&mut src) {
+        arch_x86_64::serial_println!("[svm] p3 enable failed: {:?}, skipping Phase 3", e);
+        return;
+    }
+    stage_npt(hhdm, caps);
+    svm::disable();
+    let efer = unsafe {
+        // SAFETY: EFER (0xC0000080) is a valid, readable MSR on x86_64.
+        arch_x86_64::cpu::rdmsr(svm::MSR_EFER)
+    };
+    arch_x86_64::serial_println!("[svm] p3 disabled (efer={:#x})", efer);
+}
+
+/// A guest with its own address space under NPT, ending in a nested page fault.
+fn stage_npt(hhdm: u64, caps: svm::SvmCaps) {
+    use crate::mem3::{GuestTables, HhdmMem, HostTables};
+    use npt::{Npt, PageSize, Perm};
+
+    const RAM: u64 = 1 << 20;
+    let mut src = KernelFrames;
+    let ram_hpa = src
+        .alloc_zeroed_contiguous(256, 1)
+        .expect("npt stage: no guest RAM");
+    let mut ex = gmem::Extents::new();
+    ex.add(gmem::Extent {
+        gpa: 0,
+        hpa: ram_hpa,
+        len: RAM,
+    })
+    .expect("npt stage: extent");
+
+    let mut host = HostTables { hhdm };
+    let mut npt = Npt::new(&mut host).expect("npt stage: npt root");
+    npt.map_range(&mut host, 0, ram_hpa, RAM, Perm::RWX, PageSize::Size2M)
+        .expect("npt stage: map ram");
+    arch_x86_64::serial_println!("[npt] guest ram mapped ({} KiB)", RAM / 1024);
+
+    let mut gt = GuestTables::new(hhdm, ram_hpa);
+    let gpt = Npt::new(&mut gt).expect("npt stage: guest root");
+    let mut gpt = gpt;
+    gpt.map_range(&mut gt, 0, 0, 1 << 30, Perm::RWX, PageSize::Size2M)
+        .expect("npt stage: guest map");
+    assert_eq!(
+        gpt.root(),
+        0x2000,
+        "npt stage: guest root must be GPA 0x2000"
+    );
+
+    gmem::copy_to_guest(&ex, &mut HhdmMem { hhdm }, 0x1000, crate::payloads::npf())
+        .expect("npt stage: copy payload");
+
+    let mut vcpu = svm::vmcb::SvmVcpu::new(&mut src, caps).expect("npt stage: vcpu alloc");
+    unsafe {
+        // SAFETY: SVM is enabled, we are at CPL 0, and the VMCB page is valid.
+        vcpu.setup_controls_npt(npt.root(), 1);
+        vcpu.setup_guest_own_aspace(0x1000, 0xF0000, 0x2000, 0);
+    }
+
+    loop {
+        vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
+        unsafe {
+            // SAFETY: SVM enabled, VMCB consistent, CPL 0.
+            vcpu.run();
+        }
+        let (code, info1, info2) = vcpu.exit_info();
+        match code {
+            svm_defs::EXIT_NPF => {
+                let n = svm_defs::NpfInfo::decode(info1, info2);
+                arch_x86_64::serial_println!(
+                    "[npf] gpa={:#x} present={} write={} fetch={}",
+                    n.gpa,
+                    n.present,
+                    n.write,
+                    n.fetch
+                );
+                break;
+            }
+            _ => {
+                arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
+                panic!("npt stage: exit code {:#x}", code);
+            }
+        }
+    }
+    arch_x86_64::serial_println!("[hvos] npt stage ok");
+}

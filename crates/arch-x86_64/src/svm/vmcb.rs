@@ -336,4 +336,64 @@ impl SvmVcpu {
         // RSP = rsp.
         v.set_u64(defs::OFF_RSP, rsp);
     }
+
+    /// Like `setup_controls`, plus nested paging: `NESTED_CTL |= 1`,
+    /// `NESTED_CR3 = npt_root_pa` and the given (non-zero) ASID.
+    ///
+    /// # Safety
+    ///
+    /// Same as `setup_controls`; `npt_root_pa` must be a valid NPT PML4.
+    pub unsafe fn setup_controls_npt(&mut self, npt_root_pa: u64, asid: u32) {
+        // SAFETY: forwarded; same contract as `setup_controls`.
+        unsafe { self.setup_controls() };
+        let mut v = self.view();
+        let ctl = v.u64_at(defs::OFF_NESTED_CTL);
+        v.set_u64(defs::OFF_NESTED_CTL, ctl | defs::NESTED_CTL_NP_ENABLE);
+        v.set_u64(defs::OFF_NESTED_CR3, npt_root_pa);
+        v.set_u32(defs::OFF_ASID, asid);
+    }
+
+    /// Guest state for a guest with its own address space (docs/NPT.md):
+    /// `cr3` is a guest-physical PML4, segments are flat, no host sharing.
+    ///
+    /// # Safety
+    ///
+    /// Same as `setup_guest_flat64` (executes `vmsave`, CPL 0).
+    pub unsafe fn setup_guest_own_aspace(&mut self, rip: u64, rsp: u64, cr3: u64, rdi: u64) {
+        // SAFETY: forwarded; snapshots FS/GS/TR/LDTR etc. via vmsave.
+        unsafe { self.setup_guest_flat64(rip, rsp) };
+        let mut v = self.view();
+        v.set_seg(defs::OFF_CS, 0x08, defs::ATTR_CODE64, 0xFFFF_FFFF, 0);
+        v.set_seg(defs::OFF_ES, 0x10, defs::ATTR_DATA, 0xFFFF_FFFF, 0);
+        v.set_seg(defs::OFF_SS, 0x10, defs::ATTR_DATA, 0xFFFF_FFFF, 0);
+        v.set_seg(defs::OFF_DS, 0x10, defs::ATTR_DATA, 0xFFFF_FFFF, 0);
+        v.set_seg(defs::OFF_GDTR, 0, 0, 0, 0);
+        v.set_seg(defs::OFF_IDTR, 0, 0, 0, 0);
+        v.set_u64(defs::OFF_CR0, 0x8005_0033);
+        v.set_u64(defs::OFF_CR3, cr3);
+        v.set_u64(defs::OFF_CR4, 0x20);
+        v.set_u64(defs::OFF_EFER, 0x1D00);
+        v.set_u64(defs::OFF_G_PAT, 0x0007_0406_0007_0406);
+        self.regs.rdi = rdi;
+    }
+
+    /// Latest exit as `(normalized exit code, info1, info2)`.
+    pub fn exit_info(&self) -> (u64, u64, u64) {
+        let v = self.view();
+        (
+            defs::normalize_exit_code(v.u64_at(defs::OFF_EXIT_CODE)),
+            v.u64_at(defs::OFF_EXIT_INFO1),
+            v.u64_at(defs::OFF_EXIT_INFO2),
+        )
+    }
+
+    /// Guest RAX as held in the VMCB.
+    pub fn rax(&self) -> u64 {
+        self.view().u64_at(defs::OFF_RAX)
+    }
+
+    /// Set guest RAX in the VMCB.
+    pub fn set_rax(&mut self, val: u64) {
+        self.view().set_u64(defs::OFF_RAX, val);
+    }
 }

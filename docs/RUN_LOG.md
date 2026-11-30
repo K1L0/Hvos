@@ -152,3 +152,8 @@ Registered hv-abi; implemented numbers, errno codecs, version helpers, enums and
 cargo test -p hv-abi PASS (6 fixed tests). Next: document ABI, format and run gate.
 Documented register/errno/version convention and struct offsets in ABI.md; cargo fmt --all complete.
 Protection guard PASS; gate-3.2 PASS (6 tests, no_std build); marked 3.2 done.
+Committed 072432a; clean guard PASS; CI first failure gate-3.3.sh (todo, missing Phase 3 skip line).
+DONE 3.2 072432a checks: guard=ok ci=ok
+
+START 3.3 2026-11-27T13:58:59Z
+Next: read full card, fixed payloads and existing SVM/allocator APIs before guest changes.

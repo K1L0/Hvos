@@ -42,9 +42,11 @@ name = "hvos-kernel"
 version = "0.1.0"
 dependencies = [
  "arch-x86_64",
+ "gmem",
  "limine",
  "linked_list_allocator",
  "mm",
+ "npt",
  "spin",
  "svm-defs",
 ]
