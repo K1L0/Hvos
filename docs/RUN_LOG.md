@@ -164,3 +164,8 @@ DONE 3.4 (this commit) checks: gate-3.4 PASS under KVM attempt 1; guard --clean 
 
 START 3.5
 DONE 3.5 gate-3.5 PASS under KVM attempt 1; guard pre-commit PASS; ci not run per instruction; CPL!=0 #GP path untested
+
+START 3.6 2026-11-30T19:58:22Z
+DONE 3.6 gate-3.6 PASS under KVM attempt 1; guard --clean run after commit; ci.sh not run per instruction
+RESULT: all tasks done (3.6 completed; queue ends)
+OPEN ISSUES: CPL!=0 #GP path untested

@@ -31,4 +31,4 @@
 | 3.3 | Own address space under NPT + NPF | done | gate-3.3 PASS (TCG skip + KVM NPF gpa=0x10000000); NPT vmcb setup, mem3 glue, phase3 |
 | 3.4 | IOIO and MSR intercepts on hardware | done | gate-3.4 PASS under KVM; build_guest helper shared with 3.3; stage_io in hv.rs |
 | 3.5 | Domains, hypercalls, cooperative scheduler | done | gate-3.5 PASS under KVM; domain/hypercall/sched modules; build_guest now takes ASID |
-| 3.6 | Phase 3 marker + regression | todo | card: docs/cards/3.6.md |
+| 3.6 | Phase 3 marker + regression | done | gate-3.6 PASS under KVM (attempt 1); "[hvos] Phase 3 complete" added; ABI GPA map filled |

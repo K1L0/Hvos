@@ -37,4 +37,11 @@ Offsets below are bytes; buffers in calls are guest-physical addresses, never ho
 ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
 Padding must be initialized before copying a structure to a guest.
 ## GPA map
+Batch 3 guest layout (all guests; NPT maps only GPA 0..1 MiB, 256 contiguous host frames):
+- 0x0000_1000: guest code (payload entry).
+- 0x0000_2000..0x0008_0000: guest page-table pool (bump allocated; PML4 root = 0x2000).
+- 0x000F_0000: stack top (unused by payloads).
+- Guest page tables identity-map VA 0..1 GiB with 2 MiB pages.
+- Anything outside 0..1 MiB (e.g. 0x1000_0000) is a nested page fault, info2 = faulting GPA.
+Test-only hypercall 0x7f00 "report": prints "[hc] report 0x{rdi:x}" and returns; not part of hv-abi.
 ## hvgui protocol

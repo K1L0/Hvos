@@ -215,6 +215,7 @@ pub fn phase3(hhdm: u64) {
         arch_x86_64::cpu::rdmsr(svm::MSR_EFER)
     };
     arch_x86_64::serial_println!("[svm] p3 disabled (efer={:#x})", efer);
+    arch_x86_64::serial_println!("[hvos] Phase 3 complete");
 }
 
 /// Build a one-RAM (1 MiB, GPA 0) own-address-space NPT guest running `payload` at GPA 0x1000.

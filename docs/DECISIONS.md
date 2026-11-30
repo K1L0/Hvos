@@ -74,3 +74,4 @@
   is restricted to shared host mappings; NPT guests require a valid NRIP for instruction advancement.
 - 3.5: hv.rs build_guest is now pub(crate), takes an ASID and returns (vcpu, ram_hpa, extents, npt) so domain.rs reuses the 3.3 layout. dispatch takes hhdm as an extra arg (guest reads need it).
 - 3.5: CPL read as the low byte of u16_at(OFF_CPL). The CPL != 0 -> #GP(0) path is untested (no automated test yet).
+- 3.6: Phase 3 marker printed after p3 disabled line; ABI.md GPA map documented. No new files touched.
