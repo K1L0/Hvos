@@ -207,6 +207,7 @@ pub fn phase3(hhdm: u64) {
         return;
     }
     stage_npt(hhdm, caps);
+    stage_io(hhdm, caps);
     svm::disable();
     let efer = unsafe {
         // SAFETY: EFER (0xC0000080) is a valid, readable MSR on x86_64.
@@ -215,8 +216,8 @@ pub fn phase3(hhdm: u64) {
     arch_x86_64::serial_println!("[svm] p3 disabled (efer={:#x})", efer);
 }
 
-/// A guest with its own address space under NPT, ending in a nested page fault.
-fn stage_npt(hhdm: u64, caps: svm::SvmCaps) {
+/// Build a one-RAM (1 MiB, GPA 0) own-address-space NPT guest running `payload` at GPA 0x1000.
+fn build_guest(hhdm: u64, caps: svm::SvmCaps, payload: &[u8]) -> svm::vmcb::SvmVcpu {
     use crate::mem3::{GuestTables, HhdmMem, HostTables};
     use npt::{Npt, PageSize, Perm};
 
@@ -250,7 +251,7 @@ fn stage_npt(hhdm: u64, caps: svm::SvmCaps) {
         "npt stage: guest root must be GPA 0x2000"
     );
 
-    gmem::copy_to_guest(&ex, &mut HhdmMem { hhdm }, 0x1000, crate::payloads::npf())
+    gmem::copy_to_guest(&ex, &mut HhdmMem { hhdm }, 0x1000, payload)
         .expect("npt stage: copy payload");
 
     let mut vcpu = svm::vmcb::SvmVcpu::new(&mut src, caps).expect("npt stage: vcpu alloc");
@@ -259,7 +260,12 @@ fn stage_npt(hhdm: u64, caps: svm::SvmCaps) {
         vcpu.setup_controls_npt(npt.root(), 1);
         vcpu.setup_guest_own_aspace(0x1000, 0xF0000, 0x2000, 0);
     }
+    vcpu
+}
 
+/// A guest with its own address space under NPT, ending in a nested page fault.
+fn stage_npt(hhdm: u64, caps: svm::SvmCaps) {
+    let mut vcpu = build_guest(hhdm, caps, crate::payloads::npf());
     loop {
         vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
         unsafe {
@@ -286,4 +292,89 @@ fn stage_npt(hhdm: u64, caps: svm::SvmCaps) {
         }
     }
     arch_x86_64::serial_println!("[hvos] npt stage ok");
+}
+
+/// IOIO / MSR / hypercall intercepts exercised on hardware.
+fn stage_io(hhdm: u64, caps: svm::SvmCaps) {
+    if !caps.nrips {
+        arch_x86_64::serial_println!("[p3] needs nrips");
+        panic!("io stage: nrips required");
+    }
+    let mut vcpu = build_guest(hhdm, caps, crate::payloads::io());
+    loop {
+        vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
+        unsafe {
+            // SAFETY: SVM enabled, VMCB consistent, CPL 0.
+            vcpu.run();
+        }
+        let (code, info1, info2) = vcpu.exit_info();
+        match code {
+            svm_defs::EXIT_IOIO => {
+                let io = svm_defs::IoioInfo::decode(info1, info2);
+                if io.string || io.rep {
+                    arch_x86_64::serial_println!("[p3] unexpected exit string io");
+                    panic!("io stage: string io");
+                }
+                let mask: u64 = match io.size {
+                    1 => 0xFF,
+                    2 => 0xFFFF,
+                    _ => 0xFFFF_FFFF,
+                };
+                let rax = vcpu.rax();
+                if io.is_in {
+                    arch_x86_64::serial_println!(
+                        "[io] in port={:#x} size={} -> {:#x}",
+                        io.port,
+                        io.size,
+                        mask
+                    );
+                    let new = if io.size == 4 {
+                        mask
+                    } else {
+                        (rax & !mask) | mask
+                    };
+                    vcpu.set_rax(new);
+                } else {
+                    arch_x86_64::serial_println!(
+                        "[io] out port={:#x} size={} val={:#x}",
+                        io.port,
+                        io.size,
+                        rax & mask
+                    );
+                }
+                vcpu.view().set_u64(svm_defs::OFF_RIP, io.next_rip);
+            }
+            svm_defs::EXIT_MSR => {
+                let msr = vcpu.regs.rcx as u32;
+                if info1 == 0 {
+                    let val: u64 = if msr == 0x1B { 0xFEE0_0900 } else { 0 };
+                    arch_x86_64::serial_println!("[msr] read {:#x} -> {:#x}", msr, val);
+                    vcpu.set_rax(val & 0xFFFF_FFFF);
+                    vcpu.regs.rdx = val >> 32;
+                } else {
+                    let val = (vcpu.regs.rdx << 32) | (vcpu.rax() & 0xFFFF_FFFF);
+                    arch_x86_64::serial_println!("[msr] write {:#x} = {:#x}", msr, val);
+                }
+                // SAFETY: NPT is enabled and nrips was checked, so nRIP is used (no byte decoding).
+                if !unsafe { vcpu.advance_rip() } {
+                    arch_x86_64::serial_println!("[p3] needs nrips");
+                    panic!("io stage: no nrip");
+                }
+            }
+            svm_defs::EXIT_VMMCALL if vcpu.rax() == 0x7f00 => {
+                arch_x86_64::serial_println!("[hc] report {:#x}", vcpu.regs.rdi);
+                vcpu.set_rax(0);
+                // SAFETY: NPT is enabled and nrips was checked, so nRIP is used (no byte decoding).
+                if !unsafe { vcpu.advance_rip() } {
+                    panic!("io stage: no nrip");
+                }
+            }
+            svm_defs::EXIT_HLT => break,
+            _ => {
+                arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
+                panic!("io stage: exit code {:#x}", code);
+            }
+        }
+    }
+    arch_x86_64::serial_println!("[hvos] io stage ok");
 }
