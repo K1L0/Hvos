@@ -4,13 +4,16 @@
 extern crate alloc;
 
 mod boot;
+mod domain;
 mod guest;
 mod heap;
 mod hv;
+mod hypercall;
 mod mem3;
 mod memory;
 mod panic;
 mod payloads;
+mod sched;
 
 use arch_x86_64::cpu::qemu_exit;
 use limine::memmap;

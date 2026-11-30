@@ -208,6 +208,7 @@ pub fn phase3(hhdm: u64) {
     }
     stage_npt(hhdm, caps);
     stage_io(hhdm, caps);
+    stage_sched(hhdm, caps);
     svm::disable();
     let efer = unsafe {
         // SAFETY: EFER (0xC0000080) is a valid, readable MSR on x86_64.
@@ -217,7 +218,12 @@ pub fn phase3(hhdm: u64) {
 }
 
 /// Build a one-RAM (1 MiB, GPA 0) own-address-space NPT guest running `payload` at GPA 0x1000.
-fn build_guest(hhdm: u64, caps: svm::SvmCaps, payload: &[u8]) -> svm::vmcb::SvmVcpu {
+pub(crate) fn build_guest(
+    hhdm: u64,
+    caps: svm::SvmCaps,
+    payload: &[u8],
+    asid: u32,
+) -> (svm::vmcb::SvmVcpu, u64, gmem::Extents, npt::Npt) {
     use crate::mem3::{GuestTables, HhdmMem, HostTables};
     use npt::{Npt, PageSize, Perm};
 
@@ -257,15 +263,15 @@ fn build_guest(hhdm: u64, caps: svm::SvmCaps, payload: &[u8]) -> svm::vmcb::SvmV
     let mut vcpu = svm::vmcb::SvmVcpu::new(&mut src, caps).expect("npt stage: vcpu alloc");
     unsafe {
         // SAFETY: SVM is enabled, we are at CPL 0, and the VMCB page is valid.
-        vcpu.setup_controls_npt(npt.root(), 1);
+        vcpu.setup_controls_npt(npt.root(), asid);
         vcpu.setup_guest_own_aspace(0x1000, 0xF0000, 0x2000, 0);
     }
-    vcpu
+    (vcpu, ram_hpa, ex, npt)
 }
 
 /// A guest with its own address space under NPT, ending in a nested page fault.
 fn stage_npt(hhdm: u64, caps: svm::SvmCaps) {
-    let mut vcpu = build_guest(hhdm, caps, crate::payloads::npf());
+    let (mut vcpu, ..) = build_guest(hhdm, caps, crate::payloads::npf(), 1);
     loop {
         vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
         unsafe {
@@ -300,7 +306,7 @@ fn stage_io(hhdm: u64, caps: svm::SvmCaps) {
         arch_x86_64::serial_println!("[p3] needs nrips");
         panic!("io stage: nrips required");
     }
-    let mut vcpu = build_guest(hhdm, caps, crate::payloads::io());
+    let (mut vcpu, ..) = build_guest(hhdm, caps, crate::payloads::io(), 1);
     loop {
         vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
         unsafe {
@@ -377,4 +383,18 @@ fn stage_io(hhdm: u64, caps: svm::SvmCaps) {
         }
     }
     arch_x86_64::serial_println!("[hvos] io stage ok");
+}
+
+/// Two domains running the hello payload under the cooperative round-robin scheduler.
+fn stage_sched(hhdm: u64, caps: svm::SvmCaps) {
+    if !caps.nrips {
+        arch_x86_64::serial_println!("[p3] needs nrips");
+        panic!("sched stage: nrips required");
+    }
+    let mut doms = [
+        crate::domain::Domain::new(hhdm, caps, 1, crate::payloads::hello()),
+        crate::domain::Domain::new(hhdm, caps, 2, crate::payloads::hello()),
+    ];
+    crate::sched::run(hhdm, &mut doms);
+    arch_x86_64::serial_println!("[hvos] sched stage ok");
 }

@@ -161,3 +161,6 @@ DONE 3.3 7846b98 checks: guard=ok ci=skipped (per instruction; gate-3.3 PASS on 
 
 START 3.4 2026-11-30T19:43:17Z
 DONE 3.4 (this commit) checks: gate-3.4 PASS under KVM attempt 1; guard --clean run after commit; ci not run per instruction
+
+START 3.5
+DONE 3.5 gate-3.5 PASS under KVM attempt 1; guard pre-commit PASS; ci not run per instruction; CPL!=0 #GP path untested
