@@ -157,3 +157,4 @@ DONE 3.2 072432a checks: guard=ok ci=ok
 
 START 3.3 2026-11-27T13:58:59Z
 Next: read full card, fixed payloads and existing SVM/allocator APIs before guest changes.
+DONE 3.3 7846b98 checks: guard=ok ci=skipped (per instruction; gate-3.3 PASS on attempt 1, TCG skip + KVM NPF)
