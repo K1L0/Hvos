@@ -199,6 +199,27 @@ fn bit(v: u32, n: u32) -> bool {
     v & (1 << n) != 0
 }
 
+/// CPU brand string (CPUID 0x80000002..=0x80000004), trimmed of trailing
+/// padding, written into `buf`. `None` when the CPU lacks the leaves.
+pub fn brand(buf: &mut [u8; 48]) -> Option<&str> {
+    if cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return None;
+    }
+    for (i, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
+        let r = cpuid(leaf);
+        for (j, w) in [r.eax, r.ebx, r.ecx, r.edx].into_iter().enumerate() {
+            buf[i * 16 + j * 4..i * 16 + j * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    // Trim trailing padding (CPUID pads the brand with NUL and/or spaces).
+    let len = buf
+        .iter()
+        .rposition(|b| *b != b' ' && *b != 0)
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    Some(core::str::from_utf8(&buf[..len]).unwrap_or("<invalid>"))
+}
+
 /// Print the CPU vendor, brand, feature flags, and (if present) SVM/VMX details.
 pub fn report() {
     // Vendor: leaf 0, EBX:EDX:ECX order (12 chars).
@@ -226,37 +247,8 @@ pub fn report() {
     let max_ext = cpuid(0x8000_0000).eax;
 
     // Brand: leaves 0x80000002..=0x80000004 (16 bytes each), trimmed.
-    if max_ext >= 0x8000_0004 {
-        let mut brand = [0u8; 48];
-        for (i, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
-            let r = cpuid(leaf);
-            let bytes = [
-                (r.eax & 0xff) as u8,
-                (r.eax >> 8) as u8,
-                (r.eax >> 16) as u8,
-                (r.eax >> 24) as u8,
-                (r.ebx & 0xff) as u8,
-                (r.ebx >> 8) as u8,
-                (r.ebx >> 16) as u8,
-                (r.ebx >> 24) as u8,
-                (r.ecx & 0xff) as u8,
-                (r.ecx >> 8) as u8,
-                (r.ecx >> 16) as u8,
-                (r.ecx >> 24) as u8,
-                (r.edx & 0xff) as u8,
-                (r.edx >> 8) as u8,
-                (r.edx >> 16) as u8,
-                (r.edx >> 24) as u8,
-            ];
-            brand[i * 16..i * 16 + 16].copy_from_slice(&bytes);
-        }
-        // Trim trailing padding (CPUID pads the brand with NUL and/or spaces).
-        let len = brand
-            .iter()
-            .rposition(|b| *b != b' ' && *b != 0)
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        let brand = core::str::from_utf8(&brand[..len]).unwrap_or("<invalid>");
+    let mut brand_buf = [0u8; 48];
+    if let Some(brand) = brand(&mut brand_buf) {
         crate::serial_println!("[cpu] brand: {}", brand);
     }
 

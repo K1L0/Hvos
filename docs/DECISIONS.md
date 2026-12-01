@@ -77,3 +77,4 @@
 - 3.6: Phase 3 marker printed after p3 disabled line; ABI.md GPA map documented. No new files touched.
 - 4.1: serial::init FCR 0xC7 -> 0x01. 0xC7 reset the RX FIFO, discarding the first 16 scripted input bytes that QEMU
   had already queued during boot (gate input lost "hello world"). 0x01 enables the FIFO without clearing. QEMU 8.2.2 accepts input-path.
+- 4.2: Cargo.lock updated for hvsh path dependency. shell sink reuses arch_x86_64::serial::Serial (already maps \n to \r\n). cpu::brand(&mut [u8;48]) -> Option<&str> shared with cpu::report.

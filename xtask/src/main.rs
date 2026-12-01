@@ -1,16 +1,21 @@
 mod iso;
 mod qemu;
 mod selftest;
+mod shell;
 mod verdict;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("--help") | Some("help") => {
-            println!("usage: cargo xtask <iso|test-qemu>");
+            println!("usage: cargo xtask <iso|test-qemu|shell>");
         }
         Some("test-qemu") => {
             let code = test_qemu(&args[1..]);
+            std::process::exit(code);
+        }
+        Some("shell") => {
+            let code = shell::run(&args[1..]);
             std::process::exit(code);
         }
         Some("iso") => {

@@ -20,6 +20,7 @@ svm-defs = { path = "../svm-defs" }
 npt = { path = "../npt" }
 gmem = { path = "../gmem" }
 hv-abi = { path = "../hv-abi" }
+hvsh = { path = "../hvsh" }
 
 [features]
 selftest-bp = []
@@ -28,3 +29,4 @@ selftest-df = ["arch-x86_64/selftest-df"]
 selftest-svm-ud = []
 selftest-svm-badvmcb = []
 selftest-echo = []
+shell = []

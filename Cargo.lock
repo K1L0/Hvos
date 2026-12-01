@@ -44,6 +44,7 @@ dependencies = [
  "arch-x86_64",
  "gmem",
  "hv-abi",
+ "hvsh",
  "limine",
  "linked_list_allocator",
  "mm",

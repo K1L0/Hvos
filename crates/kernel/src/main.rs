@@ -16,7 +16,10 @@ mod memory;
 mod panic;
 mod payloads;
 mod sched;
+#[cfg(feature = "shell")]
+mod shell;
 
+#[cfg(not(feature = "shell"))]
 use arch_x86_64::cpu::qemu_exit;
 use limine::memmap;
 
@@ -192,6 +195,9 @@ pub extern "C" fn _start() -> ! {
     // or disabled by firmware (prints a skip message and returns).
     hv::phase2(hhdm.offset);
     hv::phase3(hhdm.offset);
+    #[cfg(feature = "shell")]
+    shell::run();
 
+    #[cfg(not(feature = "shell"))]
     qemu_exit(0x10);
 }
