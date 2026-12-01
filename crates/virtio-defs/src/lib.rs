@@ -64,6 +64,20 @@ pub const fn used_ring_offset(queue_size: u16) -> usize {
     (total + 4095) & !4095
 }
 
+/// Decode a PCI Mechanism #1 CONFIG_ADDRESS value (port 0xCF8).
+/// Returns `Some((bus, dev, func, reg_offset))` when the enable bit (31) is set.
+/// `reg_offset` is the register byte offset with the low 2 bits cleared.
+pub const fn decode_pci_addr(addr: u32) -> Option<(u8, u8, u8, u8)> {
+    if addr & 0x8000_0000 == 0 {
+        return None;
+    }
+    let bus = ((addr >> 16) & 0xFF) as u8;
+    let dev = ((addr >> 11) & 0x1F) as u8;
+    let func = ((addr >> 8) & 0x7) as u8;
+    let reg = (addr & 0xFC) as u8;
+    Some((bus, dev, func, reg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +89,41 @@ mod tests {
         assert_eq!(size_of::<VirtqUsedElem>(), 8);
         assert_eq!(size_of::<VirtioBlkReqHdr>(), 16);
         assert_eq!(used_ring_offset(64), 4096);
+    }
+
+    #[test]
+    fn pci_addr_decode() {
+        assert_eq!(decode_pci_addr(0x0000_0000), None);
+        assert_eq!(decode_pci_addr(0x7FFF_FFFF), None);
+        assert_eq!(decode_pci_addr(0x8000_0000), Some((0, 0, 0, 0)));
+        assert_eq!(decode_pci_addr(0x8000_0800), Some((0, 1, 0, 0)));
+        assert_eq!(decode_pci_addr(0x8001_1204), Some((1, 2, 2, 4)));
+        assert_eq!(decode_pci_addr(0x80FF_FFFF), Some((0xFF, 0x1F, 7, 0xFC)));
+        // Low two bits of the register offset are masked.
+        assert_eq!(decode_pci_addr(0x8000_0803), Some((0, 1, 0, 0)));
+    }
+
+    #[test]
+    fn desc_flags_and_status() {
+        assert_eq!(VIRTQ_DESC_F_NEXT, 1);
+        assert_eq!(VIRTQ_DESC_F_WRITE, 2);
+        assert_eq!(VIRTQ_DESC_F_NEXT & VIRTQ_DESC_F_WRITE, 0);
+        let d = VirtqDesc {
+            flags: VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
+            ..Default::default()
+        };
+        assert_ne!(d.flags & VIRTQ_DESC_F_NEXT, 0);
+        assert_ne!(d.flags & VIRTQ_DESC_F_WRITE, 0);
+    }
+
+    #[test]
+    fn used_ring_offset_values() {
+        // 16*q desc + (4 + 2*q) avail, rounded up to 4096.
+        assert_eq!(used_ring_offset(1), 4096);
+        assert_eq!(used_ring_offset(128), 4096);
+        // 16*200 + 404 = 3604 -> 4096; 16*256 + 516 = 4612 -> 8192.
+        assert_eq!(used_ring_offset(200), 4096);
+        assert_eq!(used_ring_offset(256), 8192);
+        assert_eq!(used_ring_offset(0), 4096);
     }
 }

@@ -242,3 +242,5 @@ START 8.4 2026-12-01T04:54:49Z
 DONE 8.4 gate-8.4 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction
 START 8.5 2026-12-01T04:59:28Z
 DONE 8.5 gate-8.5 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction
+START 9.0 2026-12-01T05:14:27Z
+DONE 9.0 gate-9.0 PASS attempt 2 (attempt 1: my own bad test assertion for used_ring_offset(0)); guard --clean run after commit; ci.sh not run per instruction

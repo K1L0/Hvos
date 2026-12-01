@@ -69,6 +69,7 @@ dependencies = [
  "npt",
  "spin",
  "svm-defs",
+ "virtio-defs",
 ]
 
 [[package]]
@@ -136,6 +137,10 @@ dependencies = [
 
 [[package]]
 name = "svm-defs"
+version = "0.1.0"
+
+[[package]]
+name = "virtio-defs"
 version = "0.1.0"
 
 [[package]]

@@ -19,6 +19,7 @@ linked_list_allocator = "0.10"
 svm-defs = { path = "../svm-defs" }
 npt = { path = "../npt" }
 gmem = { path = "../gmem" }
+virtio-defs = { path = "../virtio-defs" }
 hv-abi = { path = "../hv-abi" }
 hvsh = { path = "../hvsh" }
 elf64 = { path = "../elf64" }
