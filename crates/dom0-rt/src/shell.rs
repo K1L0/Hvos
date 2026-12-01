@@ -45,14 +45,40 @@ unsafe extern "C" {
     static spin_end: u8;
 }
 
-/// Console writer over `Hc::ConsoleWrite`.
-pub struct Console;
+/// Line-buffered console writer over `Hc::ConsoleWrite`.
+///
+/// The hypervisor prefixes every ConsoleWrite with "[hc] (dN) ", so output is collected and
+/// sent as whole lines; `flush` pushes out a partial line (prompt, echo).
+pub struct Console {
+    buf: [u8; CHUNK],
+    len: usize,
+}
+
+impl Console {
+    pub const fn new() -> Self {
+        Console {
+            buf: [0; CHUNK],
+            len: 0,
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if self.len > 0 {
+            // The buffer lives in identity-mapped dom0 RAM, so its address is its GPA.
+            hc(Hc::ConsoleWrite, self.buf.as_ptr() as u64, self.len as u64);
+            self.len = 0;
+        }
+    }
+}
 
 impl Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for chunk in s.as_bytes().chunks(CHUNK) {
-            // The chunk lives in identity-mapped dom0 RAM, so its address is its GPA.
-            hc(Hc::ConsoleWrite, chunk.as_ptr() as u64, chunk.len() as u64);
+        for &b in s.as_bytes() {
+            self.buf[self.len] = b;
+            self.len += 1;
+            if b == b'\n' || self.len == CHUNK {
+                self.flush();
+            }
         }
         Ok(())
     }
@@ -311,11 +337,12 @@ impl Backend for Dom0Backend {
 
 /// Interactive loop: never returns; `quit` prints "bye" and shuts the hypervisor down.
 pub fn run() -> ! {
-    let mut out = Console;
+    let mut out = Console::new();
     let mut be = Dom0Backend;
     let mut ed = LineEditor::new();
     let _ = out.write_str("dom0> ");
     loop {
+        out.flush();
         let n = hc(Hc::ConsoleRead, READ_GPA, CHUNK as u64);
         if n <= 0 {
             hc(Hc::SchedYield, 0, 0);
@@ -329,6 +356,7 @@ pub fn run() -> ! {
                 Feed::Line => {
                     if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
                         let _ = out.write_str("bye\n");
+                        out.flush();
                         hc(Hc::Shutdown, 0, 0);
                         loop {
                             // SAFETY: halting the vCPU has no memory effects.

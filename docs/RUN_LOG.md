@@ -207,3 +207,5 @@ START 6.3 2026-12-01T03:46:01Z
 6.3 hypothesis: first byte arrives before/while UART init (crates/arch-x86_64 serial.rs / ConsoleRead in hypercall.rs); gate input has no leading \r. Fix is outside card Files; not attempted.
 RESULT: stopped: gate needs fix outside card Files (kernel UART RX). xtask changes (iso --dom0-shell, xtask dom0-shell) built and left UNCOMMITTED. 1 of 2 attempts used. OPEN: approve editing serial.rs/hypercall.rs (DECISIONS line first) or adjust gate.
 DONE 6.3 2026-12-01T03:48:03Z
+START 6.4 2026-12-01T03:48:40Z
+DONE 6.4 gate-6.4 PASS attempt 2 (attempt 1: per-char [hc] (d1) prefixes split expected strings; fixed by line-buffering Console in shell.rs); guard --clean run after commit; ci.sh not run per instruction
