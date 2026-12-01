@@ -227,6 +227,14 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 PREEMPTED.store(true, core::sync::atomic::Ordering::Relaxed);
                 return Outcome::Yield;
             }
+            svm_defs::EXIT_CPUID => match crate::cpuid::handle_cpuid(d) {
+                Outcome::Resume => continue,
+                o => return o,
+            },
+            svm_defs::EXIT_MSR => match crate::cpuid::handle_msr(d, info1) {
+                Outcome::Resume => continue,
+                o => return o,
+            },
             svm_defs::EXIT_VINTR => {
                 disarm_vintr(d);
                 continue;

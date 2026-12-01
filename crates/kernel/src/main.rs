@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod boot;
+mod cpuid;
 mod domain;
 #[cfg(feature = "selftest-echo")]
 mod echo;

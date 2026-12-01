@@ -135,6 +135,7 @@ pub const EXIT_INTR: u64 = 0x60;
 pub const EXIT_NMI: u64 = 0x61;
 pub const EXIT_VINTR: u64 = 0x64;
 pub const EXIT_CPUID: u64 = 0x72;
+pub const VMEXIT_CPUID: u64 = EXIT_CPUID;
 pub const EXIT_HLT: u64 = 0x78;
 pub const EXIT_IOIO: u64 = 0x7B;
 pub const EXIT_MSR: u64 = 0x7C;
