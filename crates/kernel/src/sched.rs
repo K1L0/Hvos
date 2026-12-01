@@ -224,6 +224,41 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 let is_virtio = (crate::virtio::VIRTIO_PORT_FIRST
                     ..=crate::virtio::VIRTIO_PORT_LAST)
                     .contains(&io.port);
+                if (crate::uart16550::UART_PORT_FIRST..=crate::uart16550::UART_PORT_LAST)
+                    .contains(&io.port)
+                    || matches!(io.port, 0x20..=0x21 | 0xA0..=0xA1 | 0x40..=0x43 | 0x61 | 0x80)
+                {
+                    if io.string || io.rep || io.size == 0 {
+                        arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
+                        return Outcome::Fatal;
+                    }
+                    let rax = d.vcpu.rax();
+                    let mask: u64 = match io.size {
+                        1 => 0xFF,
+                        2 => 0xFFFF,
+                        _ => 0xFFFF_FFFF,
+                    };
+                    let v = if (crate::uart16550::UART_PORT_FIRST
+                        ..=crate::uart16550::UART_PORT_LAST)
+                        .contains(&io.port)
+                    {
+                        let id = d.id;
+                        d.uart
+                            .handle_io(id, io.port, !io.is_in, (rax & mask) as u32)
+                    } else {
+                        0 // legacy ISA stub: reads 0, writes ignored
+                    };
+                    if io.is_in {
+                        let new = if io.size == 4 {
+                            v as u64
+                        } else {
+                            (rax & !mask) | (v as u64 & mask)
+                        };
+                        d.vcpu.set_rax(new);
+                    }
+                    d.vcpu.view().set_u64(svm_defs::OFF_RIP, io.next_rip);
+                    continue;
+                }
                 if !(is_pci || is_virtio) || io.string || io.rep || io.size == 0 {
                     arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
                     return Outcome::Fatal;
@@ -294,6 +329,8 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
             svm_defs::EXIT_HLT => {
                 // With IF=0 nothing can ever wake the guest: keep the legacy "hlt = finished".
                 if d.vcpu.view().u64_at(svm_defs::OFF_RFLAGS) & svm_defs::RFLAGS_IF == 0 {
+                    let id = d.id;
+                    d.uart.flush(id);
                     return Outcome::Halt;
                 }
                 // SAFETY: NPT guests need nRIP; advance_rip refuses the unsafe fallback then.

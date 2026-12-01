@@ -259,3 +259,5 @@ START 10.0 2026-12-01T05:52:21Z
 10.0 hypothesis: BootParams in lib.rs lacks trailing pad after eddbuf (0xD00+0x1EC=0xEEC; need 0x114 more).
 10.0 change: add `_pad9: [u8; 0x114]` to BootParams (lib.rs is in card Files).
 DONE 10.0 gate-10.0 PASS attempt 2 (attempt 1: BootParams size 3820, added _pad9); guard --clean run after commit; ci.sh not run per instruction
+START 10.1 2026-12-01T05:57:05Z
+DONE 10.1 gate-10.1 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction

@@ -123,3 +123,4 @@
 - 9.4: virtio-test domU offers result page 0x80000 via GrantOffer (magic/blk_ok/con_ok/readback); dom0 maps it, prints results, then DomDestroy. Only shell.rs changed.
 - 9.5: docs-only; VIRTIO.md rewritten against pci.rs/virtio.rs/virtqueue.rs/shell.rs (host bridge 8086 only, pci-ls lists 3 lines, features=0, no relocation); ABI.md gained Batch 9 section.
 - 10.0: BootParams lacked trailing pad (size 3820); added _pad9 [u8;0x114] in linux-boot/src/lib.rs. Cargo.lock updated by adding linux-boot dep to kernel.
+- 10.1: uart16550.rs per-domain COM1 emulation; sched.rs IOIO handles 0x3F8..=0x3FF plus ISA stubs (0x20-21, 0xA0-A1, 0x40-43, 0x61, 0x80: read 0, write ignored); uart.flush on HLT-with-IF=0 Halt.

@@ -1,0 +1,158 @@
+//! Per-domain emulated 16550A UART on COM1 (ports 0x3F8..=0x3FF).
+//!
+//! Transmit-only in practice: bytes written to THR are line-buffered and printed
+//! on the hypervisor serial console as `[linux-ttyS0] (d<id>) <line>`.
+
+/// First and last port of COM1.
+pub const UART_PORT_FIRST: u16 = 0x3F8;
+pub const UART_PORT_LAST: u16 = 0x3FF;
+
+const LINE_CAP: usize = 256;
+
+pub struct Uart16550 {
+    pub ier: u8,
+    pub fcr: u8,
+    pub lcr: u8,
+    pub mcr: u8,
+    pub scr: u8,
+    pub dll: u8,
+    pub dlm: u8,
+    rx: [u8; 32],
+    rx_len: usize,
+    line: [u8; LINE_CAP],
+    line_len: usize,
+}
+
+impl Uart16550 {
+    pub const fn new() -> Self {
+        Self {
+            ier: 0,
+            fcr: 0,
+            lcr: 0,
+            mcr: 0,
+            scr: 0,
+            dll: 0,
+            dlm: 0,
+            rx: [0; 32],
+            rx_len: 0,
+            line: [0; LINE_CAP],
+            line_len: 0,
+        }
+    }
+
+    /// Handle one port access; returns the value for reads (0 for writes).
+    pub fn handle_io(&mut self, dom_id: u32, port: u16, is_write: bool, val: u32) -> u32 {
+        let dlab = self.lcr & 0x80 != 0;
+        let byte = val as u8;
+        match port {
+            0x3F8 if dlab => {
+                if is_write {
+                    self.dll = byte;
+                    0
+                } else {
+                    self.dll as u32
+                }
+            }
+            0x3F8 => {
+                if is_write {
+                    self.put(dom_id, byte);
+                    0
+                } else if self.rx_len > 0 {
+                    let b = self.rx[0];
+                    self.rx.copy_within(1..self.rx_len, 0);
+                    self.rx_len -= 1;
+                    b as u32
+                } else {
+                    0
+                }
+            }
+            0x3F9 if dlab => {
+                if is_write {
+                    self.dlm = byte;
+                    0
+                } else {
+                    self.dlm as u32
+                }
+            }
+            0x3F9 => {
+                if is_write {
+                    self.ier = byte;
+                    0
+                } else {
+                    self.ier as u32
+                }
+            }
+            0x3FA => {
+                if is_write {
+                    self.fcr = byte;
+                    0
+                } else {
+                    0x01 // no interrupt pending
+                }
+            }
+            0x3FB => {
+                if is_write {
+                    self.lcr = byte;
+                    0
+                } else {
+                    self.lcr as u32
+                }
+            }
+            0x3FC => {
+                if is_write {
+                    self.mcr = byte;
+                    0
+                } else {
+                    self.mcr as u32
+                }
+            }
+            0x3FD => {
+                if is_write {
+                    0
+                } else {
+                    0x60 | u32::from(self.rx_len > 0) // THRE | TEMT | DR
+                }
+            }
+            0x3FE => {
+                if is_write {
+                    0
+                } else {
+                    0xB0 // DCD | DSR | CTS
+                }
+            }
+            0x3FF => {
+                if is_write {
+                    self.scr = byte;
+                    0
+                } else {
+                    self.scr as u32
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn put(&mut self, dom_id: u32, b: u8) {
+        match b {
+            b'\r' => {}
+            b'\n' => self.flush(dom_id),
+            _ => {
+                self.line[self.line_len] = b;
+                self.line_len += 1;
+                if self.line_len == LINE_CAP - 1 {
+                    self.flush(dom_id);
+                }
+            }
+        }
+    }
+
+    /// Print any buffered partial line.
+    pub fn flush(&mut self, dom_id: u32) {
+        if self.line_len == 0 {
+            return;
+        }
+        let s = core::str::from_utf8(&self.line[..self.line_len]).unwrap_or("<non-utf8>");
+        arch_x86_64::serial_println!("[linux-ttyS0] (d{}) {}", dom_id, s);
+        self.line_len = 0;
+    }
+}

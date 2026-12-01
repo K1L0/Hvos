@@ -31,6 +31,8 @@ pub struct Domain {
     pub pci: crate::pci::PciBus,
     /// Emulated virtio-console and virtio-blk (ports 0xC000..=0xC07F).
     pub virtio: crate::virtio::VirtioDevices,
+    /// Emulated 16550A on COM1 (ports 0x3F8..=0x3FF).
+    pub uart: crate::uart16550::Uart16550,
 }
 
 /// Maximum number of live domains (including a running privileged caller).
@@ -106,6 +108,7 @@ impl Domain {
             halted: false,
             pci: crate::pci::PciBus::new(),
             virtio: crate::virtio::VirtioDevices::new(),
+            uart: crate::uart16550::Uart16550::new(),
         }
     }
 
@@ -137,6 +140,7 @@ impl Domain {
             halted: false,
             pci: crate::pci::PciBus::new(),
             virtio: crate::virtio::VirtioDevices::new(),
+            uart: crate::uart16550::Uart16550::new(),
         })
     }
 
