@@ -193,3 +193,8 @@ START 5.4 2026-12-01T03:10:43Z
 DONE 5.4 gate-5.4 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction
 START 5.5 2026-12-01T03:15:42Z
 DONE 5.5 gate-5.5 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 6.0 2026-12-01T03:24:57Z
+6.0 attempt 1: [exc] #PF addr=0xffff8000fee000f0 (write SVR). Hypothesis: Limine HHDM lacks APIC page. Change: debug page walk.
+6.0 attempt 2: walk showed L4[256] ok, L3[3] ok (0x1ff78007), L2[503]=0 -> unmapped. Same #PF. No further gate runs allowed (limit 2).
+RESULT: stopped: attempt limit (2). Untested fix in lapic.rs map_mmio() (2M UC PDE at L2[503]); build ok; not committed. OPEN: run gate-6.0 once more after approval.
+DONE 6.0 2026-12-01T03:34:04Z

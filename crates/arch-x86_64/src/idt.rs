@@ -75,6 +75,12 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, code: u64) ->
     qemu_exit(0x11)
 }
 
+extern "x86-interrupt" fn lapic_timer(_frame: InterruptStackFrame) {
+    crate::lapic::on_tick();
+}
+
+extern "x86-interrupt" fn lapic_spurious(_frame: InterruptStackFrame) {}
+
 static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     let mut idt = InterruptDescriptorTable::new();
     idt.breakpoint.set_handler_fn(breakpoint);
@@ -83,6 +89,8 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
         .set_handler_fn(general_protection_fault);
     #[cfg(not(feature = "selftest-df"))]
     idt.page_fault.set_handler_fn(page_fault);
+    idt[crate::lapic::TIMER_VECTOR].set_handler_fn(lapic_timer);
+    idt[crate::lapic::SPURIOUS_VECTOR].set_handler_fn(lapic_spurious);
     let df_options = idt.double_fault.set_handler_fn(double_fault);
     unsafe {
         // SAFETY: `DOUBLE_FAULT_IST_INDEX` is 0, a valid IST index (0..7), and

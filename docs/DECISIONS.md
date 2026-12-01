@@ -90,3 +90,6 @@
 - 5.3: dom0-rt hello child is embedded as global_asm flat blob (.rodata.hello); xtask iso appends module_path to the staged limine.conf (boot/limine.conf is unchanged, so default boots are unaffected).
 - 5.4: limine 0.6.5 names the module request `ModulesRequest` (response `.modules() -> &[&File]`, `File::path()/data()`). It lives in boot.rs (all Limine requests are there; main.rs has none), gated by `cfg(feature="dom0")`, so boot.rs is added to the card's Files. elf64 dep already present. `hv::boot_dom0` reuses `Domain::try_create_empty` (512 pages, 4K NPT leaf, guest PT identity 0..1GiB from build_guest_in) and runs dom0 with `sched::run_to_end`.
 - 5.5: docs only (DOM0.md 'Try it', ABI.md dom0 GPA layout); no code fixes needed.
+### 6.0 — LAPIC MMIO mapping & host `RFLAGS.IF` across `VMRUN`
+- Limine's HHDM leaves page-directory entry 503 (`0xFEE0_0000`) unmapped; `lapic::map_mmio` installs a 2 MiB uncached (`PWT|PCD|NX`) PDE and invalidates the TLB.
+- With `INT_CTL_V_INTR_MASKING` enabled, AMD SVM samples host `RFLAGS.IF` at `VMRUN` to gate physical interrupts in guest mode; `sched.rs` enables `IF=1` (`sti`) immediately before `d.vcpu.run()` and clears it (`cli`) after.

@@ -1,0 +1,119 @@
+//! Host xAPIC local APIC timer (card 6.0).
+//!
+//! Registers are accessed through the HHDM at `hhdm + 0xFEE0_0000`. The timer
+//! runs in periodic mode on vector [`TIMER_VECTOR`]; the IDT handler counts
+//! ticks and sends EOI. Guests are preempted by the resulting physical
+//! interrupt (`VMEXIT_INTR`), see `sched.rs` in the kernel crate.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use crate::cpu::{rdmsr, wrmsr};
+
+/// IDT vector used by the LAPIC timer.
+pub const TIMER_VECTOR: u8 = 0x20;
+/// Spurious interrupt vector.
+pub const SPURIOUS_VECTOR: u8 = 0xFF;
+/// Periodic timer initial count (divide by 16).
+pub const INITIAL_COUNT: u32 = 1_000_000;
+
+const IA32_APIC_BASE: u32 = 0x1B;
+const APIC_GLOBAL_ENABLE: u64 = 1 << 11;
+const APIC_PHYS: u64 = 0xFEE0_0000;
+
+const REG_EOI: usize = 0x0B0;
+const REG_SVR: usize = 0x0F0;
+const REG_LVT_TIMER: usize = 0x320;
+const REG_TIMER_INIT: usize = 0x380;
+const REG_TIMER_DIV: usize = 0x3E0;
+
+const LVT_MASKED: u32 = 1 << 16;
+const LVT_PERIODIC: u32 = 1 << 17;
+
+static TICKS: AtomicU32 = AtomicU32::new(0);
+static BASE: AtomicU64 = AtomicU64::new(0);
+
+fn write(hhdm: u64, reg: usize, v: u32) {
+    let p = (hhdm + APIC_PHYS + reg as u64) as *mut u32;
+    // SAFETY: the xAPIC MMIO page at physical 0xFEE00000 is covered by the
+    // bootloader's HHDM; `reg` is a 16-byte aligned register offset within the
+    // page, so the 32-bit volatile access is aligned and in bounds.
+    unsafe { core::ptr::write_volatile(p, v) };
+}
+
+/// Enable the xAPIC and start the periodic timer on [`TIMER_VECTOR`].
+pub fn init(hhdm: u64) {
+    map_mmio(hhdm);
+    BASE.store(hhdm, Ordering::Relaxed);
+    TICKS.store(0, Ordering::Relaxed);
+    // SAFETY: IA32_APIC_BASE (0x1B) exists on every x86-64 CPU with an APIC;
+    // we only set the global-enable bit and keep the rest of the value.
+    unsafe {
+        let v = rdmsr(IA32_APIC_BASE);
+        wrmsr(IA32_APIC_BASE, v | APIC_GLOBAL_ENABLE);
+    }
+    write(hhdm, REG_SVR, 0x100 | SPURIOUS_VECTOR as u32);
+    write(hhdm, REG_TIMER_DIV, 0x3);
+    write(hhdm, REG_LVT_TIMER, LVT_PERIODIC | TIMER_VECTOR as u32);
+    write(hhdm, REG_TIMER_INIT, INITIAL_COUNT);
+}
+
+/// Stop the timer (mask the LVT entry and zero the initial count).
+pub fn stop(hhdm: u64) {
+    write(hhdm, REG_LVT_TIMER, LVT_MASKED | TIMER_VECTOR as u32);
+    write(hhdm, REG_TIMER_INIT, 0);
+}
+
+/// Signal end-of-interrupt.
+pub fn eoi(hhdm: u64) {
+    write(hhdm, REG_EOI, 0);
+}
+
+/// Timer ticks serviced since the last [`init`].
+pub fn ticks() -> u32 {
+    TICKS.load(Ordering::Relaxed)
+}
+
+/// Called from the IDT timer handler: count the tick and send EOI.
+pub(crate) fn on_tick() {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    eoi(BASE.load(Ordering::Relaxed));
+}
+
+/// Make sure `hhdm + 0xFEE0_0000` is mapped. Limine's HHDM only covers memory-map
+/// ranges, so the APIC page is usually absent: add a 2 MiB uncached mapping in the
+/// (already present) page directory. Only the L2 entry is filled in; if an upper
+/// level is missing we give up and let the first access fault visibly.
+fn map_mmio(hhdm: u64) {
+    const P: u64 = 1;
+    const RW: u64 = 1 << 1;
+    const PWT: u64 = 1 << 3;
+    const PCD: u64 = 1 << 4;
+    const PS: u64 = 1 << 7;
+    const NX: u64 = 1 << 63;
+    const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+    let va = hhdm + APIC_PHYS;
+    // SAFETY: CR3 read is side-effect free at CPL 0.
+    let mut t = unsafe { crate::cpu::read_cr3() } & ADDR;
+    for sh in [39u32, 30] {
+        let idx = (va >> sh) & 0x1FF;
+        // SAFETY: page-table frames are reachable through the HHDM and 8-byte aligned.
+        let e = unsafe { core::ptr::read_volatile((hhdm + t + idx * 8) as *const u64) };
+        if e & P == 0 {
+            return;
+        }
+        if e & PS != 0 {
+            return; // already covered by a 1 GiB mapping
+        }
+        t = e & ADDR;
+    }
+    let idx = (va >> 21) & 0x1FF;
+    let pde = (hhdm + t + idx * 8) as *mut u64;
+    // SAFETY: `pde` points into the live page directory reached above. Installing a
+    // present entry for a previously unmapped 2 MiB range cannot affect other mappings.
+    unsafe {
+        if core::ptr::read_volatile(pde) & P == 0 {
+            core::ptr::write_volatile(pde, (APIC_PHYS & !0x1F_FFFF) | P | RW | PWT | PCD | PS | NX);
+            core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+        }
+    }
+}

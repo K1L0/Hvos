@@ -44,7 +44,7 @@
 | 5.3 | dom0-rt guest crate & xtask iso module bundling | done | gate-5.3 PASS attempt 1; dom0-rt ELF at 0x10000, iso bundles boot/dom0.elf + module_path |
 | 5.4 | Boot dom0 from Limine module (--features dom0) | done | gate-5.4 PASS attempt 1 (KVM); hv::boot_dom0, boot.rs ModulesRequest, feature dom0 |
 | 5.5 | Docs, ABI GPA map update, and regression | done | gate-5.5 PASS attempt 1 (re-ran Batch 3/4 gates); DOM0.md Try it + ABI.md dom0 GPA layout |
-| 6.0 | Host LAPIC timer & VMEXIT_INTR (0x60) handling | todo | card: docs/cards/6.0.md |
+| 6.0 | Host LAPIC timer & VMEXIT_INTR (0x60) handling | done | gate-6.0 PASS (mapped 0xFEE00000 UC PDE + host IF=1 around VMRUN) |
 | 6.1 | Preemptive round-robin scheduler & spinning-guest gate | todo | card: docs/cards/6.1.md |
 | 6.2 | hvsh guest backend inside crates/dom0-rt | todo | card: docs/cards/6.2.md |
 | 6.3 | --dom0-shell ISO staging & cargo xtask dom0-shell | todo | card: docs/cards/6.3.md |

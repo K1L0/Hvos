@@ -84,18 +84,38 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain) {
     }
 }
 
+/// Run one domain for a single scheduling slice (until it yields, is preempted, halts or dies).
+#[cfg(feature = "selftest-lapic")]
+pub(crate) fn run_slice(hhdm: u64, d: &mut Domain) -> Outcome {
+    run_until_switch(hhdm, d)
+}
+
 /// Run one domain until it yields, halts or dies.
 fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
     loop {
         d.vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
-        // SAFETY: SVM enabled, VMCB consistent, CPL 0.
-        unsafe { d.vcpu.run() };
+        // SAFETY: SVM enabled, VMCB consistent, CPL 0. Host IF=1 is required for
+        // V_INTR_MASKING to allow physical LAPIC timer preemption (VMEXIT_INTR).
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+            d.vcpu.run();
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
         let (code, info1, info2) = d.vcpu.exit_info();
         match code {
             svm_defs::EXIT_VMMCALL => match hypercall::dispatch(hhdm, d) {
                 Outcome::Resume => continue,
                 o => return o,
             },
+            svm_defs::EXIT_INTR => {
+                // A physical interrupt (LAPIC timer) is pending. GIF is set again
+                // after VMRUN but host IF is 0: open a one-instruction window so
+                // the IDT handler runs and sends EOI, then preempt the guest.
+                // SAFETY: the IDT is loaded; the handler for vector 0x20 only
+                // touches atomics and the LAPIC EOI register. IF is cleared again.
+                unsafe { core::arch::asm!("sti", "nop", "cli") };
+                return Outcome::Yield;
+            }
             svm_defs::EXIT_HLT => return Outcome::Halt,
             svm_defs::EXIT_SHUTDOWN => {
                 arch_x86_64::serial_println!(

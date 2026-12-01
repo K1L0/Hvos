@@ -501,6 +501,15 @@ fn build_guest_in(
         vcpu.setup_controls_npt(npt.root(), asid);
         vcpu.setup_guest_own_aspace(0x1000, 0xF0000, 0x2000, 0);
     }
+    // Card 6.0: physical interrupts (LAPIC timer) exit with EXIT_INTR instead of
+    // being delivered to the guest, so the scheduler can preempt it.
+    {
+        let mut v = vcpu.view();
+        let w3 = v.u32_at(svm_defs::OFF_INTERCEPT_W3);
+        v.set_u32(svm_defs::OFF_INTERCEPT_W3, w3 | svm_defs::W3_INTR);
+        let ic = v.u32_at(svm_defs::OFF_INT_CTL);
+        v.set_u32(svm_defs::OFF_INT_CTL, ic | svm_defs::INT_CTL_V_INTR_MASKING);
+    }
     Some((vcpu, ram_hpa, ex, npt))
 }
 

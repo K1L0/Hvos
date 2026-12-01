@@ -17,6 +17,8 @@ mod panic;
 mod payloads;
 #[cfg(any(feature = "selftest-cpl", feature = "selftest-domhc"))]
 mod payloads5;
+#[cfg(feature = "selftest-lapic")]
+mod payloads6;
 mod sched;
 #[cfg(feature = "shell")]
 mod shell;
@@ -203,6 +205,8 @@ pub extern "C" fn _start() -> ! {
     hv::selftest_cpl(hhdm.offset);
     #[cfg(feature = "selftest-domhc")]
     hv::selftest_domhc(hhdm.offset);
+    #[cfg(feature = "selftest-lapic")]
+    payloads6::selftest_lapic(hhdm.offset);
     #[cfg(feature = "shell")]
     shell::run();
 
