@@ -285,3 +285,6 @@ START 11.1 2026-12-01T14:15:43Z
 DONE 11.1 gate-11.1 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction
 START 11.2 2026-12-01T18:59:26Z
 DONE 11.2 gate-11.2 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction
+START 11.3 2026-12-01T23:12:04Z
+11.3 diagnosis: card requires Hc::DomConsoleInput = 31, but Hc::Shutdown = 31 already exists (hv-abi lib.rs, hypercall.rs, docs/ABI.md) and fixed test crates/hv-abi/tests/hv_abi.rs:18 pins (31, Hc::Shutdown). Card contradicts ABI + fixed test; two variants cannot share 31.
+RESULT: stopped: card 11.3 number clash with Shutdown=31 (needs human: pick a free number e.g. 32 is pinned None in hv_abi.rs:24, so choose + update card/test). No code changed; gate not run.

@@ -270,4 +270,4 @@ and tests that define an API are committed first as fixed files whose sha256 is 
 - Batch 10 is done (tag batch10-done). Batch 11 cards are docs/cards/11.0.md .. 11.5.md; reference: docs/VLAPIC_MSR.md and docs/LINUX_GUEST.md; rules: docs/AUTORUN.md
   (the Batch 10 queue is docs/AUTORUN-batch10.md).
 - Virtual Local APIC: `crates/vlapic` emulates xAPIC MMIO (`0xFEE0_0000`) and periodic/one-shot timer interrupts injected via VMCB `EVENTINJ`/`V_IRQ`.
-- Guest MSRs & COM1 RX: `GuestMsrs` handles Linux early-boot MSRs (`PAT`, `MTRR`, `APIC_BASE`, `SYSCALL`, `FS`/`GS`), and `Hc::DomConsoleInput = 31` feeds bytes into the guest 16550A RX FIFO.
+- Guest MSRs & COM1 RX: `GuestMsrs` handles Linux early-boot MSRs (`PAT`, `MTRR`, `APIC_BASE`, `SYSCALL`, `FS`/`GS`), and `Hc::DomConsoleInput = 32` feeds bytes into the guest 16550A RX FIFO.

@@ -29,8 +29,8 @@
   - `0xC000_0103` (`IA32_TSC_AUX`)
 - `VMEXIT_MSR` routes reads/writes through `dom.msrs`, syncing `STAR`/`LSTAR`/`CSTAR`/`SFMASK`/`FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE` with the VMCB save area and advancing `RIP`.
 
-## 3. Bidirectional COM1 RX (`Hc::DomConsoleInput = 31`)
-- `Hc::DomConsoleInput = 31`: `(rdi = dom_id, rsi = byte) -> 0` (privileged `dom0`-only).
+## 3. Bidirectional COM1 RX (`Hc::DomConsoleInput = 32`)
+- `Hc::DomConsoleInput = 32`: `(rdi = dom_id, rsi = byte) -> 0` (privileged `dom0`-only).
 - Pushes `(byte & 0xFF) as u8` into `dom.uart`'s 32-byte RX FIFO (`LSR.DR = 0x01`).
 - If `dom.uart.ier & 0x01 != 0`, raises COM1 RX `vIRQ` (`0x24`) on the target domain and wakes it if halted.
 
