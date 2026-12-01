@@ -37,6 +37,16 @@ pub const OFF_NEXT_RIP: usize = 0x0C8;
 pub const OFF_INSN_LEN: usize = 0x0D0;
 pub const OFF_INSN_BYTES: usize = 0x0D1;
 
+/// INT_CTL bit 8: a virtual interrupt is pending (`V_IRQ`).
+pub const INT_CTL_V_IRQ: u32 = 1 << 8;
+/// INT_CTL bits 19:16: `V_INTR_PRIO` (shift).
+pub const INT_CTL_V_INTR_PRIO_SHIFT: u32 = 16;
+/// INT_STATE bit 0: interrupt shadow.
+pub const INT_STATE_SHADOW: u32 = 1 << 0;
+/// RFLAGS bit 9: interrupt flag.
+pub const RFLAGS_IF: u64 = 1 << 9;
+/// EVENT_INJ bit 31: valid.
+pub const EVENT_INJ_VALID: u32 = 1 << 31;
 /// INT_CTL bit 24: virtual interrupt masking.
 pub const INT_CTL_V_INTR_MASKING: u32 = 1 << 24;
 
@@ -97,6 +107,7 @@ pub const ATTR_LDTR: u16 = 0x082;
 // ---------------------------------------------------------------------------
 pub const W3_INTR: u32 = 1 << 0;
 pub const W3_NMI: u32 = 1 << 1;
+pub const W3_VINTR: u32 = 1 << 4;
 pub const W3_CPUID: u32 = 1 << 18;
 pub const W3_HLT: u32 = 1 << 24;
 pub const W3_IOIO: u32 = 1 << 27;
@@ -122,6 +133,7 @@ pub const W4_XSETBV: u32 = 1 << 13;
 pub const EXIT_EXCP_BASE: u64 = 0x40;
 pub const EXIT_INTR: u64 = 0x60;
 pub const EXIT_NMI: u64 = 0x61;
+pub const EXIT_VINTR: u64 = 0x64;
 pub const EXIT_CPUID: u64 = 0x72;
 pub const EXIT_HLT: u64 = 0x78;
 pub const EXIT_IOIO: u64 = 0x7B;
@@ -176,6 +188,7 @@ pub fn exit_name(code: u64) -> &'static str {
         EXIT_INVALID => "INVALID",
         EXIT_INTR => "INTR",
         EXIT_NMI => "NMI",
+        EXIT_VINTR => "VINTR",
         EXIT_CPUID => "CPUID",
         EXIT_HLT => "HLT",
         EXIT_IOIO => "IOIO",

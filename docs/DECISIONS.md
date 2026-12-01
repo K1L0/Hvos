@@ -110,3 +110,5 @@
 
 - `console_write` tracks `LINE_START` and `LAST_DOM` so `[hc] (dN) ` prefixes only print at line boundaries or domain switches, keeping interactive keystroke echoes on one line.
 - 8.0: Hc::EventBind=27/EventSend=28/VirqInject=29 + EventBindReq (8 bytes) added to hv-abi; kernel hypercall.rs returns NoSys for them until 8.2 (needs_privilege unchanged; 8.2 adds VirqInject check).
+- 8.1: svm-defs names differ from card: OFF_INT_CTL(0x60)/OFF_INT_VECTOR(0x64)/OFF_INT_STATE(0x68), W3_*/EXIT_* (not INTERCEPT_*/VMEXIT_*). VINTR intercept is W3 bit 4 (APM), NOT bit 20 as the card says: W3_VINTR = 1<<4.
+- 8.1: VMEXIT_HLT with guest IF=0 stays Outcome::Halt (legacy payloads end in hlt); with IF=1 it advances RIP, sets Domain.halted and yields (or resumes at once if pending_virq). Injection lives in sched::prepare_virq (no vcpu.rs exists).

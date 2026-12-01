@@ -23,6 +23,10 @@ pub struct Domain {
     pub privileged: bool,
     /// An image was loaded by `DomBuild` (the domain may be unpaused).
     pub built: bool,
+    /// External interrupt vector waiting to be injected into the guest.
+    pub pending_virq: Option<u8>,
+    /// The guest executed `hlt` with interrupts enabled and awaits a virtual interrupt.
+    pub halted: bool,
 }
 
 /// Maximum number of live domains (including a running privileged caller).
@@ -94,6 +98,8 @@ impl Domain {
             allocs,
             privileged: false,
             built: false,
+            pending_virq: None,
+            halted: false,
         }
     }
 
@@ -121,6 +127,8 @@ impl Domain {
             allocs,
             privileged: false,
             built: false,
+            pending_virq: None,
+            halted: false,
         })
     }
 

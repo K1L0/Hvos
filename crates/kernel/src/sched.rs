@@ -152,9 +152,57 @@ pub(crate) fn run_slice(hhdm: u64, d: &mut Domain) -> Outcome {
     run_until_switch(hhdm, d)
 }
 
+/// Deliver `d.pending_virq` before `VMRUN`: inject through EVENT_INJ when the guest can take
+/// an interrupt now, otherwise arm `V_IRQ` + the VINTR intercept so it exits at `sti`.
+pub(crate) fn prepare_virq(d: &mut Domain) {
+    use svm_defs::*;
+    let Some(vec) = d.pending_virq else {
+        return;
+    };
+    let mut v = d.vcpu.view();
+    if v.u32_at(OFF_EVENT_INJ) & EVENT_INJ_VALID != 0 {
+        return; // an event is already queued; retry on the next entry
+    }
+    let w3 = v.u32_at(OFF_INTERCEPT_W3);
+    let ic = v.u32_at(OFF_INT_CTL);
+    let can_take =
+        v.u64_at(OFF_RFLAGS) & RFLAGS_IF != 0 && v.u32_at(OFF_INT_STATE) & INT_STATE_SHADOW == 0;
+    if can_take {
+        v.set_u32(OFF_INTERCEPT_W3, w3 & !W3_VINTR);
+        v.set_u32(
+            OFF_INT_CTL,
+            ic & !(INT_CTL_V_IRQ | (0xF << INT_CTL_V_INTR_PRIO_SHIFT)),
+        );
+        v.set_u64(OFF_EVENT_INJ, event_inj(vec, EVT_EXT_INTR, None));
+        d.pending_virq = None;
+        d.halted = false;
+    } else {
+        v.set_u32(OFF_INTERCEPT_W3, w3 | W3_VINTR);
+        v.set_u32(
+            OFF_INT_CTL,
+            ic | INT_CTL_V_IRQ | (0xF << INT_CTL_V_INTR_PRIO_SHIFT),
+        );
+        v.set_u32(OFF_INT_VECTOR, vec as u32);
+    }
+}
+
+/// Clear `V_IRQ` and the VINTR intercept (the next `prepare_virq` injects via EVENT_INJ).
+fn disarm_vintr(d: &mut Domain) {
+    use svm_defs::*;
+    let mut v = d.vcpu.view();
+    let w3 = v.u32_at(OFF_INTERCEPT_W3);
+    let ic = v.u32_at(OFF_INT_CTL);
+    v.set_u32(OFF_INTERCEPT_W3, w3 & !W3_VINTR);
+    v.set_u32(
+        OFF_INT_CTL,
+        ic & !(INT_CTL_V_IRQ | (0xF << INT_CTL_V_INTR_PRIO_SHIFT)),
+    );
+}
+
 /// Run one domain until it yields, halts or dies.
 fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
     loop {
+        prepare_virq(d);
         d.vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
         // SAFETY: SVM enabled, VMCB consistent, CPL 0. Host IF=1 is required for
         // V_INTR_MASKING to allow physical LAPIC timer preemption (VMEXIT_INTR).
@@ -179,7 +227,25 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 PREEMPTED.store(true, core::sync::atomic::Ordering::Relaxed);
                 return Outcome::Yield;
             }
-            svm_defs::EXIT_HLT => return Outcome::Halt,
+            svm_defs::EXIT_VINTR => {
+                disarm_vintr(d);
+                continue;
+            }
+            svm_defs::EXIT_HLT => {
+                // With IF=0 nothing can ever wake the guest: keep the legacy "hlt = finished".
+                if d.vcpu.view().u64_at(svm_defs::OFF_RFLAGS) & svm_defs::RFLAGS_IF == 0 {
+                    return Outcome::Halt;
+                }
+                // SAFETY: NPT guests need nRIP; advance_rip refuses the unsafe fallback then.
+                if !unsafe { d.vcpu.advance_rip() } {
+                    return Outcome::Fatal;
+                }
+                if d.pending_virq.is_some() {
+                    continue; // prepare_virq injects on the next iteration
+                }
+                d.halted = true;
+                return Outcome::Yield;
+            }
             svm_defs::EXIT_SHUTDOWN => {
                 arch_x86_64::serial_println!(
                     "[sched] d{} died: guest shutdown (triple fault)",
