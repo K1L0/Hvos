@@ -312,6 +312,9 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 // touches atomics and the LAPIC EOI register. IF is cleared again.
                 unsafe { core::arch::asm!("sti", "nop", "cli") };
                 PREEMPTED.store(true, core::sync::atomic::Ordering::Relaxed);
+                if let Some(vec) = d.vlapic.tick(1) {
+                    d.pending_virq = Some(vec);
+                }
                 return Outcome::Yield;
             }
             svm_defs::EXIT_CPUID => match crate::cpuid::handle_cpuid(d) {
@@ -337,6 +340,9 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 if !unsafe { d.vcpu.advance_rip() } {
                     return Outcome::Fatal;
                 }
+                if let Some(vec) = d.vlapic.tick(1) {
+                    d.pending_virq = Some(vec);
+                }
                 if d.pending_virq.is_some() {
                     continue; // prepare_virq injects on the next iteration
                 }
@@ -352,6 +358,12 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
             }
             svm_defs::EXIT_NPF => {
                 let n = svm_defs::NpfInfo::decode(info1, info2);
+                if (vlapic::VLAPIC_BASE_GPA..vlapic::VLAPIC_BASE_GPA + vlapic::VLAPIC_PAGE_SIZE)
+                    .contains(&n.gpa)
+                    && handle_vlapic_mmio(hhdm, d, n.gpa)
+                {
+                    continue;
+                }
                 arch_x86_64::serial_println!(
                     "[npf] gpa={:#x} present={} write={} fetch={}",
                     n.gpa,
@@ -367,4 +379,145 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
             }
         }
     }
+}
+
+/// A decoded `mov` touching a single 32-bit memory operand.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum MovOp {
+    /// `mov r32, [mem]`
+    Load { reg: u8 },
+    /// `mov [mem], r32`
+    Store { reg: u8 },
+    /// `mov dword ptr [mem], imm32`
+    StoreImm { imm: u32 },
+}
+
+/// Decode `mov r32,[m]` (8B), `mov [m],r32` (89) and `mov dword [m],imm32` (C7 /0), with an
+/// optional REX prefix, ModRM, SIB and displacement. Returns the op and instruction length.
+pub(crate) fn decode_mov(b: &[u8]) -> Option<(MovOp, u64)> {
+    let mut i = 0;
+    let mut rex = 0u8;
+    if (0x40..=0x4F).contains(b.first()?) {
+        rex = b[0];
+        i = 1;
+    }
+    let opc = *b.get(i)?;
+    let modrm = *b.get(i + 1)?;
+    i += 2;
+    let md = modrm >> 6;
+    let reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+    let rm = modrm & 7;
+    if md == 3 {
+        return None; // register operand: not a memory access
+    }
+    let mut disp = match md {
+        1 => 1,
+        2 => 4,
+        _ => 0,
+    };
+    if rm == 4 {
+        let sib = *b.get(i)?;
+        i += 1;
+        if md == 0 && sib & 7 == 5 {
+            disp = 4;
+        }
+    } else if md == 0 && rm == 5 {
+        disp = 4; // RIP-relative disp32
+    }
+    i += disp;
+    let op = match opc {
+        0x8B => MovOp::Load { reg },
+        0x89 => MovOp::Store { reg },
+        0xC7 if modrm & 0x38 == 0 => {
+            let imm = u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?);
+            i += 4;
+            MovOp::StoreImm { imm }
+        }
+        _ => return None,
+    };
+    if i > b.len() {
+        return None;
+    }
+    Some((op, i as u64))
+}
+
+fn gpr_get(d: &Domain, n: u8) -> u64 {
+    let r = &d.vcpu.regs;
+    match n {
+        0 => d.vcpu.rax(),
+        1 => r.rcx,
+        2 => r.rdx,
+        3 => r.rbx,
+        4 => d.vcpu.view().u64_at(svm_defs::OFF_RSP),
+        5 => r.rbp,
+        6 => r.rsi,
+        7 => r.rdi,
+        8 => r.r8,
+        9 => r.r9,
+        10 => r.r10,
+        11 => r.r11,
+        12 => r.r12,
+        13 => r.r13,
+        14 => r.r14,
+        _ => r.r15,
+    }
+}
+
+fn gpr_set(d: &mut Domain, n: u8, val: u64) {
+    match n {
+        0 => d.vcpu.set_rax(val),
+        4 => d.vcpu.view().set_u64(svm_defs::OFF_RSP, val),
+        _ => {
+            let r = &mut d.vcpu.regs;
+            let slot = match n {
+                1 => &mut r.rcx,
+                2 => &mut r.rdx,
+                3 => &mut r.rbx,
+                5 => &mut r.rbp,
+                6 => &mut r.rsi,
+                7 => &mut r.rdi,
+                8 => &mut r.r8,
+                9 => &mut r.r9,
+                10 => &mut r.r10,
+                11 => &mut r.r11,
+                12 => &mut r.r12,
+                13 => &mut r.r13,
+                14 => &mut r.r14,
+                _ => &mut r.r15,
+            };
+            *slot = val;
+        }
+    }
+}
+
+/// Emulate the guest instruction at RIP (identity-mapped GPA) that faulted on the vLAPIC page.
+/// Returns false when the instruction cannot be decoded (caller treats the NPF as fatal).
+fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
+    let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
+    let Some(hpa) = d.extents.translate(rip, 15) else {
+        return false;
+    };
+    let mut buf = [0u8; 15];
+    // SAFETY: `translate` verified that 15 bytes at `rip` lie inside this domain's RAM extent,
+    // which is mapped in the HHDM; the guest is stopped (single CPU).
+    unsafe {
+        core::ptr::copy_nonoverlapping((hhdm + hpa) as *const u8, buf.as_mut_ptr(), 15);
+    }
+    let Some((op, len)) = decode_mov(&buf) else {
+        return false;
+    };
+    let off = (gpa - vlapic::VLAPIC_BASE_GPA) as u32;
+    match op {
+        MovOp::Load { reg } => {
+            let v = d.vlapic.mmio_read(off);
+            gpr_set(d, reg, v as u64);
+        }
+        MovOp::Store { reg } => {
+            let v = gpr_get(d, reg) as u32;
+            d.vlapic.mmio_write(off, v);
+        }
+        MovOp::StoreImm { imm } => d.vlapic.mmio_write(off, imm),
+    }
+    d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
+    true
 }

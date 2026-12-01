@@ -76,7 +76,7 @@
 | 10.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-10 regression | done | gate-10.5 attempt 1 FAIL: gate-3.2 hash check of hv_abi.rs is stale (test legitimately changed in f9e6f7f, 6a93c26); docs done, uncommitted; needs human gate fix |
 | 11.0 | crates/vlapic Virtual Local APIC & Periodic Timer | done | gate-11.0 PASS attempt 1; vlapic mmio_read/mmio_write/tick/ack_eoi + 5 host tests |
 | 11.1 | Extended Guest MSR Emulation (crates/kernel/src/msr.rs) | done | gate-11.1 PASS attempt 1; GuestMsrs on Domain, sched routes EXIT_MSR via msr::handle_msr |
-| 11.2 | Virtual Local APIC MMIO Trap (0xFEE0_0000) & Timer vIRQ Delivery | todo | card: docs/cards/11.2.md |
+| 11.2 | Virtual Local APIC MMIO Trap (0xFEE0_0000) & Timer vIRQ Delivery | done | gate-11.2 PASS attempt 1; vLAPIC MMIO decode in sched NPF arm, tick on INTR/HLT -> pending_virq |
 | 11.3 | Bidirectional COM1 RX (Hc::DomConsoleInput = 31) & Uart16550 RX IRQ | todo | card: docs/cards/11.3.md |
 | 11.4 | Interactive Linux Guest (Timer + MSR + COM1 RX Shell) & vm-linux-sh | todo | card: docs/cards/11.4.md |
 | 11.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-11 regression | todo | card: docs/cards/11.5.md |

@@ -35,6 +35,8 @@ pub struct Domain {
     pub uart: crate::uart16550::Uart16550,
     /// Emulated early-boot MSRs.
     pub msrs: crate::msr::GuestMsrs,
+    /// Virtual local APIC (MMIO page at `vlapic::VLAPIC_BASE_GPA`).
+    pub vlapic: vlapic::Vlapic,
 }
 
 /// Maximum number of live domains (including a running privileged caller).
@@ -112,6 +114,7 @@ impl Domain {
             virtio: crate::virtio::VirtioDevices::new(),
             uart: crate::uart16550::Uart16550::new(),
             msrs: crate::msr::GuestMsrs::new(),
+            vlapic: vlapic::Vlapic::new(0),
         }
     }
 
@@ -145,6 +148,7 @@ impl Domain {
             virtio: crate::virtio::VirtioDevices::new(),
             uart: crate::uart16550::Uart16550::new(),
             msrs: crate::msr::GuestMsrs::new(),
+            vlapic: vlapic::Vlapic::new(0),
         })
     }
 
