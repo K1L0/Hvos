@@ -46,6 +46,46 @@ fn flush(dom: &Domain) {
     dom.vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
 }
 
+/// After a foreign unmap, free now-empty intermediate NPT tables that were recorded in
+/// `dom.allocs` (by `map`), so frame accounting returns to its pre-map value. Tables not
+/// recorded there (the domain's initial tables) are never touched.
+fn reclaim_tables(hhdm: u64, dom: &mut Domain, gpa: u64) {
+    use npt::{ADDR_MASK, LARGE, P};
+    let mut path = [(0u64, 0usize); 4];
+    let mut table = dom.npt.root();
+    let mut mem = HostTables { hhdm };
+    for (i, level) in (1..=4u32).rev().enumerate() {
+        let idx = ((gpa >> (12 + 9 * (level - 1))) & 0x1ff) as usize;
+        path[i] = (table, idx);
+        if level == 1 {
+            break;
+        }
+        let e = npt::TableMem::table(&mut mem, table)[idx];
+        if e & P == 0 || e & LARGE != 0 {
+            return;
+        }
+        table = e & ADDR_MASK;
+    }
+    // path[3] is the PT, path[2] the PD, path[1] the PDPT; path[0] (root) is never freed.
+    for i in (1..4).rev() {
+        let (tbl, _) = path[i];
+        if npt::TableMem::table(&mut mem, tbl).iter().any(|&e| e != 0) {
+            return;
+        }
+        let Some(pos) = dom
+            .allocs
+            .iter()
+            .position(|a| a.addr == tbl && a.frames == 1 && !a.contiguous)
+        else {
+            return;
+        };
+        let (parent, pidx) = path[i - 1];
+        npt::TableMem::table(&mut mem, parent)[pidx] = 0;
+        let a = dom.allocs.remove(pos);
+        crate::mem3::free_all(&[a]);
+    }
+}
+
 /// `GrantOffer`: offer the caller's 4 KiB page at `gpa`. Returns the new grant_ref.
 pub fn offer(hhdm: u64, dom: &mut Domain, gpa: u64, flags: u64) -> Result<u64, Errno> {
     if gpa & 0xFFF != 0
@@ -150,6 +190,7 @@ pub fn unmap(hhdm: u64, dom: &mut Domain, local_gpa: u64) -> Result<u64, Errno> 
     dom.npt
         .unmap_4k(&mut HostTables { hhdm }, local_gpa)
         .map_err(|_| Errno::Inval)?;
+    reclaim_tables(hhdm, dom, local_gpa);
     let m = g.maps.remove(i);
     if let Some(o) = g
         .offers
@@ -190,6 +231,7 @@ pub fn cleanup_domain(hhdm: u64, victim_id: u32, mut caller: Option<&mut Domain>
     for m in dead {
         let mut undo = |d: &mut Domain| {
             let _ = d.npt.unmap_4k(&mut HostTables { hhdm }, m.local_gpa);
+            reclaim_tables(hhdm, d, m.local_gpa);
             flush(d);
         };
         match caller.as_deref_mut() {
