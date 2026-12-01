@@ -40,6 +40,21 @@ impl Uart16550 {
         }
     }
 
+    /// Enqueue a received byte into the 32-byte RX ring; false when full.
+    pub fn push_rx(&mut self, byte: u8) -> bool {
+        if self.rx_len >= self.rx.len() {
+            return false;
+        }
+        self.rx[self.rx_len] = byte;
+        self.rx_len += 1;
+        true
+    }
+
+    /// True when the guest enabled the received-data-available interrupt (IER bit 0).
+    pub fn rx_irq_enabled(&self) -> bool {
+        self.ier & 0x01 != 0
+    }
+
     /// Handle one port access; returns the value for reads (0 for writes).
     pub fn handle_io(&mut self, dom_id: u32, port: u16, is_write: bool, val: u32) -> u32 {
         let dlab = self.lcr & 0x80 != 0;

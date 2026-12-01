@@ -34,6 +34,7 @@ pub enum Hc {
     VirqInject = 29,
     DomLoadLinux = 30,
     Shutdown = 31,
+    DomConsoleInput = 32,
 }
 
 impl Hc {
@@ -59,6 +60,7 @@ impl Hc {
             29 => Self::VirqInject,
             30 => Self::DomLoadLinux,
             31 => Self::Shutdown,
+            32 => Self::DomConsoleInput,
             _ => return None,
         })
     }
@@ -267,6 +269,12 @@ mod linux_abi_tests {
     fn dom_load_linux_number() {
         assert_eq!(Hc::from_u64(30), Some(Hc::DomLoadLinux));
         assert_eq!(Hc::DomLoadLinux as u64, 30);
+    }
+
+    #[test]
+    fn dom_console_input_number() {
+        assert_eq!(Hc::from_u64(32), Some(Hc::DomConsoleInput));
+        assert_eq!(Hc::DomConsoleInput as u64, 32);
     }
 
     #[test]

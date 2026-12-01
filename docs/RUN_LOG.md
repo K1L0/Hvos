@@ -292,3 +292,5 @@ START 11.3 2026-12-01T23:13:44Z
 11.3 attempt 1: gate FAIL: crates/hv-abi/tests/hv_abi.rs:18 `(Hc::Shutdown),` is not a (u64, Hc) tuple (E0308, test does not compile); introduced by 2a12e09 which dropped the "31, " prefix.
 11.3 diagnosis: fixed test is broken independent of my change; should read `(31, Hc::Shutdown),`. Test not edited; own changes reverted via git checkout.
 RESULT: stopped: fixed test hv_abi.rs:18 malformed (needs human: restore `(31, Hc::Shutdown),` and refresh the sha256 pin in scripts/gate-3.2.sh). 1 of 2 gate attempts used.
+START 11.3 2026-12-01T23:17:07Z
+DONE 11.3 gate-11.3 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction

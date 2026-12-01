@@ -75,6 +75,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
             outcome = Outcome::Halt;
             Ok(0)
         }
+        Some(Hc::DomConsoleInput) => dom_console_input(dom),
         Some(Hc::GrantOffer) => {
             let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
             crate::grant::offer(hhdm, dom, gpa, flags)
@@ -239,7 +240,35 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomLoadLinux
             | Hc::Shutdown
             | Hc::VirqInject
+            | Hc::DomConsoleInput
     )
+}
+
+/// `DomConsoleInput`: rdi = dom_id, rsi = byte. Feeds the target's COM1 RX ring and raises
+/// the RX vIRQ (0x24) when the guest enabled it.
+fn dom_console_input(dom: &mut Domain) -> HvResult {
+    let target = domid_arg(dom.vcpu.regs.rdi)?;
+    let byte = (dom.vcpu.regs.rsi & 0xFF) as u8;
+    let feed = |d: &mut Domain| {
+        if !d.uart.push_rx(byte) {
+            return Err(Errno::Inval);
+        }
+        if d.uart.rx_irq_enabled() {
+            d.pending_virq = Some(0x24);
+            d.halted = false;
+        }
+        Ok(0)
+    };
+    if target == dom.id {
+        return feed(dom);
+    }
+    let mut t = crate::domain::TABLE.lock();
+    let d = t
+        .doms
+        .iter_mut()
+        .find(|d| d.id == target)
+        .ok_or(Errno::NoEnt)?;
+    feed(d)
 }
 
 /// Read a plain-data `repr(C)` struct (integers/byte arrays only) from the caller's memory.
