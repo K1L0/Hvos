@@ -279,3 +279,5 @@ START 10.5 2026-12-01T06:11:51Z
 10.5 diagnosis: gate-3.2.sh line 5 pins a sha256 of hv_abi.rs; the file was changed by human commits f9e6f7f and 6a93c26 (before this task), so the pinned hash is stale. Not caused by 10.5 (docs-only). Gate not edited.
 RESULT: stopped: earlier gate (3.2) broken independent of this task; a human must update the hash in gate-3.2.sh. docs/ABI.md + docs/LINUX_GUEST.md updates are done but uncommitted; 1 of 2 gate attempts used.
 DONE 10.5 2026-12-01T12:49:16Z
+START 11.0 2026-12-01T12:59:39Z
+DONE 11.0 gate-11.0 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction

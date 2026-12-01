@@ -71,6 +71,7 @@ dependencies = [
  "spin",
  "svm-defs",
  "virtio-defs",
+ "vlapic",
 ]
 
 [[package]]
@@ -146,6 +147,10 @@ version = "0.1.0"
 
 [[package]]
 name = "virtio-defs"
+version = "0.1.0"
+
+[[package]]
+name = "vlapic"
 version = "0.1.0"
 
 [[package]]

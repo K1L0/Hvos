@@ -24,6 +24,7 @@ hv-abi = { path = "../hv-abi" }
 hvsh = { path = "../hvsh" }
 elf64 = { path = "../elf64" }
 linux-boot = { path = "../linux-boot" }
+vlapic = { path = "../vlapic" }
 
 [features]
 selftest-bp = []
