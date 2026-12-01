@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+source "$(dirname "$0")/lib.sh"
+grep -q "DomLoadLinux" docs/ABI.md || fail "docs/ABI.md must document DomLoadLinux"
+grep -q "0x3F8" docs/LINUX_GUEST.md || fail "docs/LINUX_GUEST.md must document 16550A UART"
+bash scripts/gate-all.sh 3. || fail "Batch 3 regression"
+bash scripts/gate-all.sh 4. || fail "Batch 4 regression"
+bash scripts/gate-all.sh 5. || fail "Batch 5 regression"
+bash scripts/gate-all.sh 6. || fail "Batch 6 regression"
+bash scripts/gate-all.sh 7. || fail "Batch 7 regression"
+bash scripts/gate-all.sh 8. || fail "Batch 8 regression"
+bash scripts/gate-all.sh 9. || fail "Batch 9 regression"
+pass "10.5"

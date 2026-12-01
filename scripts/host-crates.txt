@@ -8,3 +8,4 @@ hvsh
 elf64
 hvchan
 virtio-defs
+linux-boot

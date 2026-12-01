@@ -259,3 +259,9 @@ and tests that define an API are committed first as fixed files whose sha256 is 
   (the Batch 8 queue is docs/AUTORUN-batch8.md).
 - Virtual PCI Bus: `0x0CF8`/`0x0CFC` Configuration Mechanism #1 exposing `00:01.0` `virtio-console` (`BAR0 0xC000`, `IRQ 0x41`) and `00:02.0` `virtio-blk` (`BAR0 0xC040`, `IRQ 0x42`).
 - VirtIO Backend: bounds-checked split virtqueue (`vring`) walker + 64 KiB `virtio-blk` ramdisk and `virtio-console` TX/RX.
+
+## Update: Batch 10 staged (Linux x86-64 bzImage Guest Boot & 16550A UART Emulation)
+- Batch 9 is done (tag batch9-done). Batch 10 cards are docs/cards/10.0.md .. 10.5.md; reference: docs/LINUX_GUEST.md; rules: docs/AUTORUN.md
+  (the Batch 9 queue is docs/AUTORUN-batch9.md).
+- Linux Boot Loader: `crates/linux-boot` parses `bzImage` (`HdrS`) and populates `BootParams` + E820; `Hc::DomLoadLinux = 30` initializes 64-bit identity page tables and `startup_64` entry (`RIP = 0x10_0200`, `RSI = 0x7000`).
+- Serial & ISA Emulation: per-domain 16550A COM1 UART (`0x3F8..=0x3FF`) flushes `[linux-ttyS0]` lines cleanly alongside legacy PIC/PIT port stubs.

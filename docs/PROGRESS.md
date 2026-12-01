@@ -68,3 +68,9 @@
 | 9.3 | Emulated virtio-console & virtio-blk Backend Devices | done | gate-9.3 PASS attempt 1 (build-only; virtio.rs VirtioConsole/VirtioBlk, Domain.virtio, sched IOIO 0xC000..=0xC07F) |
 | 9.4 | pci-ls & End-to-End virtio-test (virtio-blk + virtio-console) in dom0> | done | gate-9.4 PASS attempt 1 (KVM; shell.rs pci-ls + virtio-test payload reporting via grant page) |
 | 9.5 | docs/VIRTIO.md, docs/ABI.md, and Batch 3-9 regression | done | gate-9.5 PASS attempt 1 (docs-only; VIRTIO.md audited vs code, ABI.md Batch 9 section; Batch 3-8 regression green) |
+| 10.0 | crates/linux-boot Linux boot_params, E820 & bzImage parser | todo | card: docs/cards/10.0.md |
+| 10.1 | Emulated 16550A UART (0x3F8..=0x3FF) & Legacy ISA Port Stubs | todo | card: docs/cards/10.1.md |
+| 10.2 | Guest 64-Bit Identity Page Tables, Flat GDT & BootParams Loader | todo | card: docs/cards/10.2.md |
+| 10.3 | Hc::DomLoadLinux (30) Hypercall in hv-abi and Kernel | todo | card: docs/cards/10.3.md |
+| 10.4 | Offline bzImage + initramfs Builder & vm-boot-linux in dom0> | todo | card: docs/cards/10.4.md |
+| 10.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-10 regression | todo | card: docs/cards/10.5.md |
