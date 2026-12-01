@@ -101,3 +101,5 @@
 - 6.4: dom0-rt Console is now line-buffered (flush on \n, full buffer, before ConsoleRead and Shutdown); hypervisor prefixes every ConsoleWrite with "[hc] (dN) ", so per-char writes split gate strings. Only shell.rs changed.
 - 6.5: docs only (DOM0.md, ABI.md); no new decisions.
 - 7.0: Hc 22..=25 + GrantMapReq added to hv-abi; kernel stubs return NoSys until 7.1. No new decisions.
+- 7.1: card said `owner.npt.translate(&mut HhdmMem ..)`, but HhdmMem is gmem::PhysMem not npt::TableMem; used mem3::HostTables (translate/unmap_4k) and mem3::RecTables (map) instead. Offer.hpa is resolved at GrantOffer time.
+- 7.1: mapper NPT table frames come from mem3::Recorder and are appended to mapper.allocs (freed on its destroy; never freed for dom0, which is not destroyed). cleanup_domain runs at start of dom_destroy; shell.rs vm-kill and hv.rs teardown do not call it (not in card Files; no dom0 grants exist there).

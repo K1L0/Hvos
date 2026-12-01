@@ -61,7 +61,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomBuild) => dom_build(hhdm, dom),
         Some(Hc::DomUnpause) => dom_unpause(hhdm, dom),
         Some(Hc::DomPause) => dom_pause(dom),
-        Some(Hc::DomDestroy) => dom_destroy(dom),
+        Some(Hc::DomDestroy) => dom_destroy(hhdm, dom),
         Some(Hc::DomList) => dom_list(hhdm, dom),
         Some(Hc::Shutdown) => {
             arch_x86_64::serial_println!("[hvos] halt requested by d{}", dom.id);
@@ -69,7 +69,21 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
             outcome = Outcome::Halt;
             Ok(0)
         }
-        Some(Hc::GrantOffer | Hc::GrantMap | Hc::GrantUnmap | Hc::GrantRevoke) => Err(Errno::NoSys),
+        Some(Hc::GrantOffer) => {
+            let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
+            crate::grant::offer(hhdm, dom, gpa, flags)
+        }
+        Some(Hc::GrantMap) => {
+            match read_struct::<hv_abi::GrantMapReq>(hhdm, dom, dom.vcpu.regs.rdi) {
+                Ok(req) => crate::grant::map(hhdm, dom, req),
+                Err(e) => Err(e),
+            }
+        }
+        Some(Hc::GrantUnmap) => {
+            let gpa = dom.vcpu.regs.rdi;
+            crate::grant::unmap(hhdm, dom, gpa)
+        }
+        Some(Hc::GrantRevoke) => crate::grant::revoke(dom, dom.vcpu.regs.rdi),
         _ => Err(Errno::NoSys),
     };
     dom.vcpu.set_rax(hv_abi::encode(res) as u64);
@@ -356,11 +370,13 @@ fn dom_pause(dom: &mut Domain) -> HvResult {
 }
 
 /// `DomDestroy`: rdi = domid. Frees every host frame recorded for the domain.
-fn dom_destroy(dom: &mut Domain) -> HvResult {
+fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
     let id = domid_arg(dom.vcpu.regs.rdi)?;
     if id == dom.id {
         return Err(Errno::Busy);
     }
+    // Drop grants/foreign mappings first so no domain keeps a PTE to freed frames.
+    crate::grant::cleanup_domain(hhdm, id, Some(&mut *dom));
     let victim = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;

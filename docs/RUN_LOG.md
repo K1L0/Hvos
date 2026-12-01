@@ -217,3 +217,5 @@ START 7.0 2026-12-01T04:03:47Z
 RESULT: stopped: fixed test looks wrong. OPEN: human must remove 22 from the None list in crates/hv-abi/tests/hv_abi.rs:24 (and could add 23..25), then rerun 7.0 (1 of 2 attempts used).
 START 7.0 2026-12-01T04:09:13Z
 DONE 7.0 gate-7.0 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 7.1 2026-12-01T04:10:51Z
+DONE 7.1 gate-7.1 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction

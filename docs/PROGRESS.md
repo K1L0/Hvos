@@ -51,7 +51,7 @@
 | 6.4 | End-to-end dom0> lifecycle & preemption gate | done | gate-6.4 PASS attempt 2 (dom0-rt Console line-buffered; attempt 1 failed on per-char [hc] prefixes) |
 | 6.5 | Docs, ABI.md update, and Batch 3-6 regression | done | gate-6.5 PASS attempt 1 (DOM0.md dom0-shell Try it; ABI.md EXIT_INTR preemption + DomUnpause budget) |
 | 7.0 | hv-abi grant hypercalls & descriptors | done | gate-7.0 PASS attempt 1 (Hc 22..=25, GrantMapReq, kernel NoSys stub) |
-| 7.1 | Kernel grant table & safe NPT foreign mapping | todo | card: docs/cards/7.1.md |
+| 7.1 | Kernel grant table & safe NPT foreign mapping | done | gate-7.1 PASS attempt 1 (grant.rs table, Grant* hypercalls, cleanup_domain in DomDestroy) |
 | 7.2 | crates/hvchan (#![no_std] lock-free SPSC ring channel) | todo | card: docs/cards/7.2.md |
 | 7.3 | echo-svc domU & chan-ping command in dom0> | todo | card: docs/cards/7.3.md |
 | 7.4 | Revocation & abrupt vm-kill hardening gate | todo | card: docs/cards/7.4.md |
