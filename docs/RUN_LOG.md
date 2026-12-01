@@ -169,3 +169,5 @@ START 3.6 2026-11-30T19:58:22Z
 DONE 3.6 gate-3.6 PASS under KVM attempt 1; guard --clean run after commit; ci.sh not run per instruction
 RESULT: all tasks done (3.6 completed; queue ends)
 OPEN ISSUES: CPL!=0 #GP path untested
+START 4.0 2026-12-01T01:19:29Z
+DONE 4.0 gate-4.0 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction

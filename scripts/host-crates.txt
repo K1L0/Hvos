@@ -4,3 +4,4 @@ svm-defs
 npt
 gmem
 hv-abi
+hvsh
