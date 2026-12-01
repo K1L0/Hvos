@@ -20,6 +20,7 @@ const DEFAULT_LIMINE_BRANCH: &str = "v11.x-binary";
 const LIMINE_DIR: &str = "third_party/limine";
 const ISO_ROOT: &str = "target/iso_root";
 const ISO_OUT: &str = "target/hvos.iso";
+const DOM0_ELF: &str = "target/x86_64-unknown-none/release/dom0-rt";
 const DEFAULT_KERNEL: &str = "target/x86_64-unknown-none/release/hvos-kernel";
 
 /// Run a command, capturing output. Returns Ok(()) on success, or a clear
@@ -122,11 +123,39 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("error: {e}");
         return 1;
     }
-    if let Err(e) = copy_or_fail(
-        "boot/limine.conf",
-        &format!("{ISO_ROOT}/boot/limine/limine.conf"),
+    // ---- Build and bundle the dom0 runtime as a Limine module ----
+    eprintln!("building dom0-rt ...");
+    if let Err(e) = run_cmd(
+        "cargo",
+        &[
+            "build",
+            "-p",
+            "dom0-rt",
+            "--target",
+            "x86_64-unknown-none",
+            "--release",
+        ],
     ) {
+        eprintln!("error: dom0-rt build failed: {e}");
+        return 1;
+    }
+    if let Err(e) = copy_or_fail(DOM0_ELF, &format!("{ISO_ROOT}/boot/dom0.elf")) {
         eprintln!("error: {e}");
+        return 1;
+    }
+    let mut conf = match fs::read_to_string("boot/limine.conf") {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: failed to read boot/limine.conf: {e}");
+            return 1;
+        }
+    };
+    if !conf.ends_with('\n') {
+        conf.push('\n');
+    }
+    conf.push_str("    module_path: boot():/boot/dom0.elf\n");
+    if let Err(e) = fs::write(format!("{ISO_ROOT}/boot/limine/limine.conf"), conf) {
+        eprintln!("error: failed to write limine.conf: {e}");
         return 1;
     }
     for f in [

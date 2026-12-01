@@ -87,3 +87,4 @@
 - 5.2: hypercall-managed domains live in `domain::TABLE` (ids from 2; 1 is dom0). shell.rs keeps its own table (not in card Files); both share `Domain`, `sched`, `mem3::Recorder`. The calling domain is outside the table while it runs.
 - 5.2: `DomUnpause` runs the child synchronously to halt/death (cooperative; yields continue it) via `sched::run_to_end`; no preemption.
 - 5.2: `DomCreate` RAM is backed by max(mem_pages,256) pages (guest layout needs 1 MiB), mapped 4K; `hv::try_build_guest` is fallible and frees partial allocations. Adds dep elf64 to kernel.
+- 5.3: dom0-rt hello child is embedded as global_asm flat blob (.rodata.hello); xtask iso appends module_path to the staged limine.conf (boot/limine.conf is unchanged, so default boots are unaffected).

@@ -1,0 +1,14 @@
+[package]
+name = "dom0-rt"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[[bin]]
+name = "dom0-rt"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+hv-abi = { path = "../hv-abi" }
