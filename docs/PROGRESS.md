@@ -73,4 +73,4 @@
 | 10.2 | Guest 64-Bit Identity Page Tables, Flat GDT & BootParams Loader | done | gate-10.2 PASS attempt 1 (build-only gate; linux_loader.rs: 16 MiB RAM, GDT, identity PTs, boot_params, VMCB entry state) |
 | 10.3 | Hc::DomLoadLinux (30) Hypercall in hv-abi and Kernel | done | gate-10.3 PASS attempt 1 this session (Hc::DomLoadLinux=30, LinuxLoadReq 56B, dom_load_linux in hypercall.rs) |
 | 10.4 | Offline bzImage + initramfs Builder & vm-boot-linux in dom0> | done | gate-10.4 PASS attempt 2 (xtask/src/iso.rs generates bzImage+initramfs; vm-boot-linux in dom0 shell; mem free unchanged) |
-| 10.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-10 regression | todo | card: docs/cards/10.5.md |
+| 10.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-10 regression | done | gate-10.5 attempt 1 FAIL: gate-3.2 hash check of hv_abi.rs is stale (test legitimately changed in f9e6f7f, 6a93c26); docs done, uncommitted; needs human gate fix |

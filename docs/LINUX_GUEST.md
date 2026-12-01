@@ -1,36 +1,36 @@
 # Linux x86-64 `bzImage` Guest Boot & 16550A UART Emulation
+(Audited against crates/linux-boot/src/lib.rs, crates/kernel/src/{linux_loader,uart16550,sched,hypercall}.rs, crates/dom0-rt/src/shell.rs.)
 
 ## 1. Linux x86-64 Direct `startup_64` Boot Protocol (`crates/linux-boot`)
-- `hvos` boots 64-bit Linux `bzImage` kernels directly in 64-bit long mode (`CR0.PG = 1`, `EFER.LMA = 1`, interrupts disabled `IF = 0`), matching the Linux x86-64 64-bit entry contract:
-  - `RSI` = `0x0000_7000` (guest physical address of zero-initialized `struct boot_params`, 4096 bytes).
-  - `RIP` = `0x0010_0200` (`code32_start + 0x200`, the 64-bit `startup_64` entry point).
-  - `RSP` = `0x0000_6FF0` (valid 16-byte aligned bootstrap stack below `boot_params`).
-- Guest Physical Memory Layout (`16 MiB` default Linux `domU`):
-  - `0x0000_1000`: Bootstrap 64-bit GDT (`0x00` null, `0x08` unused, `0x10` `__KERNEL_CS` 64-bit code, `0x18` `__KERNEL_DS` data).
-  - `0x0000_2000..=0x0000_4FFF`: 4-level identity page tables (`PML4` at `0x2000`, `PDPT` at `0x3000`, `PD` with `16 x 2 MiB` huge pages at `0x4000`, mapping `0x0000_0000..0x0200_0000`).
-  - `0x0000_7000`: `struct boot_params` (populated setup header, E820 table at `0x2D0`, `cmd_line_ptr = 0x0000_8000`, `ramdisk_image = 0x0080_0000`, `ramdisk_size`).
-  - `0x0000_8000`: Null-terminated kernel command line (`console=ttyS0 earlyprintk=serial,0x3f8,115200`).
-  - `0x0010_0000`: Protected-mode kernel payload (bytes after `(setup_sects + 1) * 512` of `bzImage`).
-  - `0x0080_0000`: Optional `initramfs` (`newc` cpio archive).
-- E820 Memory Map (`e820_entries = 3`):
-  - Entry 0: `0x0000_0000 .. 0x0009_FC00` (`E820_RAM = 1`)
-  - Entry 1: `0x0009_FC00 .. 0x0010_0000` (`E820_RESERVED = 2`, EBDA / BIOS area)
-  - Entry 2: `0x0010_0000 .. ram_bytes` (`E820_RAM = 1`)
+- `hvos` enters a 64-bit `bzImage` directly in long mode (paging on, `IF = 0`), following the Linux 64-bit boot protocol. `linux_loader::load_linux_guest` sets only:
+  - `RIP` = `code32_start + 0x200` (`code32_start` from header offset `0x214`; `0x0010_0000` if it is 0, giving `0x0010_0200`).
+  - `RSI` = `0x0000_7000` (GPA of `struct boot_params`, 4096 bytes), `RSP` = `0x0000_6FF0`, `RFLAGS` = 2, `CR3` = `0x0000_2000`.
+  - `GDTR` base `0x1000`, limit `0x1F`. `CS` = `0x10` (64-bit code), `DS`/`ES`/`SS` = `0x18` (data), flat, limit `0xFFFF_FFFF`.
+  - All other state (`CR0`/`CR4`/`EFER`, NPT, ASID) is the normal domain default from docs/NPT.md.
+- Guest physical layout (fixed constants in `linux-boot`; RAM = `LINUX_GUEST_RAM_BYTES` = 16 MiB):
+  - `0x0000_1000`: GDT, 32 bytes: `0x00` null, `0x08` null, `0x10` `__KERNEL_CS` (`0x00AF_9A00_0000_FFFF`), `0x18` `__KERNEL_DS` (`0x00CF_9200_0000_FFFF`).
+  - `0x0000_2000` PML4, `0x0000_3000` PDPT, `0x0000_4000` PD: 16 x 2 MiB leaf entries (`P|RW|PS` = `0x83`), identity-mapping `0..0x0200_0000` (32 MiB; RAM itself is 16 MiB).
+  - `0x0000_6FF0`: initial stack top. `0x0000_7000`: `struct boot_params`. `0x0000_8000`: NUL-terminated command line.
+  - `0x0010_0000`: protected-mode payload (bzImage bytes after `(setup_sects + 1) * 512`; `setup_sects == 0` means 4).
+  - `0x0080_0000`: initramfs (`newc` cpio), if any.
+- `boot_params`: setup header bytes `0x1F1..0x268` copied from the image; then `type_of_loader = 0xFF`, `loadflags |= 1` (LOADED_HIGH), `cmd_line_ptr = 0x8000`, `ramdisk_image = 0x0080_0000` and `ramdisk_size = initrd length` (both 0 without an initrd). `BootParams` is 4096 bytes.
+- `parse_bzimage` rejects: image < `0x268` bytes, boot flag (`0x1FE`) != `0xAA55`, magic (`0x202`) != `"HdrS"`, protocol (`0x206`) < `0x0206`, no payload after the setup sectors.
+- E820 (`e820_entries = 3`, table in `boot_params`): `0..0x9FC00` RAM (1); `0x9FC00..0x10_0000` reserved (2); `0x10_0000..ram_bytes` RAM (1).
 
 ## 2. Hypercall `Hc::DomLoadLinux = 30` (`crates/hv-abi`)
-- `Hc::DomLoadLinux = 30`: `(rdi = req_gpa, rsi = 0) -> 0`
-  - Privileged (`dom0`-only) hypercall taking `LinuxLoadReq` (`#[repr(C)]`):
-    - `dom_id: u32`, `_pad: u32`
-    - `bzimage_gpa: u64`, `bzimage_len: u64`
-    - `initrd_gpa: u64`, `initrd_len: u64`
-    - `cmdline_gpa: u64`, `cmdline_len: u64`
-  - Reads the `bzImage`, optional `initrd`, and `cmdline` from `dom0` guest RAM, validates `bzImage` headers via `linux-boot`, maps `16 MiB` of guest RAM into `dom_id` (replacing default `1 MiB` RAM if needed), populates GDT/page tables/`BootParams`, and sets the VMCB entry state (`RIP = 0x10_0200`, `RSI = 0x7000`, `CR3 = 0x2000`).
+- `(rdi = GPA of LinuxLoadReq in the caller's RAM, rsi = 0) -> 0`. Dom0-only (`needs_privilege`; others get `Perm`).
+- `LinuxLoadReq` (`#[repr(C)]`, 56 bytes): `dom_id 0:u32`, `_pad 4:u32`, `bzimage_gpa 8:u64`, `bzimage_len 16:u64`, `initrd_gpa 24:u64`, `initrd_len 32:u64`, `cmdline_gpa 40:u64`, `cmdline_len 48:u64`.
+- Limits (`hypercall.rs`): `bzimage_len` 1..=8 MiB, `initrd_len` <= 4 MiB, `cmdline_len` <= 1024, else `Inval`. The loader also needs the kernel to end before `0x80_0000` and the initrd to end within 16 MiB (`Inval`).
+- Behavior: copies the three buffers out of the caller's RAM (`Fault` if unmapped), looks up `dom_id` (`NoEnt`), requires it Ready and not Running (`Busy`). The loader validates the image, then grows the target's RAM with one extra extent from its current size (default 1 MiB) up to 16 MiB (`NoMem` on failure; frames are tracked and freed by `DomDestroy`), writes GDT, page tables, `boot_params`, command line + NUL, kernel and initrd, and sets the entry state from section 1. Bad images give `Inval`.
+- On success the target gets `built = true` and state Paused, so `DomUnpause` runs it (same as `DomBuild`).
 
 ## 3. Emulated 16550A UART (`0x3F8..=0x3FF`) & Legacy ISA Stubs
-- `crates/kernel/src/uart16550.rs` attaches a per-domain `Uart16550` on COM1 (`0x3F8..=0x3FF`):
-  - Supports `DLAB` (`LCR` bit 7) divisor latch reads/writes, `IER`, `FCR`/`IIR`, `LCR`, `MCR`, `LSR` (`0x60` = `THRE | TEMT` always ready, plus `DR = 0x01` when RX bytes are queued), `MSR`, and `SCR`.
-  - Characters written to `THR` (`0x3F8` when `DLAB == 0`) are line-buffered and flushed on `\n` (or buffer full / domain halt) as `[linux-ttyS0] (d<id>) <line>`.
-- Legacy ISA port stubs in `sched.rs` quietly absorb standard early-boot probes (`0x20..=0x21`, `0xA0..=0xA1` 8259 PIC, `0x40..=0x43` PIT, `0x61` system control port B, `0x80` I/O delay) without triggering `unexpected exit`.
+- `crates/kernel/src/uart16550.rs`: one `Uart16550` per domain on COM1. Access goes through the `EXIT_IOIO` path in `sched.rs`; string/REP forms are `unexpected exit` (Fatal). 8/16-bit `IN` preserves the upper RAX bits.
+- Registers: `0x3F8` THR (write) / RBR (read), or `DLL` when `LCR.DLAB` (`LCR` bit 7) is set; `0x3F9` `IER` or `DLM` (DLAB); `0x3FA` write `FCR`, read `IIR` = `0x01` (no interrupt pending); `0x3FB` `LCR`; `0x3FC` `MCR`; `0x3FD` `LSR` = `0x60` (`THRE | TEMT`) `| 0x01` (`DR`) when the RX queue is non-empty (writes ignored); `0x3FE` `MSR` = `0xB0` (writes ignored); `0x3FF` `SCR`.
+- No interrupts are ever raised, there is no loopback, and nothing queues RX bytes yet, so RBR reads 0.
+- THR bytes are line-buffered (256-byte buffer): `\r` is dropped, `\n` flushes, and a flush is forced at 255 buffered bytes. Each line prints as `[linux-ttyS0] (d<id>) <line>`. A partial line is flushed when the guest halts with `IF = 0` (`HLT` = finished).
+- Legacy ISA stubs (`sched.rs`): ports `0x20..=0x21`, `0xA0..=0xA1` (8259 PIC), `0x40..=0x43` (PIT), `0x61`, `0x80`. Reads return 0, writes are ignored, no `unexpected exit`.
 
 ## 4. `dom0>` Command & Gate Expectations (`10.4`)
-- `vm-boot-linux`: creates a `domU`, loads the bundled Linux `bzImage` + `initramfs` via `Hc::DomLoadLinux`, runs the domain until completion, prints `[linux-ttyS0] (d2) Linux version 6.12.0-hvos` and `[linux-ttyS0] (d2) initramfs: /etc/motd -> Hello from hvos Linux initramfs!`, destroys the domain, and leaves `mem` free frames unchanged.
+- The guest "kernel" built by `xtask/src/iso.rs` into `target/linux-guest/{bzImage,initramfs.cpio}` is a synthetic bzImage: hand-assembled `startup_64` code that prints a banner on COM1, walks the cpio for `etc/motd`, prints it, then `cli; hlt`. It is not a real Linux kernel. Command line: `console=ttyS0 earlyprintk=serial,0x3f8,115200`.
+- `vm-boot-linux` (no arguments): `DomCreate` (256 pages, name `linux`), `DomLoadLinux`, `DomUnpause` (runs until halt), `DomDestroy`, then prints `linux guest exited cleanly`. Guest output seen on the console: `[linux-ttyS0] (d2) Linux version 6.12.0-hvos` and `[linux-ttyS0] (d2) initramfs: /etc/motd -> Hello from hvos Linux initramfs!`. `mem` free frames are unchanged afterwards.

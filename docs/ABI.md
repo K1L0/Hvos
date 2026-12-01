@@ -25,6 +25,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 27 | EventBind |
 | 28 | EventSend |
 | 29 | VirqInject |
+| 30 | DomLoadLinux |
 | 31 | Shutdown |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
@@ -42,6 +43,7 @@ Offsets below are bytes; buffers in calls are guest-physical addresses, never ho
 | GrantMapReq | 16 | owner_domid 0:u32, grant_ref 4:u32, local_gpa 8:u64 |
 | EventBindReq | 8 | peer_domid 0:u32, vector 4:u8, _pad 5:[u8;3] |
 | DomBuild | 32 | domid 0:u32, kind 4:u32, src_gpa 8:u64, src_len 16:u64, load_gpa 24:u64 |
+| LinuxLoadReq | 56 | dom_id 0:u32, _pad 4:u32, bzimage_gpa 8:u64, bzimage_len 16:u64, initrd_gpa 24:u64, initrd_len 32:u64, cmdline_gpa 40:u64, cmdline_len 48:u64 |
 
 ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
 Padding must be initialized before copying a structure to a guest.
@@ -84,4 +86,9 @@ Full register-level detail: docs/VIRTIO.md. All state is per domain and emulated
 - virtio-console: queue 1 (TX) is logged as `[virtio-console] (d<id>) <text>`; queue 0 (RX) unused. virtio-blk: queue 0, 64 KiB ramdisk, 512-byte sectors, types IN=0/OUT=1, status OK=0/IOERR=1/UNSUPP=2.
 - Completion raises the device vector through the domain's single pending virq (Batch 8 delivery rules).
 - dom0> `pci-ls` and `virtio-test` exercise both devices (virtio-test result page: grant of GPA 0x80000).
+## Linux guests & 16550A UART (Batch 10)
+Full detail: docs/LINUX_GUEST.md.
+- `Hc::DomLoadLinux = 30`: rdi = GPA of `LinuxLoadReq` (56 B, see Structs), rsi = 0; returns 0. Dom0-only. Target must be Ready and not Running (else Busy); on success it is Paused/built, so `DomUnpause` runs it. Limits: bzImage 1..=8 MiB, initrd <= 4 MiB, cmdline <= 1024 B (else Inval).
+- 16550A UART: per-domain COM1 emulation on ports `0x3F8..=0x3FF`, output as `[linux-ttyS0] (d<id>) <line>`. Legacy ISA stubs (reads 0, writes ignored): `0x20-0x21`, `0xA0-0xA1`, `0x40-0x43`, `0x61`, `0x80`.
+- Linux 64-bit entry (`startup_64`): long mode, `RIP = code32_start + 0x200` (0x10_0200), `RSI = 0x7000` (`BootParams`, 4096 B), `RSP = 0x6FF0`, `CR3 = 0x2000`, flat GDT at 0x1000 (CS 0x10, DS/ES/SS 0x18). RAM 16 MiB; identity map 0..32 MiB via 2 MiB pages (PML4 0x2000, PDPT 0x3000, PD 0x4000); cmdline 0x8000; kernel 0x10_0000; initrd 0x80_0000; E820: RAM 0..0x9FC00, reserved 0x9FC00..0x10_0000, RAM 0x10_0000..16 MiB.
 ## hvgui protocol

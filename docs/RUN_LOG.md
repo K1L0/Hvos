@@ -274,3 +274,8 @@ START 10.4 2026-12-01T06:06:28Z
 10.4 hypothesis: hand-assembled startup_64 compared cpio magic dword with 0x30373037; "0707" bytes are LE 0x37303730.
 10.4 change: fixed constant in xtask/src/iso.rs STARTUP_64 (re-assembled, 414 bytes).
 DONE 10.4 gate-10.4 PASS attempt 2 (attempt 1: wrong cpio magic constant in guest code); guard --clean run after commit; ci.sh not run per instruction
+START 10.5 2026-12-01T06:11:51Z
+10.5 attempt 1: gate FAIL at "== gate-3.2.sh": "crates/hv-abi/tests/hv_abi.rs was modified (it is fixed)".
+10.5 diagnosis: gate-3.2.sh line 5 pins a sha256 of hv_abi.rs; the file was changed by human commits f9e6f7f and 6a93c26 (before this task), so the pinned hash is stale. Not caused by 10.5 (docs-only). Gate not edited.
+RESULT: stopped: earlier gate (3.2) broken independent of this task; a human must update the hash in gate-3.2.sh. docs/ABI.md + docs/LINUX_GUEST.md updates are done but uncommitted; 1 of 2 gate attempts used.
+DONE 10.5 2026-12-01T12:49:16Z
