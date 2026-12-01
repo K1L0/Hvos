@@ -202,3 +202,8 @@ START 6.1 2026-12-01T03:34:46Z
 DONE 6.1 gate-6.1 PASS (KVM; 1 gate run lost to a build error, 1 real run); guard --clean run after commit; ci.sh not run per instruction; earlier gates not re-run
 START 6.2 2026-12-01T03:42:51Z
 DONE 6.2 gate-6.2 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 6.3 2026-12-01T03:46:01Z
+6.3 attempt 1: gate FAIL at "vm-create" expect; log shows 'help' typed as 'elp' -> "unknown command 'elp'" (first input byte lost), quit/bye/dom0 shutdown OK.
+6.3 hypothesis: first byte arrives before/while UART init (crates/arch-x86_64 serial.rs / ConsoleRead in hypercall.rs); gate input has no leading \r. Fix is outside card Files; not attempted.
+RESULT: stopped: gate needs fix outside card Files (kernel UART RX). xtask changes (iso --dom0-shell, xtask dom0-shell) built and left UNCOMMITTED. 1 of 2 attempts used. OPEN: approve editing serial.rs/hypercall.rs (DECISIONS line first) or adjust gate.
+DONE 6.3 2026-12-01T03:48:03Z

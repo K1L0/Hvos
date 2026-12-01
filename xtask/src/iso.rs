@@ -54,6 +54,7 @@ fn copy_or_fail(src: &str, dst: &str) -> Result<(), String> {
 pub fn run(args: &[String]) -> i32 {
     // ---- Parse --kernel ----
     let mut kernel: Option<String> = None;
+    let mut dom0_shell = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -65,6 +66,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 kernel = Some(args[i].clone());
             }
+            "--dom0-shell" => dom0_shell = true,
             other => {
                 eprintln!("error: unknown option: {other}");
                 return 2;
@@ -125,17 +127,18 @@ pub fn run(args: &[String]) -> i32 {
     }
     // ---- Build and bundle the dom0 runtime as a Limine module ----
     eprintln!("building dom0-rt ...");
-    if let Err(e) = run_cmd(
-        "cargo",
-        &[
-            "build",
-            "-p",
-            "dom0-rt",
-            "--target",
-            "x86_64-unknown-none",
-            "--release",
-        ],
-    ) {
+    let mut dom0_args = vec![
+        "build",
+        "-p",
+        "dom0-rt",
+        "--target",
+        "x86_64-unknown-none",
+        "--release",
+    ];
+    if dom0_shell {
+        dom0_args.extend(["--features", "shell"]);
+    }
+    if let Err(e) = run_cmd("cargo", &dom0_args) {
         eprintln!("error: dom0-rt build failed: {e}");
         return 1;
     }

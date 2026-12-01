@@ -8,7 +8,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("--help") | Some("help") => {
-            println!("usage: cargo xtask <iso|test-qemu|shell>");
+            println!("usage: cargo xtask <iso|test-qemu|shell|dom0-shell>");
         }
         Some("test-qemu") => {
             let code = test_qemu(&args[1..]);
@@ -16,6 +16,10 @@ fn main() {
         }
         Some("shell") => {
             let code = shell::run(&args[1..]);
+            std::process::exit(code);
+        }
+        Some("dom0-shell") => {
+            let code = shell::run_dom0(&args[1..]);
             std::process::exit(code);
         }
         Some("iso") => {

@@ -12,7 +12,7 @@ cargo build -p hvos-kernel --target x86_64-unknown-none --release --features dom
 cargo xtask iso --dom0-shell 2>&1 | tail -15
 [ "${PIPESTATUS[0]}" -eq 0 ] || fail "xtask iso --dom0-shell failed"
 cargo xtask test-qemu --image target/hvos.iso --name p63 --kvm --timeout 120 \
-  --input 'help\nquit\n' \
+  --input '\r\r\rhelp\nquit\n' \
   --expect "dom0> " \
   --expect "vm-create" \
   --expect "bye" \
