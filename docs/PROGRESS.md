@@ -42,5 +42,5 @@
 | 5.1 | SysInfo & ConsoleRead hypercalls + CPL!=0 #GP test | done | gate-5.1 PASS attempt 1 (KVM); SysInfo, ConsoleRead, selftest-cpl |
 | 5.2 | Domain-control hypercalls (DomCreate..Shutdown) | done | gate-5.2 PASS attempt 1 (KVM); domain::TABLE, priv checks, selftest-domhc |
 | 5.3 | dom0-rt guest crate & xtask iso module bundling | done | gate-5.3 PASS attempt 1; dom0-rt ELF at 0x10000, iso bundles boot/dom0.elf + module_path |
-| 5.4 | Boot dom0 from Limine module (--features dom0) | todo | card: docs/cards/5.4.md |
+| 5.4 | Boot dom0 from Limine module (--features dom0) | done | gate-5.4 PASS attempt 1 (KVM); hv::boot_dom0, boot.rs ModulesRequest, feature dom0 |
 | 5.5 | Docs, ABI GPA map update, and regression | todo | card: docs/cards/5.5.md |

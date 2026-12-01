@@ -259,6 +259,99 @@ pub fn selftest_cpl(hhdm: u64) {
     }
 }
 
+/// Image sink that writes into dom0's guest memory.
+#[cfg(feature = "dom0")]
+struct Dom0Sink<'a> {
+    hhdm: u64,
+    ex: &'a gmem::Extents,
+}
+
+#[cfg(feature = "dom0")]
+impl elf64::ImageSink for Dom0Sink<'_> {
+    fn write(&mut self, gpa: u64, data: &[u8]) -> Result<(), ()> {
+        gmem::copy_to_guest(
+            self.ex,
+            &mut crate::mem3::HhdmMem { hhdm: self.hhdm },
+            gpa,
+            data,
+        )
+        .map_err(|_| ())
+    }
+
+    fn zero(&mut self, gpa: u64, len: usize) -> Result<(), ()> {
+        gmem::zero_guest(
+            self.ex,
+            &mut crate::mem3::HhdmMem { hhdm: self.hhdm },
+            gpa,
+            len as u64,
+        )
+        .map_err(|_| ())
+    }
+}
+
+/// Card 5.4: boot `dom0` (Domain 1, privileged, 2 MiB) from the Limine module `dom0.elf`
+/// and run it until it issues `Hc::Shutdown`.
+#[cfg(feature = "dom0")]
+pub fn boot_dom0(hhdm: u64) {
+    let module = crate::boot::MODULES
+        .response()
+        .and_then(|r| r.modules().iter().find(|f| f.path().ends_with("dom0.elf")));
+    let Some(module) = module else {
+        arch_x86_64::serial_println!("[hvos] dom0 module missing");
+        return;
+    };
+    let image = module.data();
+    arch_x86_64::serial_println!("[hvos] dom0 module found ({} bytes)", image.len());
+    let caps = match svm::probe() {
+        Ok(c) if c.npt && c.nrips => c,
+        _ => {
+            arch_x86_64::serial_println!("[npt] unsupported, skipping dom0");
+            return;
+        }
+    };
+    let mut src = KernelFrames;
+    if let Err(e) = svm::enable(&mut src) {
+        arch_x86_64::serial_println!("[svm] dom0 enable failed: {:?}", e);
+        return;
+    }
+    let Some(mut dom) = crate::domain::Domain::try_create_empty(
+        hhdm,
+        caps,
+        1,
+        alloc::string::String::from("dom0"),
+        512,
+    ) else {
+        arch_x86_64::serial_println!("[hvos] dom0 out of memory");
+        svm::disable();
+        return;
+    };
+    dom.privileged = true;
+    let entry = elf64::load_elf64(
+        image,
+        &mut Dom0Sink {
+            hhdm,
+            ex: &dom.extents,
+        },
+    );
+    match entry {
+        Ok(entry) if dom.extents.contains(entry, 1) => {
+            dom.vcpu.view().set_u64(svm_defs::OFF_RIP, entry);
+            dom.built = true;
+            dom.state = hv_abi::DomState::Running;
+            crate::sched::run_to_end(hhdm, &mut dom);
+        }
+        _ => arch_x86_64::serial_println!("[hvos] dom0 image load failed"),
+    }
+    // Tear down anything dom0 left behind, then dom0 itself.
+    let left: alloc::vec::Vec<_> = crate::domain::TABLE.lock().doms.drain(..).collect();
+    for d in left {
+        d.destroy();
+    }
+    dom.destroy();
+    svm::disable();
+    arch_x86_64::serial_println!("[hvos] dom0 shutdown");
+}
+
 /// Card 5.2 selftest: a privileged test domain drives the domain-control hypercalls.
 #[cfg(feature = "selftest-domhc")]
 pub fn selftest_domhc(hhdm: u64) {

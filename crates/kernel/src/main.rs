@@ -197,6 +197,8 @@ pub extern "C" fn _start() -> ! {
     // or disabled by firmware (prints a skip message and returns).
     hv::phase2(hhdm.offset);
     hv::phase3(hhdm.offset);
+    #[cfg(feature = "dom0")]
+    hv::boot_dom0(hhdm.offset);
     #[cfg(feature = "selftest-cpl")]
     hv::selftest_cpl(hhdm.offset);
     #[cfg(feature = "selftest-domhc")]

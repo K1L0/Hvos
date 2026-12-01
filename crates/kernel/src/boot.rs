@@ -29,6 +29,12 @@ pub static MEMMAP: MemmapRequest = MemmapRequest::new();
 #[unsafe(link_section = ".requests")]
 pub static RSDP: RsdpRequest = RsdpRequest::new();
 
+/// Request the Limine module list (the `dom0` ELF).
+#[cfg(feature = "dom0")]
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static MODULES: limine::request::ModulesRequest = limine::request::ModulesRequest::new();
+
 /// Limine must ignore requests before this marker.
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]
