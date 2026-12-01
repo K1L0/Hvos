@@ -191,3 +191,5 @@ START 5.3 2026-12-01T03:08:10Z
 DONE 5.3 gate-5.3 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
 START 5.4 2026-12-01T03:10:43Z
 DONE 5.4 gate-5.4 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction
+START 5.5 2026-12-01T03:15:42Z
+DONE 5.5 gate-5.5 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction

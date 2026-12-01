@@ -35,3 +35,18 @@ Goal: promote the control plane out of ring-0 hypervisor code into a privileged 
 ## Log hygiene
 - New log lines must never contain `"UNHANDLED"`, `"KERNEL PANIC"`, or `"[exc] #"`.
 - Default build and `--features shell` behavior must not change.
+
+## Try it
+Needs /dev/kvm and qemu-system-x86_64. Build the kernel with dom0 enabled, bundle the ISO, then boot under KVM:
+
+    cargo build -p hvos-kernel --target x86_64-unknown-none --release --features dom0
+    cargo xtask iso
+    qemu-system-x86_64 -M q35 -accel kvm -cpu host -smp 1 -m 512M -cdrom target/hvos.iso \
+        -serial stdio -display none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
+
+Or let xtask drive QEMU and check the log:
+
+    cargo xtask test-qemu --image target/hvos.iso --name dom0 --kvm --timeout 150 --expect "[hvos] dom0 shutdown"
+
+Expected serial output ends with `[hc] (d1) [dom0] destroyed dom2` and `[hvos] dom0 shutdown`.
+Rebuild without `--features dom0` and re-run `cargo xtask iso` to restore the default ISO.

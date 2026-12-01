@@ -43,5 +43,10 @@ Batch 3 guest layout (all guests; NPT maps only GPA 0..1 MiB, 256 contiguous hos
 - 0x000F_0000: stack top (unused by payloads).
 - Guest page tables identity-map VA 0..1 GiB with 2 MiB pages.
 - Anything outside 0..1 MiB (e.g. 0x1000_0000) is a nested page fault, info2 = faulting GPA.
+dom0 layout (`--features dom0`; 512 contiguous host frames, GPA 0..0x0020_0000 = 2 MiB):
+- 0x0001_0000: ELF load base (dom0-rt segments).
+- 0x0018_0000: stack top.
+- 0x0019_0000: hypercall/image staging buffer (child guest images for DomBuild).
+- Guest page tables identity-map VA 0..1 GiB with 2 MiB pages.
 Test-only hypercall 0x7f00 "report": prints "[hc] report 0x{rdi:x}" and returns; not part of hv-abi.
 ## hvgui protocol

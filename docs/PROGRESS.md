@@ -43,4 +43,4 @@
 | 5.2 | Domain-control hypercalls (DomCreate..Shutdown) | done | gate-5.2 PASS attempt 1 (KVM); domain::TABLE, priv checks, selftest-domhc |
 | 5.3 | dom0-rt guest crate & xtask iso module bundling | done | gate-5.3 PASS attempt 1; dom0-rt ELF at 0x10000, iso bundles boot/dom0.elf + module_path |
 | 5.4 | Boot dom0 from Limine module (--features dom0) | done | gate-5.4 PASS attempt 1 (KVM); hv::boot_dom0, boot.rs ModulesRequest, feature dom0 |
-| 5.5 | Docs, ABI GPA map update, and regression | todo | card: docs/cards/5.5.md |
+| 5.5 | Docs, ABI GPA map update, and regression | done | gate-5.5 PASS attempt 1 (re-ran Batch 3/4 gates); DOM0.md Try it + ABI.md dom0 GPA layout |
