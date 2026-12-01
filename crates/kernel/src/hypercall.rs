@@ -2,7 +2,7 @@
 
 use hv_abi::{Errno, Hc, HvResult};
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::domain::{Domain, MAX_LIVE_DOMAINS, Status, TABLE};
 use crate::mem3::HhdmMem;
@@ -22,6 +22,8 @@ const CREATE_MARGIN_FRAMES: u64 = 64;
 
 /// Set by the privileged `Hc::Shutdown`; read by the host code that runs `dom0`.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static LINE_START: AtomicBool = AtomicBool::new(true);
+static LAST_DOM: AtomicU32 = AtomicU32::new(0);
 
 /// True once a privileged domain issued `Hc::Shutdown`.
 #[allow(dead_code)]
@@ -102,24 +104,34 @@ fn console_write(hhdm: u64, dom: &mut Domain) -> HvResult {
     let mut buf = [0u8; MAX_CONSOLE as usize];
     let buf = &mut buf[..len as usize];
     gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, gpa, buf).map_err(|_| Errno::Fault)?;
-    arch_x86_64::serial_print!("[hc] (d{}) ", dom.id);
-    let mut rest: &[u8] = buf;
-    while !rest.is_empty() {
-        match core::str::from_utf8(rest) {
-            Ok(s) => {
-                arch_x86_64::serial_print!("{}", s);
-                break;
+    for chunk in buf.split_inclusive(|&b| b == b'\n') {
+        let prev_dom = LAST_DOM.swap(dom.id, Ordering::Relaxed);
+        let at_start = LINE_START.load(Ordering::Relaxed);
+        if at_start || prev_dom != dom.id {
+            if !at_start {
+                arch_x86_64::serial_println!();
             }
-            Err(e) => {
-                let good = e.valid_up_to();
-                if let Ok(s) = core::str::from_utf8(&rest[..good]) {
+            arch_x86_64::serial_print!("[hc] (d{}) ", dom.id);
+        }
+        let mut rest: &[u8] = chunk;
+        while !rest.is_empty() {
+            match core::str::from_utf8(rest) {
+                Ok(s) => {
                     arch_x86_64::serial_print!("{}", s);
+                    break;
                 }
-                arch_x86_64::serial_print!("?");
-                let bad = e.error_len().unwrap_or(rest.len() - good);
-                rest = &rest[good + bad..];
+                Err(e) => {
+                    let good = e.valid_up_to();
+                    if let Ok(s) = core::str::from_utf8(&rest[..good]) {
+                        arch_x86_64::serial_print!("{}", s);
+                    }
+                    arch_x86_64::serial_print!("?");
+                    let bad = e.error_len().unwrap_or(rest.len() - good);
+                    rest = &rest[good + bad..];
+                }
             }
         }
+        LINE_START.store(chunk.last() == Some(&b'\n'), Ordering::Relaxed);
     }
     Ok(len)
 }

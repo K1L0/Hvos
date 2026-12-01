@@ -107,3 +107,5 @@
 - 7.3: echo-svc is a hand-written asm blob (global_asm in dom0-rt shell.rs) implementing the hvchan ring protocol (magic/cap/head/tail, u16 LE prefix, wrap at 1984); dom0 uses hvchan::Channel. grant_ref tracked in Dom0Backend (mirrors the global monotonic counter from 1). Cargo.lock gets the hvchan->dom0-rt edge (generated).
 - 7.4: grant::reclaim_tables frees empty intermediate NPT tables recorded in the mapper's allocs after GrantUnmap/cleanup_domain; otherwise dom0 kept one PT frame until its own destroy (mem drift of 1). Only frames recorded by grant map are freed; initial tables untouched.
 - 7.5: docs-only; CHAN.md ring layout corrected to match hvchan (2x1984B rings in one page); ABI.md Grants section added.
+
+- `console_write` tracks `LINE_START` and `LAST_DOM` so `[hc] (dN) ` prefixes only print at line boundaries or domain switches, keeping interactive keystroke echoes on one line.
