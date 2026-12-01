@@ -254,3 +254,8 @@ START 9.4 2026-12-01T05:26:27Z
 DONE 9.4 gate-9.4 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction
 START 9.5 2026-12-01T05:30:08Z
 DONE 9.5 gate-9.5 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 10.0 2026-12-01T05:52:21Z
+10.0 attempt 1: gate FAIL: boot_params_layout_matches_linux_abi size 3820 != 4096 (new test passed).
+10.0 hypothesis: BootParams in lib.rs lacks trailing pad after eddbuf (0xD00+0x1EC=0xEEC; need 0x114 more).
+10.0 change: add `_pad9: [u8; 0x114]` to BootParams (lib.rs is in card Files).
+DONE 10.0 gate-10.0 PASS attempt 2 (attempt 1: BootParams size 3820, added _pad9); guard --clean run after commit; ci.sh not run per instruction

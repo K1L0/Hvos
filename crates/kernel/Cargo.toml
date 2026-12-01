@@ -23,6 +23,7 @@ virtio-defs = { path = "../virtio-defs" }
 hv-abi = { path = "../hv-abi" }
 hvsh = { path = "../hvsh" }
 elf64 = { path = "../elf64" }
+linux-boot = { path = "../linux-boot" }
 
 [features]
 selftest-bp = []

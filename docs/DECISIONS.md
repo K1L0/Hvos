@@ -122,3 +122,4 @@
 - 9.3: virtio devices use fixed I/O bases 0xC000/0xC040 (PCI BAR0 relocation is not honored). Queue work runs synchronously in the QUEUE_NOTIFY write; blk ramdisk (64 KiB) is allocated lazily on first request; sched builds a guest-RAM slice from extent GPA 0 via HHDM (single contiguous extent assumed). pending_virq is overwritten when a device raises an IRQ.
 - 9.4: virtio-test domU offers result page 0x80000 via GrantOffer (magic/blk_ok/con_ok/readback); dom0 maps it, prints results, then DomDestroy. Only shell.rs changed.
 - 9.5: docs-only; VIRTIO.md rewritten against pci.rs/virtio.rs/virtqueue.rs/shell.rs (host bridge 8086 only, pci-ls lists 3 lines, features=0, no relocation); ABI.md gained Batch 9 section.
+- 10.0: BootParams lacked trailing pad (size 3820); added _pad9 [u8;0x114] in linux-boot/src/lib.rs. Cargo.lock updated by adding linux-boot dep to kernel.

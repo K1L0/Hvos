@@ -110,6 +110,7 @@ pub struct BootParams {
     pub e820_table: [E820Entry; E820_MAX_ENTRIES],
     pub _pad8: [u8; 0x30],
     pub eddbuf: [u8; 0x1ec],
+    pub _pad9: [u8; 0x114],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +153,11 @@ pub fn parse_bzimage(image: &[u8]) -> Result<ParsedBzImage<'_>, BootParseError> 
         return Err(BootParseError::UnsupportedProtocol);
     }
     let raw_sects = image[0x1F1];
-    let setup_sects = if raw_sects == 0 { 4 } else { raw_sects as usize };
+    let setup_sects = if raw_sects == 0 {
+        4
+    } else {
+        raw_sects as usize
+    };
     let payload_off = (setup_sects + 1) * 512;
     if image.len() <= payload_off {
         return Err(BootParseError::TruncatedPayload);
@@ -170,6 +175,59 @@ pub fn parse_bzimage(image: &[u8]) -> Result<ParsedBzImage<'_>, BootParseError> 
         entry64_gpa: load_base + 0x200,
         protected_mode: &image[payload_off..],
     })
+}
+
+/// Byte range of the setup header inside a bzImage / the zero page.
+const SETUP_HEADER_START: usize = 0x1F1;
+const SETUP_HEADER_END: usize = 0x268;
+
+/// Parse `raw_image` and fill `params` (setup header, loader fields, E820 map).
+pub fn init_boot_params<'a>(
+    params: &mut BootParams,
+    raw_image: &'a [u8],
+    ram_bytes: usize,
+    cmdline_gpa: u32,
+    initrd_gpa: u32,
+    initrd_size: u32,
+) -> Result<ParsedBzImage<'a>, BootParseError> {
+    let parsed = parse_bzimage(raw_image)?;
+    let n = core::cmp::min(
+        core::mem::size_of::<SetupHeader>(),
+        SETUP_HEADER_END - SETUP_HEADER_START,
+    );
+    // SAFETY: parse_bzimage guarantees raw_image.len() >= 0x268, so the source range
+    // 0x1F1..0x1F1+n is in bounds; the destination is `params.hdr`, a plain-old-data
+    // packed struct of size >= n; the regions cannot overlap (distinct borrows).
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            raw_image.as_ptr().add(SETUP_HEADER_START),
+            core::ptr::addr_of_mut!(params.hdr) as *mut u8,
+            n,
+        );
+    }
+    params.hdr.type_of_loader = LOADER_TYPE_UNDEFINED;
+    params.hdr.loadflags |= 1; // LOADED_HIGH
+    params.hdr.cmd_line_ptr = cmdline_gpa;
+    params.hdr.ramdisk_image = initrd_gpa;
+    params.hdr.ramdisk_size = initrd_size;
+
+    params.e820_table[0] = E820Entry {
+        addr: 0,
+        size: 0x9FC00,
+        entry_type: E820_RAM,
+    };
+    params.e820_table[1] = E820Entry {
+        addr: 0x9FC00,
+        size: 0x10_0000 - 0x9FC00,
+        entry_type: E820_RESERVED,
+    };
+    params.e820_table[2] = E820Entry {
+        addr: 0x10_0000,
+        size: (ram_bytes as u64).saturating_sub(0x10_0000),
+        entry_type: E820_RAM,
+    };
+    params.e820_entries = 3;
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -197,5 +255,29 @@ mod tests {
         assert_eq!(parsed.setup_sects, 4);
         assert_eq!(parsed.entry64_gpa, 0x0010_0200);
         assert_eq!(parsed.protected_mode.len(), 64);
+    }
+
+    #[test]
+    fn init_boot_params_populates_fields() {
+        let mut img = [0u8; 5 * 512 + 64];
+        img[0x1F1] = 4;
+        img[0x1FE..0x200].copy_from_slice(&BOOT_FLAG_MAGIC.to_le_bytes());
+        img[0x202..0x206].copy_from_slice(&HEADER_MAGIC.to_le_bytes());
+        img[0x206..0x208].copy_from_slice(&0x020Fu16.to_le_bytes());
+        img[0x214..0x218].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        // SAFETY: BootParams is plain-old-data; all-zero is a valid value.
+        let mut bp: BootParams = unsafe { core::mem::zeroed() };
+        let ram = LINUX_GUEST_RAM_BYTES;
+        let parsed = init_boot_params(&mut bp, &img, ram, 0x8000, 0x80_0000, 0x1234).unwrap();
+        assert_eq!(parsed.entry64_gpa, 0x0010_0200);
+        assert_eq!({ bp.e820_entries }, 3);
+        assert_eq!({ bp.hdr.ramdisk_image }, 0x80_0000);
+        assert_eq!({ bp.hdr.ramdisk_size }, 0x1234);
+        assert_eq!({ bp.hdr.cmd_line_ptr }, 0x8000);
+        assert_eq!({ bp.hdr.type_of_loader }, LOADER_TYPE_UNDEFINED);
+        assert_eq!({ bp.hdr.loadflags } & 1, 1);
+        assert_eq!({ bp.hdr.setup_sects }, 4);
+        assert_eq!({ bp.e820_table[2].size }, (ram as u64) - 0x10_0000);
+        assert_eq!({ bp.e820_table[1].entry_type }, E820_RESERVED);
     }
 }
