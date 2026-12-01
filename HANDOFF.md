@@ -253,3 +253,9 @@ and tests that define an API are committed first as fixed files whose sha256 is 
   (the Batch 7 queue is docs/AUTORUN-batch7.md).
 - Virtual Interrupts: `EventBind`, `EventSend`, `VirqInject` deliver vector `>= 32` via `EVENTINJ` / `V_IRQ` and wake `VMEXIT_HLT` guests cleanly.
 - CPUID & MSRs: `VMEXIT_CPUID` exposes leaves `0x4000_0000..=0x4000_0001` (`HvosHvosHvos` / `HV#1`) and masks nested `SVM` capability bits.
+
+## Update: Batch 9 staged (Virtual PCI Bus 0xCF8/0xCFC & Paravirtualized VirtIO Devices)
+- Batch 8 is done (tag batch8-done). Batch 9 cards are docs/cards/9.0.md .. 9.5.md; reference: docs/VIRTIO.md; rules: docs/AUTORUN.md
+  (the Batch 8 queue is docs/AUTORUN-batch8.md).
+- Virtual PCI Bus: `0x0CF8`/`0x0CFC` Configuration Mechanism #1 exposing `00:01.0` `virtio-console` (`BAR0 0xC000`, `IRQ 0x41`) and `00:02.0` `virtio-blk` (`BAR0 0xC040`, `IRQ 0x42`).
+- VirtIO Backend: bounds-checked split virtqueue (`vring`) walker + 64 KiB `virtio-blk` ramdisk and `virtio-console` TX/RX.

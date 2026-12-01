@@ -7,3 +7,4 @@ hv-abi
 hvsh
 elf64
 hvchan
+virtio-defs

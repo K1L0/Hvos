@@ -1,7 +1,7 @@
-# AUTORUN (Batch 8): task rules
+# AUTORUN (Batch 9): task rules
 
-Batch 7 is complete (tag batch7-done). Batch 8 cards are docs/cards/8.0.md .. 8.5.md; reference: docs/VIRQ.md, docs/CHAN.md, docs/DOM0.md, docs/ABI.md, docs/NPT.md.
-One task per session (the human starts each). All AGENTS.md rules apply. Queue order: 8.0, 8.1, 8.2, 8.3, 8.4, 8.5.
+Batch 8 is complete (tag batch8-done). Batch 9 cards are docs/cards/9.0.md .. 9.5.md; reference: docs/VIRTIO.md, docs/VIRQ.md, docs/CHAN.md, docs/DOM0.md, docs/ABI.md, docs/NPT.md.
+One task per session (the human starts each). All AGENTS.md rules apply. Queue order: 9.0, 9.1, 9.2, 9.3, 9.4, 9.5.
 
 ## Loop for the task you were given
 1. Append "START <id> <time>" to docs/RUN_LOG.md. Mark the task `doing` in docs/PROGRESS.md.

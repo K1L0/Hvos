@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+source "$(dirname "$0")/lib.sh"
+grep -q "0x0CF8" docs/VIRTIO.md || fail "docs/VIRTIO.md must document PCI 0x0CF8"
+grep -q "virtio-blk" docs/ABI.md || fail "docs/ABI.md must document VirtIO devices"
+bash scripts/gate-all.sh 3. || fail "Batch 3 regression"
+bash scripts/gate-all.sh 4. || fail "Batch 4 regression"
+bash scripts/gate-all.sh 5. || fail "Batch 5 regression"
+bash scripts/gate-all.sh 6. || fail "Batch 6 regression"
+bash scripts/gate-all.sh 7. || fail "Batch 7 regression"
+bash scripts/gate-all.sh 8. || fail "Batch 8 regression"
+pass "9.5"
