@@ -78,3 +78,6 @@
 - 4.1: serial::init FCR 0xC7 -> 0x01. 0xC7 reset the RX FIFO, discarding the first 16 scripted input bytes that QEMU
   had already queued during boot (gate input lost "hello world"). 0x01 enables the FIFO without clearing. QEMU 8.2.2 accepts input-path.
 - 4.2: Cargo.lock updated for hvsh path dependency. shell sink reuses arch_x86_64::serial::Serial (already maps \n to \r\n). cpu::brand(&mut [u8;48]) -> Option<&str> shared with cpu::report.
+- 4.3: Domain gains name/payload/status (Ready|Halted|Died) next to hv_abi::DomState; Domain::create takes an explicit ASID, Domain::new kept for stage_sched. Domain table is a spin::Mutex<DomTable> (unsafe impl Send, single CPU) in shell.rs.
+- 4.3: sched::run_selected(hhdm, doms, only) runs Ready domains (optionally one id) and returns false if none; sched::run wraps it. hv::hhdm() (cfg shell) exposes the HHDM offset so main.rs is unchanged.
+- 4.3: build_guest panics on OOM, so vm-create pre-checks free frames >= 320 (256 RAM + tables + VMCB) and returns "out of memory". Shell enables SVM only if npt && nrips (hypercalls need nRIP); disabled on quit.

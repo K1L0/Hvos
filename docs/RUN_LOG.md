@@ -175,3 +175,5 @@ START 4.1 2026-12-01T01:22:18Z
 DONE 4.1 gate-4.1 PASS attempt 2 (attempt 1 lost first 16 input bytes to FIFO clear; fixed FCR 0xC7->0x01); guard --clean run after commit; ci.sh not run per instruction
 START 4.2 2026-12-01T01:30:58Z
 DONE 4.2 gate-4.2 PASS attempt 1 (TCG+KVM); guard --clean run after commit; ci.sh not run per instruction
+START 4.3 2026-12-01T01:49:36Z
+DONE 4.3 gate-4.3 PASS attempt 1 (KVM+TCG); guard --clean run after commit; ci.sh not run per instruction

@@ -37,6 +37,12 @@ impl FrameSource for KernelFrames {
     }
 }
 
+/// The HHDM offset recorded by [`phase2`].
+#[cfg(feature = "shell")]
+pub fn hhdm() -> u64 {
+    HHDM_OFFSET.load(Ordering::Relaxed)
+}
+
 /// Zero `len` bytes at physical address `pa` through the HHDM.
 fn zero_range(pa: u64, len: u64) {
     let va = (HHDM_OFFSET.load(Ordering::Relaxed) + pa) as *mut u8;

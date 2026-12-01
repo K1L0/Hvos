@@ -35,6 +35,6 @@
 | 4.0 | hvsh crate (tokenizer, line editor, dispatch) | done | gate-4.0 PASS attempt 1 (19 tests, no_std build) |
 | 4.1 | Serial input + scripted input for QEMU tests | done | gate-4.1 PASS attempt 2; FCR no longer clears RX FIFO (see DECISIONS) |
 | 4.2 | Interactive shell + cargo xtask shell | done | gate-4.2 PASS attempt 1 (TCG + KVM); xtask shell added |
-| 4.3 | vm-create, vm-list, vm-run | todo | card: docs/cards/4.3.md |
+| 4.3 | vm-create, vm-list, vm-run | done | gate-4.3 PASS attempt 1 (KVM + TCG refusal); domain table + sched::run_selected |
 | 4.4 | vm-kill and leak-free teardown | todo | card: docs/cards/4.4.md |
 | 4.5 | Demo session, docs, regression | todo | card: docs/cards/4.5.md |

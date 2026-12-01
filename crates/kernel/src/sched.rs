@@ -1,14 +1,28 @@
 //! Cooperative round-robin scheduler over domains, in id order.
 
-use crate::domain::Domain;
+use crate::domain::{Domain, Status};
 use crate::hypercall::{self, Outcome};
 
 const MAX_DOMAINS: usize = 8;
 
 /// Run until every domain has finished or died.
 pub fn run(hhdm: u64, doms: &mut [Domain]) {
-    let mut alive = [true; MAX_DOMAINS];
+    run_selected(hhdm, doms, None);
+}
+
+/// Run the `Ready` domains of `doms` (only the one with id `only`, if given)
+/// until each has halted or died. Returns false when nothing was ready.
+pub fn run_selected(hhdm: u64, doms: &mut [Domain], only: Option<u32>) -> bool {
+    let mut alive = [false; MAX_DOMAINS];
     assert!(doms.len() <= MAX_DOMAINS);
+    let mut started = false;
+    for (i, d) in doms.iter().enumerate() {
+        alive[i] = d.status == Status::Ready && only.is_none_or(|id| id == d.id);
+        started |= alive[i];
+    }
+    if !started {
+        return false;
+    }
     loop {
         let mut any = false;
         for (i, d) in doms.iter_mut().enumerate() {
@@ -20,11 +34,13 @@ pub fn run(hhdm: u64, doms: &mut [Domain]) {
                 Outcome::Yield | Outcome::Resume => {}
                 Outcome::Halt => {
                     d.state = hv_abi::DomState::Dying;
+                    d.status = Status::Halted;
                     alive[i] = false;
                 }
                 Outcome::Fatal => {
                     arch_x86_64::serial_println!("[sched] d{} died: fatal exit", d.id);
                     d.state = hv_abi::DomState::Dying;
+                    d.status = Status::Died;
                     alive[i] = false;
                 }
             }
@@ -34,6 +50,7 @@ pub fn run(hhdm: u64, doms: &mut [Domain]) {
         }
     }
     arch_x86_64::serial_println!("[hvos] scheduler: all domains finished");
+    true
 }
 
 /// Run one domain until it yields, halts or dies.
