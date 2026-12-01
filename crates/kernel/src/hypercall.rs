@@ -2,7 +2,9 @@
 
 use hv_abi::{Errno, Hc, HvResult};
 
-use crate::domain::Domain;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::domain::{Domain, MAX_LIVE_DOMAINS, Status, TABLE};
 use crate::mem3::HhdmMem;
 
 pub enum Outcome {
@@ -13,6 +15,19 @@ pub enum Outcome {
 }
 
 const MAX_CONSOLE: u64 = 256;
+const MAX_IMAGE: u64 = 512 * 1024;
+const MAX_MEM_PAGES: u64 = 2048;
+/// Free frames that must remain beyond the requested RAM (tables, VMCB, IOPM, MSRPM, margin).
+const CREATE_MARGIN_FRAMES: u64 = 64;
+
+/// Set by the privileged `Hc::Shutdown`; read by the host code that runs `dom0`.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// True once a privileged domain issued `Hc::Shutdown`.
+#[allow(dead_code)]
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN.load(Ordering::Relaxed)
+}
 
 /// Handle a VMMCALL exit of `dom`. `hhdm` is used to read guest memory.
 pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
@@ -39,6 +54,19 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::SysInfo) => sys_info(hhdm, dom),
         Some(Hc::SchedYield) => {
             outcome = Outcome::Yield;
+            Ok(0)
+        }
+        Some(hc) if needs_privilege(&hc) && !dom.privileged => Err(Errno::Perm),
+        Some(Hc::DomCreate) => dom_create(hhdm, dom),
+        Some(Hc::DomBuild) => dom_build(hhdm, dom),
+        Some(Hc::DomUnpause) => dom_unpause(hhdm, dom),
+        Some(Hc::DomPause) => dom_pause(dom),
+        Some(Hc::DomDestroy) => dom_destroy(dom),
+        Some(Hc::DomList) => dom_list(hhdm, dom),
+        Some(Hc::Shutdown) => {
+            arch_x86_64::serial_println!("[hvos] halt requested by d{}", dom.id);
+            SHUTDOWN.store(true, Ordering::Relaxed);
+            outcome = Outcome::Halt;
             Ok(0)
         }
         _ => Err(Errno::NoSys),
@@ -149,4 +177,227 @@ fn sys_info(hhdm: u64, dom: &mut Domain) -> HvResult {
     gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, gpa, bytes)
         .map_err(|_| Errno::Fault)?;
     Ok(0)
+}
+
+/// Domain-control calls that need a privileged caller.
+fn needs_privilege(hc: &Hc) -> bool {
+    matches!(
+        hc,
+        Hc::DomCreate
+            | Hc::DomBuild
+            | Hc::DomUnpause
+            | Hc::DomPause
+            | Hc::DomDestroy
+            | Hc::DomList
+            | Hc::Shutdown
+    )
+}
+
+/// Read a plain-data `repr(C)` struct (integers/byte arrays only) from the caller's memory.
+fn read_struct<T: Copy>(hhdm: u64, dom: &Domain, gpa: u64) -> Result<T, Errno> {
+    let mut v = core::mem::MaybeUninit::<T>::zeroed();
+    // SAFETY: `v` is zero-initialised storage of exactly `size_of::<T>()` bytes; callers only
+    // instantiate `T` with hv_abi structs where every bit pattern is valid.
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, size_of::<T>()) };
+    gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, gpa, bytes).map_err(|_| Errno::Fault)?;
+    // SAFETY: fully initialised above (zeroed, then overwritten byte for byte).
+    Ok(unsafe { v.assume_init() })
+}
+
+/// Convert a hypercall argument to a domain id (anything above u32 cannot exist).
+fn domid_arg(v: u64) -> Result<u32, Errno> {
+    u32::try_from(v).map_err(|_| Errno::NoEnt)
+}
+
+/// `DomCreate`: rdi = GPA of `hv_abi::DomCreate`. Returns the new domain id.
+fn dom_create(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let req: hv_abi::DomCreate = read_struct(hhdm, dom, dom.vcpu.regs.rdi)?;
+    if req.abi != hv_abi::ABI_VERSION || !(1..=MAX_MEM_PAGES).contains(&req.mem_pages) {
+        return Err(Errno::Inval);
+    }
+    let caps = arch_x86_64::svm::probe().map_err(|_| Errno::NoSys)?;
+    // The guest layout needs 1 MiB of RAM, so smaller requests are backed by 256 pages.
+    let pages = req.mem_pages.max(256);
+    let free = crate::memory::FRAMES
+        .lock()
+        .as_ref()
+        .map_or(0, |a| a.free_frames());
+    let mut t = TABLE.lock();
+    // The caller is not in the table while it runs but is live too.
+    if t.doms.len() + 1 >= MAX_LIVE_DOMAINS || free < pages + CREATE_MARGIN_FRAMES {
+        return Err(Errno::NoMem);
+    }
+    let id = t.next_id;
+    let end = req
+        .name
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(req.name.len());
+    let mut name = alloc::string::String::new();
+    for b in &req.name[..end] {
+        name.push(if b.is_ascii_graphic() {
+            *b as char
+        } else {
+            '?'
+        });
+    }
+    if name.is_empty() {
+        name = alloc::format!("d{}", id);
+    }
+    let d = Domain::try_create_empty(hhdm, caps, id, name, pages).ok_or(Errno::NoMem)?;
+    t.next_id += 1;
+    t.doms.push(d);
+    Ok(id as u64)
+}
+
+/// Image sink that writes into a domain's guest memory.
+struct DomSink<'a> {
+    hhdm: u64,
+    ex: &'a gmem::Extents,
+}
+
+impl elf64::ImageSink for DomSink<'_> {
+    fn write(&mut self, gpa: u64, data: &[u8]) -> Result<(), ()> {
+        gmem::copy_to_guest(self.ex, &mut HhdmMem { hhdm: self.hhdm }, gpa, data).map_err(|_| ())
+    }
+
+    fn zero(&mut self, gpa: u64, len: usize) -> Result<(), ()> {
+        gmem::zero_guest(self.ex, &mut HhdmMem { hhdm: self.hhdm }, gpa, len as u64).map_err(|_| ())
+    }
+}
+
+/// `DomBuild`: rdi = GPA of `hv_abi::DomBuild`. Loads an image into the target and readies it.
+fn dom_build(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let req: hv_abi::DomBuild = read_struct(hhdm, dom, dom.vcpu.regs.rdi)?;
+    if req.src_len == 0 || req.src_len > MAX_IMAGE {
+        return Err(Errno::Inval);
+    }
+    let kind = match req.kind {
+        k if k == hv_abi::ImageKind::Elf64 as u32 => hv_abi::ImageKind::Elf64,
+        k if k == hv_abi::ImageKind::Flat as u32 => hv_abi::ImageKind::Flat,
+        _ => return Err(Errno::Inval),
+    };
+    let mut t = TABLE.lock();
+    let target = t
+        .doms
+        .iter_mut()
+        .find(|d| d.id == req.domid)
+        .ok_or(Errno::NoEnt)?;
+    if target.status != Status::Ready || target.state == hv_abi::DomState::Running {
+        return Err(Errno::Busy);
+    }
+    let mut img = alloc::vec![0u8; req.src_len as usize];
+    gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, req.src_gpa, &mut img)
+        .map_err(|_| Errno::Fault)?;
+    let entry = match kind {
+        hv_abi::ImageKind::Flat => {
+            gmem::copy_to_guest(&target.extents, &mut HhdmMem { hhdm }, req.load_gpa, &img)
+                .map_err(|_| Errno::Fault)?;
+            req.load_gpa
+        }
+        hv_abi::ImageKind::Elf64 => elf64::load_elf64(
+            &img,
+            &mut DomSink {
+                hhdm,
+                ex: &target.extents,
+            },
+        )
+        .map_err(|_| Errno::Inval)?,
+    };
+    if !target.extents.contains(entry, 1) {
+        return Err(Errno::Inval);
+    }
+    target.vcpu.view().set_u64(svm_defs::OFF_RIP, entry);
+    target.built = true;
+    target.state = hv_abi::DomState::Paused;
+    Ok(0)
+}
+
+/// `DomUnpause`: rdi = domid. Runs the built domain until it halts or dies (domains are
+/// cooperative; a yield just continues it), then returns to the caller.
+fn dom_unpause(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let id = domid_arg(dom.vcpu.regs.rdi)?;
+    let (pos, mut child) = {
+        let mut t = TABLE.lock();
+        let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
+        let d = &t.doms[pos];
+        if !d.built || d.status != Status::Ready {
+            return Err(Errno::Inval);
+        }
+        (pos, t.doms.remove(pos))
+    };
+    child.state = hv_abi::DomState::Running;
+    // The table lock is not held while the child runs.
+    crate::sched::run_to_end(hhdm, &mut child);
+    let mut t = TABLE.lock();
+    let pos = pos.min(t.doms.len());
+    t.doms.insert(pos, child);
+    Ok(0)
+}
+
+/// `DomPause`: rdi = domid.
+fn dom_pause(dom: &mut Domain) -> HvResult {
+    let id = domid_arg(dom.vcpu.regs.rdi)?;
+    let mut t = TABLE.lock();
+    let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+    if d.status != Status::Ready {
+        return Err(Errno::Inval);
+    }
+    d.state = hv_abi::DomState::Paused;
+    Ok(0)
+}
+
+/// `DomDestroy`: rdi = domid. Frees every host frame recorded for the domain.
+fn dom_destroy(dom: &mut Domain) -> HvResult {
+    let id = domid_arg(dom.vcpu.regs.rdi)?;
+    if id == dom.id {
+        return Err(Errno::Busy);
+    }
+    let victim = {
+        let mut t = TABLE.lock();
+        let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
+        t.doms.remove(pos)
+    };
+    victim.destroy();
+    Ok(0)
+}
+
+fn dom_info(d: &Domain) -> hv_abi::DomInfo {
+    let mut name = [0u8; 16];
+    let n = d.name.len().min(15);
+    name[..n].copy_from_slice(&d.name.as_bytes()[..n]);
+    hv_abi::DomInfo {
+        id: d.id,
+        state: d.state as u32,
+        flags: d.privileged as u32,
+        nr_vcpus: 1,
+        mem_pages: d.mem_pages(),
+        cpu_time_ns: 0,
+        name,
+    }
+}
+
+/// `DomList`: rdi = GPA of a `DomInfo` array, rsi = capacity. Returns entries written
+/// (live domains in id order, the caller included).
+fn dom_list(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let (gpa, cap) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
+    let mut infos = alloc::vec::Vec::new();
+    infos.push(dom_info(dom));
+    infos.extend(TABLE.lock().doms.iter().map(dom_info));
+    infos.sort_by_key(|i| i.id);
+    let n = infos.len().min(cap.min(MAX_LIVE_DOMAINS as u64) as usize);
+    for (i, info) in infos[..n].iter().enumerate() {
+        // SAFETY: `DomInfo` is `repr(C)` plain data without padding (4*4 + 2*8 + 16 = 48 bytes).
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                info as *const hv_abi::DomInfo as *const u8,
+                size_of::<hv_abi::DomInfo>(),
+            )
+        };
+        let at = gpa + (i * size_of::<hv_abi::DomInfo>()) as u64;
+        gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, at, bytes)
+            .map_err(|_| Errno::Fault)?;
+    }
+    Ok(n as u64)
 }

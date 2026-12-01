@@ -19,7 +19,31 @@ pub struct Domain {
     pub payload: &'static str,
     /// Every host allocation made for this domain (freed by [`Domain::destroy`]).
     pub allocs: alloc::vec::Vec<crate::mem3::Alloc>,
+    /// May issue the domain-control hypercalls (`dom0`).
+    pub privileged: bool,
+    /// An image was loaded by `DomBuild` (the domain may be unpaused).
+    pub built: bool,
 }
+
+/// Maximum number of live domains (including a running privileged caller).
+pub const MAX_LIVE_DOMAINS: usize = 8;
+
+/// Hypervisor-wide table of hypercall-managed domains. Ids start at 2 (1 is `dom0`)
+/// and are never reused within a boot. The domain that issues a hypercall is taken
+/// out of the table while it runs, so it is never in the table itself.
+pub struct DomTable {
+    pub doms: alloc::vec::Vec<Domain>,
+    pub next_id: u32,
+}
+
+// SAFETY: the hypervisor runs on a single CPU, so the raw pointers inside Domain are
+// never accessed concurrently.
+unsafe impl Send for DomTable {}
+
+pub static TABLE: spin::Mutex<DomTable> = spin::Mutex::new(DomTable {
+    doms: alloc::vec::Vec::new(),
+    next_id: 2,
+});
 
 /// Shell-visible domain state.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,7 +92,41 @@ impl Domain {
             name,
             payload: payload_name,
             allocs,
+            privileged: false,
+            built: false,
         }
+    }
+
+    /// An empty, unprivileged `domU` with `pages` RAM pages (not yet built). `None` when
+    /// the host frame pool cannot satisfy the request (nothing is leaked).
+    pub fn try_create_empty(
+        hhdm: u64,
+        caps: svm::SvmCaps,
+        id: u32,
+        name: String,
+        pages: u64,
+    ) -> Option<Self> {
+        let (vcpu, ram_hpa, extents, npt, allocs) =
+            crate::hv::try_build_guest(hhdm, caps, &[], id, pages, npt::PageSize::Size4K)?;
+        Some(Self {
+            id,
+            ram_hpa,
+            extents,
+            npt,
+            vcpu,
+            state: hv_abi::DomState::Created,
+            status: Status::Ready,
+            name,
+            payload: "domu",
+            allocs,
+            privileged: false,
+            built: false,
+        })
+    }
+
+    /// RAM size in pages.
+    pub fn mem_pages(&self) -> u64 {
+        self.extents.total_bytes() / 4096
     }
 
     /// Free every host frame recorded for this domain.

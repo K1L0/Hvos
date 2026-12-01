@@ -46,6 +46,7 @@ name = "hvos-kernel"
 version = "0.1.0"
 dependencies = [
  "arch-x86_64",
+ "elf64",
  "gmem",
  "hv-abi",
  "hvsh",

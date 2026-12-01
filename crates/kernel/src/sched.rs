@@ -64,6 +64,26 @@ pub fn run_selected(hhdm: u64, doms: &mut [Domain], only: Option<u32>) -> bool {
     true
 }
 
+/// Run one domain to completion (yields just continue it); records `Halted` or `Died`.
+pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain) {
+    loop {
+        match run_until_switch(hhdm, d) {
+            Outcome::Yield | Outcome::Resume => {}
+            Outcome::Halt => {
+                d.state = hv_abi::DomState::Dying;
+                d.status = Status::Halted;
+                return;
+            }
+            Outcome::Fatal => {
+                arch_x86_64::serial_println!("[sched] d{} died: fatal exit", d.id);
+                d.state = hv_abi::DomState::Dying;
+                d.status = Status::Died;
+                return;
+            }
+        }
+    }
+}
+
 /// Run one domain until it yields, halts or dies.
 fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
     loop {

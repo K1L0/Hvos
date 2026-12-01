@@ -259,6 +259,61 @@ pub fn selftest_cpl(hhdm: u64) {
     }
 }
 
+/// Card 5.2 selftest: a privileged test domain drives the domain-control hypercalls.
+#[cfg(feature = "selftest-domhc")]
+pub fn selftest_domhc(hhdm: u64) {
+    let caps = match svm::probe() {
+        Ok(c) if c.npt => c,
+        _ => {
+            arch_x86_64::serial_println!("[npt] unsupported, skipping domhc selftest");
+            return;
+        }
+    };
+    let mut src = KernelFrames;
+    if let Err(e) = svm::enable(&mut src) {
+        arch_x86_64::serial_println!("[svm] domhc selftest enable failed: {:?}", e);
+        return;
+    }
+    let free = || {
+        crate::memory::FRAMES
+            .lock()
+            .as_ref()
+            .map_or(0, |a| a.free_frames())
+    };
+    let before = free();
+    let mut dom = crate::domain::Domain::create(
+        hhdm,
+        caps,
+        1,
+        1,
+        alloc::string::String::from("dom0-test"),
+        "domhc",
+        crate::payloads5::domhc_parent(),
+    );
+    dom.privileged = true;
+    crate::sched::run_to_end(hhdm, &mut dom);
+    // Anything the test domain left behind is torn down here so the pool check is exact.
+    let left: alloc::vec::Vec<_> = crate::domain::TABLE.lock().doms.drain(..).collect();
+    let leftover = left.len();
+    for d in left {
+        d.destroy();
+    }
+    dom.destroy();
+    let balanced = free() == before;
+    svm::disable();
+    let halted = crate::hypercall::shutdown_requested();
+    if halted && leftover == 0 && balanced {
+        arch_x86_64::serial_println!("[hvos] domhc selftest ok");
+    } else {
+        arch_x86_64::serial_println!(
+            "[hvos] domhc selftest FAILED (halt={} leftover={} balanced={})",
+            halted,
+            leftover,
+            balanced
+        );
+    }
+}
+
 /// Build a one-RAM (1 MiB, GPA 0) own-address-space NPT guest running `payload` at GPA 0x1000.
 pub(crate) fn build_guest(
     hhdm: u64,
@@ -272,62 +327,88 @@ pub(crate) fn build_guest(
     npt::Npt,
     alloc::vec::Vec<crate::mem3::Alloc>,
 ) {
-    use crate::mem3::{GuestTables, HhdmMem, RecTables, Recorder};
+    try_build_guest(hhdm, caps, payload, asid, 256, npt::PageSize::Size2M)
+        .expect("npt stage: guest build")
+}
+
+/// Like [`build_guest`] with `pages` RAM pages (at least 256: the guest layout needs 1 MiB)
+/// and an explicit NPT leaf size. Returns `None` (after freeing everything it allocated)
+/// when host frames run out.
+pub(crate) fn try_build_guest(
+    hhdm: u64,
+    caps: svm::SvmCaps,
+    payload: &[u8],
+    asid: u32,
+    pages: u64,
+    leaf: npt::PageSize,
+) -> Option<(
+    svm::vmcb::SvmVcpu,
+    u64,
+    gmem::Extents,
+    npt::Npt,
+    alloc::vec::Vec<crate::mem3::Alloc>,
+)> {
+    let mut src = crate::mem3::Recorder::new();
+    let r = build_guest_in(hhdm, caps, payload, asid, pages.max(256), leaf, &mut src);
+    if r.is_none() {
+        crate::mem3::free_all(&src.log);
+    }
+    r.map(|(v, h, e, n)| (v, h, e, n, src.log))
+}
+
+fn build_guest_in(
+    hhdm: u64,
+    caps: svm::SvmCaps,
+    payload: &[u8],
+    asid: u32,
+    pages: u64,
+    leaf: npt::PageSize,
+    src: &mut crate::mem3::Recorder,
+) -> Option<(svm::vmcb::SvmVcpu, u64, gmem::Extents, npt::Npt)> {
+    use crate::mem3::{GuestTables, HhdmMem, RecTables};
     use npt::{Npt, PageSize, Perm};
 
-    const RAM: u64 = 1 << 20;
-    let mut src = Recorder::new();
-    let ram_hpa = src
-        .alloc_zeroed_contiguous(256, 1)
-        .expect("npt stage: no guest RAM");
+    let ram: u64 = pages * 4096;
+    let ram_hpa = src.alloc_zeroed_contiguous(pages, 1)?;
     let mut ex = gmem::Extents::new();
     ex.add(gmem::Extent {
         gpa: 0,
         hpa: ram_hpa,
-        len: RAM,
+        len: ram,
     })
-    .expect("npt stage: extent");
+    .ok()?;
 
-    let mut npt = Npt::new(&mut RecTables {
-        hhdm,
-        rec: &mut src,
-    })
-    .expect("npt stage: npt root");
+    let mut npt = Npt::new(&mut RecTables { hhdm, rec: src })?;
     npt.map_range(
-        &mut RecTables {
-            hhdm,
-            rec: &mut src,
-        },
+        &mut RecTables { hhdm, rec: src },
         0,
         ram_hpa,
-        RAM,
+        ram,
         Perm::RWX,
-        PageSize::Size2M,
+        leaf,
     )
-    .expect("npt stage: map ram");
-    arch_x86_64::serial_println!("[npt] guest ram mapped ({} KiB)", RAM / 1024);
+    .ok()?;
+    arch_x86_64::serial_println!("[npt] guest ram mapped ({} KiB)", ram / 1024);
 
     let mut gt = GuestTables::new(hhdm, ram_hpa);
-    let gpt = Npt::new(&mut gt).expect("npt stage: guest root");
-    let mut gpt = gpt;
+    let mut gpt = Npt::new(&mut gt)?;
     gpt.map_range(&mut gt, 0, 0, 1 << 30, Perm::RWX, PageSize::Size2M)
-        .expect("npt stage: guest map");
+        .ok()?;
     assert_eq!(
         gpt.root(),
         0x2000,
         "npt stage: guest root must be GPA 0x2000"
     );
 
-    gmem::copy_to_guest(&ex, &mut HhdmMem { hhdm }, 0x1000, payload)
-        .expect("npt stage: copy payload");
+    gmem::copy_to_guest(&ex, &mut HhdmMem { hhdm }, 0x1000, payload).ok()?;
 
-    let mut vcpu = svm::vmcb::SvmVcpu::new(&mut src, caps).expect("npt stage: vcpu alloc");
+    let mut vcpu = svm::vmcb::SvmVcpu::new(src, caps).ok()?;
     unsafe {
         // SAFETY: SVM is enabled, we are at CPL 0, and the VMCB page is valid.
         vcpu.setup_controls_npt(npt.root(), asid);
         vcpu.setup_guest_own_aspace(0x1000, 0xF0000, 0x2000, 0);
     }
-    (vcpu, ram_hpa, ex, npt, src.log)
+    Some((vcpu, ram_hpa, ex, npt))
 }
 
 /// A guest with its own address space under NPT, ending in a nested page fault.

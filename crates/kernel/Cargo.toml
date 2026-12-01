@@ -21,6 +21,7 @@ npt = { path = "../npt" }
 gmem = { path = "../gmem" }
 hv-abi = { path = "../hv-abi" }
 hvsh = { path = "../hvsh" }
+elf64 = { path = "../elf64" }
 
 [features]
 selftest-bp = []
@@ -31,3 +32,4 @@ selftest-svm-badvmcb = []
 selftest-echo = []
 shell = []
 selftest-cpl = []
+selftest-domhc = []

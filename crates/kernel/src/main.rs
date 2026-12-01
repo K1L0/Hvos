@@ -15,7 +15,7 @@ mod mem3;
 mod memory;
 mod panic;
 mod payloads;
-#[cfg(feature = "selftest-cpl")]
+#[cfg(any(feature = "selftest-cpl", feature = "selftest-domhc"))]
 mod payloads5;
 mod sched;
 #[cfg(feature = "shell")]
@@ -199,6 +199,8 @@ pub extern "C" fn _start() -> ! {
     hv::phase3(hhdm.offset);
     #[cfg(feature = "selftest-cpl")]
     hv::selftest_cpl(hhdm.offset);
+    #[cfg(feature = "selftest-domhc")]
+    hv::selftest_domhc(hhdm.offset);
     #[cfg(feature = "shell")]
     shell::run();
 

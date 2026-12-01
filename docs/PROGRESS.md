@@ -40,7 +40,7 @@
 | 4.5 | Demo session, docs, regression | done | gate-4.5 PASS attempt 1 (KVM, re-ran all Batch 3 gates); SHELL.md "Try it" added |
 | 5.0 | elf64 crate (no_std ELF64 parser & loader) | done | gate-5.0 PASS attempt 1; elf64 parser+loader, 6 host tests |
 | 5.1 | SysInfo & ConsoleRead hypercalls + CPL!=0 #GP test | done | gate-5.1 PASS attempt 1 (KVM); SysInfo, ConsoleRead, selftest-cpl |
-| 5.2 | Domain-control hypercalls (DomCreate..Shutdown) | todo | card: docs/cards/5.2.md |
+| 5.2 | Domain-control hypercalls (DomCreate..Shutdown) | done | gate-5.2 PASS attempt 1 (KVM); domain::TABLE, priv checks, selftest-domhc |
 | 5.3 | dom0-rt guest crate & xtask iso module bundling | todo | card: docs/cards/5.3.md |
 | 5.4 | Boot dom0 from Limine module (--features dom0) | todo | card: docs/cards/5.4.md |
 | 5.5 | Docs, ABI GPA map update, and regression | todo | card: docs/cards/5.5.md |
