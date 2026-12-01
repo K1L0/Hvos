@@ -18,6 +18,10 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 19 | DomPause |
 | 20 | DomDestroy |
 | 21 | DomList |
+| 22 | GrantOffer |
+| 23 | GrantMap |
+| 24 | GrantUnmap |
+| 25 | GrantRevoke |
 | 31 | Shutdown |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
@@ -32,6 +36,7 @@ Offsets below are bytes; buffers in calls are guest-physical addresses, never ho
 | SysInfo | 104 | abi 0:u32, hv_version 4:u32, nr_cpus 8:u32, nr_domains 12:u32, total_pages 16:u64, pool_free_pages 24:u64, tsc_khz 32:u64, vendor 40:[u8;12], _pad 52:u32, brand 56:[u8;48] |
 | DomInfo | 48 | id 0:u32, state 4:u32, flags 8:u32, nr_vcpus 12:u32, mem_pages 16:u64, cpu_time_ns 24:u64, name 32:[u8;16] |
 | DomCreate | 40 | abi 0:u32, flags 4:u32, mem_pages 8:u64, nr_vcpus 16:u32, _pad 20:u32, name 24:[u8;16] |
+| GrantMapReq | 16 | owner_domid 0:u32, grant_ref 4:u32, local_gpa 8:u64 |
 | DomBuild | 32 | domid 0:u32, kind 4:u32, src_gpa 8:u64, src_len 16:u64, load_gpa 24:u64 |
 
 ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
@@ -53,4 +58,11 @@ Test-only hypercall 0x7f00 "report": prints "[hc] report 0x{rdi:x}" and returns;
 - The host LAPIC timer (vector 0x20, periodic) runs while a guest executes. Guest VMCBs set INTR intercept and V_INTR_MASKING, so a physical timer interrupt causes VMEXIT code 0x60 (EXIT_INTR). The interrupt is not injected into the guest.
 - The scheduler treats EXIT_INTR as a yield: the active domain stays Ready and the next runnable domain gets the CPU. A guest that never yields (e.g. `spin`) can no longer hang the system.
 - `DomUnpause` runs the child for a bounded number of preemption slices (UNPAUSE_PREEMPT_BUDGET = 16). If the child halts or dies first, the call returns 0 with the domain finished. If the budget runs out, the call also returns 0, the child stays Ready/Paused, and the caller may `DomDestroy` it. Plain SchedYield exits do not consume the budget.
+## Grants (Batch 7)
+- GrantOffer(rdi=gpa, rsi=flags) -> grant_ref (nonzero, unique per boot). gpa must be 4 KiB aligned and inside the caller's RAM. GRANT_FLAG_WRITE = 1<<0 (grantee maps RW; otherwise R). Other flag bits -> Inval; unmapped gpa -> Fault; table full -> NoMem.
+- GrantMap(rdi=GPA of a GrantMapReq) -> 0. local_gpa must be 4 KiB aligned and OUTSIDE the caller's RAM, and not already mapped (Exist). Unknown or revoked grant -> NoEnt; own grant or bad alignment/range -> Inval.
+- GrantUnmap(rdi=local_gpa) -> 0. Only mappings made by GrantMap; otherwise NoEnt. Frees empty NPT tables that the map created.
+- GrantRevoke(rdi=grant_ref) -> 0. Owner only (else NoEnt). New maps fail at once; returns Busy while the grant is still mapped (the revoked flag stays set).
+- Teardown: DomDestroy first removes every mapping of the victim's grants from other domains' NPTs (TLB flushed) and every mapping the victim held, then frees the victim's frames. mem free-frame count returns to its initial value.
+- Grant hypercalls are available to every domain (not privileged-only). Channel layout: see docs/CHAN.md.
 ## hvgui protocol

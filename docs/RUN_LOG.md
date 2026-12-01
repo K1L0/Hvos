@@ -228,3 +228,5 @@ START 7.4 2026-12-01T04:20:47Z
 7.4 hypothesis: first foreign map in dom0 allocs a PT for GPA 0x200000, recorded in dom0 allocs, freed only at dom0 destroy.
 7.4 change: grant.rs reclaim_tables() frees empty recorded NPT tables after GrantUnmap and in cleanup_domain.
 DONE 7.4 gate-7.4 PASS attempt 2 (KVM); guard --clean run after commit; ci.sh not run per instruction
+START 7.5 2026-12-01T04:31:31Z
+DONE 7.5 gate-7.5 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction

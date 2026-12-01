@@ -17,18 +17,19 @@
   - Before freeing a victim domain's host frames (`victim.destroy()`), the hypervisor force-unmaps every active foreign mapping pointing to `victim`'s grants from every live domain's NPT (setting `OFF_TLB_CTL = 1` on those domains) and removes any foreign mappings `victim` itself held.
 
 ## 2. SPSC Ring Channel (`crates/hvchan`)
-- Operates over a single 4 KiB (`4096`-byte) shared page (`RING_PAGE_SIZE = 4096`):
-  - Header (`64` bytes, cache-line aligned):
-    - `magic: u32` (`0x4856_4348`, `"HVCH"`)
-    - `capacity: u32` (`4096 - 64 = 4032` bytes)
-    - `head: AtomicU32` (written only by consumer, read with `Acquire` by producer)
-    - `tail: AtomicU32` (written only by producer, read with `Acquire` by consumer)
-    - `_pad: [u32; 12]`
-  - Payload ring buffer: `3968` or `4032` bytes (`DATA_CAP = 4096 - 64 = 4032`).
-- **TOCTOU Safety:** Producer and consumer load `head` and `tail` once into local variables, mask/bound against `DATA_CAP`, and never trust shared-memory indices directly as slice offsets without bounds checks.
-- **Bidirectional IPC over 1 page:** Split the 4 KiB grant page into two 2048-byte `Ring` halves:
-  - Offset `0x000..0x800`: Request ring (`dom0` producer -> `domU` consumer, `DATA_CAP = 1984`).
-  - Offset `0x800..0x1000`: Response ring (`domU` producer -> `dom0` consumer, `DATA_CAP = 1984`).
+- A channel is one 4 KiB grant page (`PAGE_SIZE = 4096`) holding two rings of `HALF_SIZE = 2048` bytes each. Each ring is:
+  - Header (`HEADER_SIZE = 64` bytes, `RingHeader`, `repr(C)`):
+    - `magic: u32` at +0 (`0x4856_4348`, "HVCH")
+    - `cap: u32` at +4 (data capacity, `DATA_CAP = 2048 - 64 = 1984`)
+    - `head: AtomicU32` at +8 (written only by the consumer)
+    - `tail: AtomicU32` at +12 (written only by the producer)
+    - `_pad: [u32; 12]` (to 64 bytes)
+  - Data area: `DATA_CAP = 1984` bytes. Messages are framed with a 2-byte little-endian length prefix; a message must fit in the ring (`MsgTooLarge` otherwise, `Full` when no space, `Corrupt` on bad indices/framing).
+- **TOCTOU Safety:** head/tail are loaded once into locals and bounds-checked against `DATA_CAP`; the peer-writable `magic`/`cap` are re-validated before use.
+- **Bidirectional IPC over 1 page** (`Channel::from_page`):
+  - Offset `0x000..0x800`: request ring (`dom0` producer -> `domU` consumer).
+  - Offset `0x800..0x1000`: response ring (`domU` producer -> `dom0` consumer).
+  - echo-svc initialises both headers itself (magic, cap=1984, head=0, tail=0) before `GrantOffer`.
 
 ## 3. `dom0>` Commands & Gate Expectations (`7.3`–`7.4`)
 - `vm-create echo-svc [name]`: creates a `domU` running the `echo-svc` payload, which offers a 4 KiB grant page at GPA `0x0008_0000` (`GrantOffer` with `GRANT_FLAG_WRITE`), reports its `grant_ref` via `ConsoleWrite` (`[echo-svc] grant_ref=<n>`), and loops reading requests from the request ring and writing `"echo: <msg>"` to the response ring.
