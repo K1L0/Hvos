@@ -14,6 +14,8 @@ mod guest;
 mod heap;
 mod hv;
 mod hypercall;
+#[allow(dead_code)]
+mod linux_loader;
 mod mem3;
 mod memory;
 mod panic;

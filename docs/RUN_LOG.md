@@ -261,3 +261,5 @@ START 10.0 2026-12-01T05:52:21Z
 DONE 10.0 gate-10.0 PASS attempt 2 (attempt 1: BootParams size 3820, added _pad9); guard --clean run after commit; ci.sh not run per instruction
 START 10.1 2026-12-01T05:57:05Z
 DONE 10.1 gate-10.1 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction
+START 10.2 2026-12-01T05:59:14Z
+DONE 10.2 gate-10.2 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction

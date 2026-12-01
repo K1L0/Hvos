@@ -1,0 +1,168 @@
+//! Linux guest loader: 16 MiB RAM, flat GDT, identity page tables, `boot_params`, VMCB entry state.
+
+use crate::domain::Domain;
+use crate::mem3::{HhdmMem, RecTables, Recorder};
+use arch_x86_64::svm::FrameSource;
+use hv_abi::Errno;
+use linux_boot::{
+    GUEST_BOOT_PARAMS_GPA, GUEST_CMDLINE_GPA, GUEST_GDT_GPA, GUEST_INITRD_GPA, GUEST_KERNEL_GPA,
+    GUEST_PD_GPA, GUEST_PDPT_GPA, GUEST_PML4_GPA, GUEST_STACK_TOP, LINUX_GUEST_RAM_BYTES,
+};
+use npt::{PageSize, Perm};
+
+/// Longest accepted kernel command line (the region 0x8000..0x10_0000 is free).
+const MAX_CMDLINE: usize = 4096;
+/// Page-table flags: present | writable (intermediate levels).
+const PT_P_RW: u64 = 0x3;
+/// Page-table flags: present | writable | page size (2 MiB leaf).
+const PT_P_RW_PS: u64 = 0x83;
+/// Number of 2 MiB identity pages in the guest PD (0..32 MiB).
+const PD_ENTRIES: u64 = 16;
+
+fn err(e: Errno) -> i64 {
+    e as i64
+}
+
+/// Make sure `dom` has at least [`LINUX_GUEST_RAM_BYTES`] of contiguous mapped guest RAM.
+/// New frames are recorded in `dom.allocs`, so `Domain::destroy` frees all of them.
+fn ensure_ram(dom: &mut Domain, hhdm: u64) -> Result<(), i64> {
+    let cur = dom.extents.total_bytes();
+    let want = LINUX_GUEST_RAM_BYTES as u64;
+    if cur >= want {
+        return Ok(());
+    }
+    let extra = want - cur;
+    let mut rec = Recorder::new();
+    let Some(hpa) = rec.alloc_zeroed_contiguous(extra / 4096, 1) else {
+        return Err(err(Errno::NoMem));
+    };
+    let mapped = dom.npt.map_range(
+        &mut RecTables {
+            hhdm,
+            rec: &mut rec,
+        },
+        cur,
+        hpa,
+        extra,
+        Perm::RWX,
+        PageSize::Size4K,
+    );
+    let added = dom.extents.add(gmem::Extent {
+        gpa: cur,
+        hpa,
+        len: extra,
+    });
+    // Whatever happened, keep every frame tracked until destroy: a partially updated NPT
+    // may still reference them, so they must not be freed early.
+    dom.allocs.extend_from_slice(&rec.log);
+    if mapped.is_err() || added.is_err() {
+        return Err(err(Errno::NoMem));
+    }
+    Ok(())
+}
+
+fn put(dom: &Domain, hhdm: u64, gpa: u64, data: &[u8]) -> Result<(), i64> {
+    gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, gpa, data)
+        .map_err(|_| err(Errno::Fault))
+}
+
+/// Load a 64-bit Linux `bzImage` (+ optional initrd) into `dom` and point its vCPU at `startup_64`.
+pub fn load_linux_guest(
+    dom: &mut Domain,
+    bzimage: &[u8],
+    initrd: &[u8],
+    cmdline: &[u8],
+) -> Result<(), i64> {
+    let hhdm = crate::hv::KernelFrames.phys_to_virt(0) as u64;
+    let ram = LINUX_GUEST_RAM_BYTES as u64;
+
+    // Validate everything before touching the domain.
+    let parsed = linux_boot::parse_bzimage(bzimage).map_err(|_| err(Errno::Inval))?;
+    if cmdline.len() >= MAX_CMDLINE {
+        return Err(err(Errno::Inval));
+    }
+    let kernel_end = GUEST_KERNEL_GPA + parsed.protected_mode.len() as u64;
+    let initrd_end = GUEST_INITRD_GPA + initrd.len() as u64;
+    if kernel_end > GUEST_INITRD_GPA || initrd_end > ram {
+        return Err(err(Errno::Inval));
+    }
+
+    ensure_ram(dom, hhdm)?;
+
+    // Flat 64-bit GDT: null, null, 64-bit code (0x10), data (0x18).
+    let mut gdt = [0u8; 32];
+    gdt[16..24].copy_from_slice(&0x00AF_9A00_0000_FFFFu64.to_le_bytes());
+    gdt[24..32].copy_from_slice(&0x00CF_9200_0000_FFFFu64.to_le_bytes());
+    put(dom, hhdm, GUEST_GDT_GPA, &gdt)?;
+
+    // Identity page tables: PML4 -> PDPT -> PD (16 x 2 MiB = 32 MiB).
+    put(
+        dom,
+        hhdm,
+        GUEST_PML4_GPA,
+        &(GUEST_PDPT_GPA | PT_P_RW).to_le_bytes(),
+    )?;
+    put(
+        dom,
+        hhdm,
+        GUEST_PDPT_GPA,
+        &(GUEST_PD_GPA | PT_P_RW).to_le_bytes(),
+    )?;
+    let mut pd = [0u8; (PD_ENTRIES * 8) as usize];
+    for i in 0..PD_ENTRIES {
+        let e = (i << 21) | PT_P_RW_PS;
+        pd[(i * 8) as usize..(i * 8 + 8) as usize].copy_from_slice(&e.to_le_bytes());
+    }
+    put(dom, hhdm, GUEST_PD_GPA, &pd)?;
+
+    // boot_params.
+    // SAFETY: BootParams is plain-old-data; all-zero is a valid value.
+    let mut bp: linux_boot::BootParams = unsafe { core::mem::zeroed() };
+    let (initrd_gpa, initrd_len) = if initrd.is_empty() {
+        (0, 0)
+    } else {
+        (GUEST_INITRD_GPA as u32, initrd.len() as u32)
+    };
+    linux_boot::init_boot_params(
+        &mut bp,
+        bzimage,
+        LINUX_GUEST_RAM_BYTES,
+        GUEST_CMDLINE_GPA as u32,
+        initrd_gpa,
+        initrd_len,
+    )
+    .map_err(|_| err(Errno::Inval))?;
+    // SAFETY: BootParams is repr(C) plain-old-data; the slice covers exactly the local `bp`.
+    let bp_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &bp as *const linux_boot::BootParams as *const u8,
+            core::mem::size_of::<linux_boot::BootParams>(),
+        )
+    };
+    put(dom, hhdm, GUEST_BOOT_PARAMS_GPA, bp_bytes)?;
+
+    // Command line (NUL-terminated), kernel, initrd.
+    put(dom, hhdm, GUEST_CMDLINE_GPA, cmdline)?;
+    put(dom, hhdm, GUEST_CMDLINE_GPA + cmdline.len() as u64, &[0])?;
+    put(dom, hhdm, GUEST_KERNEL_GPA, parsed.protected_mode)?;
+    if !initrd.is_empty() {
+        put(dom, hhdm, GUEST_INITRD_GPA, initrd)?;
+    }
+
+    // vCPU entry state.
+    {
+        use svm_defs as d;
+        let mut v = dom.vcpu.view();
+        v.set_u64(d::OFF_RIP, parsed.entry64_gpa);
+        v.set_u64(d::OFF_RSP, GUEST_STACK_TOP);
+        v.set_u64(d::OFF_RFLAGS, 0x2);
+        v.set_u64(d::OFF_CR3, GUEST_PML4_GPA);
+        v.set_seg(d::OFF_GDTR, 0, 0, 0x1F, GUEST_GDT_GPA);
+        v.set_seg(d::OFF_CS, 0x10, d::ATTR_CODE64, 0xFFFF_FFFF, 0);
+        v.set_seg(d::OFF_DS, 0x18, d::ATTR_DATA, 0xFFFF_FFFF, 0);
+        v.set_seg(d::OFF_ES, 0x18, d::ATTR_DATA, 0xFFFF_FFFF, 0);
+        v.set_seg(d::OFF_SS, 0x18, d::ATTR_DATA, 0xFFFF_FFFF, 0);
+    }
+    dom.vcpu.regs.rsi = GUEST_BOOT_PARAMS_GPA;
+    Ok(())
+}
