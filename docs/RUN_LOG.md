@@ -288,3 +288,7 @@ DONE 11.2 gate-11.2 PASS attempt 1 (build-only gate); guard --clean run after co
 START 11.3 2026-12-01T23:12:04Z
 11.3 diagnosis: card requires Hc::DomConsoleInput = 31, but Hc::Shutdown = 31 already exists (hv-abi lib.rs, hypercall.rs, docs/ABI.md) and fixed test crates/hv-abi/tests/hv_abi.rs:18 pins (31, Hc::Shutdown). Card contradicts ABI + fixed test; two variants cannot share 31.
 RESULT: stopped: card 11.3 number clash with Shutdown=31 (needs human: pick a free number e.g. 32 is pinned None in hv_abi.rs:24, so choose + update card/test). No code changed; gate not run.
+START 11.3 2026-12-01T23:13:44Z
+11.3 attempt 1: gate FAIL: crates/hv-abi/tests/hv_abi.rs:18 `(Hc::Shutdown),` is not a (u64, Hc) tuple (E0308, test does not compile); introduced by 2a12e09 which dropped the "31, " prefix.
+11.3 diagnosis: fixed test is broken independent of my change; should read `(31, Hc::Shutdown),`. Test not edited; own changes reverted via git checkout.
+RESULT: stopped: fixed test hv_abi.rs:18 malformed (needs human: restore `(31, Hc::Shutdown),` and refresh the sha256 pin in scripts/gate-3.2.sh). 1 of 2 gate attempts used.

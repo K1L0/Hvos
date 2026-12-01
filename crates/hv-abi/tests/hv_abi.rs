@@ -15,7 +15,7 @@ fn hypercall_numbers() {
         (19, Hc::DomPause),
         (20, Hc::DomDestroy),
         (21, Hc::DomList),
-        (Hc::Shutdown),
+        (31, Hc::Shutdown),
     ];
     for (n, h) in table {
         assert_eq!(Hc::from_u64(n), Some(h));
