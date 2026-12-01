@@ -29,6 +29,9 @@ pub enum Hc {
     GrantMap = 23,
     GrantUnmap = 24,
     GrantRevoke = 25,
+    EventBind = 27,
+    EventSend = 28,
+    VirqInject = 29,
     Shutdown = 31,
 }
 
@@ -50,6 +53,9 @@ impl Hc {
             23 => Self::GrantMap,
             24 => Self::GrantUnmap,
             25 => Self::GrantRevoke,
+            27 => Self::EventBind,
+            28 => Self::EventSend,
+            29 => Self::VirqInject,
             31 => Self::Shutdown,
             _ => return None,
         })
@@ -208,5 +214,31 @@ mod grant_tests {
         assert_eq!(core::mem::size_of::<GrantMapReq>(), 16);
         assert_eq!(core::mem::align_of::<GrantMapReq>(), 8);
         assert_eq!(GRANT_FLAG_WRITE, 1);
+    }
+}
+
+/// Request struct for `Hc::EventBind` (read from the caller's memory at `rdi`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventBindReq {
+    pub peer_domid: u32,
+    pub vector: u8,
+    pub _pad: [u8; 3],
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn event_hypercall_numbers() {
+        assert_eq!(Hc::from_u64(27), Some(Hc::EventBind));
+        assert_eq!(Hc::from_u64(28), Some(Hc::EventSend));
+        assert_eq!(Hc::from_u64(29), Some(Hc::VirqInject));
+    }
+
+    #[test]
+    fn event_bind_req_layout() {
+        assert_eq!(core::mem::size_of::<EventBindReq>(), 8);
     }
 }

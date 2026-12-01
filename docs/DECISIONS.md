@@ -109,3 +109,4 @@
 - 7.5: docs-only; CHAN.md ring layout corrected to match hvchan (2x1984B rings in one page); ABI.md Grants section added.
 
 - `console_write` tracks `LINE_START` and `LAST_DOM` so `[hc] (dN) ` prefixes only print at line boundaries or domain switches, keeping interactive keystroke echoes on one line.
+- 8.0: Hc::EventBind=27/EventSend=28/VirqInject=29 + EventBindReq (8 bytes) added to hv-abi; kernel hypercall.rs returns NoSys for them until 8.2 (needs_privilege unchanged; 8.2 adds VirqInject check).

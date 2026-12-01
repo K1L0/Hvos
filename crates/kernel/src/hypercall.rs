@@ -86,6 +86,8 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
             crate::grant::unmap(hhdm, dom, gpa)
         }
         Some(Hc::GrantRevoke) => crate::grant::revoke(dom, dom.vcpu.regs.rdi),
+        // Stubs until card 8.2.
+        Some(Hc::EventBind | Hc::EventSend | Hc::VirqInject) => Err(Errno::NoSys),
         _ => Err(Errno::NoSys),
     };
     dom.vcpu.set_rax(hv_abi::encode(res) as u64);
