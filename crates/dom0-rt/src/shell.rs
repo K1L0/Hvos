@@ -351,6 +351,169 @@ irq_start:
     mov byte ptr [0x82000], 1
     iretq
 irq_end:
+
+    .balign 16
+    .global virtio_start
+    .global virtio_end
+virtio_start:
+    cld
+    # zero result page 0x80000, queue pages 0x90000/0xA0000 (8 KiB each), I/O buffers 0xB0000
+    xor eax, eax
+    mov edi, 0x80000
+    mov ecx, 512
+    rep stosq
+    mov edi, 0x90000
+    mov ecx, 1024
+    rep stosq
+    mov edi, 0xA0000
+    mov ecx, 1024
+    rep stosq
+    mov edi, 0xB0000
+    mov ecx, 512
+    rep stosq
+    # GrantOffer(gpa = 0x80000, flags = WRITE): result page for dom0
+    mov eax, 22
+    mov edi, 0x80000
+    mov esi, 1
+    vmmcall
+    # probe 00:01.0 (virtio-console 1af4:1003) via 0xCF8/0xCFC; BAR0 -> r12
+    mov dx, 0xCF8
+    mov eax, 0x80000800
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    cmp eax, 0x10031AF4
+    jne 90f
+    mov dx, 0xCF8
+    mov eax, 0x80000810
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    and eax, 0xFFFFFFFC
+    mov r12d, eax
+    # probe 00:02.0 (virtio-blk 1af4:1001); BAR0 -> r13
+    mov dx, 0xCF8
+    mov eax, 0x80001000
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    cmp eax, 0x10011AF4
+    jne 90f
+    mov dx, 0xCF8
+    mov eax, 0x80001010
+    out dx, eax
+    mov dx, 0xCFC
+    in eax, dx
+    and eax, 0xFFFFFFFC
+    mov r13d, eax
+    # ---- virtio-blk: ACK, DRIVER, queue 0 at pfn 0x90, DRIVER_OK ----
+    lea rdx, [r13 + 0x12]
+    mov al, 1
+    out dx, al
+    mov al, 3
+    out dx, al
+    lea rdx, [r13 + 0x0E]
+    xor eax, eax
+    out dx, ax
+    lea rdx, [r13 + 0x08]
+    mov eax, 0x90
+    out dx, eax
+    lea rdx, [r13 + 0x12]
+    mov al, 7
+    out dx, al
+    # descriptors: hdr(16, NEXT) -> data(512, NEXT) -> status(1, WRITE)
+    mov qword ptr [0x90000], 0xB0000
+    mov dword ptr [0x90008], 16
+    mov word ptr [0x9000C], 1
+    mov word ptr [0x9000E], 1
+    mov qword ptr [0x90010], 0xB0100
+    mov dword ptr [0x90018], 512
+    mov word ptr [0x9001C], 1
+    mov word ptr [0x9001E], 2
+    mov qword ptr [0x90020], 0xB0300
+    mov dword ptr [0x90028], 1
+    mov word ptr [0x9002C], 2
+    mov word ptr [0x9002E], 0
+    # write request: type OUT (1), sector 0, data = "hvos-virtio-blk\0"
+    mov dword ptr [0xB0000], 1
+    mov byte ptr [0xB0300], 0xFF
+    lea rsi, [rip + 92f]
+    mov edi, 0xB0100
+    mov ecx, 16
+    rep movsb
+    mov word ptr [0x90402], 1
+    lea rdx, [r13 + 0x10]
+    xor eax, eax
+    out dx, ax
+    cmp byte ptr [0xB0300], 0
+    jne 90f
+    # read request: type IN (0), data buffer device-writable, cleared first
+    mov dword ptr [0xB0000], 0
+    mov byte ptr [0xB0300], 0xFF
+    mov word ptr [0x9001C], 3
+    xor eax, eax
+    mov edi, 0xB0100
+    mov ecx, 64
+    rep stosq
+    mov word ptr [0x90406], 0
+    mov word ptr [0x90402], 2
+    lea rdx, [r13 + 0x10]
+    xor eax, eax
+    out dx, ax
+    cmp byte ptr [0xB0300], 0
+    jne 90f
+    mov esi, 0xB0100
+    lea rdi, [rip + 92f]
+    mov ecx, 16
+    repe cmpsb
+    jne 90f
+    mov esi, 0xB0100
+    mov edi, 0x80010
+    mov ecx, 16
+    rep movsb
+    mov dword ptr [0x80004], 1
+    # ---- virtio-console: queue 1 (TX) at pfn 0xA0 ----
+    lea rdx, [r12 + 0x12]
+    mov al, 1
+    out dx, al
+    mov al, 3
+    out dx, al
+    lea rdx, [r12 + 0x0E]
+    mov eax, 1
+    out dx, ax
+    lea rdx, [r12 + 0x08]
+    mov eax, 0xA0
+    out dx, eax
+    lea rdx, [r12 + 0x12]
+    mov al, 7
+    out dx, al
+    mov qword ptr [0xA0000], 0xB0400
+    mov dword ptr [0xA0008], 17
+    lea rsi, [rip + 93f]
+    mov edi, 0xB0400
+    mov ecx, 17
+    rep movsb
+    mov word ptr [0xA0402], 1
+    lea rdx, [r12 + 0x10]
+    mov eax, 1
+    out dx, ax
+    cmp word ptr [0xA1002], 1
+    jne 90f
+    mov esi, 0xB0400
+    mov edi, 0x80040
+    mov ecx, 17
+    rep movsb
+    mov dword ptr [0x80008], 1
+90:
+    # "DONE" magic last, then IF=0; hlt (the hypervisor treats that as finished)
+    mov dword ptr [0x80000], 0x454E4F44
+91:
+    cli
+    hlt
+    jmp 91b
+92: .ascii "hvos-virtio-blk\0"
+93: .ascii "hello-from-virtio"
+virtio_end:
 "#
 );
 
@@ -363,6 +526,8 @@ unsafe extern "C" {
     static echo_end: u8;
     static irq_start: u8;
     static irq_end: u8;
+    static virtio_start: u8;
+    static virtio_end: u8;
 }
 
 /// Line-buffered console writer over `Hc::ConsoleWrite`.
@@ -434,6 +599,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "cpuid",
         usage: "cpuid",
         help: "query the hypervisor CPUID signature leaf",
+    },
+    CmdSpec {
+        name: "pci-ls",
+        usage: "pci-ls",
+        help: "list PCI bus 0 devices",
+    },
+    CmdSpec {
+        name: "virtio-test",
+        usage: "virtio-test",
+        help: "run a domU that exercises virtio-blk and virtio-console",
     },
     CmdSpec {
         name: "vm-list",
@@ -511,9 +686,23 @@ fn payload(kind: &str) -> Option<(u64, u64)> {
         "spin" => (&raw const spin_start, &raw const spin_end),
         "echo-svc" => (&raw const echo_start, &raw const echo_end),
         "irq-echo" => (&raw const irq_start, &raw const irq_end),
+        "virtio-test" => (&raw const virtio_start, &raw const virtio_end),
         _ => return None,
     };
     Some((s as u64, e as u64 - s as u64))
+}
+
+/// Read a 32-bit PCI config register of bus 0, function 0 via ports 0xCF8/0xCFC.
+fn pci_read(dev: u32, reg: u32) -> u32 {
+    let addr = 0x8000_0000 | (dev << 11) | (reg & 0xFC);
+    let v: u32;
+    // SAFETY: port I/O to the PCI config ports is intercepted and emulated by the
+    // hypervisor (docs/VIRTIO.md); it touches no dom0 memory.
+    unsafe {
+        asm!("out dx, eax", in("dx") 0x0CF8u16, in("eax") addr, options(nostack));
+        asm!("in eax, dx", in("dx") 0x0CFCu16, out("eax") v, options(nostack));
+    }
+    v
 }
 
 fn parse_id(s: &str) -> Result<u64, CmdError> {
@@ -611,6 +800,142 @@ impl Dom0Backend {
         let found = list[..n].iter().flatten().find(|d| d.id == id as u32);
         let shown = found.map(|d| name_str(&d.name)).unwrap_or("?");
         let _ = writeln!(out, "created domain {} ({}) payload={}", id, shown, kind);
+        Ok(())
+    }
+
+    fn pci_ls(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        for dev in 0..8u32 {
+            let id = pci_read(dev, 0);
+            if id & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let (vendor, device) = (id & 0xFFFF, id >> 16);
+            let name = match (vendor, device) {
+                (0x1AF4, 0x1003) => "virtio-console",
+                (0x1AF4, 0x1001) => "virtio-blk",
+                _ => "unknown",
+            };
+            let _ = write!(
+                out,
+                "00:{:02x}.0 {:04x}:{:04x} {}",
+                dev, vendor, device, name
+            );
+            if vendor == 0x1AF4 {
+                let _ = write!(
+                    out,
+                    " bar0={:#x} irq={:#x}",
+                    pci_read(dev, 0x10) & !3,
+                    pci_read(dev, 0x3C) & 0xFF
+                );
+            }
+            let _ = writeln!(out);
+        }
+        Ok(())
+    }
+
+    fn virtio_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let (src, len) = payload("virtio-test").ok_or(CmdError::Usage)?;
+        let mut name = [0u8; 16];
+        name[..11].copy_from_slice(b"virtio-test");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let build = DomBuild {
+            domid: id as u32,
+            kind: ImageKind::Flat as u32,
+            src_gpa: src,
+            src_len: len,
+            load_gpa: CHILD_LOAD_GPA,
+        };
+        // SAFETY: DOMBUILD_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        let r = hc(Hc::DomBuild, DOMBUILD_GPA, 0);
+        if r < 0 {
+            hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        // The guest offers its result page as the next global grant ref.
+        let grant_ref = self.next_ref;
+        self.next_ref += 1;
+        let mut blk = [0u8; 16];
+        let mut con = [0u8; 17];
+        let (mut blk_ok, mut con_ok, mut done) = (false, false, false);
+        for _ in 0..16 {
+            if hc(Hc::DomUnpause, id as u64, 0) < 0 {
+                break;
+            }
+            let req = GrantMapReq {
+                owner_domid: id as u32,
+                grant_ref,
+                local_gpa: FOREIGN_GPA,
+            };
+            // SAFETY: GRANTREQ_GPA is identity-mapped dom0 RAM reserved for this request.
+            unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, req) };
+            if hc(Hc::GrantMap, GRANTREQ_GPA, 0) < 0 {
+                continue;
+            }
+            let rd = |off: u64| {
+                // SAFETY: GrantMap succeeded, so FOREIGN_GPA is a mapped 4 KiB page.
+                unsafe { core::ptr::read_volatile((FOREIGN_GPA + off) as *const u8) }
+            };
+            let word =
+                |off: u64| u32::from_le_bytes([rd(off), rd(off + 1), rd(off + 2), rd(off + 3)]);
+            if word(0) == 0x454E_4F44 {
+                done = true;
+                blk_ok = word(4) == 1;
+                con_ok = word(8) == 1;
+                for (i, b) in blk.iter_mut().enumerate() {
+                    *b = rd(0x10 + i as u64);
+                }
+                for (i, b) in con.iter_mut().enumerate() {
+                    *b = rd(0x40 + i as u64);
+                }
+            }
+            hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
+            if done {
+                break;
+            }
+        }
+        hc(Hc::DomDestroy, id as u64, 0);
+        if !done {
+            return Err(CmdError::Msg("virtio-test did not finish"));
+        }
+        if blk_ok {
+            let n = blk.iter().position(|&b| b == 0).unwrap_or(blk.len());
+            let _ = writeln!(
+                out,
+                "virtio-blk ok: sector0={}",
+                core::str::from_utf8(&blk[..n]).unwrap_or("?")
+            );
+        } else {
+            let _ = writeln!(out, "virtio-blk FAILED");
+        }
+        if con_ok {
+            let _ = writeln!(
+                out,
+                "virtio-console tx: {}",
+                core::str::from_utf8(&con).unwrap_or("?")
+            );
+        } else {
+            let _ = writeln!(out, "virtio-console FAILED");
+        }
         Ok(())
     }
 
@@ -791,6 +1116,8 @@ impl Backend for Dom0Backend {
             "chan-ping" => self.chan_ping(args, out),
             "irq-ping" => self.irq_ping(args, out),
             "cpuid" => self.cpuid(args, out),
+            "pci-ls" => self.pci_ls(args, out),
+            "virtio-test" => self.virtio_test(args, out),
             "sys-info" | "mem" if !args.is_empty() => Err(CmdError::Usage),
             "sys-info" => {
                 let s = sysinfo()?;

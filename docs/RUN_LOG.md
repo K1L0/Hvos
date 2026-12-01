@@ -250,3 +250,5 @@ START 9.2 2026-12-01T05:19:05Z
 DONE 9.2 gate-9.2 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction
 START 9.3 2026-12-01T05:21:46Z
 DONE 9.3 gate-9.3 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction
+START 9.4 2026-12-01T05:26:27Z
+DONE 9.4 gate-9.4 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction
