@@ -50,3 +50,17 @@ Or let xtask drive QEMU and check the log:
 
 Expected serial output ends with `[hc] (d1) [dom0] destroyed dom2` and `[hvos] dom0 shutdown`.
 Rebuild without `--features dom0` and re-run `cargo xtask iso` to restore the default ISO.
+
+## Batch 6: LAPIC timer preemption & `dom0>` interactive shell
+- **Preemption (`6.0`–`6.1`):**
+  - Host xAPIC MMIO base (`0xFEE0_0000` mapped via HHDM) configures LVT Timer at vector `0x20` (32, above CPU exceptions `0..31`) in periodic mode, with IDT vector `0x20` acknowledging EOI.
+  - Guest VMCBs enable `W3_INTR` (`1 << 0` in `OFF_INTERCEPT_W3`) with `INT_CTL_V_INTR_MASKING` so physical timer interrupts cause `EXIT_INTR` (`0x60`) without injecting into the guest, allowing `sched.rs` to preempt CPU-bound guests.
+  - Under `--features selftest-preempt` (card `6.1`), a spinning `jmp $` guest (`dom2`) is preempted while `dom1` (`hello`) completes its 3 ticks and prints `"[hvos] preempt selftest ok"`.
+- **Interactive `dom0>` shell (`6.2`–`6.4`):**
+  - `crates/dom0-rt` links `hvsh` (`no_std`) and implements `hvsh::Backend` over `Hc::SysInfo`, `Hc::DomCreate`, `Hc::DomBuild`, `Hc::DomUnpause`, `Hc::DomPause`, `Hc::DomDestroy`, `Hc::DomList`, and `Hc::Shutdown`, reading input via `Hc::ConsoleRead` and printing via `Hc::ConsoleWrite`.
+  - Building `dom0-rt` with `--features shell` (and `hvos-kernel` with `--features dom0` or `cargo xtask dom0-shell`) boots into the `dom0> ` prompt instead of the automated `5.3` demo script.
+  - Supported `dom0>` commands: `help`, `echo`, `sys-info`, `mem`, `vm-create <hello|npf|spin> [name]`, `vm-list`, `vm-run [id]`, `vm-kill <id>`, `quit`.
+- **Exact log strings required by Batch 6 gates:**
+  - Card `6.0` (`--features selftest-lapic`): `"[lapic] timer armed vec=0x20"` and `"[hvos] lapic selftest ok"`.
+  - Card `6.1` (`--features selftest-preempt`): `"[hc] (d1) hello tick 2"` and `"[hvos] preempt selftest ok"`.
+  - Card `6.3` / `6.4` (`dom0-shell`): `"dom0> "` prompt, `"bye"` on `quit`, and zero frame drift on `mem` after `vm-kill`.

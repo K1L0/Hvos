@@ -235,3 +235,9 @@ and tests that define an API are committed first as fixed files whose sha256 is 
   (the Batch 4 queue is docs/AUTORUN-batch4.md).
 - New fixed test: crates/elf64/tests/elf64.rs (protected by scripts/guard.sh).
 - Privilege separation: `dom0-rt` builds as `boot/dom0.elf` inside `target/hvos.iso` and boots under `--features dom0` as Domain 1 (`privileged = true`), spawning and destroying an unprivileged `domU` via `hv-abi` hypercalls.
+
+## Update: Batch 6 staged (LAPIC timer preemption + `dom0>` interactive shell)
+- Batch 5 is done (tag batch5-done). Batch 6 cards are docs/cards/6.0.md .. 6.5.md; reference: docs/DOM0.md; rules: docs/AUTORUN.md
+  (the Batch 5 queue is docs/AUTORUN-batch5.md).
+- Preemption: host LAPIC timer (vector 0x20) + VMCB `W3_INTR` exit (`0x60`) yields CPU-bound guests cleanly.
+- Control plane: `hvsh` runs inside `dom0-rt` over `hv-abi` hypercalls (`cargo xtask dom0-shell`).
