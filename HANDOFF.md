@@ -241,3 +241,9 @@ and tests that define an API are committed first as fixed files whose sha256 is 
   (the Batch 5 queue is docs/AUTORUN-batch5.md).
 - Preemption: host LAPIC timer (vector 0x20) + VMCB `W3_INTR` exit (`0x60`) yields CPU-bound guests cleanly.
 - Control plane: `hvsh` runs inside `dom0-rt` over `hv-abi` hypercalls (`cargo xtask dom0-shell`).
+
+## Update: Batch 7 staged (Cross-Domain Grant Tables & `hvchan` SPSC Ring Channels)
+- Batch 6 is done (tag batch6-done). Batch 7 cards are docs/cards/7.0.md .. 7.5.md; reference: docs/CHAN.md; rules: docs/AUTORUN.md
+  (the Batch 6 queue is docs/AUTORUN-batch6.md).
+- Grants: `GrantOffer`, `GrantMap`, `GrantUnmap`, `GrantRevoke` map `domU` frames into `dom0` NPT safely and tear down on `DomDestroy`.
+- Channels: `crates/hvchan` (`#![no_std]`) provides a TOCTOU-safe SPSC ring buffer over grant-mapped pages (`chan-ping` in `dom0>`).

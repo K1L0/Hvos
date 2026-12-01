@@ -1,7 +1,7 @@
-# AUTORUN (Batch 6): task rules
+# AUTORUN (Batch 7): task rules
 
-Batch 5 is complete (tag batch5-done). Batch 6 cards are docs/cards/6.0.md .. 6.5.md; reference: docs/DOM0.md, docs/ABI.md, docs/NPT.md.
-One task per session (the human starts each). All AGENTS.md rules apply. Queue order: 6.0, 6.1, 6.2, 6.3, 6.4, 6.5.
+Batch 6 is complete (tag batch6-done). Batch 7 cards are docs/cards/7.0.md .. 7.5.md; reference: docs/CHAN.md, docs/DOM0.md, docs/ABI.md, docs/NPT.md.
+One task per session (the human starts each). All AGENTS.md rules apply. Queue order: 7.0, 7.1, 7.2, 7.3, 7.4, 7.5.
 
 ## Loop for the task you were given
 1. Append "START <id> <time>" to docs/RUN_LOG.md. Mark the task `doing` in docs/PROGRESS.md.

@@ -50,3 +50,9 @@
 | 6.3 | --dom0-shell ISO staging & cargo xtask dom0-shell | done | gate-6.3 PASS (added leading \r\r\r per SHELL.md) |
 | 6.4 | End-to-end dom0> lifecycle & preemption gate | done | gate-6.4 PASS attempt 2 (dom0-rt Console line-buffered; attempt 1 failed on per-char [hc] prefixes) |
 | 6.5 | Docs, ABI.md update, and Batch 3-6 regression | done | gate-6.5 PASS attempt 1 (DOM0.md dom0-shell Try it; ABI.md EXIT_INTR preemption + DomUnpause budget) |
+| 7.0 | hv-abi grant hypercalls & descriptors | todo | card: docs/cards/7.0.md |
+| 7.1 | Kernel grant table & safe NPT foreign mapping | todo | card: docs/cards/7.1.md |
+| 7.2 | crates/hvchan (#![no_std] lock-free SPSC ring channel) | todo | card: docs/cards/7.2.md |
+| 7.3 | echo-svc domU & chan-ping command in dom0> | todo | card: docs/cards/7.3.md |
+| 7.4 | Revocation & abrupt vm-kill hardening gate | todo | card: docs/cards/7.4.md |
+| 7.5 | docs/CHAN.md, docs/ABI.md, and Batch 3-7 regression | todo | card: docs/cards/7.5.md |
