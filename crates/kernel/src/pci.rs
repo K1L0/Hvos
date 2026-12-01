@@ -1,0 +1,175 @@
+//! Per-domain virtual PCI bus (config mechanism #1, ports 0xCF8..=0xCFF).
+//!
+//! Bus 0 hosts three devices (function 0 only): a host bridge, a virtio-console
+//! and a virtio-blk. Everything else reads as all-ones.
+
+use virtio_defs::{VIRTIO_DEV_BLK, VIRTIO_DEV_CONSOLE, VIRTIO_VENDOR_ID, decode_pci_addr};
+
+/// First and last port of the PCI configuration window.
+pub const PCI_PORT_FIRST: u16 = 0x0CF8;
+pub const PCI_PORT_LAST: u16 = 0x0CFF;
+
+/// BAR0 of the virtio devices is a 64-byte I/O BAR (bit 0 = I/O space).
+const BAR_IO_MASK: u32 = 0xFFFF_FFC0;
+
+#[derive(Clone, Copy)]
+struct DevInfo {
+    vendor: u16,
+    device: u16,
+    subsys_vendor: u16,
+    subsys_id: u16,
+    class: u32, // 24-bit class code (base, sub, prog-if)
+    has_bar0: bool,
+    irq_line: u8,
+}
+
+const HOST_BRIDGE: DevInfo = DevInfo {
+    vendor: 0x8086,
+    device: 0x1237,
+    subsys_vendor: 0,
+    subsys_id: 0,
+    class: 0x060000,
+    has_bar0: false,
+    irq_line: 0,
+};
+
+const VIRTIO_CONSOLE: DevInfo = DevInfo {
+    vendor: VIRTIO_VENDOR_ID,
+    device: VIRTIO_DEV_CONSOLE,
+    subsys_vendor: VIRTIO_VENDOR_ID,
+    subsys_id: 0x0003,
+    class: 0x078000,
+    has_bar0: true,
+    irq_line: 0x41,
+};
+
+const VIRTIO_BLK: DevInfo = DevInfo {
+    vendor: VIRTIO_VENDOR_ID,
+    device: VIRTIO_DEV_BLK,
+    subsys_vendor: VIRTIO_VENDOR_ID,
+    subsys_id: 0x0002,
+    class: 0x018000,
+    has_bar0: true,
+    irq_line: 0x42,
+};
+
+/// Reset values of BAR0 for the two virtio devices.
+const CONSOLE_BAR0: u32 = 0xC001;
+const BLK_BAR0: u32 = 0xC041;
+
+/// One domain's virtual PCI bus.
+pub struct PciBus {
+    /// Last value written to `0x0CF8`.
+    pub config_addr: u32,
+    /// BAR0 of `00:01.0` (virtio-console).
+    pub console_bar0: u32,
+    /// BAR0 of `00:02.0` (virtio-blk).
+    pub blk_bar0: u32,
+    /// Command register of each device (host bridge, console, blk).
+    command: [u16; 3],
+}
+
+impl PciBus {
+    pub const fn new() -> Self {
+        Self {
+            config_addr: 0,
+            console_bar0: CONSOLE_BAR0,
+            blk_bar0: BLK_BAR0,
+            command: [0; 3],
+        }
+    }
+
+    fn device(dev: u8) -> Option<DevInfo> {
+        match dev {
+            0 => Some(HOST_BRIDGE),
+            1 => Some(VIRTIO_CONSOLE),
+            2 => Some(VIRTIO_BLK),
+            _ => None,
+        }
+    }
+
+    /// Currently selected (device slot, register offset), if it names a populated function.
+    fn selected(&self) -> Option<(u8, DevInfo, u8)> {
+        let (bus, dev, func, reg) = decode_pci_addr(self.config_addr)?;
+        if bus != 0 || func != 0 {
+            return None;
+        }
+        Self::device(dev).map(|d| (dev, d, reg))
+    }
+
+    fn bar0(&self, dev: u8) -> u32 {
+        match dev {
+            1 => self.console_bar0,
+            2 => self.blk_bar0,
+            _ => 0,
+        }
+    }
+
+    /// 32-bit read of config dword `reg` (already 4-byte aligned) of the selected device.
+    fn cfg_read32(&self) -> u32 {
+        let Some((slot, d, reg)) = self.selected() else {
+            return 0xFFFF_FFFF;
+        };
+        match reg {
+            0x00 => (d.device as u32) << 16 | d.vendor as u32,
+            0x04 => self.command[slot as usize] as u32, // status = 0
+            0x08 => d.class << 8,                       // revision 0
+            0x0C => 0,                                  // single-function, header type 0
+            0x10 if d.has_bar0 => self.bar0(slot),
+            0x2C => (d.subsys_id as u32) << 16 | d.subsys_vendor as u32,
+            0x3C if d.has_bar0 => 0x0100 | d.irq_line as u32, // pin INTA#
+            _ => 0,
+        }
+    }
+
+    fn cfg_write32(&mut self, val: u32) {
+        let Some((slot, d, reg)) = self.selected() else {
+            return;
+        };
+        match reg {
+            0x04 => self.command[slot as usize] = val as u16,
+            0x10 if d.has_bar0 => {
+                let new = (val & BAR_IO_MASK) | 1;
+                match slot {
+                    1 => self.console_bar0 = new,
+                    2 => self.blk_bar0 = new,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handle an `IN` (`is_in`) or `OUT` of `size` bytes (1, 2 or 4) on `port`
+    /// (`0x0CF8..=0x0CFF`). `val` is the OUT data. Returns the IN result,
+    /// zero-extended to 32 bits (0 for OUT).
+    pub fn handle_io(&mut self, port: u16, size: u8, is_in: bool, val: u32) -> u32 {
+        let bits = (size as u32) * 8;
+        let size_mask: u32 = if bits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << bits) - 1
+        };
+        let shift = ((port & 3) as u32) * 8;
+        let in_data = port >= PCI_PORT_FIRST + 4;
+        let cur = if in_data {
+            self.cfg_read32()
+        } else {
+            self.config_addr
+        };
+        if is_in {
+            // Bytes past the end of the dword (e.g. a 32-bit access at 0xCFE) read as ones.
+            let v = ((cur as u64) | (u64::MAX << 32)) >> shift;
+            (v as u32) & size_mask
+        } else {
+            let wmask = (((size_mask as u64) << shift) & 0xFFFF_FFFF) as u32;
+            let new = (cur & !wmask) | (val.wrapping_shl(shift) & wmask);
+            if in_data {
+                self.cfg_write32(new);
+            } else {
+                self.config_addr = new;
+            }
+            0
+        }
+    }
+}

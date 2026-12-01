@@ -217,6 +217,37 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 Outcome::Resume => continue,
                 o => return o,
             },
+            svm_defs::EXIT_IOIO => {
+                let io = svm_defs::IoioInfo::decode(info1, info2);
+                if !(crate::pci::PCI_PORT_FIRST..=crate::pci::PCI_PORT_LAST).contains(&io.port)
+                    || io.string
+                    || io.rep
+                    || io.size == 0
+                {
+                    arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
+                    return Outcome::Fatal;
+                }
+                let rax = d.vcpu.rax();
+                let mask: u64 = match io.size {
+                    1 => 0xFF,
+                    2 => 0xFFFF,
+                    _ => 0xFFFF_FFFF,
+                };
+                let v = d
+                    .pci
+                    .handle_io(io.port, io.size, io.is_in, (rax & mask) as u32);
+                if io.is_in {
+                    // 8/16-bit keep the upper RAX bits; 32-bit zero-extends.
+                    let new = if io.size == 4 {
+                        v as u64
+                    } else {
+                        (rax & !mask) | v as u64
+                    };
+                    d.vcpu.set_rax(new);
+                }
+                d.vcpu.view().set_u64(svm_defs::OFF_RIP, io.next_rip);
+                continue;
+            }
             svm_defs::EXIT_INTR => {
                 // A physical interrupt (LAPIC timer) is pending. GIF is set again
                 // after VMRUN but host IF is 0: open a one-instruction window so

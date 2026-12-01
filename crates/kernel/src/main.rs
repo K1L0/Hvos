@@ -22,6 +22,7 @@ mod payloads;
 mod payloads5;
 #[cfg(any(feature = "selftest-lapic", feature = "selftest-preempt"))]
 mod payloads6;
+mod pci;
 mod sched;
 #[cfg(feature = "shell")]
 mod shell;

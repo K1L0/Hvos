@@ -27,6 +27,8 @@ pub struct Domain {
     pub pending_virq: Option<u8>,
     /// The guest executed `hlt` with interrupts enabled and awaits a virtual interrupt.
     pub halted: bool,
+    /// Virtual PCI bus (config ports 0xCF8..=0xCFF).
+    pub pci: crate::pci::PciBus,
 }
 
 /// Maximum number of live domains (including a running privileged caller).
@@ -100,6 +102,7 @@ impl Domain {
             built: false,
             pending_virq: None,
             halted: false,
+            pci: crate::pci::PciBus::new(),
         }
     }
 
@@ -129,6 +132,7 @@ impl Domain {
             built: false,
             pending_virq: None,
             halted: false,
+            pci: crate::pci::PciBus::new(),
         })
     }
 
