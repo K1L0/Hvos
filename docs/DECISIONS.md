@@ -75,3 +75,5 @@
 - 3.5: hv.rs build_guest is now pub(crate), takes an ASID and returns (vcpu, ram_hpa, extents, npt) so domain.rs reuses the 3.3 layout. dispatch takes hhdm as an extra arg (guest reads need it).
 - 3.5: CPL read as the low byte of u16_at(OFF_CPL). The CPL != 0 -> #GP(0) path is untested (no automated test yet).
 - 3.6: Phase 3 marker printed after p3 disabled line; ABI.md GPA map documented. No new files touched.
+- 4.1: serial::init FCR 0xC7 -> 0x01. 0xC7 reset the RX FIFO, discarding the first 16 scripted input bytes that QEMU
+  had already queued during boot (gate input lost "hello world"). 0x01 enables the FIFO without clearing. QEMU 8.2.2 accepts input-path.

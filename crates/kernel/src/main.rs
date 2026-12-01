@@ -5,6 +5,8 @@ extern crate alloc;
 
 mod boot;
 mod domain;
+#[cfg(feature = "selftest-echo")]
+mod echo;
 mod guest;
 mod heap;
 mod hv;
@@ -183,6 +185,8 @@ pub extern "C" fn _start() -> ! {
     }
 
     arch_x86_64::serial_println!("[hvos] Phase 1 complete");
+    #[cfg(feature = "selftest-echo")]
+    echo::run();
 
     // Phase 2 (SVM): probe and enable. Never panics when SVM is unsupported
     // or disabled by firmware (prints a skip message and returns).

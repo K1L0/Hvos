@@ -33,7 +33,7 @@
 | 3.5 | Domains, hypercalls, cooperative scheduler | done | gate-3.5 PASS under KVM; domain/hypercall/sched modules; build_guest now takes ASID |
 | 3.6 | Phase 3 marker + regression | done | gate-3.6 PASS under KVM (attempt 1); "[hvos] Phase 3 complete" added; ABI GPA map filled |
 | 4.0 | hvsh crate (tokenizer, line editor, dispatch) | done | gate-4.0 PASS attempt 1 (19 tests, no_std build) |
-| 4.1 | Serial input + scripted input for QEMU tests | todo | card: docs/cards/4.1.md |
+| 4.1 | Serial input + scripted input for QEMU tests | done | gate-4.1 PASS attempt 2; FCR no longer clears RX FIFO (see DECISIONS) |
 | 4.2 | Interactive shell + cargo xtask shell | todo | card: docs/cards/4.2.md |
 | 4.3 | vm-create, vm-list, vm-run | todo | card: docs/cards/4.3.md |
 | 4.4 | vm-kill and leak-free teardown | todo | card: docs/cards/4.4.md |

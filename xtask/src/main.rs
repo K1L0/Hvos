@@ -36,6 +36,7 @@ fn test_qemu(args: &[String]) -> i32 {
     let mut name = "run".to_string();
     let mut extra: Vec<String> = Vec::new();
     let mut selftest = false;
+    let mut input: Option<Vec<u8>> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -95,6 +96,20 @@ fn test_qemu(args: &[String]) -> i32 {
                 }
                 extra.push(args[i].clone());
             }
+            "--input" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--input requires a value");
+                    return 2;
+                }
+                match qemu::decode_input(&args[i]) {
+                    Ok(b) => input = Some(b),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 2;
+                    }
+                }
+            }
             "--selftest" => selftest = true,
             other => {
                 eprintln!("unknown option: {other}");
@@ -136,6 +151,7 @@ fn test_qemu(args: &[String]) -> i32 {
         kvm,
         extra,
         name,
+        input,
     };
 
     let result = qemu::run(&opts);

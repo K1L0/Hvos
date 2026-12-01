@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::process::{Child, Command, Stdio};
+use std::result::Result as Result2;
 use std::time::{Duration, Instant};
 
 use crate::verdict;
@@ -15,6 +16,8 @@ pub struct Opts {
     pub kvm: bool,
     pub extra: Vec<String>,
     pub name: String,
+    /// Decoded scripted serial input (only with `--input`).
+    pub input: Option<Vec<u8>>,
 }
 
 pub struct Result {
@@ -24,18 +27,50 @@ pub struct Result {
     pub log_path: String,
 }
 
-fn build_args(opts: &Opts, log_path: &str) -> Vec<String> {
+/// Decode the escapes `\r`, `\n` and `\\` in `--input` text.
+/// Any other escape (or a trailing backslash) is an error.
+pub fn decode_input(text: &str) -> Result2<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('r') => out.push(b'\r'),
+            Some('n') => out.push(b'\n'),
+            Some('\\') => out.push(b'\\'),
+            Some(o) => return Err(format!("unknown escape \\{o} in --input")),
+            None => return Err("trailing backslash in --input".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+fn build_args(opts: &Opts, log_path: &str, in_path: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-display".into(),
         "none".into(),
         "-no-reboot".into(),
         "-m".into(),
         "512M".into(),
-        "-serial".into(),
-        format!("file:{log_path}"),
-        "-device".into(),
-        "isa-debug-exit,iobase=0xf4,iosize=0x04".into(),
     ];
+    match in_path {
+        Some(inp) => {
+            args.push("-chardev".into());
+            args.push(format!("file,id=ser0,path={log_path},input-path={inp}"));
+            args.push("-serial".into());
+            args.push("chardev:ser0".into());
+        }
+        None => {
+            args.push("-serial".into());
+            args.push(format!("file:{log_path}"));
+        }
+    }
+    args.push("-device".into());
+    args.push("isa-debug-exit,iobase=0xf4,iosize=0x04".into());
 
     if opts.image.ends_with(".iso") {
         args.push("-cdrom".into());
@@ -78,7 +113,12 @@ pub fn run(opts: &Opts) -> Result {
     let log_path = format!("{log_dir}/{}.log", opts.name);
     let _ = fs::remove_file(&log_path); // delete old log first
 
-    let args = build_args(opts, &log_path);
+    let in_path = opts.input.as_ref().map(|bytes| {
+        let p = format!("{log_dir}/{}.in", opts.name);
+        fs::write(&p, bytes).expect("failed to write scripted input file");
+        p
+    });
+    let args = build_args(opts, &log_path, in_path.as_deref());
 
     let mut child: Child = Command::new("qemu-system-x86_64")
         .args(&args)
@@ -136,5 +176,23 @@ pub fn run(opts: &Opts) -> Result {
         missing: v.missing,
         forbidden: v.forbidden,
         log_path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_input;
+
+    #[test]
+    fn decodes_known_escapes() {
+        assert_eq!(decode_input("\\r\\r\\rhi\\n").unwrap(), b"\r\r\rhi\n");
+        assert_eq!(decode_input("a\\\\b").unwrap(), b"a\\b");
+        assert_eq!(decode_input("plain").unwrap(), b"plain");
+    }
+
+    #[test]
+    fn rejects_unknown_or_trailing_escape() {
+        assert!(decode_input("\\t").is_err());
+        assert!(decode_input("abc\\").is_err());
     }
 }

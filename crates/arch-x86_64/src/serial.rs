@@ -16,8 +16,21 @@ pub fn init() {
         outb(base + 0, 0x03); // Divisor low byte (1)
         outb(base + 1, 0x00); // Divisor high byte (0)
         outb(base + 3, 0x03); // 8 bits, no parity, one stop bit
-        outb(base + 2, 0xC7); // Enable FIFO, clear it, 14-byte threshold
+        outb(base + 2, 0x01); // Enable FIFO without clearing it (keeps early input)
         outb(base + 4, 0x0B); // IRQs enabled, RTS/DSR set
+    }
+}
+
+/// Read one byte from COM1 if the receiver has data ready.
+pub fn try_read_byte() -> Option<u8> {
+    // SAFETY: port I/O on the COM1 line status and receive registers has no
+    // memory-safety side effects.
+    unsafe {
+        if inb(COM1 + 5) & 1 != 0 {
+            Some(inb(COM1))
+        } else {
+            None
+        }
     }
 }
 
