@@ -17,6 +17,8 @@ pub struct Domain {
     pub name: String,
     /// Payload name ("hello" or "npf").
     pub payload: &'static str,
+    /// Every host allocation made for this domain (freed by [`Domain::destroy`]).
+    pub allocs: alloc::vec::Vec<crate::mem3::Alloc>,
 }
 
 /// Shell-visible domain state.
@@ -53,7 +55,8 @@ impl Domain {
         payload_name: &'static str,
         payload: &[u8],
     ) -> Self {
-        let (vcpu, ram_hpa, extents, npt) = crate::hv::build_guest(hhdm, caps, payload, asid);
+        let (vcpu, ram_hpa, extents, npt, allocs) =
+            crate::hv::build_guest(hhdm, caps, payload, asid);
         Self {
             id,
             ram_hpa,
@@ -64,6 +67,12 @@ impl Domain {
             status: Status::Ready,
             name,
             payload: payload_name,
+            allocs,
         }
+    }
+
+    /// Free every host frame recorded for this domain.
+    pub fn destroy(self) {
+        crate::mem3::free_all(&self.allocs);
     }
 }

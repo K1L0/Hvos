@@ -230,12 +230,18 @@ pub(crate) fn build_guest(
     caps: svm::SvmCaps,
     payload: &[u8],
     asid: u32,
-) -> (svm::vmcb::SvmVcpu, u64, gmem::Extents, npt::Npt) {
-    use crate::mem3::{GuestTables, HhdmMem, HostTables};
+) -> (
+    svm::vmcb::SvmVcpu,
+    u64,
+    gmem::Extents,
+    npt::Npt,
+    alloc::vec::Vec<crate::mem3::Alloc>,
+) {
+    use crate::mem3::{GuestTables, HhdmMem, RecTables, Recorder};
     use npt::{Npt, PageSize, Perm};
 
     const RAM: u64 = 1 << 20;
-    let mut src = KernelFrames;
+    let mut src = Recorder::new();
     let ram_hpa = src
         .alloc_zeroed_contiguous(256, 1)
         .expect("npt stage: no guest RAM");
@@ -247,10 +253,23 @@ pub(crate) fn build_guest(
     })
     .expect("npt stage: extent");
 
-    let mut host = HostTables { hhdm };
-    let mut npt = Npt::new(&mut host).expect("npt stage: npt root");
-    npt.map_range(&mut host, 0, ram_hpa, RAM, Perm::RWX, PageSize::Size2M)
-        .expect("npt stage: map ram");
+    let mut npt = Npt::new(&mut RecTables {
+        hhdm,
+        rec: &mut src,
+    })
+    .expect("npt stage: npt root");
+    npt.map_range(
+        &mut RecTables {
+            hhdm,
+            rec: &mut src,
+        },
+        0,
+        ram_hpa,
+        RAM,
+        Perm::RWX,
+        PageSize::Size2M,
+    )
+    .expect("npt stage: map ram");
     arch_x86_64::serial_println!("[npt] guest ram mapped ({} KiB)", RAM / 1024);
 
     let mut gt = GuestTables::new(hhdm, ram_hpa);
@@ -273,7 +292,7 @@ pub(crate) fn build_guest(
         vcpu.setup_controls_npt(npt.root(), asid);
         vcpu.setup_guest_own_aspace(0x1000, 0xF0000, 0x2000, 0);
     }
-    (vcpu, ram_hpa, ex, npt)
+    (vcpu, ram_hpa, ex, npt, src.log)
 }
 
 /// A guest with its own address space under NPT, ending in a nested page fault.

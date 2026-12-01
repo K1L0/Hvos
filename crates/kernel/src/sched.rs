@@ -59,13 +59,24 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
         d.vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
         // SAFETY: SVM enabled, VMCB consistent, CPL 0.
         unsafe { d.vcpu.run() };
-        let (code, _, _) = d.vcpu.exit_info();
+        let (code, info1, info2) = d.vcpu.exit_info();
         match code {
             svm_defs::EXIT_VMMCALL => match hypercall::dispatch(hhdm, d) {
                 Outcome::Resume => continue,
                 o => return o,
             },
             svm_defs::EXIT_HLT => return Outcome::Halt,
+            svm_defs::EXIT_NPF => {
+                let n = svm_defs::NpfInfo::decode(info1, info2);
+                arch_x86_64::serial_println!(
+                    "[npf] gpa={:#x} present={} write={} fetch={}",
+                    n.gpa,
+                    n.present,
+                    n.write,
+                    n.fetch
+                );
+                return Outcome::Fatal;
+            }
             _ => {
                 arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
                 return Outcome::Fatal;

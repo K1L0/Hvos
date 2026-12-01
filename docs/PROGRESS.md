@@ -36,5 +36,5 @@
 | 4.1 | Serial input + scripted input for QEMU tests | done | gate-4.1 PASS attempt 2; FCR no longer clears RX FIFO (see DECISIONS) |
 | 4.2 | Interactive shell + cargo xtask shell | done | gate-4.2 PASS attempt 1 (TCG + KVM); xtask shell added |
 | 4.3 | vm-create, vm-list, vm-run | done | gate-4.3 PASS attempt 1 (KVM + TCG refusal); domain table + sched::run_selected |
-| 4.4 | vm-kill and leak-free teardown | todo | card: docs/cards/4.4.md |
+| 4.4 | vm-kill and leak-free teardown | done | gate-4.4 PASS attempt 2 (KVM); Recorder+free_all teardown; sched prints [npf] line |
 | 4.5 | Demo session, docs, regression | todo | card: docs/cards/4.5.md |

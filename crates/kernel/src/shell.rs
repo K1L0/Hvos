@@ -38,6 +38,11 @@ const COMMANDS: &[CmdSpec] = &[
         usage: "vm-run [id]",
         help: "run ready domains",
     },
+    CmdSpec {
+        name: "vm-kill",
+        usage: "vm-kill <id>",
+        help: "destroy a domain and free its memory",
+    },
 ];
 
 /// (free, total) frames from the global frame allocator.
@@ -133,6 +138,24 @@ impl ShellBackend {
         Ok(())
     }
 
+    fn vm_kill(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args.len() != 1 {
+            return Err(CmdError::Usage);
+        }
+        self.caps.ok_or(CmdError::Msg(NO_NPT))?;
+        let no_dom = CmdError::Msg("no such domain");
+        let id = args[0].parse::<u32>().map_err(|_| no_dom)?;
+        let mut t = DOMAINS.lock();
+        let pos = t
+            .doms
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or(CmdError::Msg("no such domain"))?;
+        t.doms.remove(pos).destroy();
+        let _ = writeln!(out, "killed domain {}", id);
+        Ok(())
+    }
+
     fn vm_run(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         if args.len() > 1 {
             return Err(CmdError::Usage);
@@ -162,6 +185,7 @@ impl Backend for ShellBackend {
         match name {
             "vm-create" => return self.vm_create(args, out),
             "vm-run" => return self.vm_run(args, out),
+            "vm-kill" => return self.vm_kill(args, out),
             "vm-list" if args.is_empty() => return self.vm_list(out),
             _ => {}
         }
