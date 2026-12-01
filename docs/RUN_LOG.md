@@ -269,3 +269,8 @@ START 10.3 2026-12-01T06:02:11Z
 RESULT: stopped: fixed test looks wrong (needs human: remove 30 from the None list in hv_abi.rs, as was done for 22..=25 in f9e6f7f). Own changes reverted via git checkout.
 START 10.3 2026-12-01T06:05:03Z
 DONE 10.3 gate-10.3 PASS attempt 1 (second session; test reserved 30 in 6a93c26); guard --clean run after commit; ci.sh not run per instruction
+START 10.4 2026-12-01T06:06:28Z
+10.4 attempt 1: gate FAIL: guest printed banner then "initramfs: /etc/motd not found" (cpio walk failed).
+10.4 hypothesis: hand-assembled startup_64 compared cpio magic dword with 0x30373037; "0707" bytes are LE 0x37303730.
+10.4 change: fixed constant in xtask/src/iso.rs STARTUP_64 (re-assembled, 414 bytes).
+DONE 10.4 gate-10.4 PASS attempt 2 (attempt 1: wrong cpio magic constant in guest code); guard --clean run after commit; ci.sh not run per instruction

@@ -72,5 +72,5 @@
 | 10.1 | Emulated 16550A UART (0x3F8..=0x3FF) & Legacy ISA Port Stubs | done | gate-10.1 PASS attempt 1 (build-only gate; uart16550.rs + IOIO routing + ISA stubs + flush on Halt) |
 | 10.2 | Guest 64-Bit Identity Page Tables, Flat GDT & BootParams Loader | done | gate-10.2 PASS attempt 1 (build-only gate; linux_loader.rs: 16 MiB RAM, GDT, identity PTs, boot_params, VMCB entry state) |
 | 10.3 | Hc::DomLoadLinux (30) Hypercall in hv-abi and Kernel | done | gate-10.3 PASS attempt 1 this session (Hc::DomLoadLinux=30, LinuxLoadReq 56B, dom_load_linux in hypercall.rs) |
-| 10.4 | Offline bzImage + initramfs Builder & vm-boot-linux in dom0> | todo | card: docs/cards/10.4.md |
+| 10.4 | Offline bzImage + initramfs Builder & vm-boot-linux in dom0> | done | gate-10.4 PASS attempt 2 (xtask/src/iso.rs generates bzImage+initramfs; vm-boot-linux in dom0 shell; mem free unchanged) |
 | 10.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-10 regression | todo | card: docs/cards/10.5.md |
