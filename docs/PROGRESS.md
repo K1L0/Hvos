@@ -58,7 +58,7 @@
 | 7.5 | docs/CHAN.md, docs/ABI.md, and Batch 3-7 regression | done | gate-7.5 PASS attempt 1 (ABI.md Batch 7 grants; CHAN.md ring layout fixed; Batch 3-6 regression green) |
 | 8.0 | hv-abi event & vIRQ hypercalls (EventBind, EventSend, VirqInject) | done | gate-8.0 PASS attempt 1 (Hc 27..29, EventBindReq, kernel NoSys stubs) |
 | 8.1 | VMCB virtual interrupt injection (V_IRQ / EVENTINJ) & VMEXIT_HLT wakeup | done | gate-8.1 PASS attempt 1 (sched::prepare_virq V_IRQ/EVENTINJ, VINTR+HLT exits; W3_VINTR=1<<4) |
-| 8.2 | Inter-domain event channels (EventBind, EventSend, VirqInject) | todo | card: docs/cards/8.2.md |
+| 8.2 | Inter-domain event channels (EventBind, EventSend, VirqInject) | done | gate-8.2 PASS attempt 1 (event.rs EVENTS table; EventBind/Send/VirqInject wired, cleanup in dom_destroy) |
 | 8.3 | CPUID (VMEXIT_CPUID = 0x72) & safe MSR virtualization | todo | card: docs/cards/8.3.md |
 | 8.4 | Event-driven irq-echo domU, cpuid, and irq-ping in dom0> | todo | card: docs/cards/8.4.md |
 | 8.5 | docs/VIRQ.md, docs/ABI.md, and Batch 3-8 regression | todo | card: docs/cards/8.5.md |

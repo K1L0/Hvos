@@ -86,8 +86,22 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
             crate::grant::unmap(hhdm, dom, gpa)
         }
         Some(Hc::GrantRevoke) => crate::grant::revoke(dom, dom.vcpu.regs.rdi),
-        // Stubs until card 8.2.
-        Some(Hc::EventBind | Hc::EventSend | Hc::VirqInject) => Err(Errno::NoSys),
+        Some(Hc::EventBind) => {
+            match read_struct::<hv_abi::EventBindReq>(hhdm, dom, dom.vcpu.regs.rdi) {
+                // The peer is the sender; the caller receives `vector`.
+                Ok(req) => crate::event::bind(req.peer_domid, dom.id, req.vector),
+                Err(e) => Err(e),
+            }
+        }
+        Some(Hc::EventSend) => match domid_arg(dom.vcpu.regs.rdi) {
+            Ok(peer) => crate::event::send(dom.id, peer, None),
+            Err(e) => Err(e),
+        },
+        Some(Hc::VirqInject) => match (domid_arg(dom.vcpu.regs.rdi), dom.vcpu.regs.rsi) {
+            (Ok(target), v) if v <= 0xFF => crate::event::inject(target, v as u8, None),
+            (Ok(_), _) => Err(Errno::Inval),
+            (Err(e), _) => Err(e),
+        },
         _ => Err(Errno::NoSys),
     };
     dom.vcpu.set_rax(hv_abi::encode(res) as u64);
@@ -219,6 +233,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomDestroy
             | Hc::DomList
             | Hc::Shutdown
+            | Hc::VirqInject
     )
 }
 
@@ -391,6 +406,7 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
     }
     // Drop grants/foreign mappings first so no domain keeps a PTE to freed frames.
     crate::grant::cleanup_domain(hhdm, id, Some(&mut *dom));
+    crate::event::cleanup_domain(id);
     let victim = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;

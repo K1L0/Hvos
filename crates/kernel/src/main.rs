@@ -7,6 +7,7 @@ mod boot;
 mod domain;
 #[cfg(feature = "selftest-echo")]
 mod echo;
+mod event;
 mod grant;
 mod guest;
 mod heap;
