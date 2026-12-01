@@ -318,7 +318,7 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 Outcome::Resume => continue,
                 o => return o,
             },
-            svm_defs::EXIT_MSR => match crate::cpuid::handle_msr(d, info1) {
+            svm_defs::EXIT_MSR => match crate::msr::handle_msr(d, info1) {
                 Outcome::Resume => continue,
                 o => return o,
             },

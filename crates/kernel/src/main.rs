@@ -18,6 +18,7 @@ mod hypercall;
 mod linux_loader;
 mod mem3;
 mod memory;
+mod msr;
 mod panic;
 mod payloads;
 #[cfg(any(feature = "selftest-cpl", feature = "selftest-domhc"))]

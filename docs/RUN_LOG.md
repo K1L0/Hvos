@@ -281,3 +281,5 @@ RESULT: stopped: earlier gate (3.2) broken independent of this task; a human mus
 DONE 10.5 2026-12-01T12:49:16Z
 START 11.0 2026-12-01T12:59:39Z
 DONE 11.0 gate-11.0 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 11.1 2026-12-01T14:15:43Z
+DONE 11.1 gate-11.1 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction
