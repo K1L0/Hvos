@@ -246,3 +246,5 @@ START 9.0 2026-12-01T05:14:27Z
 DONE 9.0 gate-9.0 PASS attempt 2 (attempt 1: my own bad test assertion for used_ring_offset(0)); guard --clean run after commit; ci.sh not run per instruction
 START 9.1 2026-12-01T05:16:08Z
 DONE 9.1 gate-9.1 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction
+START 9.2 2026-12-01T05:19:05Z
+DONE 9.2 gate-9.2 PASS attempt 1 (build-only gate); guard --clean run after commit; ci.sh not run per instruction

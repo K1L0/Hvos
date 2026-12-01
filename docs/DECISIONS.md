@@ -118,3 +118,4 @@
 - 8.5: VIRQ.md corrected to match code (EVT_EXT_INTR, W3_VINTR=1<<4, HLT with IF=0 = finished, ports unidirectional with caller as receiver, 0x4000_0002.. zeros, all wrmsr #GP); ABI.md gained Batch 8 section.
 - 9.0: virtio-defs::decode_pci_addr returns reg offset masked to dword (low 2 bits cleared); dom0-rt dep not added (not needed, not in card Files).
 - 9.1: PciBus (crates/kernel/src/pci.rs) is per-domain; sched.rs handles EXIT_IOIO only for 0xCF8..=0xCFF (other ports still 'unexpected exit' as before; sched had no UART IOIO path). BAR0 is a 64-byte I/O BAR (mask 0xFFFFFFC0|1). Gate 9.1 is build-only; runtime test comes in 9.4.
+- 9.2: virtqueue.rs is a pure RAM-slice walker (no Domain field; Domain has no ram_bytes, caller passes ram.len()). SplitVirtqueue::new(pfn, ram_len) rejects pfn 0 / footprint outside RAM; pop_chain consumes malformed chains (returns None); push_used returns Option<()>. mod virtqueue is #[allow(dead_code)] until 9.3 uses it.

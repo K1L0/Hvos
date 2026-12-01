@@ -26,6 +26,8 @@ mod pci;
 mod sched;
 #[cfg(feature = "shell")]
 mod shell;
+#[allow(dead_code)]
+mod virtqueue;
 
 #[cfg(not(feature = "shell"))]
 use arch_x86_64::cpu::qemu_exit;
