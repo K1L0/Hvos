@@ -181,3 +181,5 @@ START 4.4 2026-12-01T02:06:55Z
 DONE 4.4 gate-4.4 PASS attempt 2 (attempt 1: sched lacked [npf] line, added to sched.rs per DECISIONS); guard --clean run after commit; ci.sh not run per instruction
 START 4.5 2026-12-01T02:12:38Z
 DONE 4.5 gate-4.5 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 5.0 2026-12-01T02:34:40Z
+DONE 5.0 gate-5.0 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction

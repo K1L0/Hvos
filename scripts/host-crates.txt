@@ -5,3 +5,4 @@ npt
 gmem
 hv-abi
 hvsh
+elf64
