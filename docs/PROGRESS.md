@@ -38,3 +38,9 @@
 | 4.3 | vm-create, vm-list, vm-run | done | gate-4.3 PASS attempt 1 (KVM + TCG refusal); domain table + sched::run_selected |
 | 4.4 | vm-kill and leak-free teardown | done | gate-4.4 PASS attempt 2 (KVM); Recorder+free_all teardown; sched prints [npf] line |
 | 4.5 | Demo session, docs, regression | done | gate-4.5 PASS attempt 1 (KVM, re-ran all Batch 3 gates); SHELL.md "Try it" added |
+| 5.0 | elf64 crate (no_std ELF64 parser & loader) | todo | card: docs/cards/5.0.md |
+| 5.1 | SysInfo & ConsoleRead hypercalls + CPL!=0 #GP test | todo | card: docs/cards/5.1.md |
+| 5.2 | Domain-control hypercalls (DomCreate..Shutdown) | todo | card: docs/cards/5.2.md |
+| 5.3 | dom0-rt guest crate & xtask iso module bundling | todo | card: docs/cards/5.3.md |
+| 5.4 | Boot dom0 from Limine module (--features dom0) | todo | card: docs/cards/5.4.md |
+| 5.5 | Docs, ABI GPA map update, and regression | todo | card: docs/cards/5.5.md |

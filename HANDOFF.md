@@ -229,3 +229,9 @@ and tests that define an API are committed first as fixed files whose sha256 is 
 - New fixed test: crates/hvsh/tests/hvsh.rs (protected by scripts/guard.sh). scripts/lib.sh gained expect_after_prompt (human edit).
 - Scripted serial input in tests: `cargo xtask test-qemu --input '<text>'` (QEMU chardev file input-path; every script starts with \r\r\r).
 - The shell lives inside the hypervisor behind `--features shell`; try it with `cargo xtask shell` after card 4.2.
+
+## Update: Batch 5 staged (ELF64 loader, domain hypercalls, and `dom0-rt`)
+- Batch 4 is done (tag batch4-done). Batch 5 cards are docs/cards/5.0.md .. 5.5.md; reference: docs/DOM0.md; rules: docs/AUTORUN.md
+  (the Batch 4 queue is docs/AUTORUN-batch4.md).
+- New fixed test: crates/elf64/tests/elf64.rs (protected by scripts/guard.sh).
+- Privilege separation: `dom0-rt` builds as `boot/dom0.elf` inside `target/hvos.iso` and boots under `--features dom0` as Domain 1 (`privileged = true`), spawning and destroying an unprivileged `domU` via `hv-abi` hypercalls.
