@@ -193,6 +193,164 @@ echo_start:
     ret
 30: .ascii "[echo-svc] grant_ref="
 echo_end:
+
+    .balign 16
+    .global irq_start
+    .global irq_end
+irq_start:
+    mov rsp, 0xF0000
+    cld
+    # zero IDT/GDT/scratch page 0x84000..0x85000 and the wake flag
+    mov edi, 0x84000
+    mov ecx, 512
+    xor eax, eax
+    rep stosq
+    mov byte ptr [0x82000], 0
+    # GDT at 0x84800: null, code64 (0x08), data (0x10); GDTR at 0x84f00
+    movabs rax, 0x00AF9A000000FFFF
+    mov qword ptr [0x84808], rax
+    movabs rax, 0x00CF92000000FFFF
+    mov qword ptr [0x84810], rax
+    mov word ptr [0x84f00], 23
+    mov qword ptr [0x84f02], 0x84800
+    lgdt [0x84f00]
+    # IDT at 0x84000; interrupt gate for vector 0x40 at +0x400; IDTR at 0x84f10
+    lea rax, [rip + 40f]
+    mov word ptr [0x84400], ax
+    mov word ptr [0x84402], 0x08
+    mov byte ptr [0x84405], 0x8e
+    shr rax, 16
+    mov word ptr [0x84406], ax
+    shr rax, 16
+    mov dword ptr [0x84408], eax
+    mov word ptr [0x84f10], 0x40f
+    mov qword ptr [0x84f12], 0x84000
+    lidt [0x84f10]
+    # request ring (0x80000) and response ring (0x80800): magic, cap, head, tail
+    mov ebx, 0x80000
+    mov dword ptr [rbx], 0x48564348
+    mov dword ptr [rbx + 4], 1984
+    mov dword ptr [rbx + 8], 0
+    mov dword ptr [rbx + 12], 0
+    mov dword ptr [rbx + 0x800], 0x48564348
+    mov dword ptr [rbx + 0x804], 1984
+    mov dword ptr [rbx + 0x808], 0
+    mov dword ptr [rbx + 0x80c], 0
+    # GrantOffer(gpa = 0x80000, flags = WRITE)
+    mov eax, 22
+    mov edi, 0x80000
+    mov esi, 1
+    vmmcall
+    # EventBind(peer_domid = 1, vector = 0x40) request at 0x84f20
+    mov dword ptr [0x84f20], 1
+    mov dword ptr [0x84f24], 0x40
+    mov eax, 27
+    mov edi, 0x84f20
+    xor esi, esi
+    vmmcall
+1:
+    sti
+    hlt
+    cmp byte ptr [0x82000], 0
+    je 1b
+    mov byte ptr [0x82000], 0
+    # request ring: r12 = head, r13 = tail
+    mov r12d, dword ptr [rbx + 8]
+    mov r13d, dword ptr [rbx + 12]
+    cmp r12d, r13d
+    je 1b
+    cmp r12d, 1984
+    jae 8f
+    cmp r13d, 1984
+    jae 8f
+    lea r14, [rbx + 64]
+    mov r15d, r12d
+    call 20f
+    movzx r8d, al
+    call 20f
+    shl eax, 8
+    or r8d, eax
+    cmp r8d, 1000
+    ja 8f
+    xor r9d, r9d
+7:
+    cmp r9d, r8d
+    jae 10f
+    call 20f
+    mov byte ptr [r9 + 0x8100a], al
+    inc r9d
+    jmp 7b
+8:
+    # corrupt/oversized request: drop everything queued
+    mov dword ptr [rbx + 8], r13d
+    jmp 1b
+10:
+    mov dword ptr [rbx + 8], r15d
+    # reply = "irq-echo: " + message at 0x81000
+    mov dword ptr [0x81000], 0x2d717269
+    mov dword ptr [0x81004], 0x6f686365
+    mov word ptr [0x81008], 0x203a
+    # response ring at r11 = 0x80800: free = 1983 - ((tail + 1984 - head) % 1984)
+    lea r11, [rbx + 0x800]
+    mov edx, dword ptr [r11 + 8]
+    mov r15d, dword ptr [r11 + 12]
+    cmp edx, 1984
+    jae 1b
+    cmp r15d, 1984
+    jae 1b
+    mov eax, r15d
+    add eax, 1984
+    sub eax, edx
+    cmp eax, 1984
+    jb 11f
+    sub eax, 1984
+11:
+    mov ecx, 1983
+    sub ecx, eax
+    lea r10d, [r8 + 10]
+    lea eax, [r10 + 2]
+    cmp eax, ecx
+    ja 1b
+    lea r14, [r11 + 64]
+    mov eax, r10d
+    call 21f
+    mov eax, r10d
+    shr eax, 8
+    call 21f
+    xor r9d, r9d
+12:
+    cmp r9d, r10d
+    jae 13f
+    movzx eax, byte ptr [r9 + 0x81000]
+    call 21f
+    inc r9d
+    jmp 12b
+13:
+    mov dword ptr [r11 + 12], r15d
+    jmp 1b
+20:
+    # read one ring byte: al = [r14 + r15], r15 = (r15 + 1) % 1984
+    movzx eax, byte ptr [r14 + r15]
+    inc r15d
+    cmp r15d, 1984
+    jb 22f
+    xor r15d, r15d
+22:
+    ret
+21:
+    # write one ring byte: [r14 + r15] = al, r15 = (r15 + 1) % 1984
+    mov byte ptr [r14 + r15], al
+    inc r15d
+    cmp r15d, 1984
+    jb 23f
+    xor r15d, r15d
+23:
+    ret
+40:
+    # ISR for vector 0x40: flag the main loop, return
+    mov byte ptr [0x82000], 1
+    iretq
+irq_end:
 "#
 );
 
@@ -203,6 +361,8 @@ unsafe extern "C" {
     static spin_end: u8;
     static echo_start: u8;
     static echo_end: u8;
+    static irq_start: u8;
+    static irq_end: u8;
 }
 
 /// Line-buffered console writer over `Hc::ConsoleWrite`.
@@ -257,13 +417,23 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-create",
-        usage: "vm-create <hello|npf|spin|echo-svc> [name]",
+        usage: "vm-create <hello|npf|spin|echo-svc|irq-echo> [name]",
         help: "create a domain",
     },
     CmdSpec {
         name: "chan-ping",
         usage: "chan-ping <id> <text>",
         help: "send text to an echo-svc domain over its grant channel",
+    },
+    CmdSpec {
+        name: "irq-ping",
+        usage: "irq-ping <id> <text>",
+        help: "send text to an irq-echo domain and wake it with a virtual interrupt",
+    },
+    CmdSpec {
+        name: "cpuid",
+        usage: "cpuid",
+        help: "query the hypervisor CPUID signature leaf",
     },
     CmdSpec {
         name: "vm-list",
@@ -340,6 +510,7 @@ fn payload(kind: &str) -> Option<(u64, u64)> {
         "npf" => (&raw const npf_start, &raw const npf_end),
         "spin" => (&raw const spin_start, &raw const spin_end),
         "echo-svc" => (&raw const echo_start, &raw const echo_end),
+        "irq-echo" => (&raw const irq_start, &raw const irq_end),
         _ => return None,
     };
     Some((s as u64, e as u64 - s as u64))
@@ -354,6 +525,8 @@ fn parse_id(s: &str) -> Result<u64, CmdError> {
 pub struct Dom0Backend {
     /// `(domid, grant_ref)` of each live echo-svc domain (0 = free slot).
     echo: [(u32, u32); MAX_DOMS],
+    /// Same for irq-echo domains.
+    irq: [(u32, u32); MAX_DOMS],
     /// Next grant_ref the hypervisor will hand out (global, monotonic, starts at 1).
     next_ref: u32,
 }
@@ -362,6 +535,7 @@ impl Dom0Backend {
     pub const fn new() -> Self {
         Dom0Backend {
             echo: [(0, 0); MAX_DOMS],
+            irq: [(0, 0); MAX_DOMS],
             next_ref: 1,
         }
     }
@@ -415,6 +589,18 @@ impl Dom0Backend {
             }
             // Only echo-svc offers grants, so the hypervisor's global counter is mirrored here.
             if let Some(slot) = self.echo.iter_mut().find(|e| e.0 == 0) {
+                *slot = (id as u32, self.next_ref);
+            }
+            self.next_ref += 1;
+        }
+        if kind == "irq-echo" {
+            // One slice so the guest sets up its IDT, grant and event binding, then halts.
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+            if let Some(slot) = self.irq.iter_mut().find(|e| e.0 == 0) {
                 *slot = (id as u32, self.next_ref);
             }
             self.next_ref += 1;
@@ -478,16 +664,48 @@ impl Dom0Backend {
     }
 
     fn chan_ping(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        self.ping(args, out, false)
+    }
+
+    fn irq_ping(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        self.ping(args, out, true)
+    }
+
+    fn cpuid(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        // The hypervisor intercepts and emulates CPUID.
+        let r = core::arch::x86_64::__cpuid(0x4000_0000);
+        let mut sig = [0u8; 12];
+        sig[0..4].copy_from_slice(&r.ebx.to_le_bytes());
+        sig[4..8].copy_from_slice(&r.ecx.to_le_bytes());
+        sig[8..12].copy_from_slice(&r.edx.to_le_bytes());
+        let _ = writeln!(
+            out,
+            "cpuid: leaf=0x40000000 sig={} max=0x{:x}",
+            core::str::from_utf8(&sig).unwrap_or("?"),
+            r.eax
+        );
+        Ok(())
+    }
+
+    fn ping(&mut self, args: &[&str], out: &mut dyn Write, irq: bool) -> Result<(), CmdError> {
         let [id, text] = args else {
             return Err(CmdError::Usage);
         };
         let id = parse_id(id)?;
-        let grant_ref = self
-            .echo
-            .iter()
-            .find(|e| e.0 as u64 == id)
-            .map(|e| e.1)
-            .ok_or(CmdError::Msg("not an echo-svc domain"))?;
+        let table = if irq { &self.irq } else { &self.echo };
+        let grant_ref =
+            table
+                .iter()
+                .find(|e| e.0 as u64 == id)
+                .map(|e| e.1)
+                .ok_or(CmdError::Msg(if irq {
+                    "not an irq-echo domain"
+                } else {
+                    "not an echo-svc domain"
+                }))?;
         let req = GrantMapReq {
             owner_domid: id as u32,
             grant_ref,
@@ -500,19 +718,20 @@ impl Dom0Backend {
             return Err(errmsg(r));
         }
         let mut reply = [0u8; REPLY_MAX];
-        let res = Self::exchange(id, text.as_bytes(), &mut reply);
+        let res = Self::exchange(id, text.as_bytes(), &mut reply, irq);
         hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
         let n = res?;
         let _ = writeln!(
             out,
-            "chan-ping reply: {}",
+            "{}-ping reply: {}",
+            if irq { "irq" } else { "chan" },
             core::str::from_utf8(&reply[..n]).unwrap_or("?")
         );
         Ok(())
     }
 
     /// With the grant page mapped at `FOREIGN_GPA`: send `msg`, run the service, read the reply.
-    fn exchange(id: u64, msg: &[u8], reply: &mut [u8]) -> Result<usize, CmdError> {
+    fn exchange(id: u64, msg: &[u8], reply: &mut [u8], irq: bool) -> Result<usize, CmdError> {
         // SAFETY: GrantMap succeeded, so FOREIGN_GPA is a mapped 4 KiB page; the echo-svc peer
         // is the only other party and the rings are SPSC with dom0 as request producer.
         let Some((req, resp)) = (unsafe { hvchan::Channel::from_page(FOREIGN_GPA as *mut u8) })
@@ -521,6 +740,12 @@ impl Dom0Backend {
         };
         req.try_send(msg)
             .map_err(|_| CmdError::Msg("message too large or channel full"))?;
+        if irq {
+            let r = hc(Hc::EventSend, id, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
         let r = hc(Hc::DomUnpause, id, 0);
         if r < 0 {
             return Err(errmsg(r));
@@ -544,6 +769,9 @@ impl Dom0Backend {
         for e in self.echo.iter_mut().filter(|e| e.0 as u64 == id) {
             *e = (0, 0);
         }
+        for e in self.irq.iter_mut().filter(|e| e.0 as u64 == id) {
+            *e = (0, 0);
+        }
         let _ = writeln!(out, "killed domain {}", id);
         Ok(())
     }
@@ -561,6 +789,8 @@ impl Backend for Dom0Backend {
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),
             "chan-ping" => self.chan_ping(args, out),
+            "irq-ping" => self.irq_ping(args, out),
+            "cpuid" => self.cpuid(args, out),
             "sys-info" | "mem" if !args.is_empty() => Err(CmdError::Usage),
             "sys-info" => {
                 let s = sysinfo()?;
