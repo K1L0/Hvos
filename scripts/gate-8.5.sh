@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+source "$(dirname "$0")/lib.sh"
+grep -q "EventBind" docs/ABI.md || fail "docs/ABI.md must document EventBind"
+grep -q "HvosHvosHvos" docs/VIRQ.md || fail "docs/VIRQ.md must document CPUID leaf 0x40000000"
+bash scripts/gate-all.sh 3. || fail "Batch 3 regression"
+bash scripts/gate-all.sh 4. || fail "Batch 4 regression"
+bash scripts/gate-all.sh 5. || fail "Batch 5 regression"
+bash scripts/gate-all.sh 6. || fail "Batch 6 regression"
+bash scripts/gate-all.sh 7. || fail "Batch 7 regression"
+pass "8.5"

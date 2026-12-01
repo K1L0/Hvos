@@ -247,3 +247,9 @@ and tests that define an API are committed first as fixed files whose sha256 is 
   (the Batch 6 queue is docs/AUTORUN-batch6.md).
 - Grants: `GrantOffer`, `GrantMap`, `GrantUnmap`, `GrantRevoke` map `domU` frames into `dom0` NPT safely and tear down on `DomDestroy`.
 - Channels: `crates/hvchan` (`#![no_std]`) provides a TOCTOU-safe SPSC ring buffer over grant-mapped pages (`chan-ping` in `dom0>`).
+
+## Update: Batch 8 staged (Virtual Interrupt Injection, Event Channels & CPUID/MSR Virtualization)
+- Batch 7 is done (tag batch7-done). Batch 8 cards are docs/cards/8.0.md .. 8.5.md; reference: docs/VIRQ.md; rules: docs/AUTORUN.md
+  (the Batch 7 queue is docs/AUTORUN-batch7.md).
+- Virtual Interrupts: `EventBind`, `EventSend`, `VirqInject` deliver vector `>= 32` via `EVENTINJ` / `V_IRQ` and wake `VMEXIT_HLT` guests cleanly.
+- CPUID & MSRs: `VMEXIT_CPUID` exposes leaves `0x4000_0000..=0x4000_0001` (`HvosHvosHvos` / `HV#1`) and masks nested `SVM` capability bits.

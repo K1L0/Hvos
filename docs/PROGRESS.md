@@ -56,3 +56,9 @@
 | 7.3 | echo-svc domU & chan-ping command in dom0> | done | gate-7.3 PASS attempt 1 (asm echo-svc blob, vm-create echo-svc, chan-ping) |
 | 7.4 | Revocation & abrupt vm-kill hardening gate | done | gate-7.4 PASS attempt 2 (grant::reclaim_tables frees empty recorded NPT tables; zero frame drift) |
 | 7.5 | docs/CHAN.md, docs/ABI.md, and Batch 3-7 regression | done | gate-7.5 PASS attempt 1 (ABI.md Batch 7 grants; CHAN.md ring layout fixed; Batch 3-6 regression green) |
+| 8.0 | hv-abi event & vIRQ hypercalls (EventBind, EventSend, VirqInject) | todo | card: docs/cards/8.0.md |
+| 8.1 | VMCB virtual interrupt injection (V_IRQ / EVENTINJ) & VMEXIT_HLT wakeup | todo | card: docs/cards/8.1.md |
+| 8.2 | Inter-domain event channels (EventBind, EventSend, VirqInject) | todo | card: docs/cards/8.2.md |
+| 8.3 | CPUID (VMEXIT_CPUID = 0x72) & safe MSR virtualization | todo | card: docs/cards/8.3.md |
+| 8.4 | Event-driven irq-echo domU, cpuid, and irq-ping in dom0> | todo | card: docs/cards/8.4.md |
+| 8.5 | docs/VIRQ.md, docs/ABI.md, and Batch 3-8 regression | todo | card: docs/cards/8.5.md |
