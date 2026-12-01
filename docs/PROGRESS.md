@@ -53,6 +53,6 @@
 | 7.0 | hv-abi grant hypercalls & descriptors | done | gate-7.0 PASS attempt 1 (Hc 22..=25, GrantMapReq, kernel NoSys stub) |
 | 7.1 | Kernel grant table & safe NPT foreign mapping | done | gate-7.1 PASS attempt 1 (grant.rs table, Grant* hypercalls, cleanup_domain in DomDestroy) |
 | 7.2 | crates/hvchan (#![no_std] lock-free SPSC ring channel) | done | gate-7.2 PASS attempt 1 (hvchan SPSC ring, 8 host tests) |
-| 7.3 | echo-svc domU & chan-ping command in dom0> | todo | card: docs/cards/7.3.md |
+| 7.3 | echo-svc domU & chan-ping command in dom0> | done | gate-7.3 PASS attempt 1 (asm echo-svc blob, vm-create echo-svc, chan-ping) |
 | 7.4 | Revocation & abrupt vm-kill hardening gate | todo | card: docs/cards/7.4.md |
 | 7.5 | docs/CHAN.md, docs/ABI.md, and Batch 3-7 regression | todo | card: docs/cards/7.5.md |

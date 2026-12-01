@@ -2,6 +2,7 @@
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 
+use hv_abi::GrantMapReq;
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, LineEditor, Outcome};
 
@@ -14,6 +15,12 @@ const MAX_DOMS: usize = 8;
 const CHILD_PAGES: u64 = 256;
 /// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
 const CHUNK: usize = 128;
+/// Request struct for `Hc::GrantMap`, in dom0 RAM after the other staging buffers.
+const GRANTREQ_GPA: u64 = 0x0019_4000;
+/// Where dom0 maps a domU's grant page (outside dom0's own 2 MiB RAM).
+const FOREIGN_GPA: u64 = 0x0020_0000;
+/// Largest echo reply dom0 reads back.
+const REPLY_MAX: usize = 256;
 
 global_asm!(
     r#"
@@ -35,6 +42,157 @@ spin_start:
 2:
     jmp 2b
 spin_end:
+
+    .balign 16
+    .global echo_start
+    .global echo_end
+echo_start:
+    mov rsp, 0xF0000
+    mov ebx, 0x80000
+    # init request ring (0x80000) and response ring (0x80800): magic, cap, head, tail
+    mov dword ptr [rbx], 0x48564348
+    mov dword ptr [rbx + 4], 1984
+    mov dword ptr [rbx + 8], 0
+    mov dword ptr [rbx + 12], 0
+    mov dword ptr [rbx + 0x800], 0x48564348
+    mov dword ptr [rbx + 0x804], 1984
+    mov dword ptr [rbx + 0x808], 0
+    mov dword ptr [rbx + 0x80c], 0
+    # GrantOffer(gpa = 0x80000, flags = WRITE)
+    mov eax, 22
+    mov edi, 0x80000
+    mov esi, 1
+    vmmcall
+    # "[echo-svc] grant_ref=<n>\n" at 0x81000
+    lea rsi, [rip + 30f]
+    mov edi, 0x81000
+    mov ecx, 21
+    cld
+    rep movsb
+    mov r8, rax
+    xor ecx, ecx
+4:
+    xor edx, edx
+    mov rax, r8
+    mov r9d, 10
+    div r9
+    mov r8, rax
+    add edx, 48
+    push rdx
+    inc ecx
+    test r8, r8
+    jnz 4b
+5:
+    pop rdx
+    mov byte ptr [rdi], dl
+    inc rdi
+    dec ecx
+    jnz 5b
+    mov byte ptr [rdi], 10
+    inc rdi
+    mov esi, edi
+    sub esi, 0x81000
+    mov edi, 0x81000
+    mov eax, 1
+    vmmcall
+    mov eax, 3
+    vmmcall
+6:
+    # request ring: r12 = head, r13 = tail
+    mov r12d, dword ptr [rbx + 8]
+    mov r13d, dword ptr [rbx + 12]
+    cmp r12d, r13d
+    je 9f
+    cmp r12d, 1984
+    jae 8f
+    cmp r13d, 1984
+    jae 8f
+    lea r14, [rbx + 64]
+    mov r15d, r12d
+    call 20f
+    movzx r8d, al
+    call 20f
+    shl eax, 8
+    or r8d, eax
+    cmp r8d, 1000
+    ja 8f
+    xor r9d, r9d
+7:
+    cmp r9d, r8d
+    jae 10f
+    call 20f
+    mov byte ptr [r9 + 0x81006], al
+    inc r9d
+    jmp 7b
+8:
+    # corrupt/oversized request: drop everything queued
+    mov dword ptr [rbx + 8], r13d
+    jmp 9f
+10:
+    mov dword ptr [rbx + 8], r15d
+    mov dword ptr [0x81000], 0x6f686365
+    mov word ptr [0x81004], 0x203a
+    # response ring at r11 = 0x80800: free = 1983 - ((tail + 1984 - head) % 1984)
+    lea r11, [rbx + 0x800]
+    mov edx, dword ptr [r11 + 8]
+    mov r15d, dword ptr [r11 + 12]
+    cmp edx, 1984
+    jae 9f
+    cmp r15d, 1984
+    jae 9f
+    mov eax, r15d
+    add eax, 1984
+    sub eax, edx
+    cmp eax, 1984
+    jb 11f
+    sub eax, 1984
+11:
+    mov ecx, 1983
+    sub ecx, eax
+    lea r10d, [r8 + 6]
+    lea eax, [r10 + 2]
+    cmp eax, ecx
+    ja 9f
+    lea r14, [r11 + 64]
+    mov eax, r10d
+    call 21f
+    mov eax, r10d
+    shr eax, 8
+    call 21f
+    xor r9d, r9d
+12:
+    cmp r9d, r10d
+    jae 13f
+    movzx eax, byte ptr [r9 + 0x81000]
+    call 21f
+    inc r9d
+    jmp 12b
+13:
+    mov dword ptr [r11 + 12], r15d
+9:
+    mov eax, 3
+    vmmcall
+    jmp 6b
+20:
+    # read one ring byte: al = [r14 + r15], r15 = (r15 + 1) % 1984
+    movzx eax, byte ptr [r14 + r15]
+    inc r15d
+    cmp r15d, 1984
+    jb 22f
+    xor r15d, r15d
+22:
+    ret
+21:
+    # write one ring byte: [r14 + r15] = al, r15 = (r15 + 1) % 1984
+    mov byte ptr [r14 + r15], al
+    inc r15d
+    cmp r15d, 1984
+    jb 23f
+    xor r15d, r15d
+23:
+    ret
+30: .ascii "[echo-svc] grant_ref="
+echo_end:
 "#
 );
 
@@ -43,6 +201,8 @@ unsafe extern "C" {
     static npf_end: u8;
     static spin_start: u8;
     static spin_end: u8;
+    static echo_start: u8;
+    static echo_end: u8;
 }
 
 /// Line-buffered console writer over `Hc::ConsoleWrite`.
@@ -97,8 +257,13 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-create",
-        usage: "vm-create <hello|npf|spin> [name]",
+        usage: "vm-create <hello|npf|spin|echo-svc> [name]",
         help: "create a domain",
+    },
+    CmdSpec {
+        name: "chan-ping",
+        usage: "chan-ping <id> <text>",
+        help: "send text to an echo-svc domain over its grant channel",
     },
     CmdSpec {
         name: "vm-list",
@@ -174,6 +339,7 @@ fn payload(kind: &str) -> Option<(u64, u64)> {
         "hello" => (&raw const hello_start, &raw const hello_end),
         "npf" => (&raw const npf_start, &raw const npf_end),
         "spin" => (&raw const spin_start, &raw const spin_end),
+        "echo-svc" => (&raw const echo_start, &raw const echo_end),
         _ => return None,
     };
     Some((s as u64, e as u64 - s as u64))
@@ -185,9 +351,21 @@ fn parse_id(s: &str) -> Result<u64, CmdError> {
         .map_err(|_| CmdError::Msg("no such domain"))
 }
 
-pub struct Dom0Backend;
+pub struct Dom0Backend {
+    /// `(domid, grant_ref)` of each live echo-svc domain (0 = free slot).
+    echo: [(u32, u32); MAX_DOMS],
+    /// Next grant_ref the hypervisor will hand out (global, monotonic, starts at 1).
+    next_ref: u32,
+}
 
 impl Dom0Backend {
+    pub const fn new() -> Self {
+        Dom0Backend {
+            echo: [(0, 0); MAX_DOMS],
+            next_ref: 1,
+        }
+    }
+
     fn vm_create(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         if args.is_empty() || args.len() > 2 {
             return Err(CmdError::Usage);
@@ -227,6 +405,19 @@ impl Dom0Backend {
         if r < 0 {
             hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(r));
+        }
+        if kind == "echo-svc" {
+            // One slice so the guest initialises its rings and offers its grant.
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+            // Only echo-svc offers grants, so the hypervisor's global counter is mirrored here.
+            if let Some(slot) = self.echo.iter_mut().find(|e| e.0 == 0) {
+                *slot = (id as u32, self.next_ref);
+            }
+            self.next_ref += 1;
         }
         // The hypervisor picks "d<id>" for an empty name, so read the real one back.
         let mut list = [None; MAX_DOMS];
@@ -286,6 +477,61 @@ impl Dom0Backend {
         Ok(())
     }
 
+    fn chan_ping(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let [id, text] = args else {
+            return Err(CmdError::Usage);
+        };
+        let id = parse_id(id)?;
+        let grant_ref = self
+            .echo
+            .iter()
+            .find(|e| e.0 as u64 == id)
+            .map(|e| e.1)
+            .ok_or(CmdError::Msg("not an echo-svc domain"))?;
+        let req = GrantMapReq {
+            owner_domid: id as u32,
+            grant_ref,
+            local_gpa: FOREIGN_GPA,
+        };
+        // SAFETY: GRANTREQ_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, req) };
+        let r = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let mut reply = [0u8; REPLY_MAX];
+        let res = Self::exchange(id, text.as_bytes(), &mut reply);
+        hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
+        let n = res?;
+        let _ = writeln!(
+            out,
+            "chan-ping reply: {}",
+            core::str::from_utf8(&reply[..n]).unwrap_or("?")
+        );
+        Ok(())
+    }
+
+    /// With the grant page mapped at `FOREIGN_GPA`: send `msg`, run the service, read the reply.
+    fn exchange(id: u64, msg: &[u8], reply: &mut [u8]) -> Result<usize, CmdError> {
+        // SAFETY: GrantMap succeeded, so FOREIGN_GPA is a mapped 4 KiB page; the echo-svc peer
+        // is the only other party and the rings are SPSC with dom0 as request producer.
+        let Some((req, resp)) = (unsafe { hvchan::Channel::from_page(FOREIGN_GPA as *mut u8) })
+        else {
+            return Err(CmdError::Msg("channel not initialised"));
+        };
+        req.try_send(msg)
+            .map_err(|_| CmdError::Msg("message too large or channel full"))?;
+        let r = hc(Hc::DomUnpause, id, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        match resp.try_recv(reply) {
+            Ok(Some(n)) => Ok(n),
+            Ok(None) => Err(CmdError::Msg("no reply")),
+            Err(_) => Err(CmdError::Msg("bad reply")),
+        }
+    }
+
     fn vm_kill(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         let [id] = args else {
             return Err(CmdError::Usage);
@@ -294,6 +540,9 @@ impl Dom0Backend {
         let r = hc(Hc::DomDestroy, id, 0);
         if r < 0 {
             return Err(errmsg(r));
+        }
+        for e in self.echo.iter_mut().filter(|e| e.0 as u64 == id) {
+            *e = (0, 0);
         }
         let _ = writeln!(out, "killed domain {}", id);
         Ok(())
@@ -311,6 +560,7 @@ impl Backend for Dom0Backend {
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),
+            "chan-ping" => self.chan_ping(args, out),
             "sys-info" | "mem" if !args.is_empty() => Err(CmdError::Usage),
             "sys-info" => {
                 let s = sysinfo()?;
@@ -338,7 +588,7 @@ impl Backend for Dom0Backend {
 /// Interactive loop: never returns; `quit` prints "bye" and shuts the hypervisor down.
 pub fn run() -> ! {
     let mut out = Console::new();
-    let mut be = Dom0Backend;
+    let mut be = Dom0Backend::new();
     let mut ed = LineEditor::new();
     let _ = out.write_str("dom0> ");
     loop {

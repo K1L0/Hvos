@@ -221,3 +221,5 @@ START 7.1 2026-12-01T04:10:51Z
 DONE 7.1 gate-7.1 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
 START 7.2 2026-12-01T04:14:27Z
 DONE 7.2 gate-7.2 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 7.3 2026-12-01T04:17:00Z
+DONE 7.3 gate-7.3 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction

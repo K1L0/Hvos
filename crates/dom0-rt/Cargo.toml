@@ -12,6 +12,7 @@ bench = false
 
 [dependencies]
 hv-abi = { path = "../hv-abi" }
+hvchan = { path = "../hvchan" }
 hvsh = { path = "../hvsh", optional = true }
 
 [features]
