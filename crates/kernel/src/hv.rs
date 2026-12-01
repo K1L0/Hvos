@@ -224,6 +224,41 @@ pub fn phase3(hhdm: u64) {
     arch_x86_64::serial_println!("[hvos] Phase 3 complete");
 }
 
+/// Card 5.1 selftest: a ring-3 guest executes VMMCALL; the hypervisor must inject #GP(0).
+#[cfg(feature = "selftest-cpl")]
+pub fn selftest_cpl(hhdm: u64) {
+    let caps = match svm::probe() {
+        Ok(c) if c.npt => c,
+        _ => {
+            arch_x86_64::serial_println!("[npt] unsupported, skipping cpl selftest");
+            return;
+        }
+    };
+    let mut src = KernelFrames;
+    if let Err(e) = svm::enable(&mut src) {
+        arch_x86_64::serial_println!("[svm] cpl selftest enable failed: {:?}", e);
+        return;
+    }
+    let dom = crate::domain::Domain::create(
+        hhdm,
+        caps,
+        1,
+        1,
+        alloc::string::String::new(),
+        "cpl",
+        crate::payloads5::cpl3_vmmcall(),
+    );
+    let mut doms = alloc::vec![dom];
+    crate::sched::run_selected(hhdm, &mut doms, None);
+    let died = doms[0].status == crate::domain::Status::Died;
+    svm::disable();
+    if died {
+        arch_x86_64::serial_println!("[hvos] cpl selftest ok");
+    } else {
+        arch_x86_64::serial_println!("[hvos] cpl selftest FAILED (guest was not stopped)");
+    }
+}
+
 /// Build a one-RAM (1 MiB, GPA 0) own-address-space NPT guest running `payload` at GPA 0x1000.
 pub(crate) fn build_guest(
     hhdm: u64,

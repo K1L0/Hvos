@@ -5,6 +5,13 @@ use crate::hypercall::{self, Outcome};
 
 const MAX_DOMAINS: usize = 8;
 
+static NR_DOMAINS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Number of live (not died) domains seen by the most recent scheduler run.
+pub fn nr_domains() -> u32 {
+    NR_DOMAINS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Run until every domain has finished or died.
 pub fn run(hhdm: u64, doms: &mut [Domain]) {
     run_selected(hhdm, doms, None);
@@ -20,6 +27,10 @@ pub fn run_selected(hhdm: u64, doms: &mut [Domain], only: Option<u32>) -> bool {
         alive[i] = d.status == Status::Ready && only.is_none_or(|id| id == d.id);
         started |= alive[i];
     }
+    NR_DOMAINS.store(
+        doms.iter().filter(|d| d.status != Status::Died).count() as u32,
+        core::sync::atomic::Ordering::Relaxed,
+    );
     if !started {
         return false;
     }
@@ -66,6 +77,13 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 o => return o,
             },
             svm_defs::EXIT_HLT => return Outcome::Halt,
+            svm_defs::EXIT_SHUTDOWN => {
+                arch_x86_64::serial_println!(
+                    "[sched] d{} died: guest shutdown (triple fault)",
+                    d.id
+                );
+                return Outcome::Fatal;
+            }
             svm_defs::EXIT_NPF => {
                 let n = svm_defs::NpfInfo::decode(info1, info2);
                 arch_x86_64::serial_println!(

@@ -15,6 +15,8 @@ mod mem3;
 mod memory;
 mod panic;
 mod payloads;
+#[cfg(feature = "selftest-cpl")]
+mod payloads5;
 mod sched;
 #[cfg(feature = "shell")]
 mod shell;
@@ -195,6 +197,8 @@ pub extern "C" fn _start() -> ! {
     // or disabled by firmware (prints a skip message and returns).
     hv::phase2(hhdm.offset);
     hv::phase3(hhdm.offset);
+    #[cfg(feature = "selftest-cpl")]
+    hv::selftest_cpl(hhdm.offset);
     #[cfg(feature = "shell")]
     shell::run();
 
