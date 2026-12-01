@@ -61,4 +61,4 @@
 | 8.2 | Inter-domain event channels (EventBind, EventSend, VirqInject) | done | gate-8.2 PASS attempt 1 (event.rs EVENTS table; EventBind/Send/VirqInject wired, cleanup in dom_destroy) |
 | 8.3 | CPUID (VMEXIT_CPUID = 0x72) & safe MSR virtualization | done | gate-8.3 PASS attempt 1 (cpuid.rs: CPUID leaves + safe rdmsr, #GP otherwise; wired in sched) |
 | 8.4 | Event-driven irq-echo domU, cpuid, and irq-ping in dom0> | done | gate-8.4 PASS attempt 1 (KVM; shell.rs irq-echo payload, irq-ping, cpuid) |
-| 8.5 | docs/VIRQ.md, docs/ABI.md, and Batch 3-8 regression | todo | card: docs/cards/8.5.md |
+| 8.5 | docs/VIRQ.md, docs/ABI.md, and Batch 3-8 regression | done | gate-8.5 PASS attempt 1 (ABI.md Batch 8 section; VIRQ.md corrected to match code; Batch 3-7 regression green) |

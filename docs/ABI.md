@@ -22,6 +22,9 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 23 | GrantMap |
 | 24 | GrantUnmap |
 | 25 | GrantRevoke |
+| 27 | EventBind |
+| 28 | EventSend |
+| 29 | VirqInject |
 | 31 | Shutdown |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
@@ -37,6 +40,7 @@ Offsets below are bytes; buffers in calls are guest-physical addresses, never ho
 | DomInfo | 48 | id 0:u32, state 4:u32, flags 8:u32, nr_vcpus 12:u32, mem_pages 16:u64, cpu_time_ns 24:u64, name 32:[u8;16] |
 | DomCreate | 40 | abi 0:u32, flags 4:u32, mem_pages 8:u64, nr_vcpus 16:u32, _pad 20:u32, name 24:[u8;16] |
 | GrantMapReq | 16 | owner_domid 0:u32, grant_ref 4:u32, local_gpa 8:u64 |
+| EventBindReq | 8 | peer_domid 0:u32, vector 4:u8, _pad 5:[u8;3] |
 | DomBuild | 32 | domid 0:u32, kind 4:u32, src_gpa 8:u64, src_len 16:u64, load_gpa 24:u64 |
 
 ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
@@ -65,4 +69,11 @@ Test-only hypercall 0x7f00 "report": prints "[hc] report 0x{rdi:x}" and returns;
 - GrantRevoke(rdi=grant_ref) -> 0. Owner only (else NoEnt). New maps fail at once; returns Busy while the grant is still mapped (the revoked flag stays set).
 - Teardown: DomDestroy first removes every mapping of the victim's grants from other domains' NPTs (TLB flushed) and every mapping the victim held, then frees the victim's frames. mem free-frame count returns to its initial value.
 - Grant hypercalls are available to every domain (not privileged-only). Channel layout: see docs/CHAN.md.
+## Events & virtual interrupts (Batch 8)
+- EventBind(rdi=GPA of EventBindReq) -> port id (>= 1). The CALLER receives: binds the directed port peer_domid -> caller delivering `vector`. vector < 32 (CPU exception range) or peer == caller -> Inval; rebinding the same pair updates the vector and returns the same id. The peer id is not checked at bind time.
+- EventSend(rdi=peer_domid) -> 0. Needs a binding caller -> peer (else NoEnt). Sets the peer's single pending vector (a later send overwrites an undelivered one) and wakes it if halted.
+- VirqInject(rdi=target_domid, rsi=vector) -> 0. Privileged only (else Perm). vector < 32 or > 255 -> Inval; unknown target -> NoEnt.
+- Delivery: before VMRUN the vector goes in through EVENTINJ if guest RFLAGS.IF=1 and no interrupt shadow; otherwise V_IRQ + the VINTR intercept are armed and the vector is injected after the guest's `sti` (VMEXIT_VINTR 0x64). Bindings of a destroyed domain are dropped.
+- VMEXIT_HLT (0x78): guest IF=0 -> domain finished (legacy). IF=1 -> RIP advances past `hlt`; with a pending vector the guest keeps running, otherwise the domain is marked halted and the scheduler yields (it runs again after EventSend/VirqInject or normal rescheduling).
+- CPUID is intercepted (VMEXIT_CPUID 0x72). Hypervisor leaves: 0x4000_0000 -> EAX=0x4000_0001, EBX=ECX=EDX="Hvos" (signature "HvosHvosHvos"); 0x4000_0001 -> EAX="HV#1" (0x3123_5648), EBX=ECX=EDX=0; 0x4000_0002..=0x4FFF_FFFF -> zeros. Leaf 1 sets ECX[31] (hypervisor) and clears ECX[5] (VMX); leaf 0x8000_0001 clears ECX[2] (SVM). Guest rdmsr is limited to 0x10, EFER, FS/GS/KERNEL_GS base; other rdmsr and all wrmsr inject #GP(0). Details: docs/VIRQ.md.
 ## hvgui protocol

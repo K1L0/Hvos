@@ -240,3 +240,5 @@ START 8.3 2026-12-01T04:51:43Z
 DONE 8.3 gate-8.3 PASS attempt 1 (gate is build-only; no runtime test); guard --clean run after commit; ci.sh not run per instruction
 START 8.4 2026-12-01T04:54:49Z
 DONE 8.4 gate-8.4 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction
+START 8.5 2026-12-01T04:59:28Z
+DONE 8.5 gate-8.5 PASS attempt 1 (KVM); guard --clean run after commit; ci.sh not run per instruction
