@@ -265,3 +265,9 @@ and tests that define an API are committed first as fixed files whose sha256 is 
   (the Batch 9 queue is docs/AUTORUN-batch9.md).
 - Linux Boot Loader: `crates/linux-boot` parses `bzImage` (`HdrS`) and populates `BootParams` + E820; `Hc::DomLoadLinux = 30` initializes 64-bit identity page tables and `startup_64` entry (`RIP = 0x10_0200`, `RSI = 0x7000`).
 - Serial & ISA Emulation: per-domain 16550A COM1 UART (`0x3F8..=0x3FF`) flushes `[linux-ttyS0]` lines cleanly alongside legacy PIC/PIT port stubs.
+
+## Update: Batch 11 staged (Guest MSRs, Virtual Local APIC & Timer vIRQ, Bidirectional COM1 RX)
+- Batch 10 is done (tag batch10-done). Batch 11 cards are docs/cards/11.0.md .. 11.5.md; reference: docs/VLAPIC_MSR.md and docs/LINUX_GUEST.md; rules: docs/AUTORUN.md
+  (the Batch 10 queue is docs/AUTORUN-batch10.md).
+- Virtual Local APIC: `crates/vlapic` emulates xAPIC MMIO (`0xFEE0_0000`) and periodic/one-shot timer interrupts injected via VMCB `EVENTINJ`/`V_IRQ`.
+- Guest MSRs & COM1 RX: `GuestMsrs` handles Linux early-boot MSRs (`PAT`, `MTRR`, `APIC_BASE`, `SYSCALL`, `FS`/`GS`), and `Hc::DomConsoleInput = 31` feeds bytes into the guest 16550A RX FIFO.
