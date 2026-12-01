@@ -6,6 +6,7 @@ use arch_x86_64::svm;
 
 use crate::domain::{Domain, Status};
 use crate::hv::KernelFrames;
+#[cfg(feature = "selftest-lapic")]
 use crate::hypercall::Outcome;
 
 global_asm!(
@@ -38,6 +39,7 @@ pub fn spin() -> &'static [u8] {
 
 /// Card 6.0 selftest: arm the LAPIC timer, run a spinning guest that is preempted
 /// by `VMEXIT_INTR`, and wait until at least 3 timer ticks were serviced.
+#[cfg(feature = "selftest-lapic")]
 pub fn selftest_lapic(hhdm: u64) {
     let caps = match svm::probe() {
         Ok(c) if c.npt => c,
@@ -85,5 +87,60 @@ pub fn selftest_lapic(hhdm: u64) {
         arch_x86_64::serial_println!("[hvos] lapic selftest ok");
     } else {
         arch_x86_64::serial_println!("[hvos] lapic selftest FAILED (ticks={})", ticks);
+    }
+}
+
+/// Card 6.1 selftest: a `hello` domain must finish its 3 ticks while a spinning domain
+/// shares the CPU; the timer preempts the spinner.
+#[cfg(feature = "selftest-preempt")]
+pub fn selftest_preempt(hhdm: u64) {
+    let caps = match svm::probe() {
+        Ok(c) if c.npt && c.nrips => c,
+        _ => {
+            arch_x86_64::serial_println!("[npt] unsupported, skipping preempt selftest");
+            return;
+        }
+    };
+    let mut src = KernelFrames;
+    if let Err(e) = svm::enable(&mut src) {
+        arch_x86_64::serial_println!("[svm] preempt selftest enable failed: {:?}", e);
+        return;
+    }
+    let mut doms = [
+        Domain::create(
+            hhdm,
+            caps,
+            1,
+            1,
+            alloc::string::String::new(),
+            "hello",
+            crate::payloads::hello(),
+        ),
+        Domain::create(
+            hhdm,
+            caps,
+            2,
+            2,
+            alloc::string::String::new(),
+            "spin",
+            spin(),
+        ),
+    ];
+    let slices = crate::sched::run_rr(hhdm, &mut doms, 1, 1_000_000);
+    let hello_done = doms[0].status == Status::Halted;
+    let spin_ready = doms[1].status == Status::Ready;
+    for d in doms {
+        d.destroy();
+    }
+    svm::disable();
+    if hello_done && spin_ready {
+        arch_x86_64::serial_println!("[sched] preempt slices={}", slices);
+        arch_x86_64::serial_println!("[hvos] preempt selftest ok");
+    } else {
+        arch_x86_64::serial_println!(
+            "[hvos] preempt selftest FAILED (hello_done={} spin_ready={})",
+            hello_done,
+            spin_ready
+        );
     }
 }

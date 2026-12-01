@@ -338,7 +338,7 @@ pub fn boot_dom0(hhdm: u64) {
             dom.vcpu.view().set_u64(svm_defs::OFF_RIP, entry);
             dom.built = true;
             dom.state = hv_abi::DomState::Running;
-            crate::sched::run_to_end(hhdm, &mut dom);
+            crate::sched::run_to_end(hhdm, &mut dom, None);
         }
         _ => arch_x86_64::serial_println!("[hvos] dom0 image load failed"),
     }
@@ -384,7 +384,7 @@ pub fn selftest_domhc(hhdm: u64) {
         crate::payloads5::domhc_parent(),
     );
     dom.privileged = true;
-    crate::sched::run_to_end(hhdm, &mut dom);
+    crate::sched::run_to_end(hhdm, &mut dom, None);
     // Anything the test domain left behind is torn down here so the pool check is exact.
     let left: alloc::vec::Vec<_> = crate::domain::TABLE.lock().doms.drain(..).collect();
     let leftover = left.len();

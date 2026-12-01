@@ -198,3 +198,5 @@ START 6.0 2026-12-01T03:24:57Z
 6.0 attempt 2: walk showed L4[256] ok, L3[3] ok (0x1ff78007), L2[503]=0 -> unmapped. Same #PF. No further gate runs allowed (limit 2).
 RESULT: stopped: attempt limit (2). Untested fix in lapic.rs map_mmio() (2M UC PDE at L2[503]); build ok; not committed. OPEN: run gate-6.0 once more after approval.
 DONE 6.0 2026-12-01T03:34:04Z
+START 6.1 2026-12-01T03:34:46Z
+DONE 6.1 gate-6.1 PASS (KVM; 1 gate run lost to a build error, 1 real run); guard --clean run after commit; ci.sh not run per instruction; earlier gates not re-run

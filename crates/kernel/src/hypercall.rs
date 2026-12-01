@@ -314,8 +314,12 @@ fn dom_build(hhdm: u64, dom: &mut Domain) -> HvResult {
     Ok(0)
 }
 
-/// `DomUnpause`: rdi = domid. Runs the built domain until it halts or dies (domains are
-/// cooperative; a yield just continues it), then returns to the caller.
+/// Timer-preempted slices a child may use per `DomUnpause` before control returns to the caller.
+const UNPAUSE_PREEMPT_BUDGET: u32 = 16;
+
+/// `DomUnpause`: rdi = domid. Runs the built domain until it halts or dies (a yield just
+/// continues it) or it used up its preemption budget (it then stays `Ready` and the call
+/// returns 0 so the caller can destroy it).
 fn dom_unpause(hhdm: u64, dom: &mut Domain) -> HvResult {
     let id = domid_arg(dom.vcpu.regs.rdi)?;
     let (pos, mut child) = {
@@ -329,7 +333,9 @@ fn dom_unpause(hhdm: u64, dom: &mut Domain) -> HvResult {
     };
     child.state = hv_abi::DomState::Running;
     // The table lock is not held while the child runs.
-    crate::sched::run_to_end(hhdm, &mut child);
+    if !crate::sched::run_to_end(hhdm, &mut child, Some(UNPAUSE_PREEMPT_BUDGET)) {
+        child.state = hv_abi::DomState::Paused;
+    }
     let mut t = TABLE.lock();
     let pos = pos.min(t.doms.len());
     t.doms.insert(pos, child);
