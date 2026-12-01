@@ -1,0 +1,347 @@
+//! Interactive `dom0>` shell (card 6.2): an `hvsh::Backend` built only on hv-abi hypercalls.
+use core::arch::{asm, global_asm};
+use core::fmt::{self, Write};
+
+use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
+use hvsh::{Backend, CmdError, CmdSpec, Feed, LineEditor, Outcome};
+
+use super::{CHILD_LOAD_GPA, DOMBUILD_GPA, DOMCREATE_GPA, SYSINFO_GPA, hc, hello_end, hello_start};
+
+/// Staging buffers in dom0 RAM, after the ones used by main.rs (see docs/DOM0.md).
+const DOMLIST_GPA: u64 = 0x0019_2000;
+const READ_GPA: u64 = 0x0019_3000;
+const MAX_DOMS: usize = 8;
+const CHILD_PAGES: u64 = 256;
+/// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
+const CHUNK: usize = 128;
+
+global_asm!(
+    r#"
+    .section .rodata.payloads, "a"
+    .balign 16
+    .global npf_start
+    .global npf_end
+npf_start:
+    mov eax, dword ptr [0x10000000]
+1:
+    hlt
+    jmp 1b
+npf_end:
+
+    .balign 16
+    .global spin_start
+    .global spin_end
+spin_start:
+2:
+    jmp 2b
+spin_end:
+"#
+);
+
+unsafe extern "C" {
+    static npf_start: u8;
+    static npf_end: u8;
+    static spin_start: u8;
+    static spin_end: u8;
+}
+
+/// Console writer over `Hc::ConsoleWrite`.
+pub struct Console;
+
+impl Write for Console {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for chunk in s.as_bytes().chunks(CHUNK) {
+            // The chunk lives in identity-mapped dom0 RAM, so its address is its GPA.
+            hc(Hc::ConsoleWrite, chunk.as_ptr() as u64, chunk.len() as u64);
+        }
+        Ok(())
+    }
+}
+
+const COMMANDS: &[CmdSpec] = &[
+    CmdSpec {
+        name: "sys-info",
+        usage: "sys-info",
+        help: "show hypervisor ABI, CPU and memory summary",
+    },
+    CmdSpec {
+        name: "mem",
+        usage: "mem",
+        help: "print free and total frames",
+    },
+    CmdSpec {
+        name: "vm-create",
+        usage: "vm-create <hello|npf|spin> [name]",
+        help: "create a domain",
+    },
+    CmdSpec {
+        name: "vm-list",
+        usage: "vm-list",
+        help: "list domains",
+    },
+    CmdSpec {
+        name: "vm-run",
+        usage: "vm-run [id]",
+        help: "run ready domains",
+    },
+    CmdSpec {
+        name: "vm-kill",
+        usage: "vm-kill <id>",
+        help: "destroy a domain and free its memory",
+    },
+];
+
+fn errmsg(r: i64) -> CmdError {
+    CmdError::Msg(match r {
+        -1 => "permission denied",
+        -2 => "no such domain",
+        -12 => "out of memory",
+        -16 => "domain busy",
+        -22 => "invalid argument",
+        _ => "hypercall failed",
+    })
+}
+
+fn sysinfo() -> Result<SysInfo, CmdError> {
+    let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
+    if r < 0 {
+        return Err(errmsg(r));
+    }
+    // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM the hypervisor just filled with a
+    // repr(C) SysInfo; nothing else aliases it.
+    Ok(unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) })
+}
+
+/// Reads up to `MAX_DOMS` live domains into `out`; returns the count.
+fn dom_list(out: &mut [Option<DomInfo>; MAX_DOMS]) -> Result<usize, CmdError> {
+    let n = hc(Hc::DomList, DOMLIST_GPA, MAX_DOMS as u64);
+    if n < 0 {
+        return Err(errmsg(n));
+    }
+    let n = (n as usize).min(MAX_DOMS);
+    for (i, slot) in out.iter_mut().enumerate().take(n) {
+        let at = DOMLIST_GPA + (i * size_of::<DomInfo>()) as u64;
+        // SAFETY: DOMLIST_GPA holds MAX_DOMS DomInfo entries in identity-mapped dom0 RAM; the
+        // hypervisor wrote the first `n` of them.
+        *slot = Some(unsafe { core::ptr::read_volatile(at as *const DomInfo) });
+    }
+    Ok(n)
+}
+
+fn name_str(name: &[u8; 16]) -> &str {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    core::str::from_utf8(&name[..end]).unwrap_or("?")
+}
+
+fn state_str(s: u32) -> &'static str {
+    match DomState::from_u32(s) {
+        Some(DomState::Created) => "created",
+        Some(DomState::Running) => "running",
+        Some(DomState::Paused) => "paused",
+        Some(DomState::Dying) => "dying",
+        None => "unknown",
+    }
+}
+
+fn payload(kind: &str) -> Option<(u64, u64)> {
+    let (s, e) = match kind {
+        "hello" => (&raw const hello_start, &raw const hello_end),
+        "npf" => (&raw const npf_start, &raw const npf_end),
+        "spin" => (&raw const spin_start, &raw const spin_end),
+        _ => return None,
+    };
+    Some((s as u64, e as u64 - s as u64))
+}
+
+fn parse_id(s: &str) -> Result<u64, CmdError> {
+    s.parse::<u32>()
+        .map(u64::from)
+        .map_err(|_| CmdError::Msg("no such domain"))
+}
+
+pub struct Dom0Backend;
+
+impl Dom0Backend {
+    fn vm_create(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(CmdError::Usage);
+        }
+        let kind = args[0];
+        let (src, len) = payload(kind).ok_or(CmdError::Usage)?;
+        let mut name = [0u8; 16];
+        if let Some(n) = args.get(1) {
+            let n = n.as_bytes();
+            let l = n.len().min(15);
+            name[..l].copy_from_slice(&n[..l]);
+        }
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let build = DomBuild {
+            domid: id as u32,
+            kind: ImageKind::Flat as u32,
+            src_gpa: src,
+            src_len: len,
+            load_gpa: CHILD_LOAD_GPA,
+        };
+        // SAFETY: DOMBUILD_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        let r = hc(Hc::DomBuild, DOMBUILD_GPA, 0);
+        if r < 0 {
+            hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        // The hypervisor picks "d<id>" for an empty name, so read the real one back.
+        let mut list = [None; MAX_DOMS];
+        let n = dom_list(&mut list)?;
+        let found = list[..n].iter().flatten().find(|d| d.id == id as u32);
+        let shown = found.map(|d| name_str(&d.name)).unwrap_or("?");
+        let _ = writeln!(out, "created domain {} ({}) payload={}", id, shown, kind);
+        Ok(())
+    }
+
+    fn vm_list(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let mut list = [None; MAX_DOMS];
+        let n = dom_list(&mut list)?;
+        let _ = writeln!(out, "ID NAME STATE PAGES");
+        for d in list[..n].iter().flatten() {
+            let _ = writeln!(
+                out,
+                "{} {} {} {}",
+                d.id,
+                name_str(&d.name),
+                state_str(d.state),
+                d.mem_pages
+            );
+        }
+        Ok(())
+    }
+
+    fn vm_run(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        match args {
+            [id] => {
+                let id = parse_id(id)?;
+                let r = hc(Hc::DomUnpause, id, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            [] => {
+                let mut list = [None; MAX_DOMS];
+                let n = dom_list(&mut list)?;
+                let mut ran = false;
+                for d in list[..n].iter().flatten() {
+                    let runnable = matches!(
+                        DomState::from_u32(d.state),
+                        Some(DomState::Created | DomState::Paused)
+                    );
+                    // dom0 itself is Running, so it is skipped here.
+                    if runnable && hc(Hc::DomUnpause, d.id as u64, 0) >= 0 {
+                        ran = true;
+                    }
+                }
+                if !ran {
+                    let _ = writeln!(out, "nothing to run");
+                }
+            }
+            _ => return Err(CmdError::Usage),
+        }
+        Ok(())
+    }
+
+    fn vm_kill(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let [id] = args else {
+            return Err(CmdError::Usage);
+        };
+        let id = parse_id(id)?;
+        let r = hc(Hc::DomDestroy, id, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let _ = writeln!(out, "killed domain {}", id);
+        Ok(())
+    }
+}
+
+impl Backend for Dom0Backend {
+    fn commands(&self) -> &'static [CmdSpec] {
+        COMMANDS
+    }
+
+    fn execute(&mut self, name: &str, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        match name {
+            "vm-create" => self.vm_create(args, out),
+            "vm-list" if args.is_empty() => self.vm_list(out),
+            "vm-run" => self.vm_run(args, out),
+            "vm-kill" => self.vm_kill(args, out),
+            "sys-info" | "mem" if !args.is_empty() => Err(CmdError::Usage),
+            "sys-info" => {
+                let s = sysinfo()?;
+                let _ = writeln!(
+                    out,
+                    "abi={} hv={} cpus={} free={} total={}",
+                    s.abi, s.hv_version, s.nr_cpus, s.pool_free_pages, s.total_pages
+                );
+                Ok(())
+            }
+            "mem" => {
+                let s = sysinfo()?;
+                let _ = writeln!(
+                    out,
+                    "mem: free={} total={}",
+                    s.pool_free_pages, s.total_pages
+                );
+                Ok(())
+            }
+            _ => Err(CmdError::Usage),
+        }
+    }
+}
+
+/// Interactive loop: never returns; `quit` prints "bye" and shuts the hypervisor down.
+pub fn run() -> ! {
+    let mut out = Console;
+    let mut be = Dom0Backend;
+    let mut ed = LineEditor::new();
+    let _ = out.write_str("dom0> ");
+    loop {
+        let n = hc(Hc::ConsoleRead, READ_GPA, CHUNK as u64);
+        if n <= 0 {
+            hc(Hc::SchedYield, 0, 0);
+            continue;
+        }
+        for i in 0..n as u64 {
+            // SAFETY: READ_GPA is identity-mapped dom0 RAM; the hypervisor wrote `n` bytes there.
+            let b = unsafe { core::ptr::read_volatile((READ_GPA + i) as *const u8) };
+            match ed.feed(b, &mut out) {
+                Feed::Pending => {}
+                Feed::Line => {
+                    if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
+                        let _ = out.write_str("bye\n");
+                        hc(Hc::Shutdown, 0, 0);
+                        loop {
+                            // SAFETY: halting the vCPU has no memory effects.
+                            unsafe { asm!("hlt") };
+                        }
+                    }
+                    let _ = out.write_str("dom0> ");
+                }
+                Feed::Interrupt => {
+                    let _ = out.write_str("dom0> ");
+                }
+                Feed::Eof => {}
+            }
+        }
+    }
+}

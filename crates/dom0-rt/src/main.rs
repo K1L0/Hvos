@@ -5,6 +5,9 @@
 use core::arch::{asm, global_asm};
 use hv_abi::{ABI_VERSION, HV_VERSION, Hc, ImageKind, SysInfo, split_version};
 
+#[cfg(feature = "shell")]
+mod shell;
+
 /// Staging buffers inside dom0's 2 MiB of RAM (see docs/DOM0.md).
 const SYSINFO_GPA: u64 = 0x0019_0000;
 const DOMCREATE_GPA: u64 = 0x0019_1000;
@@ -149,6 +152,7 @@ fn sysinfo() -> SysInfo {
     unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) }
 }
 
+#[cfg_attr(feature = "shell", allow(unreachable_code))]
 #[unsafe(no_mangle)]
 extern "C" fn dom0_main() -> ! {
     let v = hc(Hc::Version, 0, 0);
@@ -157,6 +161,9 @@ extern "C" fn dom0_main() -> ! {
         shutdown();
     }
     puts(b"[dom0] online abi=1 hv=1\n");
+
+    #[cfg(feature = "shell")]
+    shell::run();
 
     let before = sysinfo();
     Line::new()

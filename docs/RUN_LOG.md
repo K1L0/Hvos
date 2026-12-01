@@ -200,3 +200,5 @@ RESULT: stopped: attempt limit (2). Untested fix in lapic.rs map_mmio() (2M UC P
 DONE 6.0 2026-12-01T03:34:04Z
 START 6.1 2026-12-01T03:34:46Z
 DONE 6.1 gate-6.1 PASS (KVM; 1 gate run lost to a build error, 1 real run); guard --clean run after commit; ci.sh not run per instruction; earlier gates not re-run
+START 6.2 2026-12-01T03:42:51Z
+DONE 6.2 gate-6.2 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction

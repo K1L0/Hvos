@@ -46,7 +46,7 @@
 | 5.5 | Docs, ABI GPA map update, and regression | done | gate-5.5 PASS attempt 1 (re-ran Batch 3/4 gates); DOM0.md Try it + ABI.md dom0 GPA layout |
 | 6.0 | Host LAPIC timer & VMEXIT_INTR (0x60) handling | done | gate-6.0 PASS (mapped 0xFEE00000 UC PDE + host IF=1 around VMRUN) |
 | 6.1 | Preemptive round-robin scheduler & spinning-guest gate | done | gate-6.1 PASS (timer start/stop in sched, DomUnpause budget 16 preempts, selftest-preempt) |
-| 6.2 | hvsh guest backend inside crates/dom0-rt | todo | card: docs/cards/6.2.md |
+| 6.2 | hvsh guest backend inside crates/dom0-rt | done | gate-6.2 PASS (shell.rs Backend over hypercalls; `shell` feature gates entry; hvsh optional dep) |
 | 6.3 | --dom0-shell ISO staging & cargo xtask dom0-shell | todo | card: docs/cards/6.3.md |
 | 6.4 | End-to-end dom0> lifecycle & preemption gate | todo | card: docs/cards/6.4.md |
 | 6.5 | Docs, ABI.md update, and Batch 3-6 regression | todo | card: docs/cards/6.5.md |
