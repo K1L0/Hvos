@@ -219,11 +219,12 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
             },
             svm_defs::EXIT_IOIO => {
                 let io = svm_defs::IoioInfo::decode(info1, info2);
-                if !(crate::pci::PCI_PORT_FIRST..=crate::pci::PCI_PORT_LAST).contains(&io.port)
-                    || io.string
-                    || io.rep
-                    || io.size == 0
-                {
+                let is_pci =
+                    (crate::pci::PCI_PORT_FIRST..=crate::pci::PCI_PORT_LAST).contains(&io.port);
+                let is_virtio = (crate::virtio::VIRTIO_PORT_FIRST
+                    ..=crate::virtio::VIRTIO_PORT_LAST)
+                    .contains(&io.port);
+                if !(is_pci || is_virtio) || io.string || io.rep || io.size == 0 {
                     arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
                     return Outcome::Fatal;
                 }
@@ -233,9 +234,29 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                     2 => 0xFFFF,
                     _ => 0xFFFF_FFFF,
                 };
-                let v = d
-                    .pci
-                    .handle_io(io.port, io.size, io.is_in, (rax & mask) as u32);
+                let data = (rax & mask) as u32;
+                let v = if is_virtio {
+                    let total = d.extents.total_bytes();
+                    // Guest RAM is one contiguous extent at GPA 0 (`ram_hpa`).
+                    let ram: &mut [u8] = match d.extents.translate(0, total) {
+                        // SAFETY: the extent was allocated for this domain and is mapped in the
+                        // HHDM; no other reference to it is live while the guest is stopped in
+                        // this IOIO exit (single CPU).
+                        Some(hpa) => unsafe {
+                            core::slice::from_raw_parts_mut((hhdm + hpa) as *mut u8, total as usize)
+                        },
+                        None => &mut [],
+                    };
+                    let (v, irq) = d
+                        .virtio
+                        .handle_io(d.id, io.port, io.size, io.is_in, data, ram);
+                    if irq.is_some() {
+                        d.pending_virq = irq;
+                    }
+                    v
+                } else {
+                    d.pci.handle_io(io.port, io.size, io.is_in, data)
+                };
                 if io.is_in {
                     // 8/16-bit keep the upper RAX bits; 32-bit zero-extends.
                     let new = if io.size == 4 {

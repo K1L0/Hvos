@@ -1,0 +1,366 @@
+//! Emulated legacy virtio devices behind the per-domain I/O window `0xC000..=0xC07F`:
+//! a `virtio-console` (BAR0 `0xC000`) and a `virtio-blk` with a 64 KiB ramdisk (BAR0 `0xC040`).
+//!
+//! Register access is plain port I/O; queue processing happens synchronously inside the
+//! `QUEUE_NOTIFY` write. A device that completed work returns the virtual IRQ to assert.
+
+use crate::virtqueue::{DescChain, QUEUE_SIZE, SplitVirtqueue};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use virtio_defs::{
+    VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    VIRTIO_REG_DEV_CFG, VIRTIO_REG_DEVICE_FEATURES, VIRTIO_REG_DEVICE_STATUS,
+    VIRTIO_REG_GUEST_FEATURES, VIRTIO_REG_ISR_STATUS, VIRTIO_REG_QUEUE_NOTIFY,
+    VIRTIO_REG_QUEUE_PFN, VIRTIO_REG_QUEUE_SELECT, VIRTIO_REG_QUEUE_SIZE, VirtioBlkReqHdr,
+};
+
+/// I/O window of the console and of the blk device.
+pub const CONSOLE_BASE: u16 = 0xC000;
+pub const BLK_BASE: u16 = 0xC040;
+pub const VIRTIO_PORT_FIRST: u16 = CONSOLE_BASE;
+pub const VIRTIO_PORT_LAST: u16 = BLK_BASE + 0x3F;
+
+/// Virtual IRQ vectors.
+pub const CONSOLE_IRQ: u8 = 0x41;
+pub const BLK_IRQ: u8 = 0x42;
+
+/// Ramdisk geometry: 128 sectors of 512 bytes = 64 KiB.
+pub const SECTOR_SIZE: usize = 512;
+pub const DISK_SECTORS: u64 = 128;
+pub const DISK_BYTES: usize = DISK_SECTORS as usize * SECTOR_SIZE;
+
+/// Longest console message logged per chain (the rest is dropped).
+const MAX_LOG_BYTES: usize = 256;
+
+/// Register state shared by both devices (`NQ` queues).
+struct Regs<const NQ: usize> {
+    guest_features: u32,
+    queue_sel: u16,
+    status: u8,
+    isr_status: u8,
+    queues: [Option<SplitVirtqueue>; NQ],
+}
+
+impl<const NQ: usize> Regs<NQ> {
+    const fn new() -> Self {
+        Self {
+            guest_features: 0,
+            queue_sel: 0,
+            status: 0,
+            isr_status: 0,
+            queues: [const { None }; NQ],
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// One byte of the register file at `off`; `cfg` is the device-specific config space.
+    /// Reading `ISR_STATUS` clears it.
+    fn read_byte(&mut self, off: u16, cfg: &[u8]) -> u8 {
+        let sel = self.queue_sel as usize;
+        let pfn = self
+            .queues
+            .get(sel)
+            .and_then(|q| q.as_ref())
+            .map_or(0, |q| q.pfn);
+        let size = if sel < NQ { QUEUE_SIZE } else { 0 };
+        let byte = |v: u32, base: u16| (v >> ((off - base) * 8)) as u8;
+        match off {
+            o if (VIRTIO_REG_DEVICE_FEATURES..VIRTIO_REG_DEVICE_FEATURES + 4).contains(&o) => 0,
+            o if (VIRTIO_REG_GUEST_FEATURES..VIRTIO_REG_GUEST_FEATURES + 4).contains(&o) => {
+                byte(self.guest_features, VIRTIO_REG_GUEST_FEATURES)
+            }
+            o if (VIRTIO_REG_QUEUE_PFN..VIRTIO_REG_QUEUE_PFN + 4).contains(&o) => {
+                byte(pfn, VIRTIO_REG_QUEUE_PFN)
+            }
+            o if (VIRTIO_REG_QUEUE_SIZE..VIRTIO_REG_QUEUE_SIZE + 2).contains(&o) => {
+                byte(size as u32, VIRTIO_REG_QUEUE_SIZE)
+            }
+            o if (VIRTIO_REG_QUEUE_SELECT..VIRTIO_REG_QUEUE_SELECT + 2).contains(&o) => {
+                byte(self.queue_sel as u32, VIRTIO_REG_QUEUE_SELECT)
+            }
+            VIRTIO_REG_DEVICE_STATUS => self.status,
+            VIRTIO_REG_ISR_STATUS => core::mem::take(&mut self.isr_status),
+            o if o >= VIRTIO_REG_DEV_CFG => cfg
+                .get((o - VIRTIO_REG_DEV_CFG) as usize)
+                .copied()
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn read(&mut self, off: u16, size: u8, cfg: &[u8]) -> u32 {
+        let mut v = 0u32;
+        for i in 0..size.min(4) as u16 {
+            v |= (self.read_byte(off + i, cfg) as u32) << (i * 8);
+        }
+        v
+    }
+
+    /// Handle a register write. Returns the queue index when `QUEUE_NOTIFY` was written.
+    fn write(&mut self, off: u16, val: u32, ram_bytes: usize) -> Option<u16> {
+        match off {
+            VIRTIO_REG_GUEST_FEATURES => self.guest_features = val,
+            VIRTIO_REG_QUEUE_PFN => {
+                if let Some(slot) = self.queues.get_mut(self.queue_sel as usize) {
+                    *slot = SplitVirtqueue::new(val, ram_bytes);
+                }
+            }
+            VIRTIO_REG_QUEUE_SELECT => self.queue_sel = val as u16,
+            VIRTIO_REG_QUEUE_NOTIFY => return Some(val as u16),
+            VIRTIO_REG_DEVICE_STATUS => {
+                if val as u8 == 0 {
+                    self.reset();
+                } else {
+                    self.status = val as u8;
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Pop the next chain from queue `q`, skipping malformed chains (which `pop_chain` consumes).
+/// `None` once the ring is empty.
+fn next_chain(vq: &mut SplitVirtqueue, ram: &mut [u8]) -> Option<DescChain> {
+    for _ in 0..=QUEUE_SIZE {
+        let before = vq.last_avail_idx;
+        if let Some(c) = vq.pop_chain(ram) {
+            return Some(c);
+        }
+        if vq.last_avail_idx == before {
+            return None; // empty ring
+        }
+    }
+    None
+}
+
+fn seg_bytes(ram: &[u8], addr: u64, len: u32) -> Option<&[u8]> {
+    let start = usize::try_from(addr).ok()?;
+    ram.get(start..start.checked_add(len as usize)?)
+}
+
+fn seg_bytes_mut(ram: &mut [u8], addr: u64, len: u32) -> Option<&mut [u8]> {
+    let start = usize::try_from(addr).ok()?;
+    ram.get_mut(start..start.checked_add(len as usize)?)
+}
+
+/// Legacy `virtio-console`: queue 0 = RX (never filled), queue 1 = TX (logged).
+pub struct VirtioConsole {
+    regs: Regs<2>,
+}
+
+impl VirtioConsole {
+    pub const fn new() -> Self {
+        Self { regs: Regs::new() }
+    }
+
+    /// Port I/O at `off` (0..0x40). Returns the IN result and the IRQ to assert, if any.
+    pub fn handle_io(
+        &mut self,
+        dom_id: u32,
+        off: u16,
+        size: u8,
+        is_in: bool,
+        val: u32,
+        ram: &mut [u8],
+    ) -> (u32, Option<u8>) {
+        if is_in {
+            return (self.regs.read(off, size, &[]), None);
+        }
+        match self.regs.write(off, val, ram.len()) {
+            Some(1) => (0, self.process_tx(dom_id, ram)),
+            _ => (0, None),
+        }
+    }
+
+    fn process_tx(&mut self, dom_id: u32, ram: &mut [u8]) -> Option<u8> {
+        let vq = self.regs.queues[1].as_mut()?;
+        let mut done = false;
+        while let Some(chain) = next_chain(vq, ram) {
+            let mut msg = String::new();
+            let mut n = 0usize;
+            for &(addr, len, writable) in &chain.segs {
+                if writable {
+                    continue; // TX buffers are device-readable
+                }
+                let Some(bytes) = seg_bytes(ram, addr, len) else {
+                    continue;
+                };
+                for &b in bytes {
+                    if n >= MAX_LOG_BYTES {
+                        break;
+                    }
+                    n += 1;
+                    msg.push(match b {
+                        0x20..=0x7E => b as char,
+                        b'\n' | b'\r' => '\n',
+                        _ => '?',
+                    });
+                }
+            }
+            let msg = msg.trim_end_matches('\n').replace('\n', " | ");
+            arch_x86_64::serial_println!("[virtio-console] (d{}) {}", dom_id, msg);
+            if vq.push_used(ram, chain.head, 0).is_some() {
+                done = true;
+            }
+        }
+        if done {
+            self.regs.isr_status |= 1;
+            Some(CONSOLE_IRQ)
+        } else {
+            None
+        }
+    }
+}
+
+/// Legacy `virtio-blk` with a 64 KiB ramdisk (allocated on first request).
+pub struct VirtioBlk {
+    regs: Regs<1>,
+    disk: Option<Box<[u8]>>,
+}
+
+impl VirtioBlk {
+    pub const fn new() -> Self {
+        Self {
+            regs: Regs::new(),
+            disk: None,
+        }
+    }
+
+    pub fn handle_io(
+        &mut self,
+        off: u16,
+        size: u8,
+        is_in: bool,
+        val: u32,
+        ram: &mut [u8],
+    ) -> (u32, Option<u8>) {
+        if is_in {
+            let cfg = DISK_SECTORS.to_le_bytes();
+            return (self.regs.read(off, size, &cfg), None);
+        }
+        match self.regs.write(off, val, ram.len()) {
+            Some(0) => (0, self.process_req(ram)),
+            _ => (0, None),
+        }
+    }
+
+    fn process_req(&mut self, ram: &mut [u8]) -> Option<u8> {
+        let disk = self
+            .disk
+            .get_or_insert_with(|| vec![0u8; DISK_BYTES].into_boxed_slice());
+        let vq = self.regs.queues[0].as_mut()?;
+        let mut done = false;
+        while let Some(chain) = next_chain(vq, ram) {
+            let (status, written) = Self::serve(disk, ram, &chain);
+            // The status byte is the last descriptor of the chain.
+            let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
+                writable && len >= 1 && seg_bytes_mut(ram, addr, 1).map(|s| s[0] = status).is_some()
+            });
+            let written = if ok { written + 1 } else { 0 };
+            if vq.push_used(ram, chain.head, written).is_some() {
+                done = true;
+            }
+        }
+        if done {
+            self.regs.isr_status |= 1;
+            Some(BLK_IRQ)
+        } else {
+            None
+        }
+    }
+
+    /// Execute one request chain: `[header, data..., status]`. Returns (status, data bytes
+    /// written into guest memory).
+    fn serve(disk: &mut [u8], ram: &mut [u8], chain: &DescChain) -> (u8, u32) {
+        let segs = &chain.segs;
+        if segs.len() < 2 {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
+        let (haddr, hlen, hwritable) = segs[0];
+        let Some(h) = seg_bytes(ram, haddr, hlen).filter(|h| h.len() >= 16 && !hwritable) else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
+        let hdr = VirtioBlkReqHdr {
+            req_type: u32::from_le_bytes([h[0], h[1], h[2], h[3]]),
+            reserved: u32::from_le_bytes([h[4], h[5], h[6], h[7]]),
+            sector: u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]),
+        };
+        let data = &segs[1..segs.len() - 1];
+        let is_read = match hdr.req_type {
+            VIRTIO_BLK_T_IN => true,
+            VIRTIO_BLK_T_OUT => false,
+            _ => return (VIRTIO_BLK_S_UNSUPP, 0),
+        };
+        let total: u64 = data.iter().map(|s| s.1 as u64).sum();
+        let Some(start) = hdr.sector.checked_mul(SECTOR_SIZE as u64) else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
+        if start
+            .checked_add(total)
+            .is_none_or(|end| end > disk.len() as u64)
+        {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
+        // Reads fill device-writable buffers, writes consume device-readable ones.
+        if data.iter().any(|s| s.2 != is_read) {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
+        let mut pos = start as usize;
+        for &(addr, len, _) in data {
+            let n = len as usize;
+            if is_read {
+                let Some(dst) = seg_bytes_mut(ram, addr, len) else {
+                    return (VIRTIO_BLK_S_IOERR, 0);
+                };
+                dst.copy_from_slice(&disk[pos..pos + n]);
+            } else {
+                let Some(src) = seg_bytes(ram, addr, len) else {
+                    return (VIRTIO_BLK_S_IOERR, 0);
+                };
+                disk[pos..pos + n].copy_from_slice(src);
+            }
+            pos += n;
+        }
+        (VIRTIO_BLK_S_OK, if is_read { total as u32 } else { 0 })
+    }
+}
+
+/// Both devices of one domain.
+pub struct VirtioDevices {
+    pub console: VirtioConsole,
+    pub blk: VirtioBlk,
+}
+
+impl VirtioDevices {
+    pub const fn new() -> Self {
+        Self {
+            console: VirtioConsole::new(),
+            blk: VirtioBlk::new(),
+        }
+    }
+
+    /// Handle an `IN`/`OUT` of `size` bytes on `port` (`0xC000..=0xC07F`). Returns the IN
+    /// result (zero-extended) and the virtual IRQ to assert, if a device completed work.
+    pub fn handle_io(
+        &mut self,
+        dom_id: u32,
+        port: u16,
+        size: u8,
+        is_in: bool,
+        val: u32,
+        ram: &mut [u8],
+    ) -> (u32, Option<u8>) {
+        if port >= BLK_BASE {
+            self.blk.handle_io(port - BLK_BASE, size, is_in, val, ram)
+        } else {
+            self.console
+                .handle_io(dom_id, port - CONSOLE_BASE, size, is_in, val, ram)
+        }
+    }
+}

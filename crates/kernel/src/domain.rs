@@ -29,6 +29,8 @@ pub struct Domain {
     pub halted: bool,
     /// Virtual PCI bus (config ports 0xCF8..=0xCFF).
     pub pci: crate::pci::PciBus,
+    /// Emulated virtio-console and virtio-blk (ports 0xC000..=0xC07F).
+    pub virtio: crate::virtio::VirtioDevices,
 }
 
 /// Maximum number of live domains (including a running privileged caller).
@@ -103,6 +105,7 @@ impl Domain {
             pending_virq: None,
             halted: false,
             pci: crate::pci::PciBus::new(),
+            virtio: crate::virtio::VirtioDevices::new(),
         }
     }
 
@@ -133,6 +136,7 @@ impl Domain {
             pending_virq: None,
             halted: false,
             pci: crate::pci::PciBus::new(),
+            virtio: crate::virtio::VirtioDevices::new(),
         })
     }
 

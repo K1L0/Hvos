@@ -65,6 +65,6 @@
 | 9.0 | crates/virtio-defs PCI & Split Virtqueue ABI crate | done | gate-9.0 PASS attempt 2 (decode_pci_addr + tests; kernel dep added) |
 | 9.1 | Virtual PCI Bus & 0xCF8/0xCFC I/O Intercept Emulation | done | gate-9.1 PASS attempt 1 (pci.rs PciBus, Domain.pci, sched IOIO 0xCF8..0xCFF) |
 | 9.2 | Split Virtqueue (vring) Walker & Bounds-Checked Guest RAM Access | done | gate-9.2 PASS attempt 1 (build-only; virtqueue.rs SplitVirtqueue new/pop_chain/push_used) |
-| 9.3 | Emulated virtio-console & virtio-blk Backend Devices | todo | card: docs/cards/9.3.md |
+| 9.3 | Emulated virtio-console & virtio-blk Backend Devices | done | gate-9.3 PASS attempt 1 (build-only; virtio.rs VirtioConsole/VirtioBlk, Domain.virtio, sched IOIO 0xC000..=0xC07F) |
 | 9.4 | pci-ls & End-to-End virtio-test (virtio-blk + virtio-console) in dom0> | todo | card: docs/cards/9.4.md |
 | 9.5 | docs/VIRTIO.md, docs/ABI.md, and Batch 3-9 regression | todo | card: docs/cards/9.5.md |

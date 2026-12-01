@@ -26,6 +26,7 @@ mod pci;
 mod sched;
 #[cfg(feature = "shell")]
 mod shell;
+mod virtio;
 #[allow(dead_code)]
 mod virtqueue;
 
