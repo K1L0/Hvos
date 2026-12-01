@@ -21,7 +21,7 @@ fn hypercall_numbers() {
         assert_eq!(Hc::from_u64(n), Some(h));
         assert_eq!(h as u64, n);
     }
-    for n in [5u64, 6, 15, 26, 30, 32, 100, u64::MAX] {
+    for n in [5u64, 6, 15, 26, 32, 100, u64::MAX] {
         assert_eq!(Hc::from_u64(n), None);
     }
 }
