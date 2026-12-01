@@ -69,6 +69,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
             outcome = Outcome::Halt;
             Ok(0)
         }
+        Some(Hc::GrantOffer | Hc::GrantMap | Hc::GrantUnmap | Hc::GrantRevoke) => Err(Errno::NoSys),
         _ => Err(Errno::NoSys),
     };
     dom.vcpu.set_rax(hv_abi::encode(res) as u64);

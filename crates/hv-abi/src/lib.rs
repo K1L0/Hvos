@@ -25,6 +25,10 @@ pub enum Hc {
     DomPause = 19,
     DomDestroy = 20,
     DomList = 21,
+    GrantOffer = 22,
+    GrantMap = 23,
+    GrantUnmap = 24,
+    GrantRevoke = 25,
     Shutdown = 31,
 }
 
@@ -42,6 +46,10 @@ impl Hc {
             19 => Self::DomPause,
             20 => Self::DomDestroy,
             21 => Self::DomList,
+            22 => Self::GrantOffer,
+            23 => Self::GrantMap,
+            24 => Self::GrantUnmap,
+            25 => Self::GrantRevoke,
             31 => Self::Shutdown,
             _ => return None,
         })
@@ -168,4 +176,37 @@ pub struct DomBuild {
     pub src_gpa: u64,
     pub src_len: u64,
     pub load_gpa: u64,
+}
+
+/// `GrantOffer` flag: the grantee may map the page read-write (otherwise read-only).
+pub const GRANT_FLAG_WRITE: u64 = 1 << 0;
+
+/// Request struct for `Hc::GrantMap` (read from the caller's memory at `rdi`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantMapReq {
+    pub owner_domid: u32,
+    pub grant_ref: u32,
+    pub local_gpa: u64,
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[test]
+    fn grant_hypercall_numbers() {
+        assert_eq!(Hc::from_u64(22), Some(Hc::GrantOffer));
+        assert_eq!(Hc::from_u64(23), Some(Hc::GrantMap));
+        assert_eq!(Hc::from_u64(24), Some(Hc::GrantUnmap));
+        assert_eq!(Hc::from_u64(25), Some(Hc::GrantRevoke));
+        assert_eq!(Hc::from_u64(26), None);
+    }
+
+    #[test]
+    fn grant_map_req_layout() {
+        assert_eq!(core::mem::size_of::<GrantMapReq>(), 16);
+        assert_eq!(core::mem::align_of::<GrantMapReq>(), 8);
+        assert_eq!(GRANT_FLAG_WRITE, 1);
+    }
 }

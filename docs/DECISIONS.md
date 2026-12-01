@@ -100,3 +100,4 @@
 - Per `docs/SHELL.md`, QEMU serial `--input` scripts must begin with `\r\r\r` so early bytes injected before UART initialization do not truncate the first command (`help` -> `elp`). Updated `gate-6.3.sh` and `gate-6.4.sh`.
 - 6.4: dom0-rt Console is now line-buffered (flush on \n, full buffer, before ConsoleRead and Shutdown); hypervisor prefixes every ConsoleWrite with "[hc] (dN) ", so per-char writes split gate strings. Only shell.rs changed.
 - 6.5: docs only (DOM0.md, ABI.md); no new decisions.
+- 7.0: Hc 22..=25 + GrantMapReq added to hv-abi; kernel stubs return NoSys until 7.1. No new decisions.
