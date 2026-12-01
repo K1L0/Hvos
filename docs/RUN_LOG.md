@@ -211,3 +211,7 @@ START 6.4 2026-12-01T03:48:40Z
 DONE 6.4 gate-6.4 PASS attempt 2 (attempt 1: per-char [hc] (d1) prefixes split expected strings; fixed by line-buffering Console in shell.rs); guard --clean run after commit; ci.sh not run per instruction
 START 6.5 2026-12-01T03:51:03Z
 DONE 6.5 gate-6.5 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 7.0 2026-12-01T04:03:47Z
+7.0 attempt 1: gate FAIL: hv-abi/tests/hv_abi.rs:25 assert_eq!(Hc::from_u64(n), None) for n=22 -> left Some(GrantOffer). Test list `[5,6,15,22,30,32,100,MAX]` predates Batch 7.
+7.0 hypothesis: fixed test is stale vs card 7.0/CHAN.md (22..=25 now valid). Not edited per rules; my code changes reverted (git checkout).
+RESULT: stopped: fixed test looks wrong. OPEN: human must remove 22 from the None list in crates/hv-abi/tests/hv_abi.rs:24 (and could add 23..25), then rerun 7.0 (1 of 2 attempts used).
