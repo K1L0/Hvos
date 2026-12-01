@@ -49,4 +49,8 @@ dom0 layout (`--features dom0`; 512 contiguous host frames, GPA 0..0x0020_0000 =
 - 0x0019_0000: hypercall/image staging buffer (child guest images for DomBuild).
 - Guest page tables identity-map VA 0..1 GiB with 2 MiB pages.
 Test-only hypercall 0x7f00 "report": prints "[hc] report 0x{rdi:x}" and returns; not part of hv-abi.
+## Preemption (Batch 6)
+- The host LAPIC timer (vector 0x20, periodic) runs while a guest executes. Guest VMCBs set INTR intercept and V_INTR_MASKING, so a physical timer interrupt causes VMEXIT code 0x60 (EXIT_INTR). The interrupt is not injected into the guest.
+- The scheduler treats EXIT_INTR as a yield: the active domain stays Ready and the next runnable domain gets the CPU. A guest that never yields (e.g. `spin`) can no longer hang the system.
+- `DomUnpause` runs the child for a bounded number of preemption slices (UNPAUSE_PREEMPT_BUDGET = 16). If the child halts or dies first, the call returns 0 with the domain finished. If the budget runs out, the call also returns 0, the child stays Ready/Paused, and the caller may `DomDestroy` it. Plain SchedYield exits do not consume the budget.
 ## hvgui protocol

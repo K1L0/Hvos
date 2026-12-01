@@ -64,3 +64,24 @@ Rebuild without `--features dom0` and re-run `cargo xtask iso` to restore the de
   - Card `6.0` (`--features selftest-lapic`): `"[lapic] timer armed vec=0x20"` and `"[hvos] lapic selftest ok"`.
   - Card `6.1` (`--features selftest-preempt`): `"[hc] (d1) hello tick 2"` and `"[hvos] preempt selftest ok"`.
   - Card `6.3` / `6.4` (`dom0-shell`): `"dom0> "` prompt, `"bye"` on `quit`, and zero frame drift on `mem` after `vm-kill`.
+
+## Try it (`dom0-shell`)
+Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the ISO and boot it interactively:
+
+    cargo xtask dom0-shell
+
+(`--dry-run` prints the steps only; `--no-kvm` skips KVM.) Example session at the `dom0> ` prompt:
+
+    dom0> sys-info
+    dom0> mem
+    dom0> vm-create hello w1
+    dom0> vm-run 2
+    dom0> vm-create spin s1
+    dom0> vm-run 3
+    dom0> vm-kill 2
+    dom0> vm-kill 3
+    dom0> mem
+    dom0> quit
+    bye
+
+`vm-run` on `spin` returns after its preemption budget (timer-preempted) instead of hanging. `mem` reports the same free-frame count before `vm-create` and after `vm-kill`.

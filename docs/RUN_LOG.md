@@ -209,3 +209,5 @@ RESULT: stopped: gate needs fix outside card Files (kernel UART RX). xtask chang
 DONE 6.3 2026-12-01T03:48:03Z
 START 6.4 2026-12-01T03:48:40Z
 DONE 6.4 gate-6.4 PASS attempt 2 (attempt 1: per-char [hc] (d1) prefixes split expected strings; fixed by line-buffering Console in shell.rs); guard --clean run after commit; ci.sh not run per instruction
+START 6.5 2026-12-01T03:51:03Z
+DONE 6.5 gate-6.5 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction

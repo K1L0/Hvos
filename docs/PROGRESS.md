@@ -49,4 +49,4 @@
 | 6.2 | hvsh guest backend inside crates/dom0-rt | done | gate-6.2 PASS (shell.rs Backend over hypercalls; `shell` feature gates entry; hvsh optional dep) |
 | 6.3 | --dom0-shell ISO staging & cargo xtask dom0-shell | done | gate-6.3 PASS (added leading \r\r\r per SHELL.md) |
 | 6.4 | End-to-end dom0> lifecycle & preemption gate | done | gate-6.4 PASS attempt 2 (dom0-rt Console line-buffered; attempt 1 failed on per-char [hc] prefixes) |
-| 6.5 | Docs, ABI.md update, and Batch 3-6 regression | todo | card: docs/cards/6.5.md |
+| 6.5 | Docs, ABI.md update, and Batch 3-6 regression | done | gate-6.5 PASS attempt 1 (DOM0.md dom0-shell Try it; ABI.md EXIT_INTR preemption + DomUnpause budget) |
