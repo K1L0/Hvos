@@ -222,3 +222,10 @@ and tests that define an API are committed first as fixed files whose sha256 is 
   provided guest payloads: crates/kernel/src/payloads.rs. scripts/guard.sh protects them.
 - Batch 3 gates 3.3 to 3.6 run under KVM (nested paging does not exist in plain QEMU).
 - Known untested: the CPL != 0 hypercall path (#GP injection); IOPM/MSRPM only partly exercised (cards 3.4).
+
+## Update: Batch 4 staged (control shell)
+- Batch 3 is done (tag batch3-done). Batch 4 cards are docs/cards/4.0.md .. 4.5.md; reference: docs/SHELL.md; rules: docs/AUTORUN.md
+  (the Batch 3 queue is docs/AUTORUN-batch3.md).
+- New fixed test: crates/hvsh/tests/hvsh.rs (protected by scripts/guard.sh). scripts/lib.sh gained expect_after_prompt (human edit).
+- Scripted serial input in tests: `cargo xtask test-qemu --input '<text>'` (QEMU chardev file input-path; every script starts with \r\r\r).
+- The shell lives inside the hypervisor behind `--features shell`; try it with `cargo xtask shell` after card 4.2.

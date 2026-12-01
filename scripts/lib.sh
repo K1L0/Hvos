@@ -12,3 +12,22 @@ build_iso() {
   if ! cargo build -p hvos-kernel --target x86_64-unknown-none --release "$@" 2>&1 | tail -30; then fail "kernel build"; fi
   if ! cargo xtask iso 2>&1 | tail -3; then fail "iso build"; fi
 }
+
+# expect_after_prompt <logfile> <string>...
+# Ordered substring check on the part of the log AFTER the first shell prompt ("hvos> ").
+# Independent of how test-qemu orders its own --expect checks.
+expect_after_prompt() {
+  local f="$1"; shift
+  [ -f "$f" ] || fail "missing log $f"
+  local text
+  text="$(sed -n '/hvos> /,$p' "$f")"
+  [ -n "$text" ] || fail "no shell prompt found in $f"
+  local s
+  for s in "$@"; do
+    case "$text" in
+      *"$s"*) ;;
+      *) fail "not found (in order) after the prompt: $s" ;;
+    esac
+    text="${text#*"$s"}"
+  done
+}
