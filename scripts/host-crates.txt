@@ -6,3 +6,4 @@ gmem
 hv-abi
 hvsh
 elf64
+hvchan

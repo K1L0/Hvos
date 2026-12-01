@@ -50,6 +50,10 @@ name = "hv-abi"
 version = "0.1.0"
 
 [[package]]
+name = "hvchan"
+version = "0.1.0"
+
+[[package]]
 name = "hvos-kernel"
 version = "0.1.0"
 dependencies = [
