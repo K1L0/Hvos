@@ -51,3 +51,22 @@ Goal: type commands on the serial console and manage domains. The shell lives IN
 - New log lines never contain the substrings "UNHANDLED", "KERNEL PANIC" or "[exc] #".
 - Existing Phase 1 to 3 behavior, log lines and gates must not change in the default build.
 - Single CPU: global state may use a Mutex wrapper with `unsafe impl Send` and a SAFETY comment.
+
+## Try it
+Needs /dev/kvm for the vm-* commands. Start the shell:
+
+    cargo xtask shell
+
+Example session (type each line at the "hvos> " prompt):
+
+    help
+    sys-info
+    mem
+    vm-create hello
+    vm-create hello web
+    vm-list
+    vm-run
+    vm-kill 1
+    quit
+
+`mem` should report the same free-frame count before vm-create and after vm-kill.
