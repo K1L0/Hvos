@@ -67,4 +67,4 @@
 | 9.2 | Split Virtqueue (vring) Walker & Bounds-Checked Guest RAM Access | done | gate-9.2 PASS attempt 1 (build-only; virtqueue.rs SplitVirtqueue new/pop_chain/push_used) |
 | 9.3 | Emulated virtio-console & virtio-blk Backend Devices | done | gate-9.3 PASS attempt 1 (build-only; virtio.rs VirtioConsole/VirtioBlk, Domain.virtio, sched IOIO 0xC000..=0xC07F) |
 | 9.4 | pci-ls & End-to-End virtio-test (virtio-blk + virtio-console) in dom0> | done | gate-9.4 PASS attempt 1 (KVM; shell.rs pci-ls + virtio-test payload reporting via grant page) |
-| 9.5 | docs/VIRTIO.md, docs/ABI.md, and Batch 3-9 regression | todo | card: docs/cards/9.5.md |
+| 9.5 | docs/VIRTIO.md, docs/ABI.md, and Batch 3-9 regression | done | gate-9.5 PASS attempt 1 (docs-only; VIRTIO.md audited vs code, ABI.md Batch 9 section; Batch 3-8 regression green) |

@@ -76,4 +76,12 @@ Test-only hypercall 0x7f00 "report": prints "[hc] report 0x{rdi:x}" and returns;
 - Delivery: before VMRUN the vector goes in through EVENTINJ if guest RFLAGS.IF=1 and no interrupt shadow; otherwise V_IRQ + the VINTR intercept are armed and the vector is injected after the guest's `sti` (VMEXIT_VINTR 0x64). Bindings of a destroyed domain are dropped.
 - VMEXIT_HLT (0x78): guest IF=0 -> domain finished (legacy). IF=1 -> RIP advances past `hlt`; with a pending vector the guest keeps running, otherwise the domain is marked halted and the scheduler yields (it runs again after EventSend/VirqInject or normal rescheduling).
 - CPUID is intercepted (VMEXIT_CPUID 0x72). Hypervisor leaves: 0x4000_0000 -> EAX=0x4000_0001, EBX=ECX=EDX="Hvos" (signature "HvosHvosHvos"); 0x4000_0001 -> EAX="HV#1" (0x3123_5648), EBX=ECX=EDX=0; 0x4000_0002..=0x4FFF_FFFF -> zeros. Leaf 1 sets ECX[31] (hypervisor) and clears ECX[5] (VMX); leaf 0x8000_0001 clears ECX[2] (SVM). Guest rdmsr is limited to 0x10, EFER, FS/GS/KERNEL_GS base; other rdmsr and all wrmsr inject #GP(0). Details: docs/VIRQ.md.
+## Virtual PCI & VirtIO devices (Batch 9)
+Full register-level detail: docs/VIRTIO.md. All state is per domain and emulated in the hypervisor via IOIO intercepts (no string/REP forms).
+- PCI config mechanism #1: `0x0CF8` CONFIG_ADDRESS (bit31 enable, bus 23:16, dev 15:11, func 10:8, reg 7:2), `0x0CFC..=0x0CFF` CONFIG_DATA. Absent targets read all-ones. Bus 0 only, function 0 only.
+- 00:00.0 host bridge 8086:1237. 00:01.0 virtio-console 1AF4:1003, BAR0 0xC000 (I/O, 64 B), IRQ 0x41. 00:02.0 virtio-blk 1AF4:1001, BAR0 0xC040 (I/O, 64 B), IRQ 0x42.
+- BAR relocation is not honored; ports 0xC000..=0xC07F are fixed. Legacy virtio registers (offsets from BAR0): 0x00 features (0), 0x04 guest features, 0x08 queue PFN, 0x0C queue size (64), 0x0E queue select, 0x10 queue notify, 0x12 status (0 = reset), 0x13 ISR (read clears), 0x14+ device config (blk: u64 capacity = 128 sectors).
+- virtio-console: queue 1 (TX) is logged as `[virtio-console] (d<id>) <text>`; queue 0 (RX) unused. virtio-blk: queue 0, 64 KiB ramdisk, 512-byte sectors, types IN=0/OUT=1, status OK=0/IOERR=1/UNSUPP=2.
+- Completion raises the device vector through the domain's single pending virq (Batch 8 delivery rules).
+- dom0> `pci-ls` and `virtio-test` exercise both devices (virtio-test result page: grant of GPA 0x80000).
 ## hvgui protocol
