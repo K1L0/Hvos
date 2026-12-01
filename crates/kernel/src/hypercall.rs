@@ -16,6 +16,9 @@ pub enum Outcome {
 
 const MAX_CONSOLE: u64 = 256;
 const MAX_IMAGE: u64 = 512 * 1024;
+const MAX_LINUX_BZIMAGE: u64 = 8 * 1024 * 1024;
+const MAX_LINUX_INITRD: u64 = 4 * 1024 * 1024;
+const MAX_LINUX_CMDLINE: u64 = 1024;
 const MAX_MEM_PAGES: u64 = 2048;
 /// Free frames that must remain beyond the requested RAM (tables, VMCB, IOPM, MSRPM, margin).
 const CREATE_MARGIN_FRAMES: u64 = 64;
@@ -65,6 +68,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomPause) => dom_pause(dom),
         Some(Hc::DomDestroy) => dom_destroy(hhdm, dom),
         Some(Hc::DomList) => dom_list(hhdm, dom),
+        Some(Hc::DomLoadLinux) => dom_load_linux(hhdm, dom),
         Some(Hc::Shutdown) => {
             arch_x86_64::serial_println!("[hvos] halt requested by d{}", dom.id);
             SHUTDOWN.store(true, Ordering::Relaxed);
@@ -232,6 +236,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomPause
             | Hc::DomDestroy
             | Hc::DomList
+            | Hc::DomLoadLinux
             | Hc::Shutdown
             | Hc::VirqInject
     )
@@ -353,6 +358,44 @@ fn dom_build(hhdm: u64, dom: &mut Domain) -> HvResult {
         return Err(Errno::Inval);
     }
     target.vcpu.view().set_u64(svm_defs::OFF_RIP, entry);
+    target.built = true;
+    target.state = hv_abi::DomState::Paused;
+    Ok(0)
+}
+
+/// `DomLoadLinux`: rdi = GPA of `hv_abi::LinuxLoadReq`. Copies the bzImage, initrd and command
+/// line out of the caller's RAM and loads them into the (ready, not running) target domain.
+fn dom_load_linux(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let req: hv_abi::LinuxLoadReq = read_struct(hhdm, dom, dom.vcpu.regs.rdi)?;
+    if req.bzimage_len == 0
+        || req.bzimage_len > MAX_LINUX_BZIMAGE
+        || req.initrd_len > MAX_LINUX_INITRD
+        || req.cmdline_len > MAX_LINUX_CMDLINE
+    {
+        return Err(Errno::Inval);
+    }
+    let mut copy = |gpa: u64, len: u64| -> Result<alloc::vec::Vec<u8>, Errno> {
+        let mut buf = alloc::vec![0u8; len as usize];
+        if len != 0 {
+            gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, gpa, &mut buf)
+                .map_err(|_| Errno::Fault)?;
+        }
+        Ok(buf)
+    };
+    let bzimage = copy(req.bzimage_gpa, req.bzimage_len)?;
+    let initrd = copy(req.initrd_gpa, req.initrd_len)?;
+    let cmdline = copy(req.cmdline_gpa, req.cmdline_len)?;
+    let mut t = TABLE.lock();
+    let target = t
+        .doms
+        .iter_mut()
+        .find(|d| d.id == req.dom_id)
+        .ok_or(Errno::NoEnt)?;
+    if target.status != Status::Ready || target.state == hv_abi::DomState::Running {
+        return Err(Errno::Busy);
+    }
+    crate::linux_loader::load_linux_guest(target, &bzimage, &initrd, &cmdline)
+        .map_err(|e| Errno::from_i64(e).unwrap_or(Errno::Inval))?;
     target.built = true;
     target.state = hv_abi::DomState::Paused;
     Ok(0)

@@ -32,6 +32,7 @@ pub enum Hc {
     EventBind = 27,
     EventSend = 28,
     VirqInject = 29,
+    DomLoadLinux = 30,
     Shutdown = 31,
 }
 
@@ -56,6 +57,7 @@ impl Hc {
             27 => Self::EventBind,
             28 => Self::EventSend,
             29 => Self::VirqInject,
+            30 => Self::DomLoadLinux,
             31 => Self::Shutdown,
             _ => return None,
         })
@@ -240,5 +242,35 @@ mod event_tests {
     #[test]
     fn event_bind_req_layout() {
         assert_eq!(core::mem::size_of::<EventBindReq>(), 8);
+    }
+}
+
+/// Request struct for `Hc::DomLoadLinux` (read from the caller's memory at `rdi`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxLoadReq {
+    pub dom_id: u32,
+    pub _pad: u32,
+    pub bzimage_gpa: u64,
+    pub bzimage_len: u64,
+    pub initrd_gpa: u64,
+    pub initrd_len: u64,
+    pub cmdline_gpa: u64,
+    pub cmdline_len: u64,
+}
+
+#[cfg(test)]
+mod linux_abi_tests {
+    use super::*;
+
+    #[test]
+    fn dom_load_linux_number() {
+        assert_eq!(Hc::from_u64(30), Some(Hc::DomLoadLinux));
+        assert_eq!(Hc::DomLoadLinux as u64, 30);
+    }
+
+    #[test]
+    fn linux_load_req_layout() {
+        assert_eq!(core::mem::size_of::<LinuxLoadReq>(), 56);
     }
 }

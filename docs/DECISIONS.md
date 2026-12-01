@@ -125,3 +125,4 @@
 - 10.0: BootParams lacked trailing pad (size 3820); added _pad9 [u8;0x114] in linux-boot/src/lib.rs. Cargo.lock updated by adding linux-boot dep to kernel.
 - 10.1: uart16550.rs per-domain COM1 emulation; sched.rs IOIO handles 0x3F8..=0x3FF plus ISA stubs (0x20-21, 0xA0-A1, 0x40-43, 0x61, 0x80: read 0, write ignored); uart.flush on HLT-with-IF=0 Halt.
 - 10.2: linux_loader.rs derives hhdm via `KernelFrames.phys_to_virt(0)` (hv::hhdm() is shell-gated); RAM grows by one extra 4K-leaf extent at GPA=current size, recorded in dom.allocs. `Domain` unchanged.
+- 10.3: DomLoadLinux is dom0-only (needs_privilege); target must be Ready and not Running (else Busy). After load it sets built=true, state=Paused like DomBuild so DomUnpause can run it. Loader errors map via Errno::from_i64 (fallback Inval).

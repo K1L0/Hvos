@@ -71,6 +71,6 @@
 | 10.0 | crates/linux-boot Linux boot_params, E820 & bzImage parser | done | gate-10.0 PASS attempt 2 (init_boot_params + test; fixed BootParams size via _pad9) |
 | 10.1 | Emulated 16550A UART (0x3F8..=0x3FF) & Legacy ISA Port Stubs | done | gate-10.1 PASS attempt 1 (build-only gate; uart16550.rs + IOIO routing + ISA stubs + flush on Halt) |
 | 10.2 | Guest 64-Bit Identity Page Tables, Flat GDT & BootParams Loader | done | gate-10.2 PASS attempt 1 (build-only gate; linux_loader.rs: 16 MiB RAM, GDT, identity PTs, boot_params, VMCB entry state) |
-| 10.3 | Hc::DomLoadLinux (30) Hypercall in hv-abi and Kernel | todo | fixed test crates/hv-abi/tests/hv_abi.rs:25 expects from_u64(30)==None, contradicts card; see RUN_LOG |
+| 10.3 | Hc::DomLoadLinux (30) Hypercall in hv-abi and Kernel | done | gate-10.3 PASS attempt 1 this session (Hc::DomLoadLinux=30, LinuxLoadReq 56B, dom_load_linux in hypercall.rs) |
 | 10.4 | Offline bzImage + initramfs Builder & vm-boot-linux in dom0> | todo | card: docs/cards/10.4.md |
 | 10.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-10 regression | todo | card: docs/cards/10.5.md |

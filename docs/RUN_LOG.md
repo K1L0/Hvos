@@ -267,3 +267,5 @@ START 10.3 2026-12-01T06:02:11Z
 10.3 attempt 1: gate FAIL: crates/hv-abi/tests/hv_abi.rs:25 hypercall_numbers: left Some(DomLoadLinux), right None.
 10.3 diagnosis: fixed test line 25 loops n in [5,6,15,26,30,32,..] asserting from_u64(n)==None, but card 10.3 requires from_u64(30)==Some(DomLoadLinux). Card and fixed test contradict; test not edited.
 RESULT: stopped: fixed test looks wrong (needs human: remove 30 from the None list in hv_abi.rs, as was done for 22..=25 in f9e6f7f). Own changes reverted via git checkout.
+START 10.3 2026-12-01T06:05:03Z
+DONE 10.3 gate-10.3 PASS attempt 1 (second session; test reserved 30 in 6a93c26); guard --clean run after commit; ci.sh not run per instruction
