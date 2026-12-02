@@ -44,7 +44,6 @@ svm_vmrun:
     vmload rax
     vmrun rax
     vmsave rax
-    stgi
     push rdi
     mov  rdi, [rsp + 8]
     mov  [rdi + 0], rbx
@@ -64,6 +63,7 @@ svm_vmrun:
     mov  [rdi + 32], rax
     mov  rax, [rsp + 8]
     vmload rax
+    stgi
     add  rsp, 16
     pop  r15
     pop  r14
