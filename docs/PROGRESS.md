@@ -85,7 +85,7 @@
 | ID | Task | Status | Notes |
 |---|---|---|---|
 | 12.0 | xtask Custom Image Flags & dom0 32 MiB RAM Bump | done | gate-12.0 PASS attempt 1; dom0 32 MiB, domU 64 MiB (linux-boot const), xtask --linux-image/--initramfs/--force-synthetic |
-| 12.1 | Hypervisor Timer Calibration (CPUID 0x40000010 + PIT Ch2 / Port 0x61) | todo | card: docs/cards/12.1.md |
+| 12.1 | Hypervisor Timer Calibration (CPUID 0x40000010 + PIT Ch2 / Port 0x61) | todo | gate-12.1 cannot pass: crates/kernel/build.rs forces linker.ld on host test build (see RUN_LOG) |
 | 12.2 | Minimal 8259A PIC & Emulated IOAPIC (0xFEC0_0000) | todo | card: docs/cards/12.2.md |
 | 12.3 | Guest ACPI Tables (RSDP, XSDT, FADT, MADT) | todo | card: docs/cards/12.3.md |
 | 12.4 | Upstream Linux bzImage + BusyBox initramfs & vm-linux-real | todo | card: docs/cards/12.4.md |

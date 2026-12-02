@@ -300,3 +300,7 @@ START 11.5 2026-12-02T00:56:43Z
 DONE 11.5 gate-11.5 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
 START 12.0 2026-12-02T01:35:39Z
 DONE 12.0 gate-12.0 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 12.1 2026-12-02T01:40:07Z
+12.1 attempt 1: gate FAIL: host test of bin hvos-kernel compiled after making it test-buildable (Cargo.toml test=false removed, main.rs cfg(test) only mod cpuid) but link failed: cc: unrecognized command-line option '--no-dynamic-linker'.
+12.1 diagnosis: crates/kernel/build.rs unconditionally emits -T linker.ld and --no-dynamic-linker, which breaks any x86_64-unknown-linux-gnu test link of hvos-kernel; build.rs is protected. Also bin had test=false and no_main/panic_handler, needing Cargo.toml+main.rs edits outside the card Files line.
+RESULT: stopped: gate-12.1 unreachable without editing build.rs (needs human: make build.rs emit link args only when TARGET is x86_64-unknown-none, and approve Cargo.toml test=false removal + cfg(test) gating in main.rs). Own changes reverted via git checkout. 1 of 2 gate attempts used.
