@@ -306,3 +306,4 @@ START 12.1 2026-12-02T01:40:07Z
 RESULT: stopped: gate-12.1 unreachable without editing build.rs (needs human: make build.rs emit link args only when TARGET is x86_64-unknown-none, and approve Cargo.toml test=false removal + cfg(test) gating in main.rs). Own changes reverted via git checkout. 1 of 2 gate attempts used.
 START 12.1 2026-12-02T01:49:12Z
 DONE 12.1 gate-12.1 PASS attempt 2 (attempt 1 was a test off-by-one); leaf 0x40000000 deliberately unchanged (gate-8.4); guard --clean run after commit; ci.sh not run per instruction
+RESULT: 12.1 done (396f004) but guard --clean FAIL: crates/kernel/build.rs differs from handoff-baseline (human commit 0958482, not this task; I did not touch it). Human must re-pin the baseline.
