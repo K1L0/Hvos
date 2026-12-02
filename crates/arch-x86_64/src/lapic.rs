@@ -57,6 +57,11 @@ pub fn init(hhdm: u64) {
     write(hhdm, REG_TIMER_INIT, INITIAL_COUNT);
 }
 
+/// Change the periodic timer's initial count (takes effect at the next reload).
+pub fn set_initial_count(count: u32) {
+    write(BASE.load(Ordering::Relaxed), REG_TIMER_INIT, count);
+}
+
 /// Stop the timer (mask the LVT entry and zero the initial count).
 pub fn stop(hhdm: u64) {
     write(hhdm, REG_LVT_TIMER, LVT_MASKED | TIMER_VECTOR as u32);

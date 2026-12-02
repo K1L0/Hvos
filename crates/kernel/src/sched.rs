@@ -13,6 +13,8 @@ pub fn nr_domains() -> u32 {
 }
 
 static TIMER_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The host tick was shortened for a guest that runs its PIT channel 0 system tick.
+static FAST_HOST_TICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PREEMPTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Start the host LAPIC timer (nested calls share one running timer).
@@ -20,6 +22,7 @@ fn timer_start(hhdm: u64) {
     use core::sync::atomic::Ordering::Relaxed;
     if TIMER_DEPTH.fetch_add(1, Relaxed) == 0 {
         arch_x86_64::lapic::init(hhdm);
+        FAST_HOST_TICK.store(false, Relaxed);
     }
 }
 
@@ -152,6 +155,42 @@ pub(crate) fn run_slice(hhdm: u64, d: &mut Domain) -> Outcome {
     run_until_switch(hhdm, d)
 }
 
+/// Raise legacy IRQ 0 (PIT channel 0 tick) once the guest has programmed channel 0. It is routed
+/// through the IOAPIC (GSI 2, the usual timer override) when unmasked, else through the 8259A.
+fn pit0_tick(d: &mut Domain) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !d.pit.ch0_running() {
+        return;
+    }
+    // The 16 ms host tick is slower than a Linux guest's HZ; poll more often while a guest
+    // runs its system tick (the next `lapic::init` restores the default).
+    if !FAST_HOST_TICK.swap(true, Relaxed) {
+        arch_x86_64::lapic::set_initial_count(arch_x86_64::lapic::INITIAL_COUNT / 32);
+    }
+    // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    let period = d.pit.ch0_period_tsc().max(1);
+    let last = d.pit.ch0_last_tsc;
+    if last == 0 {
+        d.pit.ch0_last_tsc = now;
+        return;
+    }
+    if now.wrapping_sub(last) < period || d.pending_virq.is_some() {
+        return;
+    }
+    // Keep the phase, but drop ticks the guest was too slow to take.
+    d.pit.ch0_last_tsc = if now - last > 4 * period {
+        now
+    } else {
+        last + period
+    };
+    if let Some(vec) = d.ioapic.route_gsi(2) {
+        d.pending_virq = Some(vec);
+    } else if d.pic.master_imr() & 1 == 0 {
+        d.pending_virq = Some(d.pic.master_vector_base());
+    }
+}
+
 /// Legacy vector used for COM1 RX (IRQ 4) while IOAPIC GSI 4 is masked.
 const COM1_LEGACY_VECTOR: u8 = 0x24;
 /// COM1 is wired to GSI 4.
@@ -161,6 +200,9 @@ const COM1_GSI: u8 = 4;
 /// an interrupt now, otherwise arm `V_IRQ` + the VINTR intercept so it exits at `sti`.
 pub(crate) fn prepare_virq(d: &mut Domain) {
     use svm_defs::*;
+    if d.pending_virq.is_none() && d.uart.irq_pending() {
+        d.pending_virq = Some(COM1_LEGACY_VECTOR);
+    }
     let Some(mut vec) = d.pending_virq else {
         return;
     };
@@ -274,8 +316,40 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                     d.vcpu.view().set_u64(svm_defs::OFF_RIP, io.next_rip);
                     continue;
                 }
+                if !(is_pci || is_virtio) && !io.string && !io.rep && io.size != 0 {
+                    // Unclaimed port: like an empty ISA bus, reads float high and writes vanish.
+                    if io.is_in {
+                        let mask: u64 = match io.size {
+                            1 => 0xFF,
+                            2 => 0xFFFF,
+                            _ => 0xFFFF_FFFF,
+                        };
+                        let rax = d.vcpu.rax();
+                        let val = if io.port == linux_boot::acpi::PM_TMR_PORT as u16 {
+                            pm_timer_read() & mask
+                        } else {
+                            mask
+                        };
+                        let new = if io.size == 4 {
+                            val
+                        } else {
+                            (rax & !mask) | val
+                        };
+                        d.vcpu.set_rax(new);
+                    }
+                    d.vcpu.view().set_u64(svm_defs::OFF_RIP, io.next_rip);
+                    continue;
+                }
                 if !(is_pci || is_virtio) || io.string || io.rep || io.size == 0 {
-                    arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
+                    arch_x86_64::serial_println!(
+                        "[p3] unexpected exit {:#x} port={:#x} in={} size={} str={} rep={}",
+                        code,
+                        io.port,
+                        io.is_in,
+                        io.size,
+                        io.string,
+                        io.rep
+                    );
                     return Outcome::Fatal;
                 }
                 let rax = d.vcpu.rax();
@@ -327,9 +401,8 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 // touches atomics and the LAPIC EOI register. IF is cleared again.
                 unsafe { core::arch::asm!("sti", "nop", "cli") };
                 PREEMPTED.store(true, core::sync::atomic::Ordering::Relaxed);
-                if let Some(vec) = d.vlapic.tick(1) {
-                    d.pending_virq = Some(vec);
-                }
+                vlapic_sync(d);
+                pit0_tick(d);
                 return Outcome::Yield;
             }
             svm_defs::EXIT_CPUID => match crate::cpuid::handle_cpuid(d) {
@@ -355,9 +428,8 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 if !unsafe { d.vcpu.advance_rip() } {
                     return Outcome::Fatal;
                 }
-                if let Some(vec) = d.vlapic.tick(1) {
-                    d.pending_virq = Some(vec);
-                }
+                vlapic_sync(d);
+                pit0_tick(d);
                 if d.pending_virq.is_some() {
                     continue; // prepare_virq injects on the next iteration
                 }
@@ -511,19 +583,99 @@ fn gpr_set(d: &mut Domain, n: u8, val: u64) {
     }
 }
 
-/// Emulate the guest instruction at RIP (identity-mapped GPA) that faulted on the vLAPIC page.
+/// Emulate the guest instruction at RIP (virtual when CR0.PG is set) that faulted on the vLAPIC page.
 /// Returns false when the instruction cannot be decoded (caller treats the NPF as fatal).
+/// Translate a guest-virtual address through the guest's own 4-level page tables (CR3).
+/// Returns `None` for unmapped addresses or tables outside the domain's RAM.
+fn guest_va_to_gpa(hhdm: u64, d: &Domain, va: u64) -> Option<u64> {
+    let mut table = d.vcpu.view().u64_at(svm_defs::OFF_CR3) & 0x000F_FFFF_FFFF_F000;
+    for level in (1..=4u32).rev() {
+        let idx = (va >> (12 + 9 * (level - 1))) & 0x1FF;
+        let hpa = d.extents.translate(table + idx * 8, 8)?;
+        // SAFETY: `translate` verified the 8 bytes lie inside the domain's RAM extent, which is
+        // mapped in the HHDM; the guest is stopped (single CPU).
+        let e = unsafe { core::ptr::read_unaligned((hhdm + hpa) as *const u64) };
+        if e & 1 == 0 {
+            return None;
+        }
+        if level == 1 || (level <= 3 && e & (1 << 7) != 0) {
+            let shift = 12 + 9 * (level - 1);
+            let mask = (1u64 << shift) - 1;
+            return Some((e & 0x000F_FFFF_FFFF_F000 & !mask) | (va & mask));
+        }
+        table = e & 0x000F_FFFF_FFFF_F000;
+    }
+    None
+}
+
+/// Fetch up to 15 instruction bytes at guest RIP, following the guest page tables when
+/// paging is on (CR0.PG). Bytes beyond an unmapped page stay zero.
+fn fetch_insn(hhdm: u64, d: &Domain, rip: u64) -> Option<[u8; 15]> {
+    let paging = d.vcpu.view().u64_at(svm_defs::OFF_CR0) & (1 << 31) != 0;
+    let mut buf = [0u8; 15];
+    let mut done = 0usize;
+    while done < buf.len() {
+        let va = rip + done as u64;
+        let gpa = if paging {
+            guest_va_to_gpa(hhdm, d, va)
+        } else {
+            Some(va)
+        };
+        let Some(gpa) = gpa else {
+            break;
+        };
+        let n = (4096 - (gpa & 4095) as usize).min(buf.len() - done);
+        let Some(hpa) = d.extents.translate(gpa, n as u64) else {
+            break;
+        };
+        // SAFETY: `translate` verified `n` bytes at `gpa` lie inside this domain's RAM extent,
+        // which is mapped in the HHDM; the guest is stopped (single CPU).
+        unsafe {
+            core::ptr::copy_nonoverlapping((hhdm + hpa) as *const u8, buf[done..].as_mut_ptr(), n);
+        }
+        done += n;
+    }
+    if done == 0 { None } else { Some(buf) }
+}
+
+/// ACPI PM timer frequency in Hz.
+const PM_TMR_HZ: u128 = 3_579_545;
+
+/// Free-running 24-bit ACPI PM timer derived from the host TSC (scaled by the advertised
+/// guest TSC frequency), so a guest calibrating its TSC and LAPIC timer against it stays
+/// self-consistent.
+fn pm_timer_read() -> u64 {
+    // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() } as u128;
+    ((tsc * PM_TMR_HZ / (crate::cpuid::TSC_KHZ as u128 * 1000)) & 0xFF_FFFF) as u64
+}
+
+/// Advance the vLAPIC timer by the TSC time elapsed since the last sync (scaled by the
+/// divide configuration) and queue its interrupt when it expires.
+pub(crate) fn vlapic_sync(d: &mut Domain) {
+    // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    let last = core::mem::replace(&mut d.vlapic_tsc, now);
+    if last == 0 {
+        return;
+    }
+    let dcr = d.vlapic.timer_dcr;
+    let shift = match ((dcr >> 1) & 4) | (dcr & 3) {
+        7 => 0,
+        n => n + 1,
+    };
+    let delta = (now.wrapping_sub(last) >> shift).min(u32::MAX as u64) as u32;
+    if let Some(vec) = d.vlapic.tick(delta) {
+        d.pending_virq = Some(vec);
+    }
+}
+
 fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
+    vlapic_sync(d);
     let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
-    let Some(hpa) = d.extents.translate(rip, 15) else {
+    let Some(buf) = fetch_insn(hhdm, d, rip) else {
         return false;
     };
-    let mut buf = [0u8; 15];
-    // SAFETY: `translate` verified that 15 bytes at `rip` lie inside this domain's RAM extent,
-    // which is mapped in the HHDM; the guest is stopped (single CPU).
-    unsafe {
-        core::ptr::copy_nonoverlapping((hhdm + hpa) as *const u8, buf.as_mut_ptr(), 15);
-    }
     let Some((op, len)) = decode_mov(&buf) else {
         return false;
     };
@@ -545,15 +697,9 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
 
 fn handle_ioapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
     let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
-    let Some(hpa) = d.extents.translate(rip, 15) else {
+    let Some(buf) = fetch_insn(hhdm, d, rip) else {
         return false;
     };
-    let mut buf = [0u8; 15];
-    // SAFETY: `translate` verified that 15 bytes at `rip` lie inside this domain's RAM extent,
-    // which is mapped in the HHDM; the guest is stopped (single CPU).
-    unsafe {
-        core::ptr::copy_nonoverlapping((hhdm + hpa) as *const u8, buf.as_mut_ptr(), 15);
-    }
     let Some((op, len)) = decode_mov(&buf) else {
         return false;
     };

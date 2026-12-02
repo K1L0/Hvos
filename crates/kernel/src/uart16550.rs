@@ -20,6 +20,8 @@ pub struct Uart16550 {
     rx: [u8; 32],
     rx_len: usize,
     tx_seen: bool,
+    /// Transmit-holding-register-empty interrupt waiting to be reported in IIR.
+    thre_pending: bool,
     line: [u8; LINE_CAP],
     line_len: usize,
 }
@@ -37,6 +39,7 @@ impl Uart16550 {
             rx: [0; 32],
             rx_len: 0,
             tx_seen: false,
+            thre_pending: false,
             line: [0; LINE_CAP],
             line_len: 0,
         }
@@ -55,6 +58,11 @@ impl Uart16550 {
     /// True when the guest enabled the received-data-available interrupt (IER bit 0).
     pub fn rx_irq_enabled(&self) -> bool {
         self.ier & 0x01 != 0
+    }
+
+    /// Interrupt line state: received data (level) or THR empty (until IIR is read).
+    pub fn irq_pending(&self) -> bool {
+        (self.ier & 0x01 != 0 && self.rx_len > 0) || (self.ier & 0x02 != 0 && self.thre_pending)
     }
 
     /// True once the guest has transmitted a byte (it is up and running).
@@ -78,6 +86,7 @@ impl Uart16550 {
             0x3F8 => {
                 if is_write {
                     self.put(dom_id, byte);
+                    self.thre_pending = self.ier & 0x02 != 0;
                     0
                 } else if self.rx_len > 0 {
                     let b = self.rx[0];
@@ -98,6 +107,9 @@ impl Uart16550 {
             }
             0x3F9 => {
                 if is_write {
+                    // Enabling the THR-empty interrupt raises it at once (THR is always empty).
+                    self.thre_pending = byte & 0x02 != 0
+                        && (self.ier & 0x02 != 0 && self.thre_pending || self.ier & 0x02 == 0);
                     self.ier = byte;
                     0
                 } else {
@@ -109,7 +121,14 @@ impl Uart16550 {
                     self.fcr = byte;
                     0
                 } else {
-                    0x01 // no interrupt pending
+                    if self.ier & 0x01 != 0 && self.rx_len > 0 {
+                        0x04 // received data available
+                    } else if self.ier & 0x02 != 0 && self.thre_pending {
+                        self.thre_pending = false; // reading IIR acknowledges THRE
+                        0x02
+                    } else {
+                        0x01 // no interrupt pending
+                    }
                 }
             }
             0x3FB => {

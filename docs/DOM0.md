@@ -15,7 +15,7 @@ Goal: promote the control plane out of ring-0 hypervisor code into a privileged 
 
 ## `dom0-rt` memory map & Limine module
 - `xtask iso` builds `crates/dom0-rt` (`x86_64-unknown-none`, release) and copies the resulting ELF binary to `iso_root/boot/dom0.elf` alongside a `module_path: boot():/boot/dom0.elf` entry in `limine.conf`.
-- `dom0` is allocated 2 MiB (512 contiguous host frames, GPA `0..0x0020_0000`) so it has room for its ELF segments (`0x0001_0000`+), stack (`0x0018_0000`), and staging buffer (`0x0019_0000`) for child guest images.
+- `dom0` is allocated 2 MiB (512 contiguous host frames, GPA `0..0x0020_0000`) so it has room for its ELF segments (`0x0001_0000`+), stack (`0x0018_0000`), and staging buffer (`0x0100_0000`, above the embedded images) for child guest images.
 - `dom0` sets up its own 4-level page tables identity-mapping `0..1 GiB` (2 MiB pages) before paging or runs with paging enabled using its mapped RAM.
 
 ## Exact log strings required by Batch 5 gates

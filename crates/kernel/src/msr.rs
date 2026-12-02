@@ -135,13 +135,36 @@ pub fn handle_msr(d: &mut Domain, info1: u64) -> Outcome {
     } else {
         let val = (d.vcpu.regs.rdx << 32) | (d.vcpu.rax() & 0xFFFF_FFFF);
         match msr {
-            // Existing behavior: TSC and EFER are not guest-writable (#GP(0), RIP unchanged).
-            0x10 | 0xC000_0080 => {
+            // TSC is not guest-writable (#GP(0), RIP unchanged).
+            0x10 => {
                 d.vcpu.view().set_u64(
                     svm_defs::OFF_EVENT_INJ,
                     svm_defs::event_inj(13, svm_defs::EVT_EXCEPTION, Some(0)),
                 );
                 return Outcome::Resume;
+            }
+            // EFER: a real kernel sets SCE and NXE early. SVME stays set in the VMCB (VMRUN
+            // requires it) and LMA is hardware-owned; any other bit is reserved here (#GP).
+            0xC000_0080 => {
+                const SCE: u64 = 1 << 0;
+                const LME: u64 = 1 << 8;
+                const LMA: u64 = 1 << 10;
+                const NXE: u64 = 1 << 11;
+                const SVME: u64 = 1 << 12;
+                const FFXSR: u64 = 1 << 14;
+                let mut v = d.vcpu.view();
+                if val & !(SCE | LME | LMA | NXE | SVME | FFXSR) != 0 {
+                    v.set_u64(
+                        svm_defs::OFF_EVENT_INJ,
+                        svm_defs::event_inj(13, svm_defs::EVT_EXCEPTION, Some(0)),
+                    );
+                    return Outcome::Resume;
+                }
+                let old = v.u64_at(svm_defs::OFF_EFER);
+                v.set_u64(
+                    svm_defs::OFF_EFER,
+                    (val & (SCE | LME | NXE | FFXSR)) | SVME | (old & LMA),
+                );
             }
             _ => {
                 d.msrs.write_msr(msr, val);

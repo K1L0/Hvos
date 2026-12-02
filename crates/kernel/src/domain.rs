@@ -39,6 +39,8 @@ pub struct Domain {
     pub msrs: crate::msr::GuestMsrs,
     /// Virtual local APIC (MMIO page at `vlapic::VLAPIC_BASE_GPA`).
     pub vlapic: vlapic::Vlapic,
+    /// Host TSC at the last vLAPIC timer sync (the timer counts down in TSC time).
+    pub vlapic_tsc: u64,
     /// Dual 8259A PIC stub (ports 0x20..=0x21, 0xA0..=0xA1).
     pub pic: ioapic::Pic8259,
     /// Emulated IOAPIC (MMIO at `ioapic::IOAPIC_BASE_GPA`).
@@ -122,6 +124,7 @@ impl Domain {
             pit: crate::cpuid::PitCh2::new(),
             msrs: crate::msr::GuestMsrs::new(),
             vlapic: vlapic::Vlapic::new(0),
+            vlapic_tsc: 0,
             pic: ioapic::Pic8259::new(),
             ioapic: ioapic::Ioapic::new(),
         }
@@ -159,6 +162,7 @@ impl Domain {
             pit: crate::cpuid::PitCh2::new(),
             msrs: crate::msr::GuestMsrs::new(),
             vlapic: vlapic::Vlapic::new(0),
+            vlapic_tsc: 0,
             pic: ioapic::Pic8259::new(),
             ioapic: ioapic::Ioapic::new(),
         })

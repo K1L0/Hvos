@@ -81,9 +81,24 @@ pub fn load_linux_guest(
     if cmdline.len() >= MAX_CMDLINE {
         return Err(err(Errno::Inval));
     }
-    let kernel_end = GUEST_KERNEL_GPA + parsed.protected_mode.len() as u64;
-    let initrd_end = GUEST_INITRD_GPA + initrd.len() as u64;
-    if kernel_end > GUEST_INITRD_GPA || initrd_end > ram {
+    // A non-relocatable kernel must run at its link address (`pref_address`) and needs an
+    // `init_size` decompression window from there; keep the initrd above that window.
+    let (kernel_gpa, initrd_gpa_base) = if bzimage[0x234] == 0 {
+        let mut pb = [0u8; 8];
+        pb.copy_from_slice(&bzimage[0x258..0x260]);
+        let pref = u64::from_le_bytes(pb);
+        let mut ib = [0u8; 4];
+        ib.copy_from_slice(&bzimage[0x260..0x264]);
+        let init_size = u32::from_le_bytes(ib) as u64;
+        let window_end = (pref + init_size + 0x1f_ffff) & !0x1f_ffffu64;
+        (pref, window_end.max(GUEST_INITRD_GPA))
+    } else {
+        (GUEST_KERNEL_GPA, GUEST_INITRD_GPA)
+    };
+    let entry_gpa = kernel_gpa + 0x200;
+    let kernel_end = kernel_gpa + parsed.protected_mode.len() as u64;
+    let initrd_end = initrd_gpa_base + initrd.len() as u64;
+    if kernel_end > initrd_gpa_base || initrd_end > ram {
         return Err(err(Errno::Inval));
     }
 
@@ -121,7 +136,7 @@ pub fn load_linux_guest(
     let (initrd_gpa, initrd_len) = if initrd.is_empty() {
         (0, 0)
     } else {
-        (GUEST_INITRD_GPA as u32, initrd.len() as u32)
+        (initrd_gpa_base as u32, initrd.len() as u32)
     };
     linux_boot::init_boot_params(
         &mut bp,
@@ -149,9 +164,9 @@ pub fn load_linux_guest(
     // Command line (NUL-terminated), kernel, initrd.
     put(dom, hhdm, GUEST_CMDLINE_GPA, cmdline)?;
     put(dom, hhdm, GUEST_CMDLINE_GPA + cmdline.len() as u64, &[0])?;
-    put(dom, hhdm, GUEST_KERNEL_GPA, parsed.protected_mode)?;
+    put(dom, hhdm, kernel_gpa, parsed.protected_mode)?;
     if !initrd.is_empty() {
-        put(dom, hhdm, GUEST_INITRD_GPA, initrd)?;
+        put(dom, hhdm, initrd_gpa_base, initrd)?;
     }
 
     // vCPU entry state.
@@ -160,7 +175,7 @@ pub fn load_linux_guest(
         let mut v = dom.vcpu.view();
         // A real kernel handles its own exceptions (#PF, #UD, ...): stop intercepting them.
         v.set_u32(d::OFF_INTERCEPT_EXC, 0);
-        v.set_u64(d::OFF_RIP, parsed.entry64_gpa);
+        v.set_u64(d::OFF_RIP, entry_gpa);
         v.set_u64(d::OFF_RSP, GUEST_STACK_TOP);
         v.set_u64(d::OFF_RFLAGS, 0x2);
         v.set_u64(d::OFF_CR3, GUEST_PML4_GPA);

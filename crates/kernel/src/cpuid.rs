@@ -31,6 +31,9 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             let mut r = unsafe { __cpuid(1) };
             r.ecx |= 1 << 31; // hypervisor present
             r.ecx &= !(1 << 5); // no VMX
+            r.ecx &= !(1 << 24); // no TSC-deadline: guests use the MMIO LAPIC timer
+            // No XSAVE: XCR0 is not context-switched by VMRUN, so guests stay on FXSAVE.
+            r.ecx &= !((1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 12)); // XSAVE OSXSAVE AVX F16C FMA
             r
         }
         0x4000_0000 => CpuidResult {
@@ -143,6 +146,8 @@ pub fn handle_msr(d: &mut Domain, info1: u64) -> Outcome {
 
 /// Counts removed from the PIT Channel 2 counter per guest read of port 0x61 / 0x42.
 const PIT_STEP: u32 = 256;
+/// PIT input clock in Hz.
+const PIT_HZ: u64 = 1_193_182;
 
 /// Lightweight PIT Channel 2 + port 0x61 (Port B) model used for guest TSC calibration.
 /// Channels 0 and 1 are ignored; only the access modes lobyte, hibyte and lo/hi are modelled.
@@ -161,6 +166,13 @@ pub struct PitCh2 {
     /// Latched count for reads of port 0x42 and the next byte to return.
     latch: Option<u16>,
     read_hi: bool,
+    /// Channel 0 has been programmed: the legacy tick (IRQ 0) is raised every `ch0_reload` PIT clocks.
+    ch0: bool,
+    ch0_access: u8,
+    ch0_lo: Option<u8>,
+    ch0_reload: u32,
+    /// Host TSC of the last IRQ 0 (0 = none yet).
+    pub ch0_last_tsc: u64,
 }
 
 impl PitCh2 {
@@ -176,7 +188,28 @@ impl PitCh2 {
             refresh: false,
             latch: None,
             read_hi: false,
+            ch0: false,
+            ch0_access: 3,
+            ch0_lo: None,
+            ch0_reload: 0x1_0000,
+            ch0_last_tsc: 0,
         }
+    }
+
+    /// Whether the guest has started the channel 0 system tick.
+    pub fn ch0_running(&self) -> bool {
+        self.ch0
+    }
+
+    /// Host TSC cycles between two channel 0 ticks (`TSC_KHZ` scaled by the PIT clock).
+    pub fn ch0_period_tsc(&self) -> u64 {
+        self.ch0_reload as u64 * TSC_KHZ as u64 * 1000 / PIT_HZ
+    }
+
+    fn ch0_load(&mut self, v: u16) {
+        self.ch0_reload = if v == 0 { 0x1_0000 } else { v as u32 };
+        self.ch0 = true;
+        self.ch0_last_tsc = 0;
     }
 
     fn arm(&mut self, reload: u16) {
@@ -200,7 +233,22 @@ impl PitCh2 {
     pub fn handle_io(&mut self, port: u16, write: bool, val: u32) -> u32 {
         let b = val as u8;
         match (port, write) {
+            (0x40, true) => {
+                match self.ch0_access {
+                    1 => self.ch0_load(b as u16),
+                    2 => self.ch0_load((b as u16) << 8),
+                    _ => match self.ch0_lo.take() {
+                        None => self.ch0_lo = Some(b),
+                        Some(lo) => self.ch0_load(lo as u16 | (b as u16) << 8),
+                    },
+                }
+                0
+            }
             (0x43, true) => {
+                if b >> 6 == 0 && (b >> 4) & 3 != 0 {
+                    self.ch0_access = (b >> 4) & 3;
+                    self.ch0_lo = None;
+                }
                 if b >> 6 == 2 {
                     match (b >> 4) & 3 {
                         0 => {
