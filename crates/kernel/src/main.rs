@@ -1,43 +1,70 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(test, allow(dead_code))]
 
 extern crate alloc;
 
+#[cfg(not(test))]
 mod boot;
 mod cpuid;
+#[cfg(not(test))]
 mod domain;
+#[cfg(not(test))]
 #[cfg(feature = "selftest-echo")]
 mod echo;
+#[cfg(not(test))]
 mod event;
+#[cfg(not(test))]
 mod grant;
+#[cfg(not(test))]
 mod guest;
+#[cfg(not(test))]
 mod heap;
+#[cfg(not(test))]
 mod hv;
+#[cfg(not(test))]
 mod hypercall;
+#[cfg(not(test))]
 #[allow(dead_code)]
 mod linux_loader;
+#[cfg(not(test))]
 mod mem3;
+#[cfg(not(test))]
 mod memory;
+#[cfg(not(test))]
 mod msr;
+#[cfg(not(test))]
 mod panic;
+#[cfg(not(test))]
 mod payloads;
+#[cfg(not(test))]
 #[cfg(any(feature = "selftest-cpl", feature = "selftest-domhc"))]
 mod payloads5;
+#[cfg(not(test))]
 #[cfg(any(feature = "selftest-lapic", feature = "selftest-preempt"))]
 mod payloads6;
+#[cfg(not(test))]
 mod pci;
+#[cfg(not(test))]
 mod sched;
+#[cfg(not(test))]
 #[cfg(feature = "shell")]
 mod shell;
+#[cfg(not(test))]
 mod uart16550;
+#[cfg(not(test))]
 mod virtio;
+#[cfg(not(test))]
 #[allow(dead_code)]
 mod virtqueue;
 
+#[cfg(not(test))]
 #[cfg(not(feature = "shell"))]
 use arch_x86_64::cpu::qemu_exit;
+#[cfg(not(test))]
 use limine::memmap;
 
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     arch_x86_64::serial::init();

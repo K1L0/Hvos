@@ -7,7 +7,6 @@ publish = false
 [[bin]]
 name = "hvos-kernel"
 path = "src/main.rs"
-test = false
 bench = false
 
 [dependencies]

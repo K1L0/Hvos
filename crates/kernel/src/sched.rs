@@ -226,7 +226,7 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                     .contains(&io.port);
                 if (crate::uart16550::UART_PORT_FIRST..=crate::uart16550::UART_PORT_LAST)
                     .contains(&io.port)
-                    || matches!(io.port, 0x20..=0x21 | 0xA0..=0xA1 | 0x40..=0x43 | 0x61 | 0x80)
+                    || matches!(io.port, 0x20..=0x21 | 0xA0..=0xA1 | 0x40..=0x43 | 0x61 | 0x70..=0x71 | 0x80)
                 {
                     if io.string || io.rep || io.size == 0 {
                         arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
@@ -246,7 +246,8 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                         d.uart
                             .handle_io(id, io.port, !io.is_in, (rax & mask) as u32)
                     } else {
-                        0 // legacy ISA stub: reads 0, writes ignored
+                        // PIT Ch2 / port 0x61 are modelled; other legacy ports read 0.
+                        d.pit.handle_io(io.port, !io.is_in, (rax & mask) as u32)
                     };
                     if io.is_in {
                         let new = if io.size == 4 {

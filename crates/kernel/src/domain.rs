@@ -33,6 +33,8 @@ pub struct Domain {
     pub virtio: crate::virtio::VirtioDevices,
     /// Emulated 16550A on COM1 (ports 0x3F8..=0x3FF).
     pub uart: crate::uart16550::Uart16550,
+    /// PIT Channel 2 + port 0x61 for guest TSC calibration.
+    pub pit: crate::cpuid::PitCh2,
     /// Emulated early-boot MSRs.
     pub msrs: crate::msr::GuestMsrs,
     /// Virtual local APIC (MMIO page at `vlapic::VLAPIC_BASE_GPA`).
@@ -113,6 +115,7 @@ impl Domain {
             pci: crate::pci::PciBus::new(),
             virtio: crate::virtio::VirtioDevices::new(),
             uart: crate::uart16550::Uart16550::new(),
+            pit: crate::cpuid::PitCh2::new(),
             msrs: crate::msr::GuestMsrs::new(),
             vlapic: vlapic::Vlapic::new(0),
         }
@@ -147,6 +150,7 @@ impl Domain {
             pci: crate::pci::PciBus::new(),
             virtio: crate::virtio::VirtioDevices::new(),
             uart: crate::uart16550::Uart16550::new(),
+            pit: crate::cpuid::PitCh2::new(),
             msrs: crate::msr::GuestMsrs::new(),
             vlapic: vlapic::Vlapic::new(0),
         })
