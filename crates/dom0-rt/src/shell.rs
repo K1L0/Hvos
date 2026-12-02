@@ -24,6 +24,11 @@ const LINUXREQ_GPA: u64 = 0x0019_5000;
 static LINUX_BZIMAGE: &[u8] = include_bytes!("../../../target/linux-guest/bzImage");
 static LINUX_INITRAMFS: &[u8] = include_bytes!("../../../target/linux-guest/initramfs.cpio");
 static LINUX_CMDLINE: &[u8] = b"console=ttyS0 earlyprintk=serial,0x3f8,115200";
+/// Interactive guest (card 11.4): vLAPIC timer + MSR reads + COM1 RX shell.
+static LINUX_BZIMAGE_SH: &[u8] = include_bytes!("../../../target/linux-guest/bzImage-sh");
+static LINUX_CMDLINE_SH: &[u8] = b"console=ttyS0 earlyprintk=serial,0x3f8,115200 hvos.shell=1";
+/// Script typed into the interactive guest through `Hc::DomConsoleInput`.
+static LINUX_SH_SCRIPT: &[u8] = b"uname\nticks\npoweroff\n";
 /// Where dom0 maps a domU's grant page (outside dom0's own 2 MiB RAM).
 const FOREIGN_GPA: u64 = 0x0020_0000;
 /// Largest echo reply dom0 reads back.
@@ -623,6 +628,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot the bundled Linux bzImage + initramfs in a domU and run it to completion",
     },
     CmdSpec {
+        name: "vm-linux-sh",
+        usage: "vm-linux-sh",
+        help: "boot the interactive Linux guest, feed it a command script over COM1 and run it to halt",
+    },
+    CmdSpec {
         name: "vm-list",
         usage: "vm-list",
         help: "list domains",
@@ -1016,6 +1026,62 @@ impl Dom0Backend {
         Ok(())
     }
 
+    fn vm_linux_sh(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut name = [0u8; 16];
+        name[..5].copy_from_slice(b"linux");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let load = LinuxLoadReq {
+            dom_id: id as u32,
+            _pad: 0,
+            bzimage_gpa: LINUX_BZIMAGE_SH.as_ptr() as u64,
+            bzimage_len: LINUX_BZIMAGE_SH.len() as u64,
+            initrd_gpa: LINUX_INITRAMFS.as_ptr() as u64,
+            initrd_len: LINUX_INITRAMFS.len() as u64,
+            cmdline_gpa: LINUX_CMDLINE_SH.as_ptr() as u64,
+            cmdline_len: LINUX_CMDLINE_SH.len() as u64,
+        };
+        // SAFETY: LINUXREQ_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, load) };
+        let mut r = hc(Hc::DomLoadLinux, LINUXREQ_GPA, 0);
+        if r >= 0 {
+            for &b in LINUX_SH_SCRIPT {
+                r = hc(Hc::DomConsoleInput, id as u64, b as u64);
+                if r < 0 {
+                    break;
+                }
+            }
+        }
+        if r >= 0 {
+            // Runs the guest until it halts (or dies).
+            r = hc(Hc::DomUnpause, id as u64, 0);
+        }
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "linux shell exited cleanly");
+        Ok(())
+    }
+
     fn vm_run(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         match args {
             [id] => {
@@ -1171,6 +1237,7 @@ impl Backend for Dom0Backend {
         match name {
             "vm-create" => self.vm_create(args, out),
             "vm-boot-linux" => self.vm_boot_linux(args, out),
+            "vm-linux-sh" => self.vm_linux_sh(args, out),
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),

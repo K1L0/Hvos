@@ -78,5 +78,5 @@
 | 11.1 | Extended Guest MSR Emulation (crates/kernel/src/msr.rs) | done | gate-11.1 PASS attempt 1; GuestMsrs on Domain, sched routes EXIT_MSR via msr::handle_msr |
 | 11.2 | Virtual Local APIC MMIO Trap (0xFEE0_0000) & Timer vIRQ Delivery | done | gate-11.2 PASS attempt 1; vLAPIC MMIO decode in sched NPF arm, tick on INTR/HLT -> pending_virq |
 | 11.3 | Bidirectional COM1 RX (Hc::DomConsoleInput = 32) & Uart16550 RX IRQ | done | gate-11.3 PASS attempt 1; Hc::DomConsoleInput=32, Uart16550 push_rx/rx_irq_enabled, RX vIRQ 0x24 |
-| 11.4 | Interactive Linux Guest (Timer + MSR + COM1 RX Shell) & vm-linux-sh | todo | card: docs/cards/11.4.md |
+| 11.4 | Interactive Linux Guest (Timer + MSR + COM1 RX Shell) & vm-linux-sh | done | gate-11.4 PASS attempt 1; bzImage-sh (vLAPIC timer + MSR reads + COM1 RX shell) + dom0 vm-linux-sh |
 | 11.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-11 regression | todo | card: docs/cards/11.5.md |

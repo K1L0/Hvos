@@ -294,3 +294,5 @@ START 11.3 2026-12-01T23:13:44Z
 RESULT: stopped: fixed test hv_abi.rs:18 malformed (needs human: restore `(31, Hc::Shutdown),` and refresh the sha256 pin in scripts/gate-3.2.sh). 1 of 2 gate attempts used.
 START 11.3 2026-12-01T23:17:07Z
 DONE 11.3 gate-11.3 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 11.4 2026-12-02T00:37:52Z
+DONE 11.4 gate-11.4 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
