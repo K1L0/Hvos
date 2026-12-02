@@ -312,3 +312,8 @@ START 12.2 2026-12-02T01:56:28Z
 DONE 12.2 gate-12.2 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
 START 12.3 2026-12-02T02:01:19Z
 DONE 12.3 gate-12.3 PASS attempt 1; E820 kept at 3 entries for gate-10.4 guest; guard --clean run after commit; ci.sh not run per instruction
+START 12.4 2026-12-02T02:23:48Z
+NOTE: docs/PROGRESS.md was empty at HEAD (emptied by f8ec9e3); restored from 3484d6e before marking 12.4 doing.
+12.4 attempt 1: gate FAIL: guest prints "uncompression error / -- System halted" from the bzImage decompressor (gzip and XZ both fail, so not codec-specific).
+12.4 diagnosis: bzImage + initramfs boot fine under plain QEMU. In hvos the compressed input copy is intact and NPT/guest page tables are consistent; output goes wrong deterministically near 0x185eab3 (decoder input crossing GPA 0x1C00000, after on-demand #PF identity maps at 0x1200000..0x1800000). HPA 0x45b9000..0x4612000 is plain USABLE (no overlap). Clearing ERMS/FSRM and wbinvd did not help. Root cause not found.
+RESULT: stopped: 12.4 blocked after 1 gate attempt (user asked to stop). Work is uncommitted: xtask build-linux-guest, vm-linux-real, uart RX gating, exception intercept off for Linux guests, CPUID leaf7 ERMS/FSRM mask. PROGRESS.md was empty at HEAD; restored from 3484d6e.

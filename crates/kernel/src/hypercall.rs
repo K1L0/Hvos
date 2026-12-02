@@ -250,6 +250,12 @@ fn dom_console_input(dom: &mut Domain) -> HvResult {
     let target = domid_arg(dom.vcpu.regs.rdi)?;
     let byte = (dom.vcpu.regs.rsi & 0xFF) as u8;
     let feed = |d: &mut Domain| {
+        // A guest that is already running but has not enabled the RX interrupt has not
+        // opened its serial port yet: a real 8250 start-up would discard the byte (-EBUSY).
+        // Input queued before the guest produced any output is still accepted.
+        if d.uart.tx_seen() && !d.uart.rx_irq_enabled() {
+            return Err(Errno::Busy);
+        }
         if !d.uart.push_rx(byte) {
             return Err(Errno::Inval);
         }

@@ -63,6 +63,15 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             r.ecx &= !(1 << 2); // no SVM: guests must not attempt nested VMRUN
             r
         }
+        7 => {
+            // SAFETY: as above (CPUID is always available on SVM-capable CPUs).
+            let mut r = unsafe { __cpuid_count(7, subleaf) };
+            if subleaf == 0 {
+                r.ebx &= !(1 << 9); // ERMS
+                r.edx &= !(1 << 4); // FSRM
+            }
+            r
+        }
         _ => {
             // SAFETY: as above.
             unsafe { __cpuid_count(leaf, subleaf) }

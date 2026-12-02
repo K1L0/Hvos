@@ -29,6 +29,17 @@ static LINUX_BZIMAGE_SH: &[u8] = include_bytes!("../../../target/linux-guest/bzI
 static LINUX_CMDLINE_SH: &[u8] = b"console=ttyS0 earlyprintk=serial,0x3f8,115200 hvos.shell=1";
 /// Script typed into the interactive guest through `Hc::DomConsoleInput`.
 static LINUX_SH_SCRIPT: &[u8] = b"uname\nticks\npoweroff\n";
+/// Upstream Linux guest (card 12.4), built by `cargo xtask build-linux-guest`. Empty when not
+/// built (`xtask iso` writes empty placeholders so default builds stay small).
+static LINUX_BZIMAGE_REAL: &[u8] = include_bytes!("../../../target/linux-guest/bzImage-real");
+static LINUX_INITRAMFS_REAL: &[u8] =
+    include_bytes!("../../../target/linux-guest/initramfs-real.cpio");
+static LINUX_CMDLINE_REAL: &[u8] =
+    b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check";
+/// Typed into the real guest's shell once its ttyS0 port is open.
+static LINUX_REAL_SCRIPT: &[u8] = b"uname -s -m\necho HVOS_REAL_OK\npoweroff -f\n";
+/// Upper bound on `DomUnpause` slices `vm-linux-real` spends before giving up on the guest.
+const REAL_MAX_SLICES: u32 = 200_000;
 /// Where dom0 maps a domU's grant page (outside dom0's own 32 MiB RAM).
 const FOREIGN_GPA: u64 = 0x0200_0000;
 /// Largest echo reply dom0 reads back.
@@ -633,6 +644,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot the interactive Linux guest, feed it a command script over COM1 and run it to halt",
     },
     CmdSpec {
+        name: "vm-linux-real",
+        usage: "vm-linux-real",
+        help: "boot the upstream Linux bzImage + BusyBox initramfs, run a command script over COM1 to power-off",
+    },
+    CmdSpec {
         name: "vm-list",
         usage: "vm-list",
         help: "list domains",
@@ -1082,6 +1098,90 @@ impl Dom0Backend {
         Ok(())
     }
 
+    fn vm_linux_real(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        if LINUX_BZIMAGE_REAL.is_empty() || LINUX_INITRAMFS_REAL.is_empty() {
+            return Err(CmdError::Msg(
+                "real guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
+            ));
+        }
+        let mut name = [0u8; 16];
+        name[..5].copy_from_slice(b"linux");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let load = LinuxLoadReq {
+            dom_id: id as u32,
+            _pad: 0,
+            bzimage_gpa: LINUX_BZIMAGE_REAL.as_ptr() as u64,
+            bzimage_len: LINUX_BZIMAGE_REAL.len() as u64,
+            initrd_gpa: LINUX_INITRAMFS_REAL.as_ptr() as u64,
+            initrd_len: LINUX_INITRAMFS_REAL.len() as u64,
+            cmdline_gpa: LINUX_CMDLINE_REAL.as_ptr() as u64,
+            cmdline_len: LINUX_CMDLINE_REAL.len() as u64,
+        };
+        // SAFETY: LINUXREQ_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, load) };
+        let mut r = hc(Hc::DomLoadLinux, LINUXREQ_GPA, 0);
+        let mut sent = 0;
+        let mut slices = 0u32;
+        while r >= 0 {
+            // Each call runs the guest for a bounded number of timer slices.
+            r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                break;
+            }
+            // The hypervisor refuses input (-EBUSY) until the guest has opened ttyS0 and
+            // enabled its RX interrupt, so the script is never lost to port start-up.
+            while sent < LINUX_REAL_SCRIPT.len() {
+                let f = hc(
+                    Hc::DomConsoleInput,
+                    id as u64,
+                    LINUX_REAL_SCRIPT[sent] as u64,
+                );
+                if f < 0 {
+                    break;
+                }
+                sent += 1;
+            }
+            let mut list = [None; MAX_DOMS];
+            let n = dom_list(&mut list)?;
+            let dying = list[..n]
+                .iter()
+                .flatten()
+                .any(|d| d.id as i64 == id && d.state == DomState::Dying as u32);
+            if dying {
+                break;
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                r = -16;
+            }
+        }
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "linux real guest exited cleanly");
+        Ok(())
+    }
+
     fn vm_run(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         match args {
             [id] => {
@@ -1238,6 +1338,7 @@ impl Backend for Dom0Backend {
             "vm-create" => self.vm_create(args, out),
             "vm-boot-linux" => self.vm_boot_linux(args, out),
             "vm-linux-sh" => self.vm_linux_sh(args, out),
+            "vm-linux-real" => self.vm_linux_real(args, out),
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),

@@ -158,6 +158,8 @@ pub fn load_linux_guest(
     {
         use svm_defs as d;
         let mut v = dom.vcpu.view();
+        // A real kernel handles its own exceptions (#PF, #UD, ...): stop intercepting them.
+        v.set_u32(d::OFF_INTERCEPT_EXC, 0);
         v.set_u64(d::OFF_RIP, parsed.entry64_gpa);
         v.set_u64(d::OFF_RSP, GUEST_STACK_TOP);
         v.set_u64(d::OFF_RFLAGS, 0x2);

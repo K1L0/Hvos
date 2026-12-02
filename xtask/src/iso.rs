@@ -443,5 +443,193 @@ fn write_linux_guest(
             write(name, synthetic)?;
         }
     }
+    // Placeholders so dom0-rt's `include_bytes!` always resolves (card 12.4); an empty
+    // artifact means "not built" and `cargo xtask build-linux-guest` replaces it.
+    for name in [REAL_BZIMAGE, REAL_INITRAMFS] {
+        if !Path::new(&format!("{LINUX_GUEST_DIR}/{name}")).exists() {
+            write(name, Vec::new())?;
+        }
+    }
     write("bzImage-sh", build_bzimage(&STARTUP_64_SH))
+}
+
+const REAL_BZIMAGE: &str = "bzImage-real";
+const REAL_INITRAMFS: &str = "initramfs-real.cpio";
+const DEFAULT_LINUX_SRC: &str = ".cache/linux-6.12.10";
+const BUSYBOX: &str = "/bin/busybox";
+
+/// `CONFIG_*` values forced on top of `allnoconfig` (via `KCONFIG_ALLCONFIG`).
+const LINUX_CONFIG: &str = "\
+CONFIG_64BIT=y
+CONFIG_PRINTK=y
+CONFIG_EARLY_PRINTK=y
+CONFIG_TTY=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_ACPI=y
+CONFIG_X86_LOCAL_APIC=y
+CONFIG_X86_IO_APIC=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_TMPFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+";
+
+fn nonempty(path: &str) -> bool {
+    fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// newc entry with an explicit file mode and device numbers (char nodes, symlinks, dirs).
+fn cpio_node(out: &mut Vec<u8>, name: &str, data: &[u8], mode: u32, rdev: (u32, u32), ino: u32) {
+    let namesize = name.len() as u32 + 1;
+    out.extend_from_slice(b"070701");
+    for f in [
+        ino,
+        mode,
+        0,
+        0,
+        1,
+        0,
+        data.len() as u32,
+        0,
+        0,
+        rdev.0,
+        rdev.1,
+        namesize,
+        0,
+    ] {
+        out.extend_from_slice(format!("{f:08X}").as_bytes());
+    }
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+const REAL_INIT: &str = "#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+echo HVOS_REAL_LINUX_READY
+exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1
+";
+
+/// Static BusyBox initramfs: `/init`, `/bin/busybox` plus applet symlinks, and basic nodes.
+fn build_real_initramfs() -> Result<Vec<u8>, String> {
+    let busybox = fs::read(BUSYBOX).map_err(|e| format!("failed to read {BUSYBOX}: {e}"))?;
+    let mut out = Vec::new();
+    let mut ino = 1;
+    let mut next = || {
+        ino += 1;
+        ino
+    };
+    for d in ["bin", "dev", "proc", "sys", "etc", "tmp"] {
+        cpio_node(&mut out, d, &[], 0o040755, (0, 0), next());
+    }
+    cpio_node(&mut out, "dev/console", &[], 0o020600, (5, 1), next());
+    cpio_node(&mut out, "dev/null", &[], 0o020666, (1, 3), next());
+    cpio_node(&mut out, "bin/busybox", &busybox, 0o100755, (0, 0), next());
+    for applet in [
+        "sh", "mount", "uname", "echo", "poweroff", "halt", "cat", "ls", "dmesg", "sleep",
+    ] {
+        let name = format!("bin/{applet}");
+        cpio_node(&mut out, &name, b"busybox", 0o120777, (0, 0), next());
+    }
+    cpio_node(
+        &mut out,
+        "init",
+        REAL_INIT.as_bytes(),
+        0o100755,
+        (0, 0),
+        next(),
+    );
+    cpio_node(&mut out, "TRAILER!!!", &[], 0, (0, 0), 0);
+    while out.len() % 512 != 0 {
+        out.push(0);
+    }
+    Ok(out)
+}
+
+fn make_linux(src: &str, kbuild: &str, jobs: &str, goals: &[&str]) -> Result<(), String> {
+    let mut args = vec!["-C", src, "-j", jobs];
+    let o = format!("O={kbuild}");
+    args.push(&o);
+    args.extend_from_slice(goals);
+    run_cmd("make", &args)
+}
+
+/// `cargo xtask build-linux-guest [--force]`: offline build of the upstream `bzImage` and the
+/// BusyBox initramfs into `target/linux-guest/{bzImage-real,initramfs-real.cpio}`.
+pub fn build_linux_guest(args: &[String]) -> i32 {
+    let mut force = false;
+    for a in args {
+        match a.as_str() {
+            "--force" => force = true,
+            other => {
+                eprintln!("error: unknown option: {other}");
+                return 2;
+            }
+        }
+    }
+    match build_linux_guest_inner(force) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn build_linux_guest_inner(force: bool) -> Result<(), String> {
+    let bz = format!("{LINUX_GUEST_DIR}/{REAL_BZIMAGE}");
+    let rd = format!("{LINUX_GUEST_DIR}/{REAL_INITRAMFS}");
+    fs::create_dir_all(LINUX_GUEST_DIR)
+        .map_err(|e| format!("failed to create {LINUX_GUEST_DIR}: {e}"))?;
+    if !force && nonempty(&bz) && nonempty(&rd) {
+        println!("build-linux-guest: {bz} and {rd} exist (use --force to rebuild)");
+        return Ok(());
+    }
+    let src = std::env::var("HVOS_LINUX_SRC").unwrap_or_else(|_| DEFAULT_LINUX_SRC.to_string());
+    if !Path::new(&format!("{src}/Makefile")).exists() {
+        return Err(format!("kernel source tree not found: {src}"));
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+    let kbuild = cwd.join(LINUX_GUEST_DIR).join("kbuild");
+    fs::create_dir_all(&kbuild).map_err(|e| format!("failed to create kbuild dir: {e}"))?;
+    let kbuild = kbuild.to_string_lossy().into_owned();
+    let frag = format!("{kbuild}/hvos.config");
+    fs::write(&frag, LINUX_CONFIG).map_err(|e| format!("failed to write {frag}: {e}"))?;
+    let jobs = std::thread::available_parallelism()
+        .map(|n| n.get().to_string())
+        .unwrap_or_else(|_| "4".to_string());
+
+    println!("build-linux-guest: configuring {src}");
+    run_cmd(
+        "make",
+        &[
+            "-C",
+            &src,
+            &format!("O={kbuild}"),
+            &format!("KCONFIG_ALLCONFIG={frag}"),
+            "allnoconfig",
+        ],
+    )?;
+    println!("build-linux-guest: building bzImage (-j{jobs})");
+    make_linux(&src, &kbuild, &jobs, &["bzImage"])?;
+    copy_or_fail(&format!("{kbuild}/arch/x86/boot/bzImage"), &bz)?;
+
+    let cpio = build_real_initramfs()?;
+    fs::write(&rd, cpio).map_err(|e| format!("failed to write {rd}: {e}"))?;
+    println!("build-linux-guest: wrote {bz} and {rd}");
+    Ok(())
 }

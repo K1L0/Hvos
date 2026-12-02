@@ -19,6 +19,7 @@ pub struct Uart16550 {
     pub dlm: u8,
     rx: [u8; 32],
     rx_len: usize,
+    tx_seen: bool,
     line: [u8; LINE_CAP],
     line_len: usize,
 }
@@ -35,6 +36,7 @@ impl Uart16550 {
             dlm: 0,
             rx: [0; 32],
             rx_len: 0,
+            tx_seen: false,
             line: [0; LINE_CAP],
             line_len: 0,
         }
@@ -53,6 +55,11 @@ impl Uart16550 {
     /// True when the guest enabled the received-data-available interrupt (IER bit 0).
     pub fn rx_irq_enabled(&self) -> bool {
         self.ier & 0x01 != 0
+    }
+
+    /// True once the guest has transmitted a byte (it is up and running).
+    pub fn tx_seen(&self) -> bool {
+        self.tx_seen
     }
 
     /// Handle one port access; returns the value for reads (0 for writes).
@@ -148,6 +155,7 @@ impl Uart16550 {
     }
 
     fn put(&mut self, dom_id: u32, b: u8) {
+        self.tx_seen = true;
         match b {
             b'\r' => {}
             b'\n' => self.flush(dom_id),

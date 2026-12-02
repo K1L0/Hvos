@@ -1,0 +1,92 @@
+# Progress
+| ID  | Title                               | Status | Notes |
+|-----|-------------------------------------|--------|-------|
+| 0.1 | Workspace skeleton + state files    | done   | bootstrap |
+| 0.2 | xtask test-qemu runner + selftest   | done   | gate-0.2 exit 0; verdict/selftest/qemu + main test-qemu |
+| 0.3 | xtask iso (Limine, xorriso)         | done   | gate-0.3 exit 0; iso.rs + main iso + boot/limine.conf (Limine v11.x-binary) |
+| 0.4 | scripts/gate-all.sh                 | done   | bootstrap |
+| 0.5 | scripts/ci.sh                       | done   | bootstrap |
+| 1.1 | Kernel+arch crates build bare-metal | done   | gate-1.1 exit 0; entry 0xffffffff80000000; no build-std needed |
+| 1.2 | Serial, Limine handshake, panic | done   | gate-1.2 exit 0; serial online, base rev 6, qemu_exit(0x10) |
+| 1.3 | Print HHDM + memory map | done   | gate-1.3 exit 0; HHDM 0xffff800000000000, 21 mm entries, 509 MiB usable |
+| 1.4 | GDT/TSS/IDT + IST | done | gate-1.4 exit 0; GDT/TSS/IDT loaded, #BP self-test ok, no #DF/panic |
+| 1.5 | Fault self-tests (#UD, #DF) | done | gate-1.5 exit 0; #UD handler ok, #DF on IST stack, no panic |
+| 1.6 | Frame allocator (mm crate, host tests) | done | gate-1.6 exit 0; 13 integration tests pass, no_std build ok |
+| 1.7 | PMM + kernel heap | done | gate-1.7 exit 0; frame alloc + heap ok (sum=499500), 127617 free frames |
+| 1.8 | CPU report (Intel+AMD) + ACPI tables | done | gate-1.8 exit 0; vendor/brand/features/svm + RSDP rev=0, 5 tables (FACP/APIC/HPET/MCFG/WAET) |
+| 1.9 | Phase 1 marker; BIOS+UEFI boot | done | gate-1.9 exit 0; BIOS (SeaBIOS) + UEFI (OVMF) both PASS, "[hvos] Phase 1 complete" seen |
+| 2.0 | xtask --kvm for AMD + env gate | done | gate-2.0 exit 0; -cpu host (no +vmx); TCG svm=true, KVM npt=true |
+| 2.1 | svm-defs crate (VMCB layout, decoders) | done | gate-2.1 exit 0; 19 tests pass, no_std build ok |
+| 2.2 | Contiguous frame allocation (mm) | done | gate-2.2 exit 0; alloc/free_contiguous, 9 contig + 13 frame_alloc tests pass |
+| 2.3 | SVM probe + enable | done | gate-2.3 exit 0; probe nrips/npt/asids, EFER 0xd00->0x1d00 (SVME), hsave=0x900000; bp self-test now opt-in (selftest-bp) |
+| 2.4 | Build VMCB (controls + flat guest) | done | gate-2.4 exit 0; VMCB controls+flat64 guest state, vmrun_precheck ok, "[svm] vmcb ready" |
+| 2.5 | VMRUN asm stub + first exit | done | gate-2.5 exit 0; first VMRUN exit=0x72 (CPUID), "first exit seen" |
+| 2.6 | Exit handler + run loop | done | gate-2.6 exit 0; CPUID/VMMCALL/HLT handled, guest halted cleanly |
+| 2.7 | Negative tests (#UD, bad VMCB) | done | gate-2.7 exit 0 this session (TCG #UD + KVM invalid VMCB); shared normalization at both exit-code reads; 2 unit + 19 fixed tests pass |
+| 2.8 | Teardown + Phase 2 marker | done | gate-2.8 exit 0; teardown + Phase 2 marker; NOTE gate-2.5 stale (pre-existing, fails on clean HEAD) |
+| 2.9 | KVM parity | done | card: docs/cards/2.9.md |
+| 3.0 | npt crate (NPT builder, host tests) | done | gate-3.0 PASS; 21 fixed tests; no_std build; protected files unchanged |
+| 3.1 | gmem crate (extents, bounded copies) | done | gate-3.1 PASS; 9 fixed tests and no_std build; bounded copies and atomic fault rejection |
+| 3.2 | hv-abi crate (hypercalls, errno, structs) | done | gate-3.2 PASS; 6 fixed tests, no_std build; ABI documented |
+| 3.3 | Own address space under NPT + NPF | done | gate-3.3 PASS (TCG skip + KVM NPF gpa=0x10000000); NPT vmcb setup, mem3 glue, phase3 |
+| 3.4 | IOIO and MSR intercepts on hardware | done | gate-3.4 PASS under KVM; build_guest helper shared with 3.3; stage_io in hv.rs |
+| 3.5 | Domains, hypercalls, cooperative scheduler | done | gate-3.5 PASS under KVM; domain/hypercall/sched modules; build_guest now takes ASID |
+| 3.6 | Phase 3 marker + regression | done | gate-3.6 PASS under KVM (attempt 1); "[hvos] Phase 3 complete" added; ABI GPA map filled |
+| 4.0 | hvsh crate (tokenizer, line editor, dispatch) | done | gate-4.0 PASS attempt 1 (19 tests, no_std build) |
+| 4.1 | Serial input + scripted input for QEMU tests | done | gate-4.1 PASS attempt 2; FCR no longer clears RX FIFO (see DECISIONS) |
+| 4.2 | Interactive shell + cargo xtask shell | done | gate-4.2 PASS attempt 1 (TCG + KVM); xtask shell added |
+| 4.3 | vm-create, vm-list, vm-run | done | gate-4.3 PASS attempt 1 (KVM + TCG refusal); domain table + sched::run_selected |
+| 4.4 | vm-kill and leak-free teardown | done | gate-4.4 PASS attempt 2 (KVM); Recorder+free_all teardown; sched prints [npf] line |
+| 4.5 | Demo session, docs, regression | done | gate-4.5 PASS attempt 1 (KVM, re-ran all Batch 3 gates); SHELL.md "Try it" added |
+| 5.0 | elf64 crate (no_std ELF64 parser & loader) | done | gate-5.0 PASS attempt 1; elf64 parser+loader, 6 host tests |
+| 5.1 | SysInfo & ConsoleRead hypercalls + CPL!=0 #GP test | done | gate-5.1 PASS attempt 1 (KVM); SysInfo, ConsoleRead, selftest-cpl |
+| 5.2 | Domain-control hypercalls (DomCreate..Shutdown) | done | gate-5.2 PASS attempt 1 (KVM); domain::TABLE, priv checks, selftest-domhc |
+| 5.3 | dom0-rt guest crate & xtask iso module bundling | done | gate-5.3 PASS attempt 1; dom0-rt ELF at 0x10000, iso bundles boot/dom0.elf + module_path |
+| 5.4 | Boot dom0 from Limine module (--features dom0) | done | gate-5.4 PASS attempt 1 (KVM); hv::boot_dom0, boot.rs ModulesRequest, feature dom0 |
+| 5.5 | Docs, ABI GPA map update, and regression | done | gate-5.5 PASS attempt 1 (re-ran Batch 3/4 gates); DOM0.md Try it + ABI.md dom0 GPA layout |
+| 6.0 | Host LAPIC timer & VMEXIT_INTR (0x60) handling | done | gate-6.0 PASS (mapped 0xFEE00000 UC PDE + host IF=1 around VMRUN) |
+| 6.1 | Preemptive round-robin scheduler & spinning-guest gate | done | gate-6.1 PASS (timer start/stop in sched, DomUnpause budget 16 preempts, selftest-preempt) |
+| 6.2 | hvsh guest backend inside crates/dom0-rt | done | gate-6.2 PASS (shell.rs Backend over hypercalls; `shell` feature gates entry; hvsh optional dep) |
+| 6.3 | --dom0-shell ISO staging & cargo xtask dom0-shell | done | gate-6.3 PASS (added leading \r\r\r per SHELL.md) |
+| 6.4 | End-to-end dom0> lifecycle & preemption gate | done | gate-6.4 PASS attempt 2 (dom0-rt Console line-buffered; attempt 1 failed on per-char [hc] prefixes) |
+| 6.5 | Docs, ABI.md update, and Batch 3-6 regression | done | gate-6.5 PASS attempt 1 (DOM0.md dom0-shell Try it; ABI.md EXIT_INTR preemption + DomUnpause budget) |
+| 7.0 | hv-abi grant hypercalls & descriptors | done | gate-7.0 PASS attempt 1 (Hc 22..=25, GrantMapReq, kernel NoSys stub) |
+| 7.1 | Kernel grant table & safe NPT foreign mapping | done | gate-7.1 PASS attempt 1 (grant.rs table, Grant* hypercalls, cleanup_domain in DomDestroy) |
+| 7.2 | crates/hvchan (#![no_std] lock-free SPSC ring channel) | done | gate-7.2 PASS attempt 1 (hvchan SPSC ring, 8 host tests) |
+| 7.3 | echo-svc domU & chan-ping command in dom0> | done | gate-7.3 PASS attempt 1 (asm echo-svc blob, vm-create echo-svc, chan-ping) |
+| 7.4 | Revocation & abrupt vm-kill hardening gate | done | gate-7.4 PASS attempt 2 (grant::reclaim_tables frees empty recorded NPT tables; zero frame drift) |
+| 7.5 | docs/CHAN.md, docs/ABI.md, and Batch 3-7 regression | done | gate-7.5 PASS attempt 1 (ABI.md Batch 7 grants; CHAN.md ring layout fixed; Batch 3-6 regression green) |
+| 8.0 | hv-abi event & vIRQ hypercalls (EventBind, EventSend, VirqInject) | done | gate-8.0 PASS attempt 1 (Hc 27..29, EventBindReq, kernel NoSys stubs) |
+| 8.1 | VMCB virtual interrupt injection (V_IRQ / EVENTINJ) & VMEXIT_HLT wakeup | done | gate-8.1 PASS attempt 1 (sched::prepare_virq V_IRQ/EVENTINJ, VINTR+HLT exits; W3_VINTR=1<<4) |
+| 8.2 | Inter-domain event channels (EventBind, EventSend, VirqInject) | done | gate-8.2 PASS attempt 1 (event.rs EVENTS table; EventBind/Send/VirqInject wired, cleanup in dom_destroy) |
+| 8.3 | CPUID (VMEXIT_CPUID = 0x72) & safe MSR virtualization | done | gate-8.3 PASS attempt 1 (cpuid.rs: CPUID leaves + safe rdmsr, #GP otherwise; wired in sched) |
+| 8.4 | Event-driven irq-echo domU, cpuid, and irq-ping in dom0> | done | gate-8.4 PASS attempt 1 (KVM; shell.rs irq-echo payload, irq-ping, cpuid) |
+| 8.5 | docs/VIRQ.md, docs/ABI.md, and Batch 3-8 regression | done | gate-8.5 PASS attempt 1 (ABI.md Batch 8 section; VIRQ.md corrected to match code; Batch 3-7 regression green) |
+| 9.0 | crates/virtio-defs PCI & Split Virtqueue ABI crate | done | gate-9.0 PASS attempt 2 (decode_pci_addr + tests; kernel dep added) |
+| 9.1 | Virtual PCI Bus & 0xCF8/0xCFC I/O Intercept Emulation | done | gate-9.1 PASS attempt 1 (pci.rs PciBus, Domain.pci, sched IOIO 0xCF8..0xCFF) |
+| 9.2 | Split Virtqueue (vring) Walker & Bounds-Checked Guest RAM Access | done | gate-9.2 PASS attempt 1 (build-only; virtqueue.rs SplitVirtqueue new/pop_chain/push_used) |
+| 9.3 | Emulated virtio-console & virtio-blk Backend Devices | done | gate-9.3 PASS attempt 1 (build-only; virtio.rs VirtioConsole/VirtioBlk, Domain.virtio, sched IOIO 0xC000..=0xC07F) |
+| 9.4 | pci-ls & End-to-End virtio-test (virtio-blk + virtio-console) in dom0> | done | gate-9.4 PASS attempt 1 (KVM; shell.rs pci-ls + virtio-test payload reporting via grant page) |
+| 9.5 | docs/VIRTIO.md, docs/ABI.md, and Batch 3-9 regression | done | gate-9.5 PASS attempt 1 (docs-only; VIRTIO.md audited vs code, ABI.md Batch 9 section; Batch 3-8 regression green) |
+| 10.0 | crates/linux-boot Linux boot_params, E820 & bzImage parser | done | gate-10.0 PASS attempt 2 (init_boot_params + test; fixed BootParams size via _pad9) |
+| 10.1 | Emulated 16550A UART (0x3F8..=0x3FF) & Legacy ISA Port Stubs | done | gate-10.1 PASS attempt 1 (build-only gate; uart16550.rs + IOIO routing + ISA stubs + flush on Halt) |
+| 10.2 | Guest 64-Bit Identity Page Tables, Flat GDT & BootParams Loader | done | gate-10.2 PASS attempt 1 (build-only gate; linux_loader.rs: 16 MiB RAM, GDT, identity PTs, boot_params, VMCB entry state) |
+| 10.3 | Hc::DomLoadLinux (30) Hypercall in hv-abi and Kernel | done | gate-10.3 PASS attempt 1 this session (Hc::DomLoadLinux=30, LinuxLoadReq 56B, dom_load_linux in hypercall.rs) |
+| 10.4 | Offline bzImage + initramfs Builder & vm-boot-linux in dom0> | done | gate-10.4 PASS attempt 2 (xtask/src/iso.rs generates bzImage+initramfs; vm-boot-linux in dom0 shell; mem free unchanged) |
+| 10.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-10 regression | done | gate-10.5 attempt 1 FAIL: gate-3.2 hash check of hv_abi.rs is stale (test legitimately changed in f9e6f7f, 6a93c26); docs done, uncommitted; needs human gate fix |
+| 11.0 | crates/vlapic Virtual Local APIC & Periodic Timer | done | gate-11.0 PASS attempt 1; vlapic mmio_read/mmio_write/tick/ack_eoi + 5 host tests |
+| 11.1 | Extended Guest MSR Emulation (crates/kernel/src/msr.rs) | done | gate-11.1 PASS attempt 1; GuestMsrs on Domain, sched routes EXIT_MSR via msr::handle_msr |
+| 11.2 | Virtual Local APIC MMIO Trap (0xFEE0_0000) & Timer vIRQ Delivery | done | gate-11.2 PASS attempt 1; vLAPIC MMIO decode in sched NPF arm, tick on INTR/HLT -> pending_virq |
+| 11.3 | Bidirectional COM1 RX (Hc::DomConsoleInput = 32) & Uart16550 RX IRQ | done | gate-11.3 PASS attempt 1; Hc::DomConsoleInput=32, Uart16550 push_rx/rx_irq_enabled, RX vIRQ 0x24 |
+| 11.4 | Interactive Linux Guest (Timer + MSR + COM1 RX Shell) & vm-linux-sh | done | gate-11.4 PASS attempt 1; bzImage-sh (vLAPIC timer + MSR reads + COM1 RX shell) + dom0 vm-linux-sh |
+| 11.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-11 regression | done | gate-11.5 PASS attempt 1; ABI.md + LINUX_GUEST.md + VLAPIC_MSR.md audited vs code; custom-image drop blocked by xtask overwrite (see DECISIONS) |
+
+## Batch 12 — Upstream Linux Boot (ACPI, PIC/IOAPIC, Timer Calibration & Real `bzImage`)
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 12.0 | xtask Custom Image Flags & dom0 32 MiB RAM Bump | done | gate-12.0 PASS attempt 1; dom0 32 MiB, domU 64 MiB (linux-boot const), xtask --linux-image/--initramfs/--force-synthetic |
+| 12.1 | Hypervisor Timer Calibration (CPUID 0x40000010 + PIT Ch2 / Port 0x61) | done | gate-12.1 PASS attempt 2; leaf 0x40000010 + PitCh2 on Domain; leaf 0x40000000 unchanged to keep gate-8.4 (see DECISIONS) |
+| 12.2 | Minimal 8259A PIC & Emulated IOAPIC (0xFEC0_0000) | done | gate-12.2 PASS attempt 1; crates/ioapic (Ioapic + Pic8259, 7 host tests); wired in domain.rs/sched.rs |
+| 12.3 | Guest ACPI Tables (RSDP, XSDT, FADT, MADT) | done | gate-12.3 PASS attempt 1; acpi.rs (RSDP/XSDT/FADT/MADT @0xE0000), acpi_rsdp_addr, E820 type 3, loader wired |
+| 12.4 | Upstream Linux bzImage + BusyBox initramfs & vm-linux-real | blocked | gate-12.4 attempt 1 FAIL: real bzImage decompressor reports "uncompression error" under hvos (boots in plain QEMU); see RUN_LOG |
+| 12.5 | docs/ACPI_IRQ.md, docs/LINUX_GUEST.md, docs/ABI.md & Batch 3-12 regression | todo | card: docs/cards/12.5.md |
