@@ -310,3 +310,5 @@ RESULT: 12.1 done; guard first failed because cargo fmt altered protected build.
 NOTE: cargo fmt --all stripped a blank line in crates/kernel/build.rs (protected); restored to 0958482 content. fmt --check will flag it; human should format build.rs and re-pin baseline.
 START 12.2 2026-12-02T01:56:28Z
 DONE 12.2 gate-12.2 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 12.3 2026-12-02T02:01:19Z
+DONE 12.3 gate-12.3 PASS attempt 1; E820 kept at 3 entries for gate-10.4 guest; guard --clean run after commit; ci.sh not run per instruction

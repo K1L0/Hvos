@@ -2,6 +2,8 @@
 
 //! Linux x86-64 bzImage parser, BootParams (zero-page), and E820 definitions.
 
+pub mod acpi;
+
 pub const BOOT_FLAG_OFFSET: usize = 0x1FE;
 pub const BOOT_FLAG_MAGIC: u16 = 0xAA55;
 pub const HEADER_MAGIC_OFFSET: usize = 0x202;
@@ -10,6 +12,7 @@ pub const HEADER_MAGIC: u32 = 0x5372_6448; // "HdrS"
 pub const E820_MAX_ENTRIES: usize = 128;
 pub const E820_RAM: u32 = 1;
 pub const E820_RESERVED: u32 = 2;
+pub const E820_ACPI: u32 = 3;
 
 pub const LOADER_TYPE_UNDEFINED: u8 = 0xFF;
 
@@ -83,7 +86,8 @@ pub struct BootParams {
     pub _pad2: [u8; 4],
     pub tboot_addr: u64,
     pub ist_info: [u8; 0x10],
-    pub _pad3: [u8; 0x10],
+    pub acpi_rsdp_addr: u64,
+    pub _pad3: [u8; 8],
     pub hd0_info: [u8; 0x10],
     pub hd1_info: [u8; 0x10],
     pub _sys_desc_table: [u8; 0x10],
@@ -211,15 +215,19 @@ pub fn init_boot_params<'a>(
     params.hdr.ramdisk_image = initrd_gpa;
     params.hdr.ramdisk_size = initrd_size;
 
+    // Exactly 3 entries (the synthetic guest checks `e820_entries == 3`): low RAM, the ACPI
+    // table window, high RAM. Unlisted ranges (0x9FC00..0xE0000, 0xF0000..0x100000) are holes,
+    // which Linux treats as reserved.
+    params.acpi_rsdp_addr = acpi::ACPI_BASE_GPA;
     params.e820_table[0] = E820Entry {
         addr: 0,
         size: 0x9FC00,
         entry_type: E820_RAM,
     };
     params.e820_table[1] = E820Entry {
-        addr: 0x9FC00,
-        size: 0x10_0000 - 0x9FC00,
-        entry_type: E820_RESERVED,
+        addr: acpi::ACPI_BASE_GPA,
+        size: acpi::ACPI_REGION_BYTES,
+        entry_type: E820_ACPI,
     };
     params.e820_table[2] = E820Entry {
         addr: 0x10_0000,
@@ -239,6 +247,7 @@ mod tests {
     fn boot_params_layout_matches_linux_abi() {
         assert_eq!(size_of::<BootParams>(), 4096);
         assert_eq!(offset_of!(BootParams, e820_entries), 0x1E8);
+        assert_eq!(offset_of!(BootParams, acpi_rsdp_addr), 0x70);
         assert_eq!(offset_of!(BootParams, hdr), 0x1F1);
         assert_eq!(offset_of!(BootParams, e820_table), 0x2D0);
     }
@@ -278,6 +287,9 @@ mod tests {
         assert_eq!({ bp.hdr.loadflags } & 1, 1);
         assert_eq!({ bp.hdr.setup_sects }, 4);
         assert_eq!({ bp.e820_table[2].size }, (ram as u64) - 0x10_0000);
-        assert_eq!({ bp.e820_table[1].entry_type }, E820_RESERVED);
+        assert_eq!({ bp.e820_table[1].entry_type }, E820_ACPI);
+        assert_eq!({ bp.e820_table[1].addr }, 0x000E_0000);
+        assert_eq!({ bp.e820_table[1].size }, 0x1_0000);
+        assert_eq!({ bp.acpi_rsdp_addr }, 0x000E_0000);
     }
 }

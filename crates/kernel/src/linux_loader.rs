@@ -141,6 +141,11 @@ pub fn load_linux_guest(
     };
     put(dom, hhdm, GUEST_BOOT_PARAMS_GPA, bp_bytes)?;
 
+    // ACPI tables (RSDP/XSDT/FADT/MADT) at 0xE0000.
+    let mut acpi_blob = [0u8; linux_boot::acpi::ACPI_BLOB_BYTES];
+    linux_boot::acpi::build_tables(&mut acpi_blob);
+    put(dom, hhdm, linux_boot::acpi::ACPI_BASE_GPA, &acpi_blob)?;
+
     // Command line (NUL-terminated), kernel, initrd.
     put(dom, hhdm, GUEST_CMDLINE_GPA, cmdline)?;
     put(dom, hhdm, GUEST_CMDLINE_GPA + cmdline.len() as u64, &[0])?;
