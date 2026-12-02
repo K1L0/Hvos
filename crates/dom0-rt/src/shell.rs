@@ -29,8 +29,8 @@ static LINUX_BZIMAGE_SH: &[u8] = include_bytes!("../../../target/linux-guest/bzI
 static LINUX_CMDLINE_SH: &[u8] = b"console=ttyS0 earlyprintk=serial,0x3f8,115200 hvos.shell=1";
 /// Script typed into the interactive guest through `Hc::DomConsoleInput`.
 static LINUX_SH_SCRIPT: &[u8] = b"uname\nticks\npoweroff\n";
-/// Where dom0 maps a domU's grant page (outside dom0's own 2 MiB RAM).
-const FOREIGN_GPA: u64 = 0x0020_0000;
+/// Where dom0 maps a domU's grant page (outside dom0's own 32 MiB RAM).
+const FOREIGN_GPA: u64 = 0x0200_0000;
 /// Largest echo reply dom0 reads back.
 const REPLY_MAX: usize = 256;
 

@@ -84,7 +84,7 @@
 ## Batch 12 — Upstream Linux Boot (ACPI, PIC/IOAPIC, Timer Calibration & Real `bzImage`)
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 12.0 | xtask Custom Image Flags & dom0 32 MiB RAM Bump | todo | card: docs/cards/12.0.md |
+| 12.0 | xtask Custom Image Flags & dom0 32 MiB RAM Bump | done | gate-12.0 PASS attempt 1; dom0 32 MiB, domU 64 MiB (linux-boot const), xtask --linux-image/--initramfs/--force-synthetic |
 | 12.1 | Hypervisor Timer Calibration (CPUID 0x40000010 + PIT Ch2 / Port 0x61) | todo | card: docs/cards/12.1.md |
 | 12.2 | Minimal 8259A PIC & Emulated IOAPIC (0xFEC0_0000) | todo | card: docs/cards/12.2.md |
 | 12.3 | Guest ACPI Tables (RSDP, XSDT, FADT, MADT) | todo | card: docs/cards/12.3.md |

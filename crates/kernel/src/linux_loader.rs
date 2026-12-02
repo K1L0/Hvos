@@ -16,8 +16,8 @@ const MAX_CMDLINE: usize = 4096;
 const PT_P_RW: u64 = 0x3;
 /// Page-table flags: present | writable | page size (2 MiB leaf).
 const PT_P_RW_PS: u64 = 0x83;
-/// Number of 2 MiB identity pages in the guest PD (0..32 MiB).
-const PD_ENTRIES: u64 = 16;
+/// Number of 2 MiB identity pages in the guest PD (0..64 MiB).
+const PD_ENTRIES: u64 = 32;
 
 fn err(e: Errno) -> i64 {
     e as i64
@@ -95,7 +95,7 @@ pub fn load_linux_guest(
     gdt[24..32].copy_from_slice(&0x00CF_9200_0000_FFFFu64.to_le_bytes());
     put(dom, hhdm, GUEST_GDT_GPA, &gdt)?;
 
-    // Identity page tables: PML4 -> PDPT -> PD (16 x 2 MiB = 32 MiB).
+    // Identity page tables: PML4 -> PDPT -> PD (32 x 2 MiB = 64 MiB).
     put(
         dom,
         hhdm,

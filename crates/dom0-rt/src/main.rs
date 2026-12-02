@@ -8,7 +8,7 @@ use hv_abi::{ABI_VERSION, HV_VERSION, Hc, ImageKind, SysInfo, split_version};
 #[cfg(feature = "shell")]
 mod shell;
 
-/// Staging buffers inside dom0's 2 MiB of RAM (see docs/DOM0.md).
+/// Staging buffers inside dom0's 32 MiB of RAM (see docs/DOM0.md).
 const SYSINFO_GPA: u64 = 0x0019_0000;
 const DOMCREATE_GPA: u64 = 0x0019_1000;
 const DOMBUILD_GPA: u64 = 0x0019_1100;
@@ -20,7 +20,7 @@ global_asm!(
     .section .text._start, "ax"
     .global _start
 _start:
-    mov rsp, 0x180000
+    mov rsp, 0x1FF0000
     xor ebp, ebp
     call dom0_main
 2:

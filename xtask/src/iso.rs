@@ -55,6 +55,9 @@ pub fn run(args: &[String]) -> i32 {
     // ---- Parse --kernel ----
     let mut kernel: Option<String> = None;
     let mut dom0_shell = false;
+    let mut linux_image: Option<String> = None;
+    let mut initramfs: Option<String> = None;
+    let mut force_synthetic = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -67,6 +70,20 @@ pub fn run(args: &[String]) -> i32 {
                 kernel = Some(args[i].clone());
             }
             "--dom0-shell" => dom0_shell = true,
+            "--force-synthetic" => force_synthetic = true,
+            "--linux-image" | "--initramfs" => {
+                let flag = args[i].clone();
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: {flag} requires a value");
+                    return 2;
+                }
+                if flag == "--linux-image" {
+                    linux_image = Some(args[i].clone());
+                } else {
+                    initramfs = Some(args[i].clone());
+                }
+            }
             other => {
                 eprintln!("error: unknown option: {other}");
                 return 2;
@@ -126,7 +143,11 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     if dom0_shell {
-        if let Err(e) = write_linux_guest() {
+        if let Err(e) = write_linux_guest(
+            linux_image.as_deref(),
+            initramfs.as_deref(),
+            force_synthetic,
+        ) {
             eprintln!("error: {e}");
             return 1;
         }
@@ -396,17 +417,31 @@ fn build_initramfs() -> Vec<u8> {
     out
 }
 
-/// Write the deterministic guest boot artifacts that `dom0-rt` embeds with `include_bytes!`.
-fn write_linux_guest() -> Result<(), String> {
+/// Write the guest boot artifacts that `dom0-rt` embeds with `include_bytes!`.
+/// `bzImage` / `initramfs.cpio` are copied from `--linux-image` / `--initramfs` when given;
+/// otherwise the synthetic versions are generated only if missing or `force_synthetic`.
+/// `bzImage-sh` is always regenerated.
+fn write_linux_guest(
+    linux_image: Option<&str>,
+    initramfs: Option<&str>,
+    force_synthetic: bool,
+) -> Result<(), String> {
     fs::create_dir_all(LINUX_GUEST_DIR)
         .map_err(|e| format!("failed to create {LINUX_GUEST_DIR}: {e}"))?;
-    for (name, bytes) in [
-        ("bzImage", build_bzimage(&STARTUP_64)),
-        ("bzImage-sh", build_bzimage(&STARTUP_64_SH)),
-        ("initramfs.cpio", build_initramfs()),
+    let write = |name: &str, bytes: Vec<u8>| -> Result<(), String> {
+        let path = format!("{LINUX_GUEST_DIR}/{name}");
+        fs::write(&path, bytes).map_err(|e| format!("failed to write {path}: {e}"))
+    };
+    for (name, custom, synthetic) in [
+        ("bzImage", linux_image, build_bzimage(&STARTUP_64)),
+        ("initramfs.cpio", initramfs, build_initramfs()),
     ] {
         let path = format!("{LINUX_GUEST_DIR}/{name}");
-        fs::write(&path, bytes).map_err(|e| format!("failed to write {path}: {e}"))?;
+        if let Some(src) = custom {
+            copy_or_fail(src, &path)?;
+        } else if force_synthetic || !Path::new(&path).exists() {
+            write(name, synthetic)?;
+        }
     }
-    Ok(())
+    write("bzImage-sh", build_bzimage(&STARTUP_64_SH))
 }

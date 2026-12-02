@@ -289,7 +289,7 @@ impl elf64::ImageSink for Dom0Sink<'_> {
     }
 }
 
-/// Card 5.4: boot `dom0` (Domain 1, privileged, 2 MiB) from the Limine module `dom0.elf`
+/// Card 5.4: boot `dom0` (Domain 1, privileged, 32 MiB) from the Limine module `dom0.elf`
 /// and run it until it issues `Hc::Shutdown`.
 #[cfg(feature = "dom0")]
 pub fn boot_dom0(hhdm: u64) {
@@ -319,7 +319,7 @@ pub fn boot_dom0(hhdm: u64) {
         caps,
         1,
         alloc::string::String::from("dom0"),
-        512,
+        8192,
     ) else {
         arch_x86_64::serial_println!("[hvos] dom0 out of memory");
         svm::disable();

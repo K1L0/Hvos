@@ -22,7 +22,7 @@ pub const GUEST_BOOT_PARAMS_GPA: u64 = 0x0000_7000;
 pub const GUEST_CMDLINE_GPA: u64 = 0x0000_8000;
 pub const GUEST_KERNEL_GPA: u64 = 0x0010_0000;
 pub const GUEST_INITRD_GPA: u64 = 0x0080_0000;
-pub const LINUX_GUEST_RAM_BYTES: usize = 16 * 1024 * 1024;
+pub const LINUX_GUEST_RAM_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
