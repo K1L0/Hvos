@@ -12,7 +12,7 @@ trap restore EXIT
 cargo xtask build-linux-guest 2>&1 | tail -30
 [ "${PIPESTATUS[0]}" -eq 0 ] || fail "xtask build-linux-guest failed"
 [ -s target/linux-guest/bzImage-real ] || fail "missing target/linux-guest/bzImage-real"
-[ -s target/linux-guest/initramfs-real.cpio.gz ] || fail "missing target/linux-guest/initramfs-real.cpio.gz"
+[ -s target/linux-guest/initramfs-real.cpio ] || fail "missing target/linux-guest/initramfs-real.cpio"
 
 cargo build -p hvos-kernel --target x86_64-unknown-none --release --features dom0 2>&1 | tail -15
 [ "${PIPESTATUS[0]}" -eq 0 ] || fail "hvos-kernel --features dom0 build failed"
