@@ -26,11 +26,24 @@
 
 ## 3. Emulated 16550A UART (`0x3F8..=0x3FF`) & Legacy ISA Stubs
 - `crates/kernel/src/uart16550.rs`: one `Uart16550` per domain on COM1. Access goes through the `EXIT_IOIO` path in `sched.rs`; string/REP forms are `unexpected exit` (Fatal). 8/16-bit `IN` preserves the upper RAX bits.
-- Registers: `0x3F8` THR (write) / RBR (read), or `DLL` when `LCR.DLAB` (`LCR` bit 7) is set; `0x3F9` `IER` or `DLM` (DLAB); `0x3FA` write `FCR`, read `IIR` = `0x01` (no interrupt pending); `0x3FB` `LCR`; `0x3FC` `MCR`; `0x3FD` `LSR` = `0x60` (`THRE | TEMT`) `| 0x01` (`DR`) when the RX queue is non-empty (writes ignored); `0x3FE` `MSR` = `0xB0` (writes ignored); `0x3FF` `SCR`.
-- No interrupts are ever raised, there is no loopback, and nothing queues RX bytes yet, so RBR reads 0.
+- Registers: `0x3F8` THR (write) / RBR (read), or `DLL` when `LCR.DLAB` (`LCR` bit 7) is set; `0x3F9` `IER` or `DLM` (DLAB); `0x3FA` write `FCR`, read `IIR` = `0x01` (no interrupt pending); `0x3FB` `LCR`; `0x3FC` `MCR`; `0x3FD` `LSR` = `0x60` (`THRE | TEMT`) `| 0x01` (`DR`) when the RX FIFO is non-empty (writes ignored); `0x3FE` `MSR` = `0xB0` (writes ignored); `0x3FF` `SCR`.
+- IIR always reads `0x01`; there is no loopback. RX bytes come from `Hc::DomConsoleInput` (section 5); RBR pops the oldest queued byte and reads 0 when empty.
 - THR bytes are line-buffered (256-byte buffer): `\r` is dropped, `\n` flushes, and a flush is forced at 255 buffered bytes. Each line prints as `[linux-ttyS0] (d<id>) <line>`. A partial line is flushed when the guest halts with `IF = 0` (`HLT` = finished).
 - Legacy ISA stubs (`sched.rs`): ports `0x20..=0x21`, `0xA0..=0xA1` (8259 PIC), `0x40..=0x43` (PIT), `0x61`, `0x80`. Reads return 0, writes are ignored, no `unexpected exit`.
 
 ## 4. `dom0>` Command & Gate Expectations (`10.4`)
 - The guest "kernel" built by `xtask/src/iso.rs` into `target/linux-guest/{bzImage,initramfs.cpio}` is a synthetic bzImage: hand-assembled `startup_64` code that prints a banner on COM1, walks the cpio for `etc/motd`, prints it, then `cli; hlt`. It is not a real Linux kernel. Command line: `console=ttyS0 earlyprintk=serial,0x3f8,115200`.
 - `vm-boot-linux` (no arguments): `DomCreate` (256 pages, name `linux`), `DomLoadLinux`, `DomUnpause` (runs until halt), `DomDestroy`, then prints `linux guest exited cleanly`. Guest output seen on the console: `[linux-ttyS0] (d2) Linux version 6.12.0-hvos` and `[linux-ttyS0] (d2) initramfs: /etc/motd -> Hello from hvos Linux initramfs!`. `mem` free frames are unchanged afterwards.
+
+## 5. Batch 11: vLAPIC MMIO (`0xFEE0_0000`), Guest MSRs & COM1 RX
+Register and MSR tables: docs/ABI.md (Batch 11) and docs/VLAPIC_MSR.md.
+- vLAPIC: GPA `0xFEE0_0000..=0xFEE0_0FFF` is outside guest RAM; accesses take an #NPF that `sched.rs` decodes (32-bit `mov` load/store/store-imm only) and routes to the domain's `Vlapic` (`crates/vlapic`). The guest enables it with SVR bit 8, then programs the LVT timer (vector, periodic bit 17, mask bit 16) and ICR. Ticks come from host timer INTR exits and guest `HLT`; the vector is delivered as a pending vIRQ. EOI (`0x0B0`) clears the highest ISR bit.
+- Guest MSRs: `VMEXIT_MSR` goes through `msr::handle_msr` and the per-domain `GuestMsrs` (APIC_BASE, MTRRCAP, MISC_ENABLE, PAT, MTRR_DEF_TYPE, STAR/LSTAR/CSTAR/SFMASK, FS/GS/KERNEL_GS base, TSC_AUX). Unknown MSRs read 0 and ignore writes. TSC and EFER writes inject #GP(0).
+- COM1 RX: dom0 calls `Hc::DomConsoleInput(dom_id, byte)`; bytes go into a 32-byte FIFO (`LSR.DR`, read via RBR). With IER bit 0 set the domain also gets vIRQ `0x24`.
+- Bundled guests: `bzImage` (10.4 banner + motd) and `bzImage-sh` (11.4 interactive: vLAPIC timer, MSR reads, COM1 shell; cmdline adds `hvos.shell=1`). `vm-linux-sh` feeds `uname`, `ticks`, `poweroff` and checks the replies.
+
+## 6. Using your own `bzImage` + initramfs
+- `dom0-rt` (built with `--features shell`) embeds `target/linux-guest/bzImage`, `bzImage-sh` and `initramfs.cpio` via `include_bytes!`, so those files are what `vm-boot-linux` / `vm-linux-sh` load.
+- Caveat: `cargo xtask iso --dom0-shell` (and `cargo xtask dom0-shell`) regenerates all three files first (`write_linux_guest` in `xtask/src/iso.rs`), overwriting anything you dropped there. To use your own files, copy them over after that step and rebuild dom0-rt and the ISO without re-running it; xtask has no option for this yet.
+- Size limits: the artifacts live inside dom0's 2 MiB RAM (ELF at `0x1_0000`, stack top `0x18_0000`), so about 1.5 MiB in total; the hypercall itself allows bzImage <= 8 MiB and initrd <= 4 MiB (guest RAM 16 MiB, initrd at `0x80_0000`, kernel must end below it). A stock distro kernel is far larger.
+- Booting a real Linux kernel has not been tested. It would need a boot protocol >= 2.06 image, `console=ttyS0`, a BusyBox `newc` cpio initramfs, and would only see the emulated devices above (16550A, vLAPIC, legacy ISA stubs, virtio-console/blk, the section 5 MSR set; no IOAPIC or working PIT/HPET).

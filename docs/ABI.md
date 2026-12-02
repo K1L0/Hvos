@@ -27,6 +27,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 29 | VirqInject |
 | 30 | DomLoadLinux |
 | 31 | Shutdown |
+| 32 | DomConsoleInput |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -77,7 +78,7 @@ Test-only hypercall 0x7f00 "report": prints "[hc] report 0x{rdi:x}" and returns;
 - VirqInject(rdi=target_domid, rsi=vector) -> 0. Privileged only (else Perm). vector < 32 or > 255 -> Inval; unknown target -> NoEnt.
 - Delivery: before VMRUN the vector goes in through EVENTINJ if guest RFLAGS.IF=1 and no interrupt shadow; otherwise V_IRQ + the VINTR intercept are armed and the vector is injected after the guest's `sti` (VMEXIT_VINTR 0x64). Bindings of a destroyed domain are dropped.
 - VMEXIT_HLT (0x78): guest IF=0 -> domain finished (legacy). IF=1 -> RIP advances past `hlt`; with a pending vector the guest keeps running, otherwise the domain is marked halted and the scheduler yields (it runs again after EventSend/VirqInject or normal rescheduling).
-- CPUID is intercepted (VMEXIT_CPUID 0x72). Hypervisor leaves: 0x4000_0000 -> EAX=0x4000_0001, EBX=ECX=EDX="Hvos" (signature "HvosHvosHvos"); 0x4000_0001 -> EAX="HV#1" (0x3123_5648), EBX=ECX=EDX=0; 0x4000_0002..=0x4FFF_FFFF -> zeros. Leaf 1 sets ECX[31] (hypervisor) and clears ECX[5] (VMX); leaf 0x8000_0001 clears ECX[2] (SVM). Guest rdmsr is limited to 0x10, EFER, FS/GS/KERNEL_GS base; other rdmsr and all wrmsr inject #GP(0). Details: docs/VIRQ.md.
+- CPUID is intercepted (VMEXIT_CPUID 0x72). Hypervisor leaves: 0x4000_0000 -> EAX=0x4000_0001, EBX=ECX=EDX="Hvos" (signature "HvosHvosHvos"); 0x4000_0001 -> EAX="HV#1" (0x3123_5648), EBX=ECX=EDX=0; 0x4000_0002..=0x4FFF_FFFF -> zeros. Leaf 1 sets ECX[31] (hypervisor) and clears ECX[5] (VMX); leaf 0x8000_0001 clears ECX[2] (SVM). Guest rdmsr is limited to 0x10, EFER, FS/GS/KERNEL_GS base; other MSR handling was extended in Batch 11 (see below). Details: docs/VIRQ.md.
 ## Virtual PCI & VirtIO devices (Batch 9)
 Full register-level detail: docs/VIRTIO.md. All state is per domain and emulated in the hypervisor via IOIO intercepts (no string/REP forms).
 - PCI config mechanism #1: `0x0CF8` CONFIG_ADDRESS (bit31 enable, bus 23:16, dev 15:11, func 10:8, reg 7:2), `0x0CFC..=0x0CFF` CONFIG_DATA. Absent targets read all-ones. Bus 0 only, function 0 only.
@@ -91,4 +92,22 @@ Full detail: docs/LINUX_GUEST.md.
 - `Hc::DomLoadLinux = 30`: rdi = GPA of `LinuxLoadReq` (56 B, see Structs), rsi = 0; returns 0. Dom0-only. Target must be Ready and not Running (else Busy); on success it is Paused/built, so `DomUnpause` runs it. Limits: bzImage 1..=8 MiB, initrd <= 4 MiB, cmdline <= 1024 B (else Inval).
 - 16550A UART: per-domain COM1 emulation on ports `0x3F8..=0x3FF`, output as `[linux-ttyS0] (d<id>) <line>`. Legacy ISA stubs (reads 0, writes ignored): `0x20-0x21`, `0xA0-0xA1`, `0x40-0x43`, `0x61`, `0x80`.
 - Linux 64-bit entry (`startup_64`): long mode, `RIP = code32_start + 0x200` (0x10_0200), `RSI = 0x7000` (`BootParams`, 4096 B), `RSP = 0x6FF0`, `CR3 = 0x2000`, flat GDT at 0x1000 (CS 0x10, DS/ES/SS 0x18). RAM 16 MiB; identity map 0..32 MiB via 2 MiB pages (PML4 0x2000, PDPT 0x3000, PD 0x4000); cmdline 0x8000; kernel 0x10_0000; initrd 0x80_0000; E820: RAM 0..0x9FC00, reserved 0x9FC00..0x10_0000, RAM 0x10_0000..16 MiB.
+## Virtual LAPIC, guest MSRs & COM1 RX (Batch 11)
+Full detail: docs/VLAPIC_MSR.md, docs/LINUX_GUEST.md.
+- `Hc::DomConsoleInput = 32`: rdi = dom_id, rsi = byte (low 8 bits used) -> 0. Dom0-only (others get `Perm`). Pushes the byte into the target's 32-byte COM1 RX FIFO (`Inval` when the FIFO is full, `NoEnt` for an unknown dom_id). If the guest set IER bit 0, the target gets pending vIRQ 0x24 and is woken if halted.
+- `Vlapic` MMIO: GPA `0xFEE0_0000..=0xFEE0_0FFF` (outside guest RAM, so every access is an #NPF handled by the hypervisor). Registers: 0x020 ID, 0x030 VERSION (0x0005_0014), 0x080 TPR, 0x0B0 EOI, 0x0F0 SVR (reset 0xFF; bit 8 = enable), 0x320 LVT timer (reset masked), 0x380 ICR, 0x390 CCR, 0x3E0 DCR, ISR 0x100..=0x170, IRR 0x200..=0x270 (read-only). Only 32-bit `mov` load/store/store-imm32 are decoded; any other access falls through to the fatal `[npf]` path. The timer counts hypervisor events (one count per host timer INTR exit or guest HLT), not bus clocks; DCR is stored but not applied.
+- `GuestMsrs` (per domain; unlisted MSRs read 0 and ignore writes, no #GP):
+
+| MSR | Name | Reset value | Notes |
+|---|---|---|---|
+| 0x0000_001B | IA32_APIC_BASE | 0xFEE0_0900 | storage only |
+| 0x0000_00FE | IA32_MTRRCAP | 0 | read-only |
+| 0x0000_01A0 | IA32_MISC_ENABLE | 0x1 | |
+| 0x0000_0277 | IA32_PAT | 0x0007_0406_0007_0406 | |
+| 0x0000_02FF | IA32_MTRR_DEF_TYPE | 0x0000_0C06 | |
+| 0xC000_0081..=0xC000_0084 | STAR, LSTAR, CSTAR, SFMASK | 0 | mirrored to the VMCB save area |
+| 0xC000_0100..=0xC000_0102 | FS_BASE, GS_BASE, KERNEL_GS_BASE | 0 | mirrored to the VMCB save area |
+| 0xC000_0103 | IA32_TSC_AUX | 0 | |
+
+  Unchanged: rdmsr 0x10 (TSC) and EFER (0xC000_0080) return live values; wrmsr to either injects #GP(0).
 ## hvgui protocol

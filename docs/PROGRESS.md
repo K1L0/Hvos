@@ -79,4 +79,4 @@
 | 11.2 | Virtual Local APIC MMIO Trap (0xFEE0_0000) & Timer vIRQ Delivery | done | gate-11.2 PASS attempt 1; vLAPIC MMIO decode in sched NPF arm, tick on INTR/HLT -> pending_virq |
 | 11.3 | Bidirectional COM1 RX (Hc::DomConsoleInput = 32) & Uart16550 RX IRQ | done | gate-11.3 PASS attempt 1; Hc::DomConsoleInput=32, Uart16550 push_rx/rx_irq_enabled, RX vIRQ 0x24 |
 | 11.4 | Interactive Linux Guest (Timer + MSR + COM1 RX Shell) & vm-linux-sh | done | gate-11.4 PASS attempt 1; bzImage-sh (vLAPIC timer + MSR reads + COM1 RX shell) + dom0 vm-linux-sh |
-| 11.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-11 regression | todo | card: docs/cards/11.5.md |
+| 11.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-11 regression | done | gate-11.5 PASS attempt 1; ABI.md + LINUX_GUEST.md + VLAPIC_MSR.md audited vs code; custom-image drop blocked by xtask overwrite (see DECISIONS) |

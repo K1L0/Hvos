@@ -11,11 +11,12 @@
   - `0x380` (`TIMER_ICR`): Initial Count Register (writing starts/reloads `CCR`)
   - `0x390` (`TIMER_CCR`): Current Count Register
   - `0x3E0` (`TIMER_DCR`): Divide Configuration Register
-- `Vlapic::tick(&mut self, delta: u32) -> Option<u8>`:
+- Also readable: `ISR` `0x100..=0x170` and `IRR` `0x200..=0x270` (16-byte stride; IRR is never set). `ID` keeps bits 31:24 only; `TPR` keeps bits 7:0.
+- `Vlapic::tick(&mut self, delta: u32) -> Option<u8>` (`sched.rs` calls `tick(1)` on every host timer `EXIT_INTR` and on guest `HLT`; `DCR` is stored but not applied):
   - If APIC is software-enabled (`SVR & 0x100 != 0`) and `CCR > 0`: subtracts `delta` (saturating to `0`).
-  - When `CCR` reaches `0`: reloads `CCR = ICR` if periodic mode (`(LVT_TIMER >> 17) & 3 == 1`), and if unmasked (`LVT_TIMER & 0x10000 == 0`), returns `Some((LVT_TIMER & 0xFF) as u8)`.
+  - When `CCR` reaches `0`: reloads `CCR = ICR` if periodic mode (`(LVT_TIMER >> 17) & 3 == 1`), and if unmasked (`LVT_TIMER & 0x10000 == 0`), sets that vector's `ISR` bit and returns `Some((LVT_TIMER & 0xFF) as u8)`, which `sched.rs` stores in `pending_virq`.
 - `#NPF` MMIO decoding (`0xFEE0_0000..0xFEE0_1000`):
-  - Decodes guest 32-bit `mov r32, [mem]` (`0x8B`), `mov [mem], r32` (`0x89`), and `mov dword ptr [mem], imm32` (`0xC7 /0`) with optional REX prefix (`0x40..=0x4F`), dispatches to `dom.vlapic.mmio_read`/`mmio_write`, and advances `RIP` by the decoded instruction length.
+  - Decodes guest 32-bit `mov r32, [mem]` (`0x8B`), `mov [mem], r32` (`0x89`), and `mov dword ptr [mem], imm32` (`0xC7 /0`) with optional REX prefix (`0x40..=0x4F`), dispatches to `dom.vlapic.mmio_read`/`mmio_write`, and advances `RIP` by the decoded instruction length. Any other instruction (or a RIP outside RAM) is not handled and falls through to the fatal `[npf]` path.
 
 ## 2. Extended Guest MSRs (`crates/kernel/src/msr.rs`)
 - Per-domain `GuestMsrs` attached to `Domain`:
@@ -27,11 +28,12 @@
   - `0xC000_0081..=0xC000_0084` (`STAR`, `LSTAR`, `CSTAR`, `SFMASK`)
   - `0xC000_0100..=0xC000_0102` (`FS_BASE`, `GS_BASE`, `KERNEL_GS_BASE`)
   - `0xC000_0103` (`IA32_TSC_AUX`)
+- Unlisted MSRs read `0` and ignore writes (no `#GP`). `rdmsr` of `0x10` (TSC) and EFER return live values; `wrmsr` to either injects `#GP(0)` without advancing `RIP`.
 - `VMEXIT_MSR` routes reads/writes through `dom.msrs`, syncing `STAR`/`LSTAR`/`CSTAR`/`SFMASK`/`FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE` with the VMCB save area and advancing `RIP`.
 
 ## 3. Bidirectional COM1 RX (`Hc::DomConsoleInput = 32`)
 - `Hc::DomConsoleInput = 32`: `(rdi = dom_id, rsi = byte) -> 0` (privileged `dom0`-only).
-- Pushes `(byte & 0xFF) as u8` into `dom.uart`'s 32-byte RX FIFO (`LSR.DR = 0x01`).
+- Pushes `(byte & 0xFF) as u8` into `dom.uart`'s 32-byte RX FIFO (`LSR.DR = 0x01`); a full FIFO returns `Inval`, an unknown `dom_id` returns `NoEnt`. `RBR` pops the oldest byte; `IIR` always reads `0x01`.
 - If `dom.uart.ier & 0x01 != 0`, raises COM1 RX `vIRQ` (`0x24`) on the target domain and wakes it if halted.
 
 ## 4. Interactive Linux Guest & `vm-linux-sh` (`11.4`)

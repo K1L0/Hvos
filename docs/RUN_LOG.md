@@ -296,3 +296,5 @@ START 11.3 2026-12-01T23:17:07Z
 DONE 11.3 gate-11.3 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
 START 11.4 2026-12-02T00:37:52Z
 DONE 11.4 gate-11.4 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
+START 11.5 2026-12-02T00:56:43Z
+DONE 11.5 gate-11.5 PASS attempt 1; guard --clean run after commit; ci.sh not run per instruction
