@@ -80,3 +80,13 @@
 | 11.3 | Bidirectional COM1 RX (Hc::DomConsoleInput = 32) & Uart16550 RX IRQ | done | gate-11.3 PASS attempt 1; Hc::DomConsoleInput=32, Uart16550 push_rx/rx_irq_enabled, RX vIRQ 0x24 |
 | 11.4 | Interactive Linux Guest (Timer + MSR + COM1 RX Shell) & vm-linux-sh | done | gate-11.4 PASS attempt 1; bzImage-sh (vLAPIC timer + MSR reads + COM1 RX shell) + dom0 vm-linux-sh |
 | 11.5 | docs/LINUX_GUEST.md, docs/ABI.md, and Batch 3-11 regression | done | gate-11.5 PASS attempt 1; ABI.md + LINUX_GUEST.md + VLAPIC_MSR.md audited vs code; custom-image drop blocked by xtask overwrite (see DECISIONS) |
+
+## Batch 12 — Upstream Linux Boot (ACPI, PIC/IOAPIC, Timer Calibration & Real `bzImage`)
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 12.0 | xtask Custom Image Flags & dom0 32 MiB RAM Bump | todo | card: docs/cards/12.0.md |
+| 12.1 | Hypervisor Timer Calibration (CPUID 0x40000010 + PIT Ch2 / Port 0x61) | todo | card: docs/cards/12.1.md |
+| 12.2 | Minimal 8259A PIC & Emulated IOAPIC (0xFEC0_0000) | todo | card: docs/cards/12.2.md |
+| 12.3 | Guest ACPI Tables (RSDP, XSDT, FADT, MADT) | todo | card: docs/cards/12.3.md |
+| 12.4 | Upstream Linux bzImage + BusyBox initramfs & vm-linux-real | todo | card: docs/cards/12.4.md |
+| 12.5 | docs/ACPI_IRQ.md, docs/LINUX_GUEST.md, docs/ABI.md & Batch 3-12 regression | todo | card: docs/cards/12.5.md |
