@@ -39,6 +39,10 @@ pub struct Domain {
     pub msrs: crate::msr::GuestMsrs,
     /// Virtual local APIC (MMIO page at `vlapic::VLAPIC_BASE_GPA`).
     pub vlapic: vlapic::Vlapic,
+    /// Dual 8259A PIC stub (ports 0x20..=0x21, 0xA0..=0xA1).
+    pub pic: ioapic::Pic8259,
+    /// Emulated IOAPIC (MMIO at `ioapic::IOAPIC_BASE_GPA`).
+    pub ioapic: ioapic::Ioapic,
 }
 
 /// Maximum number of live domains (including a running privileged caller).
@@ -118,6 +122,8 @@ impl Domain {
             pit: crate::cpuid::PitCh2::new(),
             msrs: crate::msr::GuestMsrs::new(),
             vlapic: vlapic::Vlapic::new(0),
+            pic: ioapic::Pic8259::new(),
+            ioapic: ioapic::Ioapic::new(),
         }
     }
 
@@ -153,6 +159,8 @@ impl Domain {
             pit: crate::cpuid::PitCh2::new(),
             msrs: crate::msr::GuestMsrs::new(),
             vlapic: vlapic::Vlapic::new(0),
+            pic: ioapic::Pic8259::new(),
+            ioapic: ioapic::Ioapic::new(),
         })
     }
 

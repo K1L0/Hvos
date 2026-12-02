@@ -63,6 +63,7 @@ dependencies = [
  "gmem",
  "hv-abi",
  "hvsh",
+ "ioapic",
  "limine",
  "linked_list_allocator",
  "linux-boot",
@@ -76,6 +77,10 @@ dependencies = [
 
 [[package]]
 name = "hvsh"
+version = "0.1.0"
+
+[[package]]
+name = "ioapic"
 version = "0.1.0"
 
 [[package]]

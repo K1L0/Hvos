@@ -152,13 +152,25 @@ pub(crate) fn run_slice(hhdm: u64, d: &mut Domain) -> Outcome {
     run_until_switch(hhdm, d)
 }
 
+/// Legacy vector used for COM1 RX (IRQ 4) while IOAPIC GSI 4 is masked.
+const COM1_LEGACY_VECTOR: u8 = 0x24;
+/// COM1 is wired to GSI 4.
+const COM1_GSI: u8 = 4;
+
 /// Deliver `d.pending_virq` before `VMRUN`: inject through EVENT_INJ when the guest can take
 /// an interrupt now, otherwise arm `V_IRQ` + the VINTR intercept so it exits at `sti`.
 pub(crate) fn prepare_virq(d: &mut Domain) {
     use svm_defs::*;
-    let Some(vec) = d.pending_virq else {
+    let Some(mut vec) = d.pending_virq else {
         return;
     };
+    // COM1 RX is raised as legacy vector 0x24 (GSI 4); honour an unmasked IOAPIC route.
+    if vec == COM1_LEGACY_VECTOR {
+        if let Some(routed) = d.ioapic.route_gsi(COM1_GSI) {
+            vec = routed;
+            d.pending_virq = Some(vec);
+        }
+    }
     let mut v = d.vcpu.view();
     if v.u32_at(OFF_EVENT_INJ) & EVENT_INJ_VALID != 0 {
         return; // an event is already queued; retry on the next entry
@@ -245,6 +257,8 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                         let id = d.id;
                         d.uart
                             .handle_io(id, io.port, !io.is_in, (rax & mask) as u32)
+                    } else if matches!(io.port, 0x20..=0x21 | 0xA0..=0xA1) {
+                        d.pic.handle_io(io.port, !io.is_in, (rax & mask) as u32)
                     } else {
                         // PIT Ch2 / port 0x61 are modelled; other legacy ports read 0.
                         d.pit.handle_io(io.port, !io.is_in, (rax & mask) as u32)
@@ -362,6 +376,12 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 if (vlapic::VLAPIC_BASE_GPA..vlapic::VLAPIC_BASE_GPA + vlapic::VLAPIC_PAGE_SIZE)
                     .contains(&n.gpa)
                     && handle_vlapic_mmio(hhdm, d, n.gpa)
+                {
+                    continue;
+                }
+                if (ioapic::IOAPIC_BASE_GPA..ioapic::IOAPIC_BASE_GPA + ioapic::IOAPIC_PAGE_SIZE)
+                    .contains(&n.gpa)
+                    && handle_ioapic_mmio(hhdm, d, n.gpa)
                 {
                     continue;
                 }
@@ -518,6 +538,36 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
             d.vlapic.mmio_write(off, v);
         }
         MovOp::StoreImm { imm } => d.vlapic.mmio_write(off, imm),
+    }
+    d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
+    true
+}
+
+fn handle_ioapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
+    let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
+    let Some(hpa) = d.extents.translate(rip, 15) else {
+        return false;
+    };
+    let mut buf = [0u8; 15];
+    // SAFETY: `translate` verified that 15 bytes at `rip` lie inside this domain's RAM extent,
+    // which is mapped in the HHDM; the guest is stopped (single CPU).
+    unsafe {
+        core::ptr::copy_nonoverlapping((hhdm + hpa) as *const u8, buf.as_mut_ptr(), 15);
+    }
+    let Some((op, len)) = decode_mov(&buf) else {
+        return false;
+    };
+    let off = (gpa - ioapic::IOAPIC_BASE_GPA) as u32;
+    match op {
+        MovOp::Load { reg } => {
+            let v = d.ioapic.mmio_read(off);
+            gpr_set(d, reg, v as u64);
+        }
+        MovOp::Store { reg } => {
+            let v = gpr_get(d, reg) as u32;
+            d.ioapic.mmio_write(off, v);
+        }
+        MovOp::StoreImm { imm } => d.ioapic.mmio_write(off, imm),
     }
     d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
     true

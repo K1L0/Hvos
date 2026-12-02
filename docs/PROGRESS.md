@@ -86,7 +86,7 @@
 |---|---|---|---|
 | 12.0 | xtask Custom Image Flags & dom0 32 MiB RAM Bump | done | gate-12.0 PASS attempt 1; dom0 32 MiB, domU 64 MiB (linux-boot const), xtask --linux-image/--initramfs/--force-synthetic |
 | 12.1 | Hypervisor Timer Calibration (CPUID 0x40000010 + PIT Ch2 / Port 0x61) | done | gate-12.1 PASS attempt 2; leaf 0x40000010 + PitCh2 on Domain; leaf 0x40000000 unchanged to keep gate-8.4 (see DECISIONS) |
-| 12.2 | Minimal 8259A PIC & Emulated IOAPIC (0xFEC0_0000) | todo | card: docs/cards/12.2.md |
+| 12.2 | Minimal 8259A PIC & Emulated IOAPIC (0xFEC0_0000) | done | gate-12.2 PASS attempt 1; crates/ioapic (Ioapic + Pic8259, 7 host tests); wired in domain.rs/sched.rs |
 | 12.3 | Guest ACPI Tables (RSDP, XSDT, FADT, MADT) | todo | card: docs/cards/12.3.md |
 | 12.4 | Upstream Linux bzImage + BusyBox initramfs & vm-linux-real | todo | card: docs/cards/12.4.md |
 | 12.5 | docs/ACPI_IRQ.md, docs/LINUX_GUEST.md, docs/ABI.md & Batch 3-12 regression | todo | card: docs/cards/12.5.md |

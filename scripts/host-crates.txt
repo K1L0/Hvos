@@ -10,3 +10,4 @@ hvchan
 virtio-defs
 linux-boot
 vlapic
+ioapic
