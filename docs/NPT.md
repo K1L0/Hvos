@@ -21,6 +21,8 @@
   Guest page-table pool 0x2000..0x80000 (bump allocated; root = 0x2000). Stack top 0xF0000 (unused by payloads).
   Guest page tables identity-map VA 0..1 GiB with 2 MiB pages. The NPT maps ONLY GPA 0..1 MiB.
   So a guest access to 0x1000_0000 is a nested page fault with info2 = 0x10000000.
+- dom0 (`--features dom0`, Batch 5/12) differs: its RAM is 32 MiB (8192 contiguous host frames, GPA `0..0x0200_0000`, was 2 MiB). GPAs at or above `0x0200_0000` are unmapped until dom0 maps a foreign grant page there (`FOREIGN_GPA = 0x0200_0000` in `crates/dom0-rt/src/shell.rs`, was `0x0020_0000`); the first such map allocates one NPT page-table frame, recorded in dom0's allocs. See docs/DOM0.md for dom0's internal layout.
+- Linux guests (Batch 10/12) have 64 MiB of RAM (`LINUX_GUEST_RAM_BYTES`), identity-mapped in the NPT by `DomLoadLinux`; the vLAPIC (`0xFEE0_0000`) and IOAPIC (`0xFEC0_0000`) pages are deliberately left unmapped so accesses trap as `#NPF` (docs/ACPI_IRQ.md).
 
 ## Intercept details
 - IOIO (0x7B): `svm_defs::IoioInfo::decode(info1, info2)`; info2 = next RIP (use it). OUT: data = guest RAX low `size` bytes.

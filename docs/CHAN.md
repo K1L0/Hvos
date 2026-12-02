@@ -33,5 +33,5 @@
 
 ## 3. `dom0>` Commands & Gate Expectations (`7.3`–`7.4`)
 - `vm-create echo-svc [name]`: creates a `domU` running the `echo-svc` payload, which offers a 4 KiB grant page at GPA `0x0008_0000` (`GrantOffer` with `GRANT_FLAG_WRITE`), reports its `grant_ref` via `ConsoleWrite` (`[echo-svc] grant_ref=<n>`), and loops reading requests from the request ring and writing `"echo: <msg>"` to the response ring.
-- `chan-ping <id> <text>`: maps domain `<id>`'s grant page at `dom0` foreign GPA `0x0020_0000`, sends `<text>`, unpauses `<id>` for one service slice, reads the reply, unmaps `0x0020_0000`, and prints `chan-ping reply: echo: <text>`.
+- `chan-ping <id> <text>`: maps domain `<id>`'s grant page at `dom0` foreign GPA `0x0200_0000` (`FOREIGN_GPA`, just above dom0's 32 MiB RAM), sends `<text>`, unpauses `<id>` for one service slice, reads the reply, unmaps `0x0200_0000`, and prints `chan-ping reply: echo: <text>`.
 - Gate `7.4` runs `chan-ping 2 hello-ipc`, then immediately kills domain `2` while testing grant cleanup, and verifies `mem` reports the exact initial `free=` page count.

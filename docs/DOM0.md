@@ -15,7 +15,7 @@ Goal: promote the control plane out of ring-0 hypervisor code into a privileged 
 
 ## `dom0-rt` memory map & Limine module
 - `xtask iso` builds `crates/dom0-rt` (`x86_64-unknown-none`, release) and copies the resulting ELF binary to `iso_root/boot/dom0.elf` alongside a `module_path: boot():/boot/dom0.elf` entry in `limine.conf`.
-- `dom0` is allocated 2 MiB (512 contiguous host frames, GPA `0..0x0020_0000`) so it has room for its ELF segments (`0x0001_0000`+), stack (`0x0018_0000`), and staging buffer (`0x0100_0000`, above the embedded images) for child guest images.
+- `dom0` is allocated 32 MiB (8192 contiguous host frames, GPA `0..0x0200_0000`, `crates/kernel/src/hv.rs`; 2 MiB before card 12.0) so it has room for its ELF segments (`0x0001_0000`+, including ~4 MiB of embedded guest images in `.rodata`), the stack (top `0x01FF_0000`), and the staging buffers at `0x0100_0000..` (above the embedded images, below the stack) for child guest images and hypercall request structs: `0x0100_0000` SysInfo, `0x0100_1000` DomCreate, `0x0100_1100` DomBuild, `0x0100_2000` DomList, `0x0100_3000` console read buffer, `0x0100_4000` GrantMap request, `0x0100_5000` LinuxLoadReq. Foreign grant pages are mapped just above dom0 RAM at `FOREIGN_GPA = 0x0200_0000` (was `0x0020_0000`, which now lies inside RAM).
 - `dom0` sets up its own 4-level page tables identity-mapping `0..1 GiB` (2 MiB pages) before paging or runs with paging enabled using its mapped RAM.
 
 ## Exact log strings required by Batch 5 gates

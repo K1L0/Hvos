@@ -89,4 +89,4 @@
 | 12.2 | Minimal 8259A PIC & Emulated IOAPIC (0xFEC0_0000) | done | gate-12.2 PASS attempt 1; crates/ioapic (Ioapic + Pic8259, 7 host tests); wired in domain.rs/sched.rs |
 | 12.3 | Guest ACPI Tables (RSDP, XSDT, FADT, MADT) | done | gate-12.3 PASS attempt 1; acpi.rs (RSDP/XSDT/FADT/MADT @0xE0000), acpi_rsdp_addr, E820 type 3, loader wired |
 | 12.4 | Upstream Linux bzImage + BusyBox initramfs & vm-linux-real | done | gate-12.4 PASS: TSC-timed PIT ch0/vLAPIC/PM-timer, 8250 THRE+IIR irq, fast host tick, TSC-deadline masked |
-| 12.5 | docs/ACPI_IRQ.md, docs/LINUX_GUEST.md, docs/ABI.md & Batch 3-12 regression | todo | card: docs/cards/12.5.md |
+| 12.5 | docs/ACPI_IRQ.md, docs/LINUX_GUEST.md, docs/ABI.md & Batch 3-12 regression | done | gate-12.5 PASS (all 3.x-12.4 regressions); docs audited vs code, dom0 32 MiB / FOREIGN_GPA 0x200_0000 |

@@ -55,10 +55,11 @@ Batch 3 guest layout (all guests; NPT maps only GPA 0..1 MiB, 256 contiguous hos
 - 0x000F_0000: stack top (unused by payloads).
 - Guest page tables identity-map VA 0..1 GiB with 2 MiB pages.
 - Anything outside 0..1 MiB (e.g. 0x1000_0000) is a nested page fault, info2 = faulting GPA.
-dom0 layout (`--features dom0`; 512 contiguous host frames, GPA 0..0x0020_0000 = 2 MiB):
+dom0 layout (`--features dom0`; 8192 contiguous host frames, GPA 0..0x0200_0000 = 32 MiB; was 512 frames / 2 MiB before card 12.0):
 - 0x0001_0000: ELF load base (dom0-rt segments).
-- 0x0018_0000: stack top.
-- 0x0100_0000: hypercall/image staging buffer (child guest images for DomBuild); above dom0 ELF rodata (embedded guest images).
+- 0x01FF_0000: stack top (dom0-rt `main.rs`).
+- 0x0100_0000..: hypercall request / image staging buffers (SysInfo 0x0100_0000, DomCreate 0x0100_1000, DomBuild 0x0100_1100, DomList 0x0100_2000, read buffer 0x0100_3000, GrantMap 0x0100_4000, LinuxLoadReq 0x0100_5000); above dom0's ELF `.rodata` (which embeds the guest images) and below the stack.
+- 0x0200_0000 (`FOREIGN_GPA`): where dom0 maps foreign grant pages (just above its RAM; was 0x0020_0000).
 - Guest page tables identity-map VA 0..1 GiB with 2 MiB pages.
 Test-only hypercall 0x7f00 "report": prints "[hc] report 0x{rdi:x}" and returns; not part of hv-abi.
 ## Preemption (Batch 6)
@@ -91,7 +92,7 @@ Full register-level detail: docs/VIRTIO.md. All state is per domain and emulated
 Full detail: docs/LINUX_GUEST.md.
 - `Hc::DomLoadLinux = 30`: rdi = GPA of `LinuxLoadReq` (56 B, see Structs), rsi = 0; returns 0. Dom0-only. Target must be Ready and not Running (else Busy); on success it is Paused/built, so `DomUnpause` runs it. Limits: bzImage 1..=8 MiB, initrd <= 4 MiB, cmdline <= 1024 B (else Inval).
 - 16550A UART: per-domain COM1 emulation on ports `0x3F8..=0x3FF`, output as `[linux-ttyS0] (d<id>) <line>`. Legacy ISA stubs (reads 0, writes ignored): `0x20-0x21`, `0xA0-0xA1`, `0x40-0x43`, `0x61`, `0x80`.
-- Linux 64-bit entry (`startup_64`): long mode, `RIP = code32_start + 0x200` (0x10_0200), `RSI = 0x7000` (`BootParams`, 4096 B), `RSP = 0x6FF0`, `CR3 = 0x2000`, flat GDT at 0x1000 (CS 0x10, DS/ES/SS 0x18). RAM 16 MiB; identity map 0..32 MiB via 2 MiB pages (PML4 0x2000, PDPT 0x3000, PD 0x4000); cmdline 0x8000; kernel 0x10_0000; initrd 0x80_0000; E820: RAM 0..0x9FC00, reserved 0x9FC00..0x10_0000, RAM 0x10_0000..16 MiB.
+- Linux 64-bit entry (`startup_64`): long mode, `RIP = kernel_gpa + 0x200` (`kernel_gpa` = 0x10_0000 by default, or a non-relocatable image's non-zero `pref_address`), `RSI = 0x7000` (`BootParams`, 4096 B), `RSP = 0x6FF0`, `CR3 = 0x2000`, flat GDT at 0x1000 (CS 0x10, DS/ES/SS 0x18). Guest RAM 64 MiB (`LINUX_GUEST_RAM_BYTES`, grown by `DomLoadLinux` from the 1 MiB `DomCreate` allocation); identity map 0..64 MiB via 32 x 2 MiB pages (PML4 0x2000, PDPT 0x3000, PD 0x4000); cmdline 0x8000; ACPI tables 0xE_0000 (`acpi_rsdp_addr`); kernel 0x10_0000 or `pref_address`; initrd 0x80_0000 or `max(0x80_0000, align_up_2MiB(pref_address + init_size))`; E820: RAM 0..0x9FC00, ACPI reclaimable 0xE_0000..0xF_0000, RAM 0x10_0000..64 MiB (3 entries).
 ## Virtual LAPIC, guest MSRs & COM1 RX (Batch 11)
 Full detail: docs/VLAPIC_MSR.md, docs/LINUX_GUEST.md.
 - `Hc::DomConsoleInput = 32`: rdi = dom_id, rsi = byte (low 8 bits used) -> 0. Dom0-only (others get `Perm`). Pushes the byte into the target's 32-byte COM1 RX FIFO (`Inval` when the FIFO is full, `NoEnt` for an unknown dom_id). If the guest set IER bit 0, the target gets pending vIRQ 0x24 and is woken if halted.
@@ -111,3 +112,10 @@ Full detail: docs/VLAPIC_MSR.md, docs/LINUX_GUEST.md.
 
   Unchanged: rdmsr 0x10 (TSC) and EFER (0xC000_0080) return live values; wrmsr to either injects #GP(0).
 ## hvgui protocol
+## Real Linux guests, ACPI, IOAPIC & timers (Batch 12)
+Full detail: docs/LINUX_GUEST.md (build, flags, `vm-linux-real`), docs/ACPI_IRQ.md (tables, ports, timing).
+- xtask: `cargo xtask iso --dom0-shell [--linux-image <bzImage>] [--initramfs <cpio>] [--force-synthetic]` stages `target/linux-guest/{bzImage,initramfs.cpio}` (custom files copied; synthetic ones regenerated only when missing or `--force-synthetic`). `cargo xtask build-linux-guest [--force]` builds `bzImage-real` + `initramfs-real.cpio` (upstream Linux + BusyBox) for dom0's `vm-linux-real`.
+- Memory: dom0 32 MiB (`FOREIGN_GPA` 0x0200_0000, staging at 0x0100_0000..); Linux guests 64 MiB; non-zero `pref_address` honoured for non-relocatable kernels (zero keeps the 0x10_0000 default).
+- Guest ACPI (RSDP/XSDT/FADT/MADT at 0xE_0000), IOAPIC MMIO `0xFEC0_0000` (IOREGSEL +0x00, IOWIN +0x10, 24 pins), 8259 PIC (`0x20-0x21`, `0xA0-0xA1`), PIT ch0/ch2 + Port B (`0x40-0x43`, `0x61`), ACPI PM timer `0x608`.
+- CPUID: leaf `0x4000_0010` returns `EAX = TSC_KHZ = 2_500_000`, `EBX = APIC_BUS_KHZ = 1_000_000`; leaf 1 masks TSC-deadline (ECX bit 24). PIT ch0, the vLAPIC timer and the PM timer are TSC-timed from `TSC_KHZ`.
+- 16550A UART: LSR always THRE|TEMT; IIR reports RX (0x04) / TX-empty (0x02, cleared by reading IIR); the interrupt is level-triggered, re-raised as vector `0x24` (or the IOAPIC GSI 4 vector when unmasked) until serviced.
