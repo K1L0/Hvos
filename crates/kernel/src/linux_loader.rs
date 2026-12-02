@@ -83,10 +83,11 @@ pub fn load_linux_guest(
     }
     // A non-relocatable kernel must run at its link address (`pref_address`) and needs an
     // `init_size` decompression window from there; keep the initrd above that window.
-    let (kernel_gpa, initrd_gpa_base) = if bzimage[0x234] == 0 {
-        let mut pb = [0u8; 8];
-        pb.copy_from_slice(&bzimage[0x258..0x260]);
-        let pref = u64::from_le_bytes(pb);
+    let mut pb = [0u8; 8];
+    pb.copy_from_slice(&bzimage[0x258..0x260]);
+    let pref = u64::from_le_bytes(pb);
+    // Images that leave `pref_address` zero (the synthetic guests) use the default load address.
+    let (kernel_gpa, initrd_gpa_base) = if bzimage[0x234] == 0 && pref != 0 {
         let mut ib = [0u8; 4];
         ib.copy_from_slice(&bzimage[0x260..0x264]);
         let init_size = u32::from_le_bytes(ib) as u64;
