@@ -39,6 +39,10 @@ static LINUX_INITRAMFS_REAL: &[u8] =
     include_bytes!("../../../target/linux-guest/initramfs-real.cpio");
 /// Read-only ext2-format disk (card 13.3) behind the guest's virtio-blk; empty when not built.
 static LINUX_DISK_REAL: &[u8] = include_bytes!("../../../target/linux-guest/disk-real.img");
+/// MicroVM app disk (card 14.4): ext2 with an executable `/app/run`; empty when not built.
+static LINUX_DISK_APP: &[u8] = include_bytes!("../../../target/linux-guest/app-hello.img");
+/// Same as `LINUX_CMDLINE_REAL` plus `hvos.app=`: `/init` mounts `/dev/vda`, runs the app, powers off.
+static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
     b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check";
 /// Typed into the real guest's shell once its ttyS0 port is open.
@@ -661,6 +665,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-linux-live",
         usage: "vm-linux-live",
         help: "boot the real guest with a live console: host keystrokes go to COM1, Ctrl-] detaches",
+    },
+    CmdSpec {
+        name: "vm-app",
+        usage: "vm-app",
+        help: "boot the real guest with app-hello.img as /dev/vda and run /app/run (hvos.app), then destroy it",
     },
     CmdSpec {
         name: "vm-list",
@@ -1326,6 +1335,90 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Boots the real guest with `app-hello.img` as `/dev/vda` and `hvos.app=/app/run`; the guest's
+    /// `/init` runs the app, syncs and powers off. Guest output streams through the hypervisor
+    /// console; the domain is always destroyed on exit.
+    fn vm_app(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        if LINUX_BZIMAGE_REAL.is_empty()
+            || LINUX_INITRAMFS_REAL.is_empty()
+            || LINUX_DISK_APP.is_empty()
+        {
+            return Err(CmdError::Msg(
+                "app guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
+            ));
+        }
+        let mut name = [0u8; 16];
+        name[..3].copy_from_slice(b"app");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: LINUX_REAL_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let load = LinuxLoadReq {
+            dom_id: id as u32,
+            _pad: 0,
+            bzimage_gpa: LINUX_BZIMAGE_REAL.as_ptr() as u64,
+            bzimage_len: LINUX_BZIMAGE_REAL.len() as u64,
+            initrd_gpa: LINUX_INITRAMFS_REAL.as_ptr() as u64,
+            initrd_len: LINUX_INITRAMFS_REAL.len() as u64,
+            cmdline_gpa: LINUX_CMDLINE_APP.as_ptr() as u64,
+            cmdline_len: LINUX_CMDLINE_APP.len() as u64,
+            disk_gpa: LINUX_DISK_APP.as_ptr() as u64,
+            disk_len: LINUX_DISK_APP.len() as u64,
+        };
+        // SAFETY: LINUXREQ_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, load) };
+        let mut r = hc(Hc::DomLoadLinux, LINUXREQ_GPA, 0);
+        let mut slices = 0u32;
+        while r >= 0 {
+            // Each call runs the guest for a bounded number of timer slices.
+            r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                break;
+            }
+            let mut list = [None; MAX_DOMS];
+            let n = match dom_list(&mut list) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = hc(Hc::DomDestroy, id as u64, 0);
+                    return Err(e);
+                }
+            };
+            let dying = list[..n]
+                .iter()
+                .flatten()
+                .any(|d| d.id as i64 == id && d.state == DomState::Dying as u32);
+            if dying {
+                break;
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                r = -16;
+            }
+        }
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "app guest exited cleanly");
+        Ok(())
+    }
+
     fn vm_run(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         match args {
             [id] => {
@@ -1484,6 +1577,7 @@ impl Backend for Dom0Backend {
             "vm-linux-sh" => self.vm_linux_sh(args, out),
             "vm-linux-real" => self.vm_linux_real(args, out),
             "vm-linux-live" => self.vm_linux_live(args, out),
+            "vm-app" => self.vm_app(args, out),
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),
