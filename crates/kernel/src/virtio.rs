@@ -1,13 +1,16 @@
-//! Emulated legacy virtio devices behind the per-domain I/O window `0xC000..=0xC07F`:
-//! a `virtio-console` (BAR0 `0xC000`) and a `virtio-blk` with a 64 KiB ramdisk (BAR0 `0xC040`).
+//! Emulated legacy virtio devices behind the per-domain I/O window `0xC000..=0xC0BF`:
+//! a `virtio-console` (BAR0 `0xC000`), a `virtio-blk` with a 64 KiB ramdisk (BAR0 `0xC040`) and a
+//! `virtio-vsock` with a hypervisor-side echo service on host CID 2 (BAR0 `0xC080`).
 //!
 //! Register access is plain port I/O; queue processing happens synchronously inside the
 //! `QUEUE_NOTIFY` write. A device that completed work returns the virtual IRQ to assert.
 
 use crate::virtqueue::{DescChain, QUEUE_SIZE, SplitVirtqueue};
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use gmem::Extents;
 use virtio_defs::{
     VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
@@ -20,11 +23,13 @@ use virtio_defs::{
 pub const CONSOLE_BASE: u16 = 0xC000;
 pub const BLK_BASE: u16 = 0xC040;
 pub const VIRTIO_PORT_FIRST: u16 = CONSOLE_BASE;
-pub const VIRTIO_PORT_LAST: u16 = BLK_BASE + 0x3F;
+pub const VSOCK_BASE: u16 = 0xC080;
+pub const VIRTIO_PORT_LAST: u16 = VSOCK_BASE + 0x3F;
 
 /// Virtual IRQ vectors.
 pub const CONSOLE_IRQ: u8 = 0x41;
 pub const BLK_IRQ: u8 = 0x42;
+pub const VSOCK_IRQ: u8 = 0x43;
 
 /// `VIRTIO_BLK_T_FLUSH` request type (virtio spec 5.2.6).
 const BLK_T_FLUSH: u32 = 4;
@@ -410,10 +415,218 @@ impl VirtioBlk {
     }
 }
 
-/// Both devices of one domain.
+/// Host CID (virtio-vsock spec 5.10.2): the echo service lives here.
+pub const VSOCK_HOST_CID: u64 = 2;
+/// CID reported to the guest in the device config space.
+pub const VSOCK_GUEST_CID: u64 = 3;
+/// Receive buffer space advertised to the guest (`buf_alloc`).
+const VSOCK_BUF_ALLOC: u32 = 64 * 1024;
+/// Packet header size and the largest payload the echo service handles per packet.
+const VSOCK_HDR: usize = 44;
+const VSOCK_MAX_PAYLOAD: usize = 4096;
+/// Backlog of host->guest packets waiting for an RX buffer (further packets are dropped).
+const VSOCK_MAX_PENDING: usize = 32;
+const VSOCK_TYPE_STREAM: u16 = 1;
+const VSOCK_OP_REQUEST: u16 = 1;
+const VSOCK_OP_RESPONSE: u16 = 2;
+const VSOCK_OP_RST: u16 = 3;
+const VSOCK_OP_SHUTDOWN: u16 = 4;
+const VSOCK_OP_RW: u16 = 5;
+const VSOCK_OP_CREDIT_UPDATE: u16 = 6;
+const VSOCK_OP_CREDIT_REQUEST: u16 = 7;
+
+fn le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+fn le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+fn le64(b: &[u8], o: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(a)
+}
+
+/// Legacy `virtio-vsock`: queue 0 = RX, 1 = TX, 2 = event (never used). The host side is a
+/// stateless echo service on CID 2: `REQUEST` -> `RESPONSE`, `RW` -> the same payload back,
+/// `CREDIT_REQUEST` -> `CREDIT_UPDATE`, anything else -> `RST`.
+pub struct VirtioVsock {
+    regs: Regs<3>,
+    /// Host->guest packets (header + payload) waiting for a guest RX buffer.
+    pending: VecDeque<Vec<u8>>,
+    /// Payload bytes received from the guest (the host's `fwd_cnt`).
+    fwd_cnt: u32,
+}
+
+impl VirtioVsock {
+    pub const fn new() -> Self {
+        Self {
+            regs: Regs::new(),
+            pending: VecDeque::new(),
+            fwd_cnt: 0,
+        }
+    }
+
+    /// Port I/O at `off` (0..0x40). Returns the IN result and the IRQ to assert, if any.
+    pub fn handle_io(
+        &mut self,
+        off: u16,
+        size: u8,
+        is_in: bool,
+        val: u32,
+        ram: &GuestRam,
+    ) -> (u32, Option<u8>) {
+        if is_in {
+            // Device config: the guest CID as a little-endian u64.
+            let cfg = VSOCK_GUEST_CID.to_le_bytes();
+            return (self.regs.read(off, size, &cfg), None);
+        }
+        let was_reset = off == VIRTIO_REG_DEVICE_STATUS && val as u8 == 0;
+        let queue = self.regs.write(off, val, ram);
+        if was_reset {
+            self.pending.clear();
+            self.fwd_cnt = 0;
+        }
+        let mut raised = false;
+        match queue {
+            Some(1) => raised |= self.process_tx(ram),
+            Some(0) => {} // new RX buffers: flushed below
+            _ => return (0, None),
+        }
+        raised |= self.flush_rx(ram);
+        if raised {
+            self.regs.isr_status |= 1;
+            (0, Some(VSOCK_IRQ))
+        } else {
+            (0, None)
+        }
+    }
+
+    /// Build one host->guest packet answering `req` (the guest's header).
+    fn reply(&self, req: &[u8], op: u16, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; VSOCK_HDR];
+        p[0..8].copy_from_slice(&VSOCK_HOST_CID.to_le_bytes());
+        p[8..16].copy_from_slice(&req[0..8]); // dst = the request's src
+        p[16..20].copy_from_slice(&req[20..24]); // src_port = the request's dst_port
+        p[20..24].copy_from_slice(&req[16..20]); // dst_port = the request's src_port
+        p[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        p[28..30].copy_from_slice(&VSOCK_TYPE_STREAM.to_le_bytes());
+        p[30..32].copy_from_slice(&op.to_le_bytes());
+        p[36..40].copy_from_slice(&VSOCK_BUF_ALLOC.to_le_bytes());
+        p[40..44].copy_from_slice(&self.fwd_cnt.to_le_bytes());
+        p.extend_from_slice(payload);
+        p
+    }
+
+    fn queue_reply(&mut self, req: &[u8], op: u16, payload: &[u8]) {
+        if self.pending.len() < VSOCK_MAX_PENDING {
+            let p = self.reply(req, op, payload);
+            self.pending.push_back(p);
+        }
+    }
+
+    /// Consume guest TX packets and run the echo service. True when a chain was completed.
+    fn process_tx(&mut self, ram: &GuestRam) -> bool {
+        let mut done = false;
+        loop {
+            let Some(vq) = self.regs.queues[1].as_mut() else {
+                return done;
+            };
+            let Some(chain) = next_chain(vq, ram) else {
+                return done;
+            };
+            // Header and payload may sit in separate device-readable descriptors.
+            let mut pkt: Vec<u8> = Vec::new();
+            for &(addr, len, writable) in &chain.segs {
+                let want = (len as usize).min(VSOCK_HDR + VSOCK_MAX_PAYLOAD - pkt.len());
+                if writable || want == 0 {
+                    continue;
+                }
+                let at = pkt.len();
+                pkt.resize(at + want, 0);
+                if ram.read(addr, &mut pkt[at..]).is_none() {
+                    pkt.truncate(at);
+                }
+            }
+            if pkt.len() >= VSOCK_HDR {
+                self.serve_packet(&pkt);
+            }
+            if let Some(vq) = self.regs.queues[1].as_mut()
+                && vq.push_used(ram, chain.head, 0).is_some()
+            {
+                done = true;
+            }
+        }
+    }
+
+    fn serve_packet(&mut self, pkt: &[u8]) {
+        let hdr = &pkt[..VSOCK_HDR];
+        let op = le16(hdr, 30);
+        if le16(hdr, 28) != VSOCK_TYPE_STREAM || le64(hdr, 8) != VSOCK_HOST_CID {
+            if op != VSOCK_OP_RST {
+                self.queue_reply(hdr, VSOCK_OP_RST, &[]);
+            }
+            return;
+        }
+        match op {
+            VSOCK_OP_REQUEST => self.queue_reply(hdr, VSOCK_OP_RESPONSE, &[]),
+            VSOCK_OP_RW => {
+                let n = (le32(hdr, 24) as usize).min(pkt.len() - VSOCK_HDR);
+                self.fwd_cnt = self.fwd_cnt.wrapping_add(n as u32);
+                self.queue_reply(hdr, VSOCK_OP_RW, &pkt[VSOCK_HDR..VSOCK_HDR + n]);
+            }
+            VSOCK_OP_CREDIT_REQUEST => self.queue_reply(hdr, VSOCK_OP_CREDIT_UPDATE, &[]),
+            VSOCK_OP_SHUTDOWN => self.queue_reply(hdr, VSOCK_OP_RST, &[]),
+            VSOCK_OP_CREDIT_UPDATE | VSOCK_OP_RST => {}
+            _ => self.queue_reply(hdr, VSOCK_OP_RST, &[]),
+        }
+    }
+
+    /// Move pending host->guest packets into guest RX buffers. True when one was delivered.
+    fn flush_rx(&mut self, ram: &GuestRam) -> bool {
+        let mut done = false;
+        while let Some(front) = self.pending.front() {
+            let Some(vq) = self.regs.queues[0].as_mut() else {
+                break;
+            };
+            let Some(chain) = next_chain(vq, ram) else {
+                break;
+            };
+            let cap: u64 = chain.segs.iter().filter(|s| s.2).map(|s| s.1 as u64).sum();
+            let mut written = 0u32;
+            if front.len() as u64 <= cap {
+                let mut off = 0usize;
+                for &(addr, len, writable) in &chain.segs {
+                    if !writable || off >= front.len() {
+                        continue;
+                    }
+                    let n = (len as usize).min(front.len() - off);
+                    if ram.write(addr, &front[off..off + n]).is_none() {
+                        break;
+                    }
+                    off += n;
+                }
+                if off == front.len() {
+                    written = off as u32;
+                }
+            }
+            // An oversized or unwritable packet is dropped; the buffer is returned unused.
+            if vq.push_used(ram, chain.head, written).is_some() && written != 0 {
+                done = true;
+            }
+            self.pending.pop_front();
+        }
+        done
+    }
+}
+
+/// All devices of one domain.
 pub struct VirtioDevices {
     pub console: VirtioConsole,
     pub blk: VirtioBlk,
+    pub vsock: VirtioVsock,
 }
 
 impl VirtioDevices {
@@ -421,10 +634,11 @@ impl VirtioDevices {
         Self {
             console: VirtioConsole::new(),
             blk: VirtioBlk::new(),
+            vsock: VirtioVsock::new(),
         }
     }
 
-    /// Handle an `IN`/`OUT` of `size` bytes on `port` (`0xC000..=0xC07F`). Returns the IN
+    /// Handle an `IN`/`OUT` of `size` bytes on `port` (`0xC000..=0xC0BF`). Returns the IN
     /// result (zero-extended) and the virtual IRQ to assert, if a device completed work.
     pub fn handle_io(
         &mut self,
@@ -435,7 +649,10 @@ impl VirtioDevices {
         val: u32,
         ram: &GuestRam,
     ) -> (u32, Option<u8>) {
-        if port >= BLK_BASE {
+        if port >= VSOCK_BASE {
+            self.vsock
+                .handle_io(port - VSOCK_BASE, size, is_in, val, ram)
+        } else if port >= BLK_BASE {
             self.blk.handle_io(port - BLK_BASE, size, is_in, val, ram)
         } else {
             self.console

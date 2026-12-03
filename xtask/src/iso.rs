@@ -494,6 +494,9 @@ CONFIG_VIRTIO_PCI_LEGACY=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_VIRTIO_CONSOLE=y
 CONFIG_EXT4_FS=y
+CONFIG_NET=y
+CONFIG_VSOCKETS=y
+CONFIG_VIRTIO_VSOCKETS=y
 ";
 
 fn nonempty(path: &str) -> bool {
@@ -555,12 +558,68 @@ i=0
 while [ $i -lt 30 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
 /bin/busybox mount -t ext4 -o ro /dev/vda /mnt && cat /mnt/marker
 /bin/busybox mount -o remount,rw /dev/vda /mnt && echo HVOS_BLK_RW_TEST > /mnt/rw_test && /bin/busybox sync && [ $(cat /mnt/rw_test) = HVOS_BLK_RW_TEST ] && echo HVOS_BLK_RW_OK
+v=0; i=0
+while [ $i -lt 30 ] && [ $v = 0 ]; do
+  for d in /sys/bus/virtio/devices/*; do
+    [ -e \"$d\" ] || continue
+    [ \"$(cat $d/device 2>/dev/null)\" = 0x0013 ] && v=1
+  done
+  [ $v = 1 ] || { i=$((i+1)); sleep 1; }
+done
+[ $v = 1 ] && /bin/vsock-ping && echo HVOS_VSOCK_OK
 exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1
 ";
+
+/// Guest-side vsock client for `/init`: connects to the host (CID 2, port 1234), sends a ping and
+/// checks that the hypervisor echo service returns it unchanged. BusyBox has no AF_VSOCK client,
+/// so this is compiled with the host `gcc -static` while building the initramfs.
+const VSOCK_PING_C: &str = r#"#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <linux/vm_sockets.h>
+int main(void) {
+    static const char msg[] = "hvos-vsock-ping";
+    char buf[sizeof msg] = {0};
+    struct sockaddr_vm a;
+    size_t got = 0;
+    int fd;
+    alarm(20);
+    fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) { perror("vsock socket"); return 1; }
+    memset(&a, 0, sizeof a);
+    a.svm_family = AF_VSOCK;
+    a.svm_cid = VMADDR_CID_HOST;
+    a.svm_port = 1234;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { perror("vsock connect"); return 1; }
+    if (write(fd, msg, sizeof msg - 1) != (ssize_t)(sizeof msg - 1)) { perror("vsock write"); return 1; }
+    while (got < sizeof msg - 1) {
+        ssize_t n = read(fd, buf + got, sizeof msg - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    if (got != sizeof msg - 1 || memcmp(buf, msg, got) != 0) {
+        fputs("vsock echo mismatch\n", stderr);
+        return 1;
+    }
+    puts("vsock echo ok");
+    return 0;
+}
+"#;
+
+/// Compile [`VSOCK_PING_C`] into `target/linux-guest/vsock-ping` and return the ELF bytes.
+fn build_vsock_ping() -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/vsock-ping.c");
+    let bin = format!("{LINUX_GUEST_DIR}/vsock-ping");
+    fs::write(&src, VSOCK_PING_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    run_cmd("gcc", &["-static", "-Os", "-s", "-o", &bin, &src])?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
 
 /// Static BusyBox initramfs: `/init`, `/bin/busybox` plus applet symlinks, and basic nodes.
 fn build_real_initramfs() -> Result<Vec<u8>, String> {
     let busybox = fs::read(BUSYBOX).map_err(|e| format!("failed to read {BUSYBOX}: {e}"))?;
+    let vsock_ping = build_vsock_ping()?;
     let mut out = Vec::new();
     let mut ino = 1;
     let mut next = || {
@@ -573,6 +632,14 @@ fn build_real_initramfs() -> Result<Vec<u8>, String> {
     cpio_node(&mut out, "dev/console", &[], 0o020600, (5, 1), next());
     cpio_node(&mut out, "dev/null", &[], 0o020666, (1, 3), next());
     cpio_node(&mut out, "bin/busybox", &busybox, 0o100755, (0, 0), next());
+    cpio_node(
+        &mut out,
+        "bin/vsock-ping",
+        &vsock_ping,
+        0o100755,
+        (0, 0),
+        next(),
+    );
     for applet in [
         "sh", "mount", "uname", "echo", "poweroff", "halt", "cat", "ls", "dmesg", "sleep",
     ] {

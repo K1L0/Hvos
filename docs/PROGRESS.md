@@ -107,6 +107,6 @@
 | 14.0 | Live console TX flush + clean shutdown (IRQ 4 fix) | done | gate 14.0+13.4 pass; prepare_virq drops stale COM1 vec 0x24, UART TX byte-immediate (see DECISIONS) |
 | 14.1 | Multi-extent guest RAM support for virtio | done | gate 14.1+9.4 pass, zero leaked frames; virtio::GuestRam walks extents (gmem Extents::run/covers + in-file unit tests) |
 | 14.2 | Writable virtio-blk (VIRTIO_BLK_T_OUT + FLUSH) | done | gate 14.2+13.3 pass, zero leaked frames; blk T_OUT/T_FLUSH on frame-backed image, /init remounts rw and prints HVOS_BLK_RW_OK |
-| 14.3 | virtio-vsock host<->guest transport | todo | card: docs/cards/14.3.md |
+| 14.3 | virtio-vsock host<->guest transport | done | gate 14.3+9.4 pass, zero leaked frames (116195 free before/after); slot 3 1af4:1012 GSI 12, echo on CID 2, /bin/vsock-ping + HVOS_VSOCK_OK; see DECISIONS |
 | 14.4 | MicroVM app runner (vm-app) | todo | card: docs/cards/14.4.md |
 | 14.5 | Docs + Batch 3-14 full regression | todo | card: docs/cards/14.5.md |

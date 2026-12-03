@@ -29,7 +29,7 @@ pub struct Domain {
     pub halted: bool,
     /// Virtual PCI bus (config ports 0xCF8..=0xCFF).
     pub pci: crate::pci::PciBus,
-    /// Emulated virtio-console and virtio-blk (ports 0xC000..=0xC07F).
+    /// Emulated virtio-console, virtio-blk and virtio-vsock (ports 0xC000..=0xC0BF).
     pub virtio: crate::virtio::VirtioDevices,
     /// Emulated 16550A on COM1 (ports 0x3F8..=0x3FF).
     pub uart: crate::uart16550::Uart16550,

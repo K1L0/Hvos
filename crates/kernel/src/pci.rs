@@ -1,7 +1,7 @@
 //! Per-domain virtual PCI bus (config mechanism #1, ports 0xCF8..=0xCFF).
 //!
-//! Bus 0 hosts three devices (function 0 only): a host bridge, a virtio-console
-//! and a virtio-blk. Everything else reads as all-ones.
+//! Bus 0 hosts four devices (function 0 only): a host bridge, a virtio-console,
+//! a virtio-blk and a virtio-vsock. Everything else reads as all-ones.
 
 use virtio_defs::{VIRTIO_DEV_BLK, VIRTIO_DEV_CONSOLE, VIRTIO_VENDOR_ID, decode_pci_addr};
 
@@ -13,6 +13,12 @@ pub const PCI_PORT_LAST: u16 = 0x0CFF;
 pub const BLK_GSI: u8 = 10;
 /// IOAPIC GSI wired to virtio-console's INTA# line.
 pub const CONSOLE_GSI: u8 = 11;
+
+/// IOAPIC GSI wired to virtio-vsock's INTA# line.
+pub const VSOCK_GSI: u8 = 12;
+
+/// PCI device ID of the legacy virtio-vsock (virtio device type 19 = subsystem ID 0x0013).
+const VIRTIO_DEV_VSOCK: u16 = 0x1012;
 
 /// BAR0 of the virtio devices is a 64-byte I/O BAR (bit 0 = I/O space).
 const BAR_IO_MASK: u32 = 0xFFFF_FFC0;
@@ -61,6 +67,17 @@ const VIRTIO_BLK: DevInfo = DevInfo {
 /// Reset values of BAR0 for the two virtio devices.
 const CONSOLE_BAR0: u32 = 0xC001;
 const BLK_BAR0: u32 = 0xC041;
+const VSOCK_BAR0: u32 = 0xC081;
+
+const VIRTIO_VSOCK: DevInfo = DevInfo {
+    vendor: VIRTIO_VENDOR_ID,
+    device: VIRTIO_DEV_VSOCK,
+    subsys_vendor: VIRTIO_VENDOR_ID,
+    subsys_id: 0x0013,
+    class: 0x028000,
+    has_bar0: true,
+    irq_line: 0x43,
+};
 
 /// One domain's virtual PCI bus.
 pub struct PciBus {
@@ -70,9 +87,11 @@ pub struct PciBus {
     pub console_bar0: u32,
     /// BAR0 of `00:02.0` (virtio-blk).
     pub blk_bar0: u32,
-    /// Command register of each device (host bridge, console, blk).
-    command: [u16; 3],
-    /// Linux-loaded domain: Interrupt Line (0x3C) reports the IOAPIC GSI (10/11) instead of the
+    /// BAR0 of `00:03.0` (virtio-vsock).
+    pub vsock_bar0: u32,
+    /// Command register of each device (host bridge, console, blk, vsock).
+    command: [u16; 4],
+    /// Linux-loaded domain: Interrupt Line (0x3C) reports the IOAPIC GSI (10/11/12) instead of the
     /// legacy vectors 0x41/0x42 that `pci-ls` (gate-9.4) pins for synthetic domains.
     linux_irq_lines: bool,
 }
@@ -83,7 +102,8 @@ impl PciBus {
             config_addr: 0,
             console_bar0: CONSOLE_BAR0,
             blk_bar0: BLK_BAR0,
-            command: [0; 3],
+            vsock_bar0: VSOCK_BAR0,
+            command: [0; 4],
             linux_irq_lines: false,
         }
     }
@@ -100,6 +120,7 @@ impl PciBus {
         match slot {
             1 => CONSOLE_GSI,
             2 => BLK_GSI,
+            3 => VSOCK_GSI,
             _ => d.irq_line,
         }
     }
@@ -109,6 +130,7 @@ impl PciBus {
             0 => Some(HOST_BRIDGE),
             1 => Some(VIRTIO_CONSOLE),
             2 => Some(VIRTIO_BLK),
+            3 => Some(VIRTIO_VSOCK),
             _ => None,
         }
     }
@@ -126,6 +148,7 @@ impl PciBus {
         match dev {
             1 => self.console_bar0,
             2 => self.blk_bar0,
+            3 => self.vsock_bar0,
             _ => 0,
         }
     }
@@ -158,6 +181,7 @@ impl PciBus {
                 match slot {
                     1 => self.console_bar0 = new,
                     2 => self.blk_bar0 = new,
+                    3 => self.vsock_bar0 = new,
                     _ => {}
                 }
             }
