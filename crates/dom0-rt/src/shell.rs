@@ -13,6 +13,9 @@ const DOMLIST_GPA: u64 = 0x0100_2000;
 const READ_GPA: u64 = 0x0100_3000;
 const MAX_DOMS: usize = 8;
 const CHILD_PAGES: u64 = 256;
+/// RAM of the real Linux guest (64 MiB = `LINUX_GUEST_RAM_BYTES`) as ONE contiguous extent,
+/// which the virtio devices require (they map guest RAM from GPA 0 as a single slice).
+const LINUX_REAL_PAGES: u64 = 16384;
 /// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
 const CHUNK: usize = 128;
 /// Request struct for `Hc::GrantMap`, in dom0 RAM after the other staging buffers.
@@ -34,6 +37,8 @@ static LINUX_SH_SCRIPT: &[u8] = b"uname\nticks\npoweroff\n";
 static LINUX_BZIMAGE_REAL: &[u8] = include_bytes!("../../../target/linux-guest/bzImage-real");
 static LINUX_INITRAMFS_REAL: &[u8] =
     include_bytes!("../../../target/linux-guest/initramfs-real.cpio");
+/// Read-only ext2-format disk (card 13.3) behind the guest's virtio-blk; empty when not built.
+static LINUX_DISK_REAL: &[u8] = include_bytes!("../../../target/linux-guest/disk-real.img");
 static LINUX_CMDLINE_REAL: &[u8] =
     b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check";
 /// Typed into the real guest's shell once its ttyS0 port is open.
@@ -1023,6 +1028,8 @@ impl Dom0Backend {
             initrd_len: LINUX_INITRAMFS.len() as u64,
             cmdline_gpa: LINUX_CMDLINE.as_ptr() as u64,
             cmdline_len: LINUX_CMDLINE.len() as u64,
+            disk_gpa: 0,
+            disk_len: 0,
         };
         // SAFETY: LINUXREQ_GPA is identity-mapped dom0 RAM reserved for this request.
         unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, load) };
@@ -1071,6 +1078,8 @@ impl Dom0Backend {
             initrd_len: LINUX_INITRAMFS.len() as u64,
             cmdline_gpa: LINUX_CMDLINE_SH.as_ptr() as u64,
             cmdline_len: LINUX_CMDLINE_SH.len() as u64,
+            disk_gpa: 0,
+            disk_len: 0,
         };
         // SAFETY: LINUXREQ_GPA is identity-mapped dom0 RAM reserved for this request.
         unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, load) };
@@ -1112,7 +1121,7 @@ impl Dom0Backend {
         let req = DomCreate {
             abi: ABI_VERSION,
             flags: 0,
-            mem_pages: CHILD_PAGES,
+            mem_pages: LINUX_REAL_PAGES,
             nr_vcpus: 1,
             _pad: 0,
             name,
@@ -1132,6 +1141,8 @@ impl Dom0Backend {
             initrd_len: LINUX_INITRAMFS_REAL.len() as u64,
             cmdline_gpa: LINUX_CMDLINE_REAL.as_ptr() as u64,
             cmdline_len: LINUX_CMDLINE_REAL.len() as u64,
+            disk_gpa: LINUX_DISK_REAL.as_ptr() as u64,
+            disk_len: LINUX_DISK_REAL.len() as u64,
         };
         // SAFETY: LINUXREQ_GPA is identity-mapped dom0 RAM reserved for this request.
         unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, load) };

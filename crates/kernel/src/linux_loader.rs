@@ -61,6 +61,34 @@ fn ensure_ram(dom: &mut Domain, hhdm: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// Copy `disk` into freshly allocated frames and serve it read-only from the domain's
+/// virtio-blk. The frames are never mapped into the guest and are recorded in `dom.allocs`
+/// (even on failure), so `Domain::destroy` frees all of them.
+fn install_disk(dom: &mut Domain, hhdm: u64, disk: &[u8]) -> Result<(), i64> {
+    if disk.is_empty() {
+        return Ok(());
+    }
+    let padded = (disk.len() as u64).next_multiple_of(4096);
+    let mut rec = Recorder::new();
+    let hpa = rec.alloc_zeroed_contiguous(padded / 4096, 1);
+    dom.allocs.extend_from_slice(&rec.log);
+    let Some(hpa) = hpa else {
+        return Err(err(Errno::NoMem));
+    };
+    // SAFETY: `hpa..hpa+padded` was just allocated, is HHDM-mapped, and nothing else uses it.
+    let frames =
+        unsafe { core::slice::from_raw_parts_mut((hhdm + hpa) as *mut u8, padded as usize) };
+    frames[..disk.len()].copy_from_slice(disk);
+    // SAFETY: the frames stay allocated until `dom.allocs` is freed in `Domain::destroy`,
+    // which also drops the virtio-blk holding this pointer.
+    unsafe {
+        dom.virtio
+            .blk
+            .set_readonly_disk(frames.as_mut_ptr(), (disk.len() / 512 * 512).max(512))
+    };
+    Ok(())
+}
+
 fn put(dom: &Domain, hhdm: u64, gpa: u64, data: &[u8]) -> Result<(), i64> {
     gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, gpa, data)
         .map_err(|_| err(Errno::Fault))
@@ -72,6 +100,7 @@ pub fn load_linux_guest(
     bzimage: &[u8],
     initrd: &[u8],
     cmdline: &[u8],
+    disk: &[u8],
 ) -> Result<(), i64> {
     dom.pci.set_linux_irq_lines();
     let hhdm = crate::hv::KernelFrames.phys_to_virt(0) as u64;
@@ -105,6 +134,7 @@ pub fn load_linux_guest(
     }
 
     ensure_ram(dom, hhdm)?;
+    install_disk(dom, hhdm, disk)?;
 
     // Flat 64-bit GDT: null, null, 64-bit code (0x10), data (0x18).
     let mut gdt = [0u8; 32];

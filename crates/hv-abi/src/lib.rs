@@ -259,6 +259,9 @@ pub struct LinuxLoadReq {
     pub initrd_len: u64,
     pub cmdline_gpa: u64,
     pub cmdline_len: u64,
+    /// Optional read-only disk image served by the guest's virtio-blk (`disk_len == 0`: none).
+    pub disk_gpa: u64,
+    pub disk_len: u64,
 }
 
 #[cfg(test)]
@@ -279,6 +282,6 @@ mod linux_abi_tests {
 
     #[test]
     fn linux_load_req_layout() {
-        assert_eq!(core::mem::size_of::<LinuxLoadReq>(), 56);
+        assert_eq!(core::mem::size_of::<LinuxLoadReq>(), 72);
     }
 }

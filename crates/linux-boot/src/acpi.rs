@@ -18,17 +18,24 @@ pub const XSDT_OFF: usize = 0x040;
 pub const FADT_OFF: usize = 0x100;
 pub const MADT_OFF: usize = 0x200;
 pub const DSDT_OFF: usize = 0x300;
-/// AML body of the DSDT: `Scope(\_SB) { Device(PCI0) { _HID = PNP0A03, _UID = 0, _BBN = 0 } }`.
+/// AML body of the DSDT: `Scope(\_SB) { Device(PCI0) { _HID = PNP0A03, _UID = 0, _BBN = 0,
+/// _PRT = {slot 1 INTA -> GSI 11 (virtio-console), slot 2 INTA -> GSI 10 (virtio-blk)} } }`.
 /// A DSDT is required (without one ACPICA indexes `tables[-1]` in `acpi_tb_load_namespace` once
 /// PCI is built in and oopses) and the PCI0 root device makes Linux scan bus 0 through the
 /// 0xCF8/0xCFC window and route INTx from the Interrupt Line register.
-const DSDT_AML: [u8; 36] = [
-    0x10, 0x23, 0x5C, 0x5F, 0x53, 0x42, 0x5F, // Scope(\_SB_)
-    0x5B, 0x82, 0x1B, b'P', b'C', b'I', b'0', // Device(PCI0)
+const DSDT_AML: [u8; 69] = [
+    0x10, 0x44, 0x04, 0x5C, 0x5F, 0x53, 0x42, 0x5F, // Scope(\\_SB_), 2-byte PkgLength = 68
+    0x5B, 0x82, 0x3B, b'P', b'C', b'I', b'0', // Device(PCI0), PkgLength = 59
     0x08, b'_', b'H', b'I', b'D', 0x0C, 0x41, 0xD0, 0x0A,
     0x03, // Name(_HID, EisaId("PNP0A03"))
     0x08, b'_', b'U', b'I', b'D', 0x00, // Name(_UID, 0)
     0x08, b'_', b'B', b'B', b'N', 0x00, // Name(_BBN, 0)
+    // Name(_PRT, Package(2) { {0x0001FFFF, 0, 0, 11}, {0x0002FFFF, 0, 0, 10} })
+    0x08, b'_', b'P', b'R', b'T', 0x12, 0x1A, 0x02, //
+    0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x0A,
+    0x0B, // slot 1 INTA -> GSI 11
+    0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, 0x02, 0x00, 0x00, 0x00, 0x0A,
+    0x0A, // slot 2 INTA -> GSI 10
 ];
 pub const DSDT_LEN: usize = HEADER_LEN + DSDT_AML.len();
 

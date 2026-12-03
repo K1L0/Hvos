@@ -445,7 +445,7 @@ fn write_linux_guest(
     }
     // Placeholders so dom0-rt's `include_bytes!` always resolves (card 12.4); an empty
     // artifact means "not built" and `cargo xtask build-linux-guest` replaces it.
-    for name in [REAL_BZIMAGE, REAL_INITRAMFS] {
+    for name in [REAL_BZIMAGE, REAL_INITRAMFS, REAL_DISK] {
         if !Path::new(&format!("{LINUX_GUEST_DIR}/{name}")).exists() {
             write(name, Vec::new())?;
         }
@@ -455,6 +455,11 @@ fn write_linux_guest(
 
 const REAL_BZIMAGE: &str = "bzImage-real";
 const REAL_INITRAMFS: &str = "initramfs-real.cpio";
+const REAL_DISK: &str = "disk-real.img";
+/// Contents of the marker file on the disk image (`/marker`), printed by the guest's `/init`.
+const DISK_MARKER: &[u8] = b"HVOS_VDA_OK\n";
+/// Disk image size in 1 KiB ext2 blocks.
+const DISK_BLOCKS: u32 = 128;
 const DEFAULT_LINUX_SRC: &str = ".cache/linux-6.12.10";
 const BUSYBOX: &str = "/bin/busybox";
 
@@ -479,6 +484,7 @@ CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
 CONFIG_BLOCK=y
+CONFIG_BLK_DEV=y
 CONFIG_PCI=y
 CONFIG_PCI_DIRECT=y
 CONFIG_VIRTIO_MENU=y
@@ -487,6 +493,7 @@ CONFIG_VIRTIO_PCI=y
 CONFIG_VIRTIO_PCI_LEGACY=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_VIRTIO_CONSOLE=y
+CONFIG_EXT4_FS=y
 ";
 
 fn nonempty(path: &str) -> bool {
@@ -544,6 +551,9 @@ while [ $i -lt 100 ]; do
   i=$((i+1))
   sleep 1
 done
+i=0
+while [ $i -lt 30 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
+/bin/busybox mount -t ext4 -o ro /dev/vda /mnt && cat /mnt/marker
 exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1
 ";
 
@@ -556,7 +566,7 @@ fn build_real_initramfs() -> Result<Vec<u8>, String> {
         ino += 1;
         ino
     };
-    for d in ["bin", "dev", "proc", "sys", "etc", "tmp"] {
+    for d in ["bin", "dev", "proc", "sys", "etc", "tmp", "mnt"] {
         cpio_node(&mut out, d, &[], 0o040755, (0, 0), next());
     }
     cpio_node(&mut out, "dev/console", &[], 0o020600, (5, 1), next());
@@ -581,6 +591,50 @@ fn build_real_initramfs() -> Result<Vec<u8>, String> {
         out.push(0);
     }
     Ok(out)
+}
+
+/// Build the read-only guest disk: a 128 KiB ext2-format image (mounted via `CONFIG_EXT4_FS`)
+/// whose root holds `marker` = `HVOS_VDA_OK\n`. Uses the host `mke2fs -d` (e2fsprogs >= 1.43).
+fn build_disk_image(path: &str) -> Result<(), String> {
+    let stage = format!("{path}.stage");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("failed to create {stage}: {e}"))?;
+    fs::write(format!("{stage}/marker"), DISK_MARKER)
+        .map_err(|e| format!("failed to write marker: {e}"))?;
+    let _ = fs::remove_file(path);
+    let size = DISK_BLOCKS.to_string();
+    let res = run_cmd(
+        "mke2fs",
+        &[
+            "-q",
+            "-F",
+            "-t",
+            "ext2",
+            "-b",
+            "1024",
+            "-N",
+            "16",
+            "-m",
+            "0",
+            "-L",
+            "hvosvda",
+            "-E",
+            "root_owner=0:0",
+            "-d",
+            &stage,
+            path,
+            &size,
+        ],
+    );
+    let _ = fs::remove_dir_all(&stage);
+    res?;
+    let len = fs::metadata(path)
+        .map_err(|e| format!("{path}: {e}"))?
+        .len();
+    if len != DISK_BLOCKS as u64 * 1024 {
+        return Err(format!("{path}: unexpected image size {len}"));
+    }
+    Ok(())
 }
 
 fn make_linux(src: &str, kbuild: &str, jobs: &str, goals: &[&str]) -> Result<(), String> {
@@ -618,7 +672,8 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
     let rd = format!("{LINUX_GUEST_DIR}/{REAL_INITRAMFS}");
     fs::create_dir_all(LINUX_GUEST_DIR)
         .map_err(|e| format!("failed to create {LINUX_GUEST_DIR}: {e}"))?;
-    if !force && nonempty(&bz) && nonempty(&rd) {
+    let disk = format!("{LINUX_GUEST_DIR}/{REAL_DISK}");
+    if !force && nonempty(&bz) && nonempty(&rd) && nonempty(&disk) {
         println!("build-linux-guest: {bz} and {rd} exist (use --force to rebuild)");
         return Ok(());
     }
@@ -653,6 +708,7 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
 
     let cpio = build_real_initramfs()?;
     fs::write(&rd, cpio).map_err(|e| format!("failed to write {rd}: {e}"))?;
-    println!("build-linux-guest: wrote {bz} and {rd}");
+    build_disk_image(&disk)?;
+    println!("build-linux-guest: wrote {bz}, {rd} and {disk}");
     Ok(())
 }

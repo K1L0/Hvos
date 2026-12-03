@@ -29,5 +29,31 @@ has no notion of a human reacting to prompts. Its gate therefore covers ONLY the
 (`vm-linux-real` still passes); the interactive path is human-verified, documented as such in docs/DOM0.md,
 and is not a CI gate. Do not invent a fake "automated" test for it.
 
+## Card 13.3: read-only disk image behind virtio-blk
+Format: ext2-format image, 128 KiB (128 x 1 KiB blocks, 16 inodes), label `hvosvda`, built by
+`cargo xtask build-linux-guest` with the host `mke2fs -t ext2 -d <stage dir>` (e2fsprogs >= 1.43) into
+`target/linux-guest/disk-real.img`. The root holds one file, `/marker`, whose bytes are exactly
+`HVOS_VDA_OK\n`. The guest mounts it with `CONFIG_EXT4_FS=y` (`mount -t ext4 -o ro`; no journal, so the ext4
+driver treats it as ext2). `CONFIG_BLK_DEV=y` is also required: without it `CONFIG_VIRTIO_BLK` is not
+selectable under `allnoconfig`, and no `vda` exists even though the PCI device is probed.
+
+Backing layout: no second device. The image is served by the SAME virtio-blk (I/O BAR 0xC040, GSI 10), so
+the guest sees it as `/dev/vda` and capacity = image size / 512. Delivery: dom0 `vm-linux-real` embeds
+`disk-real.img` (`include_bytes!`) and passes it as `LinuxLoadReq.disk_gpa/disk_len`; `DomLoadLinux` copies it
+into a fresh contiguous frame range (`linux_loader::install_disk`), never maps it into the guest NPT, and
+appends the allocation to `Domain.allocs`, so `DomDestroy` frees it (gate-13.3 compares `mem: free=` before
+and after). With a disk image, writes (`VIRTIO_BLK_T_OUT`) fail with IOERR; without one the blk device is the
+old 64 KiB RAM disk (gate-9.4 unchanged).
+
+Guest side: `/init` waits (<= 30 s) for `/dev/vda`, mounts it on `/mnt` read-only and `cat`s `/mnt/marker`,
+printing `HVOS_VDA_OK` after `HVOS_VIRTIO_PROBE_OK` and before the scripted `HVOS_REAL_OK`.
+
+Two things the first real block I/O needed (see DECISIONS.md, 13.3):
+- The DSDT now has a static `_PRT` (slot 1 INTA -> GSI 11, slot 2 INTA -> GSI 10). Without it Linux used the
+  legacy ISA IRQ 10 (8259 path, which has no delivery) and the partition-scan read never completed.
+- virtio maps guest RAM from GPA 0 as ONE slice, so a Linux guest's RAM must be a single extent:
+  `vm-linux-real` creates its domain with 16384 pages (64 MiB; `MAX_MEM_PAGES` raised to 16384) so the loader's
+  RAM growth is a no-op. Domains that grow through two extents get no virtio queues.
+
 ## Log hygiene (unchanged)
 New log lines never contain "UNHANDLED", "KERNEL PANIC" or "[exc] #". Every earlier batch's gates must still pass.

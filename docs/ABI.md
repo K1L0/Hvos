@@ -44,7 +44,7 @@ Offsets below are bytes; buffers in calls are guest-physical addresses, never ho
 | GrantMapReq | 16 | owner_domid 0:u32, grant_ref 4:u32, local_gpa 8:u64 |
 | EventBindReq | 8 | peer_domid 0:u32, vector 4:u8, _pad 5:[u8;3] |
 | DomBuild | 32 | domid 0:u32, kind 4:u32, src_gpa 8:u64, src_len 16:u64, load_gpa 24:u64 |
-| LinuxLoadReq | 56 | dom_id 0:u32, _pad 4:u32, bzimage_gpa 8:u64, bzimage_len 16:u64, initrd_gpa 24:u64, initrd_len 32:u64, cmdline_gpa 40:u64, cmdline_len 48:u64 |
+| LinuxLoadReq | 72 | dom_id 0:u32, _pad 4:u32, bzimage_gpa 8:u64, bzimage_len 16:u64, initrd_gpa 24:u64, initrd_len 32:u64, cmdline_gpa 40:u64, cmdline_len 48:u64, disk_gpa 56:u64, disk_len 64:u64 |
 
 ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
 Padding must be initialized before copying a structure to a guest.
@@ -90,7 +90,7 @@ Full register-level detail: docs/VIRTIO.md. All state is per domain and emulated
 - dom0> `pci-ls` and `virtio-test` exercise both devices (virtio-test result page: grant of GPA 0x80000).
 ## Linux guests & 16550A UART (Batch 10)
 Full detail: docs/LINUX_GUEST.md.
-- `Hc::DomLoadLinux = 30`: rdi = GPA of `LinuxLoadReq` (56 B, see Structs), rsi = 0; returns 0. Dom0-only. Target must be Ready and not Running (else Busy); on success it is Paused/built, so `DomUnpause` runs it. Limits: bzImage 1..=8 MiB, initrd <= 4 MiB, cmdline <= 1024 B (else Inval).
+- `Hc::DomLoadLinux = 30`: rdi = GPA of `LinuxLoadReq` (72 B, see Structs), rsi = 0; returns 0. Dom0-only. Target must be Ready and not Running (else Busy); on success it is Paused/built, so `DomUnpause` runs it. Limits: bzImage 1..=8 MiB, initrd <= 4 MiB, cmdline <= 1024 B, disk <= 4 MiB (else Inval). `disk_len != 0` backs the guest's virtio-blk with a read-only copy of that image (see docs/LINUX_IRQ_VIRTIO.md).
 - 16550A UART: per-domain COM1 emulation on ports `0x3F8..=0x3FF`, output as `[linux-ttyS0] (d<id>) <line>`. Legacy ISA stubs (reads 0, writes ignored): `0x20-0x21`, `0xA0-0xA1`, `0x40-0x43`, `0x61`, `0x80`.
 - Linux 64-bit entry (`startup_64`): long mode, `RIP = kernel_gpa + 0x200` (`kernel_gpa` = 0x10_0000 by default, or a non-relocatable image's non-zero `pref_address`), `RSI = 0x7000` (`BootParams`, 4096 B), `RSP = 0x6FF0`, `CR3 = 0x2000`, flat GDT at 0x1000 (CS 0x10, DS/ES/SS 0x18). Guest RAM 64 MiB (`LINUX_GUEST_RAM_BYTES`, grown by `DomLoadLinux` from the 1 MiB `DomCreate` allocation); identity map 0..64 MiB via 32 x 2 MiB pages (PML4 0x2000, PDPT 0x3000, PD 0x4000); cmdline 0x8000; ACPI tables 0xE_0000 (`acpi_rsdp_addr`); kernel 0x10_0000 or `pref_address`; initrd 0x80_0000 or `max(0x80_0000, align_up_2MiB(pref_address + init_size))`; E820: RAM 0..0x9FC00, ACPI reclaimable 0xE_0000..0xF_0000, RAM 0x10_0000..64 MiB (3 entries).
 ## Virtual LAPIC, guest MSRs & COM1 RX (Batch 11)

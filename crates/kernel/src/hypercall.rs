@@ -19,7 +19,9 @@ const MAX_IMAGE: u64 = 512 * 1024;
 const MAX_LINUX_BZIMAGE: u64 = 8 * 1024 * 1024;
 const MAX_LINUX_INITRD: u64 = 4 * 1024 * 1024;
 const MAX_LINUX_CMDLINE: u64 = 1024;
-const MAX_MEM_PAGES: u64 = 2048;
+const MAX_LINUX_DISK: u64 = 4 * 1024 * 1024;
+/// Up to 64 MiB: a Linux guest needs one contiguous extent so its virtio devices can see all RAM.
+const MAX_MEM_PAGES: u64 = 16384;
 /// Free frames that must remain beyond the requested RAM (tables, VMCB, IOPM, MSRPM, margin).
 const CREATE_MARGIN_FRAMES: u64 = 64;
 
@@ -406,6 +408,7 @@ fn dom_load_linux(hhdm: u64, dom: &mut Domain) -> HvResult {
         || req.bzimage_len > MAX_LINUX_BZIMAGE
         || req.initrd_len > MAX_LINUX_INITRD
         || req.cmdline_len > MAX_LINUX_CMDLINE
+        || req.disk_len > MAX_LINUX_DISK
     {
         return Err(Errno::Inval);
     }
@@ -420,6 +423,7 @@ fn dom_load_linux(hhdm: u64, dom: &mut Domain) -> HvResult {
     let bzimage = copy(req.bzimage_gpa, req.bzimage_len)?;
     let initrd = copy(req.initrd_gpa, req.initrd_len)?;
     let cmdline = copy(req.cmdline_gpa, req.cmdline_len)?;
+    let disk = copy(req.disk_gpa, req.disk_len)?;
     let mut t = TABLE.lock();
     let target = t
         .doms
@@ -429,7 +433,7 @@ fn dom_load_linux(hhdm: u64, dom: &mut Domain) -> HvResult {
     if target.status != Status::Ready || target.state == hv_abi::DomState::Running {
         return Err(Errno::Busy);
     }
-    crate::linux_loader::load_linux_guest(target, &bzimage, &initrd, &cmdline)
+    crate::linux_loader::load_linux_guest(target, &bzimage, &initrd, &cmdline, &disk)
         .map_err(|e| Errno::from_i64(e).unwrap_or(Errno::Inval))?;
     target.built = true;
     target.state = hv_abi::DomState::Paused;
