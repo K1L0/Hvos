@@ -328,3 +328,151 @@ pub fn halt_loop() -> ! {
         }
     }
 }
+
+/// CR4.OSXSAVE.
+const CR4_OSXSAVE: u64 = 1 << 18;
+/// PIT input clock in Hz.
+const PIT_HZ: u64 = 1_193_182;
+
+/// Read the time-stamp counter.
+pub fn rdtsc() -> u64 {
+    // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Measure the TSC frequency in kHz against PIT channel 2 (~50 ms gate).
+/// `None` when the gate never closes or the result is implausible.
+///
+/// # Safety
+///
+/// Performs port I/O on the PIT and port 0x61; must run at CPL 0 before any guest uses them.
+pub unsafe fn calibrate_tsc_pit() -> Option<u32> {
+    const COUNT: u64 = 59_659; // ~50 ms at 1.193182 MHz
+    // SAFETY: standard PIT channel 2 mode-0 programming; the caller owns these ports.
+    let (t0, t1, done) = unsafe {
+        let b = inb(0x61);
+        outb(0x61, b & !0x03); // gate low, speaker off
+        outb(0x43, 0xB0); // ch2, lo/hi, mode 0, binary
+        outb(0x42, (COUNT & 0xFF) as u8);
+        outb(0x42, (COUNT >> 8) as u8);
+        outb(0x61, (b & !0x02) | 0x01); // gate high: counting starts
+        let t0 = rdtsc();
+        let mut spins = 0u32;
+        let mut done = false;
+        while spins < 50_000_000 {
+            if inb(0x61) & 0x20 != 0 {
+                done = true;
+                break;
+            }
+            spins += 1;
+        }
+        let t1 = rdtsc();
+        outb(0x61, b & !0x03);
+        (t0, t1, done)
+    };
+    if !done {
+        return None;
+    }
+    let khz = (t1.wrapping_sub(t0)) * PIT_HZ / COUNT / 1000;
+    if (500_000..=10_000_000).contains(&khz) {
+        Some(khz as u32)
+    } else {
+        None
+    }
+}
+
+/// TSC frequency in kHz from CPUID leaf 0x15 (crystal ratio) or 0x16 (base MHz), if reported.
+pub fn tsc_khz_from_cpuid() -> Option<u32> {
+    // SAFETY: CPUID is available on every x86-64 CPU and has no side effects.
+    let max = unsafe { __cpuid(0) }.eax;
+    let mut khz = 0u64;
+    if max >= 0x15 {
+        // SAFETY: as above.
+        let r = unsafe { __cpuid(0x15) };
+        if r.eax != 0 && r.ebx != 0 && r.ecx != 0 {
+            khz = r.ecx as u64 * r.ebx as u64 / r.eax as u64 / 1000;
+        }
+    }
+    if khz == 0 && max >= 0x16 {
+        // SAFETY: as above.
+        khz = (unsafe { __cpuid(0x16) }.eax & 0xFFFF) as u64 * 1000;
+    }
+    if (500_000..=10_000_000).contains(&khz) {
+        Some(khz as u32)
+    } else {
+        None
+    }
+}
+
+/// Write XCR0.
+///
+/// # Safety
+///
+/// CR4.OSXSAVE must be set and `v` must be a legal XCR0 value (else `#GP`).
+pub unsafe fn xsetbv(v: u64) {
+    // SAFETY: caller contract; ECX=0 selects XCR0.
+    unsafe {
+        asm!("xsetbv", in("ecx") 0u32, in("eax") v as u32, in("edx") (v >> 32) as u32,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Enable CR4.OSXSAVE and program XCR0 = `mask`.
+///
+/// # Safety
+///
+/// The CPU must support XSAVE and `mask` must be legal and host-supported.
+pub unsafe fn enable_xsave(mask: u64) {
+    // SAFETY: caller contract; only sets CR4 bit 18 then writes XCR0.
+    unsafe {
+        let cr4 = read_cr4() | CR4_OSXSAVE;
+        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+        xsetbv(mask);
+    }
+}
+
+/// `xsave` the extended state selected by `mask` into `area`.
+///
+/// # Safety
+///
+/// `area` must be 64-byte aligned, large enough for `mask`, and XCR0 must include `mask`.
+pub unsafe fn xsave(area: *mut u8, mask: u64) {
+    // SAFETY: caller contract.
+    unsafe {
+        asm!("xsave [{}]", in(reg) area, in("eax") mask as u32, in("edx") (mask >> 32) as u32,
+            options(nostack, preserves_flags));
+    }
+}
+
+/// `xrstor` the extended state selected by `mask` from `area`.
+///
+/// # Safety
+///
+/// As [`xsave`]; the area must hold a valid XSAVE image.
+pub unsafe fn xrstor(area: *const u8, mask: u64) {
+    // SAFETY: caller contract.
+    unsafe {
+        asm!("xrstor [{}]", in(reg) area, in("eax") mask as u32, in("edx") (mask >> 32) as u32,
+            options(nostack, preserves_flags));
+    }
+}
+
+/// `fxsave` into a 16-byte aligned 512-byte area.
+///
+/// # Safety
+///
+/// `area` must be 16-byte aligned and 512 bytes long.
+pub unsafe fn fxsave(area: *mut u8) {
+    // SAFETY: caller contract.
+    unsafe { asm!("fxsave [{}]", in(reg) area, options(nostack, preserves_flags)) };
+}
+
+/// `fxrstor` from a 16-byte aligned 512-byte area holding a valid image.
+///
+/// # Safety
+///
+/// As [`fxsave`].
+pub unsafe fn fxrstor(area: *const u8) {
+    // SAFETY: caller contract.
+    unsafe { asm!("fxrstor [{}]", in(reg) area, options(nostack, preserves_flags)) };
+}

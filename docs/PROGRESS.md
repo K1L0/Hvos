@@ -94,7 +94,7 @@
 ## Batch 13 - PCI IOAPIC IRQs, virtio-backed real Linux, disk root mount
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 13.0 | Host TSC calibration + guest XSAVE/XSETBV | todo | card: docs/cards/13.0.md |
+| 13.0 | Host TSC calibration + guest XSAVE/XSETBV | blocked | gate-13.0.sh broken: build_iso passes --dom0-shell to cargo build; impl done+verified by hand-run of its QEMU step (uncommitted) |
 | 13.1 | PCI INTx to IOAPIC routing (pinned ioapic test) | todo | card: docs/cards/13.1.md |
 | 13.2 | virtio-blk/console visible to Linux's virtio-pci driver | todo | card: docs/cards/13.2.md |
 | 13.3 | Disk image pipeline + /dev/vda root mount | todo | card: docs/cards/13.3.md |

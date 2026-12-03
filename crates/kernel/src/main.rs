@@ -235,6 +235,7 @@ pub extern "C" fn _start() -> ! {
 
     // Phase 2 (SVM): probe and enable. Never panics when SVM is unsupported
     // or disabled by firmware (prints a skip message and returns).
+    cpuid::host_init();
     hv::phase2(hhdm.offset);
     hv::phase3(hhdm.offset);
     #[cfg(feature = "dom0")]

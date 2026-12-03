@@ -9,6 +9,12 @@ need_file() { [ -f "$1" ] || fail "missing file: $1"; }
 
 # build_iso [extra cargo features args...]: build kernel + ISO or fail
 build_iso() {
+  if [ "${1:-}" = "--dom0-shell" ]; then
+    shift
+    if ! cargo build -p hvos-kernel --target x86_64-unknown-none --release --features dom0 "$@" 2>&1 | tail -30; then fail "kernel build"; fi
+    if ! cargo xtask iso --dom0-shell 2>&1 | tail -15; then fail "iso build"; fi
+    return 0
+  fi
   if ! cargo build -p hvos-kernel --target x86_64-unknown-none --release "$@" 2>&1 | tail -30; then fail "kernel build"; fi
   if ! cargo xtask iso 2>&1 | tail -3; then fail "iso build"; fi
 }

@@ -3,14 +3,43 @@
 #[cfg(not(test))]
 use core::arch::x86_64::_rdtsc;
 use core::arch::x86_64::{__cpuid, __cpuid_count, CpuidResult};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(not(test))]
 use crate::domain::Domain;
 #[cfg(not(test))]
 use crate::hypercall::Outcome;
 
-/// Guest-visible TSC frequency in kHz (leaf `0x4000_0010`, EAX).
-pub const TSC_KHZ: u32 = 2_500_000;
+/// TSC frequency used when calibration finds no usable source.
+pub const TSC_KHZ_FALLBACK: u32 = 2_500_000;
+/// Calibrated host TSC frequency in kHz (also the guest-visible one, leaf `0x4000_0010` EAX).
+static TSC_KHZ_CAL: AtomicU32 = AtomicU32::new(TSC_KHZ_FALLBACK);
+/// XCR0 the host runs with (0 = XSAVE unavailable/unused; guests then stay on FXSAVE).
+static HOST_XCR0: AtomicU64 = AtomicU64::new(0);
+/// XSAVE area size for `HOST_XCR0` (512 without XSAVE).
+static HOST_XSAVE_SIZE: AtomicU32 = AtomicU32::new(512);
+/// XCR0 bits guests may enable: x87, SSE, AVX.
+const XCR0_GUEST_BITS: u64 = 0b111;
+
+/// Calibrated host TSC frequency in kHz.
+pub fn tsc_khz() -> u32 {
+    TSC_KHZ_CAL.load(Ordering::Relaxed)
+}
+
+/// XCR0 value the host runs with (0 when XSAVE is not in use).
+pub fn host_xcr0() -> u64 {
+    HOST_XCR0.load(Ordering::Relaxed)
+}
+
+/// Size in bytes of one per-domain extended-state save area.
+pub fn xsave_area_size() -> usize {
+    HOST_XSAVE_SIZE.load(Ordering::Relaxed) as usize
+}
+
+/// Is `val` a legal guest XCR0 write: x87 set, only host-supported bits, AVX needs SSE.
+pub fn xcr0_valid(val: u64, host: u64) -> bool {
+    val & 1 != 0 && val & !host == 0 && !(val & 0b100 != 0 && val & 0b010 == 0)
+}
 /// Guest-visible APIC bus frequency in kHz (leaf `0x4000_0010`, EBX).
 pub const APIC_BUS_KHZ: u32 = 1_000_000;
 
@@ -32,8 +61,50 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             r.ecx |= 1 << 31; // hypervisor present
             r.ecx &= !(1 << 5); // no VMX
             r.ecx &= !(1 << 24); // no TSC-deadline: guests use the MMIO LAPIC timer
-            // No XSAVE: XCR0 is not context-switched by VMRUN, so guests stay on FXSAVE.
-            r.ecx &= !((1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 12)); // XSAVE OSXSAVE AVX F16C FMA
+            // XSAVE/AVX only when the host runs with XCR0 enabled (see `host_init`); OSXSAVE
+            // mirrors the guest's CR4 and is filled in by `handle_cpuid`.
+            r.ecx &= !(1 << 27);
+            let host = host_xcr0();
+            if host == 0 {
+                r.ecx &= !((1 << 26) | (1 << 28) | (1 << 29) | (1 << 12)); // XSAVE AVX F16C FMA
+            } else if host & 0b100 == 0 {
+                r.ecx &= !((1 << 28) | (1 << 29) | (1 << 12));
+            }
+            r
+        }
+        0x0000_000D => {
+            let host = host_xcr0();
+            if host == 0 {
+                return CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                };
+            }
+            // SAFETY: as above.
+            let mut r = unsafe { __cpuid_count(0x0D, subleaf) };
+            match subleaf {
+                0 => {
+                    r.eax = (r.eax as u64 & host) as u32;
+                    r.ecx = xsave_area_size() as u32;
+                    r.edx = 0;
+                }
+                1 => {
+                    r.eax &= !((1 << 3) | (1 << 4)); // no XSAVES / XFD (no IA32_XSS)
+                    r.ecx = 0;
+                    r.edx = 0;
+                }
+                2 if host & 0b100 != 0 => {}
+                _ => {
+                    r = CpuidResult {
+                        eax: 0,
+                        ebx: 0,
+                        ecx: 0,
+                        edx: 0,
+                    }
+                }
+            }
             r
         }
         0x4000_0000 => CpuidResult {
@@ -49,7 +120,7 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             edx: 0,
         },
         0x4000_0010 => CpuidResult {
-            eax: TSC_KHZ,
+            eax: tsc_khz(),
             ebx: APIC_BUS_KHZ,
             ecx: 0,
             edx: 0,
@@ -72,6 +143,27 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             if subleaf == 0 {
                 r.ebx &= !(1 << 9); // ERMS
                 r.edx &= !(1 << 4); // FSRM
+                // No AVX-512 / PKU: XCR0 only ever holds x87, SSE and AVX.
+                r.ebx &= !((1 << 16)
+                    | (1 << 17)
+                    | (1 << 21)
+                    | (1 << 26)
+                    | (1 << 27)
+                    | (1 << 28)
+                    | (1 << 30)
+                    | (1 << 31));
+                r.ecx &= !((1 << 1)
+                    | (1 << 3)
+                    | (1 << 4)
+                    | (1 << 6)
+                    | (1 << 11)
+                    | (1 << 12)
+                    | (1 << 14));
+                r.edx &= !((1 << 2) | (1 << 3) | (1 << 8) | (1 << 23));
+                if host_xcr0() & 0b100 == 0 {
+                    r.ebx &= !(1 << 5); // AVX2
+                    r.ecx &= !((1 << 9) | (1 << 10)); // VAES, VPCLMULQDQ
+                }
             }
             r
         }
@@ -82,12 +174,56 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
     }
 }
 
+/// Guest CR4.OSXSAVE.
+pub const CR4_OSXSAVE: u64 = 1 << 18;
+
+/// Boot-time host setup: calibrate the TSC (PIT ch2, else CPUID 0x15/0x16, else 2.5 GHz) and
+/// switch on XSAVE with the guest-visible XCR0 subset. Prints `HVOS_TSC_CAL_OK` once.
+#[cfg(not(test))]
+pub fn host_init() {
+    use arch_x86_64::cpu;
+    // SAFETY: boot-time, CPL 0, before any guest owns the PIT ports.
+    let pit = unsafe { cpu::calibrate_tsc_pit() };
+    let (khz, source) = match (pit, cpu::tsc_khz_from_cpuid()) {
+        (Some(k), _) => (k, "pit"),
+        (None, Some(k)) => (k, "cpuid"),
+        _ => (TSC_KHZ_FALLBACK, "fallback"),
+    };
+    TSC_KHZ_CAL.store(khz, Ordering::Relaxed);
+    arch_x86_64::serial_println!("HVOS_TSC_CAL_OK khz={} source={}", khz, source);
+
+    // SAFETY: CPUID is available on every x86-64 CPU and has no side effects.
+    let has_xsave = unsafe { __cpuid(1) }.ecx & (1 << 26) != 0;
+    // SAFETY: as above.
+    if !has_xsave || unsafe { __cpuid(0) }.eax < 0x0D {
+        return;
+    }
+    // SAFETY: as above.
+    let mut mask = (unsafe { __cpuid_count(0x0D, 0) }.eax as u64 & XCR0_GUEST_BITS) | 1;
+    if mask & 0b100 != 0 && mask & 0b010 == 0 {
+        mask &= !0b100;
+    }
+    // SAFETY: XSAVE is supported and `mask` is a subset of the supported XCR0 bits.
+    unsafe { cpu::enable_xsave(mask) };
+    // SAFETY: as above; EBX is the area size for the XCR0 just programmed.
+    let size = unsafe { __cpuid_count(0x0D, 0) }.ebx;
+    HOST_XSAVE_SIZE.store(size.max(512), Ordering::Relaxed);
+    HOST_XCR0.store(mask, Ordering::Relaxed);
+    arch_x86_64::serial_println!("[xsave] host xcr0={:#x} area={} bytes", mask, size);
+}
+
 #[cfg(not(test))]
 /// Handle `VMEXIT_CPUID`: results go to guest RAX/RBX/RCX/RDX, RIP advances via nRIP.
 pub fn handle_cpuid(d: &mut Domain) -> Outcome {
     let leaf = d.vcpu.rax() as u32;
     let sub = d.vcpu.regs.rcx as u32;
-    let r = emulate(leaf, sub);
+    let mut r = emulate(leaf, sub);
+    if leaf == 1 && host_xcr0() != 0 {
+        let cr4 = d.vcpu.view().u64_at(svm_defs::OFF_CR4);
+        if cr4 & CR4_OSXSAVE != 0 {
+            r.ecx |= 1 << 27; // OSXSAVE mirrors the guest's CR4
+        }
+    }
     d.vcpu.set_rax(r.eax as u64);
     d.vcpu.regs.rbx = r.ebx as u64;
     d.vcpu.regs.rcx = r.ecx as u64;
@@ -201,9 +337,9 @@ impl PitCh2 {
         self.ch0
     }
 
-    /// Host TSC cycles between two channel 0 ticks (`TSC_KHZ` scaled by the PIT clock).
+    /// Host TSC cycles between two channel 0 ticks (`tsc_khz()` scaled by the PIT clock).
     pub fn ch0_period_tsc(&self) -> u64 {
-        self.ch0_reload as u64 * TSC_KHZ as u64 * 1000 / PIT_HZ
+        self.ch0_reload as u64 * tsc_khz() as u64 * 1000 / PIT_HZ
     }
 
     fn ch0_load(&mut self, v: u16) {
@@ -321,6 +457,16 @@ mod tests {
         assert_eq!((r.eax, r.ebx, r.ecx, r.edx), (2_500_000, 1_000_000, 0, 0));
         let n = emulate(0x4000_0011, 0);
         assert_eq!((n.eax, n.ebx, n.ecx, n.edx), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn xcr0_validation() {
+        assert!(xcr0_valid(1, 7) && xcr0_valid(3, 7) && xcr0_valid(7, 7));
+        assert!(!xcr0_valid(0, 7)); // x87 must stay set
+        assert!(!xcr0_valid(2, 7));
+        assert!(!xcr0_valid(5, 7)); // AVX needs SSE
+        assert!(!xcr0_valid(7, 3)); // beyond the host mask
+        assert!(!xcr0_valid(1 << 32 | 1, 7));
     }
 
     #[test]

@@ -45,6 +45,31 @@ pub struct Domain {
     pub pic: ioapic::Pic8259,
     /// Emulated IOAPIC (MMIO at `ioapic::IOAPIC_BASE_GPA`).
     pub ioapic: ioapic::Ioapic,
+    /// Guest XCR0 (validated on every XSETBV exit; reset value 1 = x87 only).
+    pub xcr0: u64,
+    /// Extended FPU/SSE/AVX save area (XSAVE or FXSAVE image, 64-byte aligned inside).
+    fpu: alloc::vec::Vec<u8>,
+}
+
+/// Fresh save area: init-state image (FCW 0x37F, MXCSR 0x1F80, XSTATE_BV 0) plus alignment slack.
+fn new_fpu_area() -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec![0u8; crate::cpuid::xsave_area_size().max(512) + 64];
+    let off = fpu_off(&v);
+    v[off..off + 2].copy_from_slice(&0x37Fu16.to_le_bytes());
+    v[off + 24..off + 28].copy_from_slice(&0x1F80u32.to_le_bytes());
+    v
+}
+
+/// The VMCB starts from the host's CR4 (now with OSXSAVE); guests must enable it themselves.
+fn clear_osxsave(vcpu: &arch_x86_64::svm::vmcb::SvmVcpu) {
+    let mut v = vcpu.view();
+    let cr4 = v.u64_at(svm_defs::OFF_CR4);
+    v.set_u64(svm_defs::OFF_CR4, cr4 & !crate::cpuid::CR4_OSXSAVE);
+}
+
+/// Offset of the first 64-byte aligned byte of `v`.
+fn fpu_off(v: &[u8]) -> usize {
+    v.as_ptr().align_offset(64)
 }
 
 /// Maximum number of live domains (including a running privileged caller).
@@ -103,6 +128,7 @@ impl Domain {
     ) -> Self {
         let (vcpu, ram_hpa, extents, npt, allocs) =
             crate::hv::build_guest(hhdm, caps, payload, asid);
+        clear_osxsave(&vcpu);
         Self {
             id,
             ram_hpa,
@@ -127,6 +153,8 @@ impl Domain {
             vlapic_tsc: 0,
             pic: ioapic::Pic8259::new(),
             ioapic: ioapic::Ioapic::new(),
+            xcr0: 1,
+            fpu: new_fpu_area(),
         }
     }
 
@@ -141,6 +169,7 @@ impl Domain {
     ) -> Option<Self> {
         let (vcpu, ram_hpa, extents, npt, allocs) =
             crate::hv::try_build_guest(hhdm, caps, &[], id, pages, npt::PageSize::Size4K)?;
+        clear_osxsave(&vcpu);
         Some(Self {
             id,
             ram_hpa,
@@ -165,10 +194,48 @@ impl Domain {
             vlapic_tsc: 0,
             pic: ioapic::Pic8259::new(),
             ioapic: ioapic::Ioapic::new(),
+            xcr0: 1,
+            fpu: new_fpu_area(),
         })
     }
 
     /// RAM size in pages.
+    /// Switch the CPU to this domain's FPU/SSE/AVX state: restore the saved image with XCR0 at
+    /// the host mask (so state outside the guest's XCR0 is reset too), then load the guest XCR0.
+    pub fn fpu_load(&mut self) {
+        let host = crate::cpuid::host_xcr0();
+        let off = fpu_off(&self.fpu);
+        // SAFETY: `fpu` holds a valid image (init-state or written by `fpu_save`) at a
+        // 64-byte aligned offset with at least `xsave_area_size()` bytes after it; XCR0 is
+        // the host mask while XRSTOR runs, and `self.xcr0` was validated against it.
+        unsafe {
+            let p = self.fpu.as_ptr().add(off);
+            if host != 0 {
+                arch_x86_64::cpu::xsetbv(host);
+                arch_x86_64::cpu::xrstor(p, host);
+                arch_x86_64::cpu::xsetbv(self.xcr0);
+            } else {
+                arch_x86_64::cpu::fxrstor(p);
+            }
+        }
+    }
+
+    /// Save this domain's FPU/SSE/AVX state (inverse of [`Domain::fpu_load`]).
+    pub fn fpu_save(&mut self) {
+        let host = crate::cpuid::host_xcr0();
+        let off = fpu_off(&self.fpu);
+        // SAFETY: as in `fpu_load`; the area is large enough and 64-byte aligned.
+        unsafe {
+            let p = self.fpu.as_mut_ptr().add(off);
+            if host != 0 {
+                arch_x86_64::cpu::xsetbv(host);
+                arch_x86_64::cpu::xsave(p, host);
+            } else {
+                arch_x86_64::cpu::fxsave(p);
+            }
+        }
+    }
+
     pub fn mem_pages(&self) -> u64 {
         self.extents.total_bytes() / 4096
     }

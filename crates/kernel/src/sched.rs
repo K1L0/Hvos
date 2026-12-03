@@ -255,6 +255,46 @@ fn disarm_vintr(d: &mut Domain) {
 
 /// Run one domain until it yields, halts or dies.
 fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
+    // Extended FPU state is per domain: restore on slice entry, save on every exit path.
+    d.fpu_load();
+    let o = run_slice_inner(hhdm, d);
+    d.fpu_save();
+    o
+}
+
+/// VMEXIT_XSETBV (APM vol.2 appendix C).
+const EXIT_XSETBV: u64 = 0x8D;
+
+/// Emulate a guest XSETBV: only XCR0 with a legal value from CPL 0 is accepted; anything else
+/// gets #GP(0) (and #UD when the guest never enabled CR4.OSXSAVE).
+fn handle_xsetbv(d: &mut Domain) -> Outcome {
+    let host = crate::cpuid::host_xcr0();
+    let index = d.vcpu.regs.rcx as u32;
+    let val = (d.vcpu.rax() & 0xFFFF_FFFF) | (d.vcpu.regs.rdx << 32);
+    let mut v = d.vcpu.view();
+    if host == 0 || v.u64_at(svm_defs::OFF_CR4) & crate::cpuid::CR4_OSXSAVE == 0 {
+        v.set_u64(svm_defs::OFF_EVENT_INJ, svm_defs::event_inj(6, 3, None));
+        return Outcome::Resume;
+    }
+    if (v.u32_at(svm_defs::OFF_CPL & !3) >> 24) != 0
+        || index != 0
+        || !crate::cpuid::xcr0_valid(val, host)
+    {
+        v.set_u64(svm_defs::OFF_EVENT_INJ, svm_defs::event_inj(13, 3, Some(0)));
+        return Outcome::Resume;
+    }
+    d.xcr0 = val;
+    // SAFETY: CR4.OSXSAVE is set on the host and `val` was validated against the host mask.
+    unsafe { arch_x86_64::cpu::xsetbv(val) };
+    // SAFETY: NPT guests use nRIP; advance_rip refuses the unsafe fallback then.
+    if unsafe { d.vcpu.advance_rip() } {
+        Outcome::Resume
+    } else {
+        Outcome::Fatal
+    }
+}
+
+fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
     loop {
         prepare_virq(d);
         d.vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
@@ -410,6 +450,10 @@ fn run_until_switch(hhdm: u64, d: &mut Domain) -> Outcome {
                 o => return o,
             },
             svm_defs::EXIT_MSR => match crate::msr::handle_msr(d, info1) {
+                Outcome::Resume => continue,
+                o => return o,
+            },
+            EXIT_XSETBV => match handle_xsetbv(d) {
                 Outcome::Resume => continue,
                 o => return o,
             },
@@ -647,7 +691,7 @@ const PM_TMR_HZ: u128 = 3_579_545;
 fn pm_timer_read() -> u64 {
     // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
     let tsc = unsafe { core::arch::x86_64::_rdtsc() } as u128;
-    ((tsc * PM_TMR_HZ / (crate::cpuid::TSC_KHZ as u128 * 1000)) & 0xFF_FFFF) as u64
+    ((tsc * PM_TMR_HZ / (crate::cpuid::tsc_khz() as u128 * 1000)) & 0xFF_FFFF) as u64
 }
 
 /// Advance the vLAPIC timer by the TSC time elapsed since the last sync (scaled by the
