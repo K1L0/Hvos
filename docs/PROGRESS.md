@@ -90,3 +90,13 @@
 | 12.3 | Guest ACPI Tables (RSDP, XSDT, FADT, MADT) | done | gate-12.3 PASS attempt 1; acpi.rs (RSDP/XSDT/FADT/MADT @0xE0000), acpi_rsdp_addr, E820 type 3, loader wired |
 | 12.4 | Upstream Linux bzImage + BusyBox initramfs & vm-linux-real | done | gate-12.4 PASS: TSC-timed PIT ch0/vLAPIC/PM-timer, 8250 THRE+IIR irq, fast host tick, TSC-deadline masked |
 | 12.5 | docs/ACPI_IRQ.md, docs/LINUX_GUEST.md, docs/ABI.md & Batch 3-12 regression | done | gate-12.5 PASS (all 3.x-12.4 regressions); docs audited vs code, dom0 32 MiB / FOREIGN_GPA 0x200_0000 |
+
+## Batch 13 - PCI IOAPIC IRQs, virtio-backed real Linux, disk root mount
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 13.0 | Host TSC calibration + guest XSAVE/XSETBV | todo | card: docs/cards/13.0.md |
+| 13.1 | PCI INTx to IOAPIC routing (pinned ioapic test) | todo | card: docs/cards/13.1.md |
+| 13.2 | virtio-blk/console visible to Linux's virtio-pci driver | todo | card: docs/cards/13.2.md |
+| 13.3 | Disk image pipeline + /dev/vda root mount | todo | card: docs/cards/13.3.md |
+| 13.4 | vm-linux-live (human-verified) + regression gate | todo | card: docs/cards/13.4.md |
+| 13.5 | Docs + Batch 3-13 regression | todo | card: docs/cards/13.5.md |
