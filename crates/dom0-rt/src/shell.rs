@@ -1278,8 +1278,9 @@ impl Dom0Backend {
             pending.copy_within(done..npend, 0);
             npend -= done;
             // Read fresh host keystrokes only while there is room to hold them.
-            if npend + CHUNK <= LIVE_PENDING {
-                let n = hc(Hc::ConsoleRead, READ_GPA, CHUNK as u64);
+            let avail = (LIVE_PENDING - npend).min(CHUNK);
+            if avail > 0 {
+                let n = hc(Hc::ConsoleRead, READ_GPA, avail as u64);
                 for i in 0..n.max(0) as u64 {
                     // SAFETY: READ_GPA is identity-mapped dom0 RAM; the hypervisor wrote `n` bytes there.
                     let b = unsafe { core::ptr::read_volatile((READ_GPA + i) as *const u8) };
