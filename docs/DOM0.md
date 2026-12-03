@@ -65,6 +65,9 @@ Rebuild without `--features dom0` and re-run `cargo xtask iso` to restore the de
   - Card `6.1` (`--features selftest-preempt`): `"[hc] (d1) hello tick 2"` and `"[hvos] preempt selftest ok"`.
   - Card `6.3` / `6.4` (`dom0-shell`): `"dom0> "` prompt, `"bye"` on `quit`, and zero frame drift on `mem` after `vm-kill`.
 
+## `vm-linux-live` (card 13.4, human-verified only)
+Boots the same real Linux guest as `vm-linux-real` but forwards host keystrokes to COM1 (`Hc::DomConsoleInput`) and shows guest ttyS0 output as the hypervisor flushes it (line-buffered, so text appears after a newline). `Ctrl-]` (0x1D) detaches to `dom0> ` and leaves the guest alive (`vm-kill <id>`); if the guest powers off, the domain is destroyed. No automated gate can type at it; see docs/LINUX_IRQ_VIRTIO.md "Card 13.4 scope note".
+
 ## Try it (`dom0-shell`)
 Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the ISO and boot it interactively:
 

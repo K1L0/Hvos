@@ -98,5 +98,5 @@
 | 13.1 | PCI INTx to IOAPIC routing (pinned ioapic test) | done | gate-13.1/13.0/12.4/9.4/12.3 PASS; blk GSI10, console GSI11 via route_gsi; MADT overrides IRQ10/11; PCI line still 0x41/0x42 (gate-9.4 pins it) - see DECISIONS |
 | 13.2 | virtio-blk/console visible to Linux's virtio-pci driver | done | gate-13.2/13.1/12.4/9.4 PASS; PCI line=GSI for Linux domains only; empty DSDT+PCI0+PM1 blocks in ACPI; kernel cfg + init probe loop |
 | 13.3 | Disk image pipeline + /dev/vda root mount | done | gate-13.3 PASS; ext2 image behind virtio-blk, frame-tracked, _PRT in DSDT, 64 MiB contiguous guest RAM - see DECISIONS |
-| 13.4 | vm-linux-live (human-verified) + regression gate | todo | card: docs/cards/13.4.md |
+| 13.4 | vm-linux-live (human-verified) + regression gate | done | gate-13.4/13.3/12.4 PASS; vm-linux-live added (shell.rs); interactive path pending human verification per 13.4.md (see DECISIONS) |
 | 13.5 | Docs + Batch 3-13 regression | todo | card: docs/cards/13.5.md |

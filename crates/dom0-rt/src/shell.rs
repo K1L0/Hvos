@@ -45,6 +45,10 @@ static LINUX_CMDLINE_REAL: &[u8] =
 static LINUX_REAL_SCRIPT: &[u8] = b"uname -s -m\necho HVOS_REAL_OK\npoweroff -f\n";
 /// Upper bound on `DomUnpause` slices `vm-linux-real` spends before giving up on the guest.
 const REAL_MAX_SLICES: u32 = 200_000;
+/// Escape byte (Ctrl-]) that detaches `vm-linux-live` from the guest console.
+const LIVE_ESCAPE: u8 = 0x1D;
+/// Keystrokes `vm-linux-live` holds while the guest's COM1 RX is not ready (Busy/full FIFO).
+const LIVE_PENDING: usize = 64;
 /// Where dom0 maps a domU's grant page (outside dom0's own 32 MiB RAM).
 const FOREIGN_GPA: u64 = 0x0200_0000;
 /// Largest echo reply dom0 reads back.
@@ -654,6 +658,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot the upstream Linux bzImage + BusyBox initramfs, run a command script over COM1 to power-off",
     },
     CmdSpec {
+        name: "vm-linux-live",
+        usage: "vm-linux-live",
+        help: "boot the real guest with a live console: host keystrokes go to COM1, Ctrl-] detaches",
+    },
+    CmdSpec {
         name: "vm-list",
         usage: "vm-list",
         help: "list domains",
@@ -1193,6 +1202,129 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Like `vm-linux-real`, but the console is live: bytes typed at the host terminal are forwarded
+    /// to the guest's COM1 RX (`Hc::DomConsoleInput`) and guest ttyS0 output is printed by the
+    /// hypervisor as it arrives. Ctrl-] (0x1D) detaches without killing the guest; if the guest
+    /// powers off (Dying) the domain is destroyed. Human-verified only (docs/LINUX_IRQ_VIRTIO.md).
+    fn vm_linux_live(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        if LINUX_BZIMAGE_REAL.is_empty() || LINUX_INITRAMFS_REAL.is_empty() {
+            return Err(CmdError::Msg(
+                "real guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
+            ));
+        }
+        let mut name = [0u8; 16];
+        name[..5].copy_from_slice(b"linux");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: LINUX_REAL_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let load = LinuxLoadReq {
+            dom_id: id as u32,
+            _pad: 0,
+            bzimage_gpa: LINUX_BZIMAGE_REAL.as_ptr() as u64,
+            bzimage_len: LINUX_BZIMAGE_REAL.len() as u64,
+            initrd_gpa: LINUX_INITRAMFS_REAL.as_ptr() as u64,
+            initrd_len: LINUX_INITRAMFS_REAL.len() as u64,
+            cmdline_gpa: LINUX_CMDLINE_REAL.as_ptr() as u64,
+            cmdline_len: LINUX_CMDLINE_REAL.len() as u64,
+            disk_gpa: LINUX_DISK_REAL.as_ptr() as u64,
+            disk_len: LINUX_DISK_REAL.len() as u64,
+        };
+        // SAFETY: LINUXREQ_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, load) };
+        let mut r = hc(Hc::DomLoadLinux, LINUXREQ_GPA, 0);
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        // `out` is only flushed when the command returns, so print the banner directly.
+        const LIVE_BANNER: &[u8] = b"[live] guest booting; Ctrl-] detaches\n";
+        hc(
+            Hc::ConsoleWrite,
+            LIVE_BANNER.as_ptr() as u64,
+            LIVE_BANNER.len() as u64,
+        );
+        let mut pending = [0u8; LIVE_PENDING];
+        let mut npend = 0usize;
+        let mut detached = false;
+        loop {
+            // Each call runs the guest for a bounded number of timer slices.
+            r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                break;
+            }
+            // Deliver held keystrokes; the hypervisor answers Busy until the guest has opened
+            // ttyS0 (and Inval while the 32-byte RX FIFO is full), so keep them and retry.
+            let mut done = 0;
+            while done < npend {
+                if hc(Hc::DomConsoleInput, id as u64, pending[done] as u64) < 0 {
+                    break;
+                }
+                done += 1;
+            }
+            pending.copy_within(done..npend, 0);
+            npend -= done;
+            // Read fresh host keystrokes only while there is room to hold them.
+            if npend + CHUNK <= LIVE_PENDING {
+                let n = hc(Hc::ConsoleRead, READ_GPA, CHUNK as u64);
+                for i in 0..n.max(0) as u64 {
+                    // SAFETY: READ_GPA is identity-mapped dom0 RAM; the hypervisor wrote `n` bytes there.
+                    let b = unsafe { core::ptr::read_volatile((READ_GPA + i) as *const u8) };
+                    if b == LIVE_ESCAPE {
+                        detached = true;
+                        break;
+                    }
+                    if npend < LIVE_PENDING {
+                        pending[npend] = b;
+                        npend += 1;
+                    }
+                }
+            }
+            if detached {
+                break;
+            }
+            let mut list = [None; MAX_DOMS];
+            let n = dom_list(&mut list)?;
+            let dying = list[..n]
+                .iter()
+                .flatten()
+                .any(|d| d.id as i64 == id && d.state == DomState::Dying as u32);
+            if dying {
+                break;
+            }
+        }
+        if detached {
+            let _ = writeln!(
+                out,
+                "\n[live] detached from d{} (guest still alive; vm-kill {} to destroy)",
+                id, id
+            );
+            return Ok(());
+        }
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "\nlinux live guest exited cleanly");
+        Ok(())
+    }
+
     fn vm_run(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         match args {
             [id] => {
@@ -1350,6 +1482,7 @@ impl Backend for Dom0Backend {
             "vm-boot-linux" => self.vm_boot_linux(args, out),
             "vm-linux-sh" => self.vm_linux_sh(args, out),
             "vm-linux-real" => self.vm_linux_real(args, out),
+            "vm-linux-live" => self.vm_linux_live(args, out),
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),
