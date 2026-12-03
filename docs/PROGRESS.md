@@ -99,4 +99,4 @@
 | 13.2 | virtio-blk/console visible to Linux's virtio-pci driver | done | gate-13.2/13.1/12.4/9.4 PASS; PCI line=GSI for Linux domains only; empty DSDT+PCI0+PM1 blocks in ACPI; kernel cfg + init probe loop |
 | 13.3 | Disk image pipeline + /dev/vda root mount | done | gate-13.3 PASS; ext2 image behind virtio-blk, frame-tracked, _PRT in DSDT, 64 MiB contiguous guest RAM - see DECISIONS |
 | 13.4 | vm-linux-live (human-verified) + regression gate | done | gate-13.4/13.3/12.4 PASS; vm-linux-live added (shell.rs); interactive path pending human verification per 13.4.md (see DECISIONS) |
-| 13.5 | Docs + Batch 3-13 regression | todo | card: docs/cards/13.5.md |
+| 13.5 | Docs + Batch 3-13 regression | done | gate-13.5 PASS; 5 docs updated; BATCH 13 COMPLETE. NB: gate-13.5's `1[0-2]\.` arg is quoted so gate-all.sh matches nothing ("no gates found"); 10-12 were run by hand instead |

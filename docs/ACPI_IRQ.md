@@ -1,4 +1,4 @@
-# ACPI, 8259 PIC, IOAPIC & Timer Calibration (Batch 12)
+# ACPI, 8259 PIC, IOAPIC & Timer Calibration (Batch 12, updated in Batch 13)
 (Audited against crates/linux-boot/src/acpi.rs, crates/ioapic/src/lib.rs, crates/kernel/src/{cpuid,sched,uart16550}.rs.)
 
 ## Guest Physical Memory Map Additions
@@ -26,3 +26,23 @@
 - `CPUID 0x4000_0000`: unchanged (`EAX = 0x4000_0001`, signature `HvosHvosHvos`; kept so gate-8.4 still matches `sig=HvosHvosHvos max=0x40000001`). `0x4000_0001`: `EAX` = `HV#1`.
 - `CPUID 0x4000_0010` (timing, `cpuid.rs`): `EAX = TSC_KHZ = 2_500_000` (2.5 GHz virtual TSC), `EBX = APIC_BUS_KHZ = 1_000_000` (1.0 GHz LAPIC bus), `ECX = EDX = 0`. The same `TSC_KHZ` drives PIT channel 0 and the PM timer, so all guest time sources agree. Other leaves in `0x4000_0002..=0x4FFF_FFFF` read 0.
 - Leaf 1: `ECX` bit 31 (hypervisor) set; VMX (bit 5) cleared; TSC-deadline (bit 24) masked, so guests use the MMIO vLAPIC timer; XSAVE/OSXSAVE/AVX/F16C/FMA (bits 26..29, 12) cleared. Leaf 0 max is clamped to `0x0D`.
+
+## Batch 13 updates (cards 13.0-13.3)
+These supersede the Batch 12 text above where they differ (the layout bullets above describe the pre-13 blob).
+
+### Calibrated `TSC_KHZ` (13.0)
+- `TSC_KHZ` is no longer a constant 2.5 GHz. `cpuid::host_init()` (called once from `main.rs` before phase 2) calibrates the host TSC and stores it in `TSC_KHZ_CAL`; `cpuid::tsc_khz()` returns it. Source order: PIT channel 2 gate (~50 ms, `arch_x86_64::cpu::calibrate_tsc_pit`, rejects implausible results), else CPUID `0x15` (crystal ratio) / `0x16` (base MHz), else `TSC_KHZ_FALLBACK` = 2_500_000.
+- Boot prints `HVOS_TSC_CAL_OK khz=<n> source=<pit|cpuid|fallback>` once (gate-13.0 expects the marker).
+- Everything that used `TSC_KHZ` follows the calibrated value: CPUID `0x4000_0010` EAX, PIT channel 0 period, the PM timer, the vLAPIC timer. `APIC_BUS_KHZ` stays 1_000_000. The `2_500_000` in the CPUID unit test is the fallback value (host tests never calibrate).
+- Calibration owns PIT ch2 / port `0x61` on the host before any guest runs; guests only see the emulated `PitCh2`.
+
+### Table layout changes (13.1-13.3)
+- `+0x100` FADT now has a DSDT: `DSDT` (32-bit) and `X_DSDT` (64-bit) = `0x000E_0300`, and PM1a event/control blocks at ports `0x600` (`PM1_EVT_LEN` 4) and `0x604` (`PM1_CNT_LEN` 2). Those ports are unclaimed (read all ones). ACPICA needs the DSDT (without one it indexes `tables[-1]` in `acpi_tb_load_namespace` and oopses) and the PM1 blocks (without them the interpreter does not start and PCI INTx is unroutable). `HW_REDUCED_ACPI` was tried and rejected: it drops the PM timer, so TSC calibration in the guest fails. The old "No DSDT" statement no longer holds.
+- `+0x300` DSDT (`ACPI_BLOB_BYTES` still 4096; `DSDT_LEN` = 36 + 69 = 105 bytes, rev 2). AML body (`DSDT_AML`, 69 bytes, 2-byte PkgLength form): `Scope(\_SB) { Device(PCI0) { _HID = PNP0A03, _UID = 0, _BBN = 0, _PRT = ... } }`.
+- `+0x200` MADT is now 94 bytes (`MADT_LEN` = 44 + 8 + 12 + 10 + 10 + 10; was 74): the original ISA IRQ 0 -> GSI 2 override plus two PCI-style overrides, bus 0 source IRQ 10 -> GSI 10 and IRQ 11 -> GSI 11, flags `0x000F` (active low, level triggered).
+
+### GSI 10/11 PCI routing (13.1, 13.3)
+- Wiring: virtio-blk (`00:02.0`) INTA# = GSI 10 (`pci::BLK_GSI`); virtio-console (`00:01.0`) INTA# = GSI 11 (`pci::CONSOLE_GSI`).
+- The static DSDT `_PRT` is `{0x0001FFFF, pin 0, source 0, GSI 11}` (slot 1, console) and `{0x0002FFFF, 0, 0, GSI 10}` (slot 2, blk). Without `_PRT` Linux logged `PCI INT A: no GSI`, fell back to ISA IRQ 10 (8259 path, which has no delivery here), and the first virtio-blk request (partition scan) waited forever. The MADT overrides make the GSI numbers match the levels the guest programs.
+- PCI Interrupt Line (`0x3C`) reports the GSI (10/11) only for `DomLoadLinux` domains (`PciBus::set_linux_irq_lines`, called from `linux_loader`). Synthetic domains keep `0x41`/`0x42` because gate-9.4 pins `pci-ls ... irq=0x41/0x42`.
+- Delivery: when a virtio notify completes work, `virtio.rs` returns the device's legacy vector (`0x41` console, `0x42` blk) and `sched.rs` maps it to GSI 11/10, asks `ioapic.route_gsi(gsi)` and, only if the entry is unmasked, sets `pending_virq` to the vector the guest programmed. A masked or unprogrammed pin delivers nothing (the guest finds the work through ISR / used ring). `route_gsi` now has three consumers: PIT ch0 (GSI 2), COM1 (GSI 4) and the virtio devices (GSI 10/11). Still no EOI, remote-IRR, polarity or trigger handling.

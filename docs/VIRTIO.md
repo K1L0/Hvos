@@ -1,6 +1,6 @@
 # Virtual PCI Bus (`0x0CF8`/`0x0CFC`) & Paravirtualized VirtIO Devices
 
-Sources: `crates/kernel/src/pci.rs`, `virtio.rs`, `virtqueue.rs`, `sched.rs` (IOIO), `crates/virtio-defs`, `crates/dom0-rt/src/shell.rs`.
+Updated in Batch 13 (cards 13.1-13.3; see the final section). Sources: `crates/kernel/src/pci.rs`, `virtio.rs`, `virtqueue.rs`, `sched.rs` (IOIO), `crates/virtio-defs`, `crates/dom0-rt/src/shell.rs`.
 
 ## 1. Virtual PCI Configuration Space (`0x0CF8` / `0x0CFC`)
 - Each `Domain` owns a `PciBus` (config mechanism #1). The VMCB IOIO intercept handles ports `0x0CF8..=0x0CFF`; only non-string, non-REP accesses of size 1/2/4 are supported (anything else: `[p3] unexpected exit`, Fatal).
@@ -43,3 +43,14 @@ Ports `0xC000..=0xC07F` are intercepted (console `0xC000`, blk `0xC040`); offset
     00:01.0 1af4:1003 virtio-console bar0=0xc000 irq=0x41
     00:02.0 1af4:1001 virtio-blk bar0=0xc040 irq=0x42
 - `virtio-test`: creates a domU running the `virtio-test` payload (PCI scan, blk write/read of sector 0, console TX). The payload reports through a grant page at GPA `0x80000`; dom0 maps it, destroys the domU and prints `virtio-blk ok: sector0=hvos-virtio-blk` and `virtio-console tx: hello-from-virtio` (or `virtio-blk FAILED` / `virtio-console FAILED`, or `virtio-test did not finish`).
+
+## 6. Batch 13: virtio-pci legacy interrupt path and markers
+Sections 1-5 describe the synthetic-domain behaviour, which is unchanged (gate-9.4 / `pci-ls` still print `irq=0x41` / `irq=0x42`). A `DomLoadLinux` guest drives the same devices with Linux's `virtio-pci` legacy driver (`CONFIG_VIRTIO_PCI_LEGACY`, `CONFIG_VIRTIO_BLK`, `CONFIG_VIRTIO_CONSOLE`); nothing new is emulated, the existing registers are enough.
+- Discovery: the guest needs the DSDT `PCI0` root to scan bus 0 (docs/ACPI_IRQ.md). It finds `1AF4:1003` (device ID `0x0003`, console) and `1AF4:1001` (device ID `0x0002`, blk) and reads BAR0 (`0xC000` / `0xC040`); BAR relocation is still not honored.
+- Interrupt Line (`0x3C`): GSI 11 (console) / GSI 10 (blk) for Linux domains only (`PciBus::set_linux_irq_lines`), `0x41` / `0x42` otherwise.
+- Interrupt path: QUEUE_NOTIFY services the queue synchronously, sets `ISR bit 0` and returns the device vector; `sched.rs` converts it to GSI (blk 10, console 11) and injects the IOAPIC-programmed vector if `route_gsi` says the pin is unmasked, via the single `pending_virq` (a later device IRQ overwrites an undelivered one). The guest's handler reads `ISR_STATUS` (`0x13`), which clears it. Interrupts are level-style only in the sense that the guest can re-read ISR; the hypervisor does not re-assert.
+- `virtio-blk` with a disk image (13.3): when `LinuxLoadReq.disk_len != 0` the 64 KiB ramdisk is replaced by the read-only image (`VirtioBlk::set_readonly_disk`): capacity at `0x14` = image bytes / 512 (the 128 KiB image gives 256 sectors), `VIRTIO_BLK_T_OUT` returns IOERR, IN beyond the image returns IOERR. Without an image (`disk_len == 0`, all synthetic guests, `virtio-test`) the writable 64 KiB ramdisk and capacity `128` are unchanged.
+- Single-extent requirement: `sched.rs` builds the virtio RAM slice from `extents.translate(0, total)`, which is `None` when guest RAM spans two extents; `QUEUE_PFN` is then rejected and no queue exists (the guest hangs on its first request). Linux domains therefore must be created with 16384 pages (docs/LINUX_GUEST.md).
+- Markers (printed on ttyS0 by the real-guest `/init`, `REAL_INIT` in `xtask/src/iso.rs`; gates grep these, never dmesg text):
+  - `HVOS_VIRTIO_PROBE_OK`: after `/sys/bus/virtio/devices/*/device` shows both `0x0002` (blk) and `0x0003` (console); `/init` polls once a second for up to 100 s. Printed after `HVOS_REAL_LINUX_READY`.
+  - `HVOS_VDA_OK`: `/init` waits up to 30 s for `/dev/vda`, mounts it `-t ext4 -o ro` on `/mnt` and `cat`s `/mnt/marker`, whose contents are exactly `HVOS_VDA_OK\n`; so the marker proves a real read through the virtqueue and the interrupt path. Printed after `HVOS_VIRTIO_PROBE_OK` and before the scripted `HVOS_REAL_OK`.
