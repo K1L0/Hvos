@@ -72,6 +72,9 @@ pub struct PciBus {
     pub blk_bar0: u32,
     /// Command register of each device (host bridge, console, blk).
     command: [u16; 3],
+    /// Linux-loaded domain: Interrupt Line (0x3C) reports the IOAPIC GSI (10/11) instead of the
+    /// legacy vectors 0x41/0x42 that `pci-ls` (gate-9.4) pins for synthetic domains.
+    linux_irq_lines: bool,
 }
 
 impl PciBus {
@@ -81,6 +84,23 @@ impl PciBus {
             console_bar0: CONSOLE_BAR0,
             blk_bar0: BLK_BAR0,
             command: [0; 3],
+            linux_irq_lines: false,
+        }
+    }
+
+    /// Report GSI numbers in the Interrupt Line register (used by `DomLoadLinux` domains).
+    pub fn set_linux_irq_lines(&mut self) {
+        self.linux_irq_lines = true;
+    }
+
+    fn irq_line(&self, slot: u8, d: &DevInfo) -> u8 {
+        if !self.linux_irq_lines {
+            return d.irq_line;
+        }
+        match slot {
+            1 => CONSOLE_GSI,
+            2 => BLK_GSI,
+            _ => d.irq_line,
         }
     }
 
@@ -122,7 +142,7 @@ impl PciBus {
             0x0C => 0,                                  // single-function, header type 0
             0x10 if d.has_bar0 => self.bar0(slot),
             0x2C => (d.subsys_id as u32) << 16 | d.subsys_vendor as u32,
-            0x3C if d.has_bar0 => 0x0100 | d.irq_line as u32, // pin INTA#
+            0x3C if d.has_bar0 => 0x0100 | self.irq_line(slot, &d) as u32, // pin INTA#
             _ => 0,
         }
     }

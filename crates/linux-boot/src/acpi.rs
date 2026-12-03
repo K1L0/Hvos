@@ -17,10 +17,26 @@ pub const RSDP_OFF: usize = 0x000;
 pub const XSDT_OFF: usize = 0x040;
 pub const FADT_OFF: usize = 0x100;
 pub const MADT_OFF: usize = 0x200;
+pub const DSDT_OFF: usize = 0x300;
+/// AML body of the DSDT: `Scope(\_SB) { Device(PCI0) { _HID = PNP0A03, _UID = 0, _BBN = 0 } }`.
+/// A DSDT is required (without one ACPICA indexes `tables[-1]` in `acpi_tb_load_namespace` once
+/// PCI is built in and oopses) and the PCI0 root device makes Linux scan bus 0 through the
+/// 0xCF8/0xCFC window and route INTx from the Interrupt Line register.
+const DSDT_AML: [u8; 36] = [
+    0x10, 0x23, 0x5C, 0x5F, 0x53, 0x42, 0x5F, // Scope(\_SB_)
+    0x5B, 0x82, 0x1B, b'P', b'C', b'I', b'0', // Device(PCI0)
+    0x08, b'_', b'H', b'I', b'D', 0x0C, 0x41, 0xD0, 0x0A,
+    0x03, // Name(_HID, EisaId("PNP0A03"))
+    0x08, b'_', b'U', b'I', b'D', 0x00, // Name(_UID, 0)
+    0x08, b'_', b'B', b'B', b'N', 0x00, // Name(_BBN, 0)
+];
+pub const DSDT_LEN: usize = HEADER_LEN + DSDT_AML.len();
 
 pub const LAPIC_BASE: u32 = 0xFEE0_0000;
 pub const IOAPIC_BASE: u32 = 0xFEC0_0000;
 pub const PM_TMR_PORT: u32 = 0x608;
+pub const PM1A_EVT_PORT: u32 = 0x600;
+pub const PM1A_CNT_PORT: u32 = 0x604;
 
 const OEM_ID: &[u8; 6] = b"HVOS  ";
 const OEM_TABLE_ID: &[u8; 8] = b"HVOSVM  ";
@@ -64,11 +80,28 @@ pub fn build_tables(out: &mut [u8; ACPI_BLOB_BYTES]) {
     {
         let t = &mut out[FADT_OFF..FADT_OFF + FADT_LEN];
         sdt_header(t, b"FACP", 3);
+        put_u32(t, 40, (ACPI_BASE_GPA + DSDT_OFF as u64) as u32); // DSDT
+        put_u64(t, 140, ACPI_BASE_GPA + DSDT_OFF as u64); // X_DSDT
         put_u16(t, 46, 9); // SCI_INT
+                           // PM1a event/control blocks: required by ACPICA to start the interpreter, which the guest
+                           // needs for PCI INTx (otherwise `can't find IRQ for PCI INT A`). The ports are unclaimed
+                           // (read as ones, writes vanish): SCI_EN reads set, no fixed event is ever raised.
+        put_u32(t, 56, PM1A_EVT_PORT);
+        put_u32(t, 64, PM1A_CNT_PORT);
         put_u32(t, 76, PM_TMR_PORT); // PM_TMR_BLK
+        t[88] = 4; // PM1_EVT_LEN
+        t[89] = 2; // PM1_CNT_LEN
         t[91] = 4; // PM_TMR_LEN
         put_u16(t, 109, 1); // IAPC_BOOT_ARCH: legacy devices present
         put_u32(t, 112, (1 << 0) | (1 << 2)); // WBINVD | PROC_C1
+        fix_checksum(t, 9);
+    }
+
+    // DSDT (empty AML).
+    {
+        let t = &mut out[DSDT_OFF..DSDT_OFF + DSDT_LEN];
+        sdt_header(t, b"DSDT", 2);
+        t[HEADER_LEN..].copy_from_slice(&DSDT_AML);
         fix_checksum(t, 9);
     }
 
@@ -184,6 +217,18 @@ mod tests {
         let m = u64_at(t, 44) - ACPI_BASE_GPA;
         assert_eq!(&b[f as usize..f as usize + 4], b"FACP");
         assert_eq!(&b[m as usize..m as usize + 4], b"APIC");
+    }
+
+    #[test]
+    fn dsdt_referenced_by_fadt() {
+        let b = blob();
+        let d = &b[DSDT_OFF..DSDT_OFF + DSDT_LEN];
+        assert_eq!(&d[0..4], b"DSDT");
+        assert_eq!(u32_at(d, 4) as usize, DSDT_LEN);
+        assert_eq!(sum(d), 0);
+        let f = &b[FADT_OFF..FADT_OFF + FADT_LEN];
+        assert_eq!(u32_at(f, 40) as u64, ACPI_BASE_GPA + DSDT_OFF as u64);
+        assert_eq!(u64_at(f, 140), ACPI_BASE_GPA + DSDT_OFF as u64);
     }
 
     #[test]

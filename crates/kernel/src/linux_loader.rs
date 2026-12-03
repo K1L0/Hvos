@@ -73,6 +73,7 @@ pub fn load_linux_guest(
     initrd: &[u8],
     cmdline: &[u8],
 ) -> Result<(), i64> {
+    dom.pci.set_linux_irq_lines();
     let hhdm = crate::hv::KernelFrames.phys_to_virt(0) as u64;
     let ram = LINUX_GUEST_RAM_BYTES as u64;
 

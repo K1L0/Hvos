@@ -478,6 +478,15 @@ CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
+CONFIG_BLOCK=y
+CONFIG_PCI=y
+CONFIG_PCI_DIRECT=y
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_PCI_LEGACY=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_VIRTIO_CONSOLE=y
 ";
 
 fn nonempty(path: &str) -> bool {
@@ -521,6 +530,20 @@ const REAL_INIT: &str = "#!/bin/busybox sh
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 echo HVOS_REAL_LINUX_READY
+i=0
+while [ $i -lt 100 ]; do
+  blk=0; con=0
+  for d in /sys/bus/virtio/devices/*; do
+    [ -e \"$d\" ] || continue
+    case \"$(cat $d/device 2>/dev/null)\" in
+      0x0002) blk=1 ;;
+      0x0003) con=1 ;;
+    esac
+  done
+  [ $blk = 1 ] && [ $con = 1 ] && { echo HVOS_VIRTIO_PROBE_OK; break; }
+  i=$((i+1))
+  sleep 1
+done
 exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1
 ";
 
