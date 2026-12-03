@@ -1,13 +1,11 @@
 //! Per-domain emulated 16550A UART on COM1 (ports 0x3F8..=0x3FF).
 //!
-//! Transmit-only in practice: bytes written to THR are line-buffered and printed
-//! on the hypervisor serial console as `[linux-ttyS0] (d<id>) <line>`.
+//! Transmit-only in practice: bytes written to THR are printed immediately on
+//! the hypervisor serial console as `[linux-ttyS0] (d<id>) <line>` (prefix opens each line).
 
 /// First and last port of COM1.
 pub const UART_PORT_FIRST: u16 = 0x3F8;
 pub const UART_PORT_LAST: u16 = 0x3FF;
-
-const LINE_CAP: usize = 256;
 
 pub struct Uart16550 {
     pub ier: u8,
@@ -22,8 +20,8 @@ pub struct Uart16550 {
     tx_seen: bool,
     /// Transmit-holding-register-empty interrupt waiting to be reported in IIR.
     thre_pending: bool,
-    line: [u8; LINE_CAP],
-    line_len: usize,
+    /// A `[linux-ttyS0]` line has been opened and not yet terminated.
+    mid_line: bool,
 }
 
 impl Uart16550 {
@@ -40,8 +38,7 @@ impl Uart16550 {
             rx_len: 0,
             tx_seen: false,
             thre_pending: false,
-            line: [0; LINE_CAP],
-            line_len: 0,
+            mid_line: false,
         }
     }
 
@@ -177,24 +174,29 @@ impl Uart16550 {
         self.tx_seen = true;
         match b {
             b'\r' => {}
-            b'\n' => self.flush(dom_id),
-            _ => {
-                self.line[self.line_len] = b;
-                self.line_len += 1;
-                if self.line_len == LINE_CAP - 1 {
-                    self.flush(dom_id);
+            b'\n' => {
+                if !self.mid_line {
+                    arch_x86_64::serial_print!("[linux-ttyS0] (d{}) ", dom_id);
                 }
+                arch_x86_64::serial_println!();
+                self.mid_line = false;
+            }
+            _ => {
+                // Byte-immediate: the prefix opens each line, then bytes go out as they arrive.
+                if !self.mid_line {
+                    arch_x86_64::serial_print!("[linux-ttyS0] (d{}) ", dom_id);
+                    self.mid_line = true;
+                }
+                arch_x86_64::serial_print!("{}", b as char);
             }
         }
     }
 
-    /// Print any buffered partial line.
-    pub fn flush(&mut self, dom_id: u32) {
-        if self.line_len == 0 {
-            return;
+    /// Terminate a partially printed line (guest halted or died mid-line).
+    pub fn flush(&mut self, _dom_id: u32) {
+        if self.mid_line {
+            arch_x86_64::serial_println!();
+            self.mid_line = false;
         }
-        let s = core::str::from_utf8(&self.line[..self.line_len]).unwrap_or("<non-utf8>");
-        arch_x86_64::serial_println!("[linux-ttyS0] (d{}) {}", dom_id, s);
-        self.line_len = 0;
     }
 }

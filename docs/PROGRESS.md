@@ -104,7 +104,7 @@
 ## Batch 14 - MicroVM & Containerized App Foundations
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 14.0 | Live console TX flush + clean shutdown (IRQ 4 fix) | todo | card: docs/cards/14.0.md |
+| 14.0 | Live console TX flush + clean shutdown (IRQ 4 fix) | done | gate 14.0+13.4 pass; prepare_virq drops stale COM1 vec 0x24, UART TX byte-immediate (see DECISIONS) |
 | 14.1 | Multi-extent guest RAM support for virtio | todo | card: docs/cards/14.1.md |
 | 14.2 | Writable virtio-blk (VIRTIO_BLK_T_OUT + FLUSH) | todo | card: docs/cards/14.2.md |
 | 14.3 | virtio-vsock host<->guest transport | todo | card: docs/cards/14.3.md |

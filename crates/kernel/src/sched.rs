@@ -206,6 +206,13 @@ pub(crate) fn prepare_virq(d: &mut Domain) {
     let Some(mut vec) = d.pending_virq else {
         return;
     };
+    // COM1 IRQ 4 is level-like: once the guest clears IER (ttyS0 shutdown) or drains RX,
+    // deassert the stale vector instead of injecting it into a guest with no handler.
+    if vec == COM1_LEGACY_VECTOR && !d.uart.irq_pending() {
+        d.pending_virq = None;
+        disarm_vintr(d);
+        return;
+    }
     // COM1 RX is raised as legacy vector 0x24 (GSI 4); honour an unmasked IOAPIC route.
     if vec == COM1_LEGACY_VECTOR {
         if let Some(routed) = d.ioapic.route_gsi(COM1_GSI) {

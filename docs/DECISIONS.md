@@ -164,3 +164,4 @@
   - `uart16550.rs` line-buffers on newline, so typed characters echo after Enter and terminal CPR escape sequences (`^[[36;24R`) occasionally leak into the prompt line.
   - After `poweroff -f`, Linux unbinds `ttyS0` and enters a vector 36 (COM1 IRQ 4) storm (`call_irq_handler: 0.36 No irq handler for vector`) instead of staying halted; `Ctrl-]` + `vm-kill` cleanly recovers.
 - **Gate:** `bash scripts/gate-13.4.sh` passes after the `shell.rs` fix.
+- 14.0: card Files names crates/uart16550/src/lib.rs, which does not exist; the UART lives in crates/kernel/src/uart16550.rs, so that file is edited instead (plus sched.rs: prepare_virq drops stale COM1 vector 0x24 when uart.irq_pending() is false; shell.rs untouched).
