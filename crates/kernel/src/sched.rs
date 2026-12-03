@@ -414,8 +414,17 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     let (v, irq) = d
                         .virtio
                         .handle_io(d.id, io.port, io.size, io.is_in, data, ram);
-                    if irq.is_some() {
-                        d.pending_virq = irq;
+                    if let Some(raised) = irq {
+                        // PCI INTx: blk on GSI 10, console on GSI 11. A masked pin is not
+                        // delivered; the guest finds the work via ISR/used ring.
+                        let gsi = if raised == crate::virtio::BLK_IRQ {
+                            crate::pci::BLK_GSI
+                        } else {
+                            crate::pci::CONSOLE_GSI
+                        };
+                        if let Some(vec) = d.ioapic.route_gsi(gsi) {
+                            d.pending_virq = Some(vec);
+                        }
                     }
                     v
                 } else {

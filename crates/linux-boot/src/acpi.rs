@@ -11,7 +11,7 @@ pub const RSDP_LEN: usize = 36;
 pub const HEADER_LEN: usize = 36;
 pub const XSDT_LEN: usize = HEADER_LEN + 2 * 8;
 pub const FADT_LEN: usize = 244;
-pub const MADT_LEN: usize = 44 + 8 + 12 + 10;
+pub const MADT_LEN: usize = 44 + 8 + 12 + 10 + 10 + 10;
 
 pub const RSDP_OFF: usize = 0x000;
 pub const XSDT_OFF: usize = 0x040;
@@ -101,6 +101,18 @@ pub fn build_tables(out: &mut [u8; ACPI_BLOB_BYTES]) {
         p[3] = 0; // source IRQ
         put_u32(p, 4, 2); // GSI
         put_u16(p, 8, 0); // flags
+                          // PCI INTx: virtio-blk (IRQ 10) and virtio-console (IRQ 11) wired 1:1 to GSI 10/11,
+                          // active-low level-triggered.
+        let mut p = &mut p[10..];
+        for gsi in [10u8, 11] {
+            p[0] = 2;
+            p[1] = 10;
+            p[2] = 0; // bus
+            p[3] = gsi; // source IRQ
+            put_u32(p, 4, gsi as u32); // GSI
+            put_u16(p, 8, 0x000F); // active low, level triggered
+            p = &mut p[10..];
+        }
         fix_checksum(t, 9);
     }
 
@@ -203,5 +215,9 @@ mod tests {
         assert_eq!(&t[64..70], &[2, 10, 0, 0, 2, 0]);
         assert_eq!(u32_at(t, 68), 2);
         assert_eq!(&t[72..74], &[0, 0]);
+        assert_eq!(&t[74..80], &[2, 10, 0, 10, 10, 0]);
+        assert_eq!(&t[80..84], &[0, 0, 0x0F, 0]);
+        assert_eq!(&t[84..90], &[2, 10, 0, 11, 11, 0]);
+        assert_eq!(&t[90..94], &[0, 0, 0x0F, 0]);
     }
 }

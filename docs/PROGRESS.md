@@ -94,8 +94,8 @@
 ## Batch 13 - PCI IOAPIC IRQs, virtio-backed real Linux, disk root mount
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 13.0 | Host TSC calibration + guest XSAVE/XSETBV | blocked | gate-13.0.sh broken: build_iso passes --dom0-shell to cargo build; impl done+verified by hand-run of its QEMU step (uncommitted) |
-| 13.1 | PCI INTx to IOAPIC routing (pinned ioapic test) | todo | card: docs/cards/13.1.md |
+| 13.0 | Host TSC calibration + guest XSAVE/XSETBV | done | gate-13.0 PASS (committed 2683422; earlier blocked note was stale) |
+| 13.1 | PCI INTx to IOAPIC routing (pinned ioapic test) | done | gate-13.1/13.0/12.4/9.4/12.3 PASS; blk GSI10, console GSI11 via route_gsi; MADT overrides IRQ10/11; PCI line still 0x41/0x42 (gate-9.4 pins it) - see DECISIONS |
 | 13.2 | virtio-blk/console visible to Linux's virtio-pci driver | todo | card: docs/cards/13.2.md |
 | 13.3 | Disk image pipeline + /dev/vda root mount | todo | card: docs/cards/13.3.md |
 | 13.4 | vm-linux-live (human-verified) + regression gate | todo | card: docs/cards/13.4.md |

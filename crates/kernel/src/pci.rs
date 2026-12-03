@@ -9,6 +9,11 @@ use virtio_defs::{VIRTIO_DEV_BLK, VIRTIO_DEV_CONSOLE, VIRTIO_VENDOR_ID, decode_p
 pub const PCI_PORT_FIRST: u16 = 0x0CF8;
 pub const PCI_PORT_LAST: u16 = 0x0CFF;
 
+/// IOAPIC GSI wired to virtio-blk's INTA# line.
+pub const BLK_GSI: u8 = 10;
+/// IOAPIC GSI wired to virtio-console's INTA# line.
+pub const CONSOLE_GSI: u8 = 11;
+
 /// BAR0 of the virtio devices is a 64-byte I/O BAR (bit 0 = I/O space).
 const BAR_IO_MASK: u32 = 0xFFFF_FFC0;
 
