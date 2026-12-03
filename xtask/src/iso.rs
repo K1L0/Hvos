@@ -554,6 +554,7 @@ done
 i=0
 while [ $i -lt 30 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
 /bin/busybox mount -t ext4 -o ro /dev/vda /mnt && cat /mnt/marker
+/bin/busybox mount -o remount,rw /dev/vda /mnt && echo HVOS_BLK_RW_TEST > /mnt/rw_test && /bin/busybox sync && [ $(cat /mnt/rw_test) = HVOS_BLK_RW_TEST ] && echo HVOS_BLK_RW_OK
 exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1
 ";
 

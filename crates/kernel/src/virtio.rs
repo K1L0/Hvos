@@ -26,6 +26,9 @@ pub const VIRTIO_PORT_LAST: u16 = BLK_BASE + 0x3F;
 pub const CONSOLE_IRQ: u8 = 0x41;
 pub const BLK_IRQ: u8 = 0x42;
 
+/// `VIRTIO_BLK_T_FLUSH` request type (virtio spec 5.2.6).
+const BLK_T_FLUSH: u32 = 4;
+
 /// Ramdisk geometry: 128 sectors of 512 bytes = 64 KiB.
 pub const SECTOR_SIZE: usize = 512;
 pub const DISK_SECTORS: u64 = 128;
@@ -280,7 +283,7 @@ impl VirtioConsole {
 pub struct VirtioBlk {
     regs: Regs<1>,
     disk: Option<Box<[u8]>>,
-    /// Read-only frame-backed image (card 13.3): `(ptr, len)`; replaces the ramdisk.
+    /// Writable frame-backed image (cards 13.3/14.2): `(ptr, len)`; replaces the ramdisk.
     image: Option<(*mut u8, usize)>,
 }
 
@@ -293,7 +296,7 @@ impl VirtioBlk {
         }
     }
 
-    /// Serve `len` bytes at `ptr` read-only instead of the ramdisk.
+    /// Serve `len` bytes at `ptr` read/write instead of the ramdisk.
     ///
     /// # Safety
     /// `ptr..ptr+len` must stay valid and unaliased until this device is dropped.
@@ -323,7 +326,6 @@ impl VirtioBlk {
     }
 
     fn process_req(&mut self, ram: &GuestRam) -> Option<u8> {
-        let read_only = self.image.is_some();
         let disk: &mut [u8] = match self.image {
             // SAFETY: guaranteed by `set_readonly_disk`'s contract.
             Some((ptr, len)) => unsafe { core::slice::from_raw_parts_mut(ptr, len) },
@@ -334,7 +336,7 @@ impl VirtioBlk {
         let vq = self.regs.queues[0].as_mut()?;
         let mut done = false;
         while let Some(chain) = next_chain(vq, ram) {
-            let (status, written) = Self::serve(disk, read_only, ram, &chain);
+            let (status, written) = Self::serve(disk, ram, &chain);
             // The status byte is the last descriptor of the chain.
             let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
                 writable && len >= 1 && ram.write(addr, &[status]).is_some()
@@ -354,7 +356,7 @@ impl VirtioBlk {
 
     /// Execute one request chain: `[header, data..., status]`. Returns (status, data bytes
     /// written into guest memory).
-    fn serve(disk: &mut [u8], read_only: bool, ram: &GuestRam, chain: &DescChain) -> (u8, u32) {
+    fn serve(disk: &mut [u8], ram: &GuestRam, chain: &DescChain) -> (u8, u32) {
         let segs = &chain.segs;
         if segs.len() < 2 {
             return (VIRTIO_BLK_S_IOERR, 0);
@@ -372,8 +374,9 @@ impl VirtioBlk {
         let data = &segs[1..segs.len() - 1];
         let is_read = match hdr.req_type {
             VIRTIO_BLK_T_IN => true,
-            VIRTIO_BLK_T_OUT if !read_only => false,
-            VIRTIO_BLK_T_OUT => return (VIRTIO_BLK_S_IOERR, 0),
+            VIRTIO_BLK_T_OUT => false,
+            // Disk is plain memory: every write is already durable.
+            BLK_T_FLUSH => return (VIRTIO_BLK_S_OK, 0),
             _ => return (VIRTIO_BLK_S_UNSUPP, 0),
         };
         let total: u64 = data.iter().map(|s| s.1 as u64).sum();
