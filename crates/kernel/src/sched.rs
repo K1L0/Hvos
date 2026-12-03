@@ -407,20 +407,10 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 };
                 let data = (rax & mask) as u32;
                 let v = if is_virtio {
-                    let total = d.extents.total_bytes();
-                    // Guest RAM is one contiguous extent at GPA 0 (`ram_hpa`).
-                    let ram: &mut [u8] = match d.extents.translate(0, total) {
-                        // SAFETY: the extent was allocated for this domain and is mapped in the
-                        // HHDM; no other reference to it is live while the guest is stopped in
-                        // this IOIO exit (single CPU).
-                        Some(hpa) => unsafe {
-                            core::slice::from_raw_parts_mut((hhdm + hpa) as *mut u8, total as usize)
-                        },
-                        None => &mut [],
-                    };
+                    let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
                     let (v, irq) = d
                         .virtio
-                        .handle_io(d.id, io.port, io.size, io.is_in, data, ram);
+                        .handle_io(d.id, io.port, io.size, io.is_in, data, &ram);
                     if let Some(raised) = irq {
                         // PCI INTx: blk on GSI 10, console on GSI 11. A masked pin is not
                         // delivered; the guest finds the work via ISR/used ring.

@@ -8,6 +8,7 @@ use crate::virtqueue::{DescChain, QUEUE_SIZE, SplitVirtqueue};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
+use gmem::Extents;
 use virtio_defs::{
     VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
     VIRTIO_REG_DEV_CFG, VIRTIO_REG_DEVICE_FEATURES, VIRTIO_REG_DEVICE_STATUS,
@@ -101,12 +102,12 @@ impl<const NQ: usize> Regs<NQ> {
     }
 
     /// Handle a register write. Returns the queue index when `QUEUE_NOTIFY` was written.
-    fn write(&mut self, off: u16, val: u32, ram_bytes: usize) -> Option<u16> {
+    fn write(&mut self, off: u16, val: u32, ram: &GuestRam) -> Option<u16> {
         match off {
             VIRTIO_REG_GUEST_FEATURES => self.guest_features = val,
             VIRTIO_REG_QUEUE_PFN => {
                 if let Some(slot) = self.queues.get_mut(self.queue_sel as usize) {
-                    *slot = SplitVirtqueue::new(val, ram_bytes);
+                    *slot = SplitVirtqueue::new(val, ram);
                 }
             }
             VIRTIO_REG_QUEUE_SELECT => self.queue_sel = val as u16,
@@ -126,7 +127,7 @@ impl<const NQ: usize> Regs<NQ> {
 
 /// Pop the next chain from queue `q`, skipping malformed chains (which `pop_chain` consumes).
 /// `None` once the ring is empty.
-fn next_chain(vq: &mut SplitVirtqueue, ram: &mut [u8]) -> Option<DescChain> {
+fn next_chain(vq: &mut SplitVirtqueue, ram: &GuestRam) -> Option<DescChain> {
     for _ in 0..=QUEUE_SIZE {
         let before = vq.last_avail_idx;
         if let Some(c) = vq.pop_chain(ram) {
@@ -139,14 +140,71 @@ fn next_chain(vq: &mut SplitVirtqueue, ram: &mut [u8]) -> Option<DescChain> {
     None
 }
 
-fn seg_bytes(ram: &[u8], addr: u64, len: u32) -> Option<&[u8]> {
-    let start = usize::try_from(addr).ok()?;
-    ram.get(start..start.checked_add(len as usize)?)
+/// Guest RAM as seen by the devices: GPA accesses walk the domain's RAM extents and go through
+/// the HHDM, so rings and buffers may sit in any extent (or straddle adjacent ones).
+pub struct GuestRam<'a> {
+    extents: &'a Extents,
+    hhdm: u64,
 }
 
-fn seg_bytes_mut(ram: &mut [u8], addr: u64, len: u32) -> Option<&mut [u8]> {
-    let start = usize::try_from(addr).ok()?;
-    ram.get_mut(start..start.checked_add(len as usize)?)
+impl<'a> GuestRam<'a> {
+    pub fn new(extents: &'a Extents, hhdm: u64) -> Self {
+        Self { extents, hhdm }
+    }
+
+    /// True when every byte of `gpa..gpa+len` is guest RAM.
+    pub fn contains(&self, gpa: u64, len: u64) -> bool {
+        self.extents.covers(gpa, len)
+    }
+
+    /// Copy `out.len()` bytes at `gpa` out of guest RAM; `None` (nothing copied) if any byte is unmapped.
+    pub fn read(&self, gpa: u64, out: &mut [u8]) -> Option<()> {
+        if !self.contains(gpa, out.len() as u64) {
+            return None;
+        }
+        let mut done = 0usize;
+        while done < out.len() {
+            let (hpa, n) = self
+                .extents
+                .run(gpa + done as u64, (out.len() - done) as u64)?;
+            let n = n as usize;
+            // SAFETY: `run` returned `n` bytes inside one RAM extent of this domain, mapped in the
+            // HHDM; `out` is a distinct host buffer and the guest is stopped (single CPU).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (self.hhdm + hpa) as *const u8,
+                    out[done..].as_mut_ptr(),
+                    n,
+                );
+            }
+            done += n;
+        }
+        Some(())
+    }
+
+    /// Copy `data` into guest RAM at `gpa`; `None` (nothing written) if any byte is unmapped.
+    pub fn write(&self, gpa: u64, data: &[u8]) -> Option<()> {
+        if !self.contains(gpa, data.len() as u64) {
+            return None;
+        }
+        let mut done = 0usize;
+        while done < data.len() {
+            let (hpa, n) = self
+                .extents
+                .run(gpa + done as u64, (data.len() - done) as u64)?;
+            let n = n as usize;
+            // SAFETY: as in `read`; the destination run lies inside one RAM extent of this domain.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data[done..].as_ptr(),
+                    (self.hhdm + hpa) as *mut u8,
+                    n,
+                );
+            }
+            done += n;
+        }
+        Some(())
+    }
 }
 
 /// Legacy `virtio-console`: queue 0 = RX (never filled), queue 1 = TX (logged).
@@ -167,18 +225,18 @@ impl VirtioConsole {
         size: u8,
         is_in: bool,
         val: u32,
-        ram: &mut [u8],
+        ram: &GuestRam,
     ) -> (u32, Option<u8>) {
         if is_in {
             return (self.regs.read(off, size, &[]), None);
         }
-        match self.regs.write(off, val, ram.len()) {
+        match self.regs.write(off, val, ram) {
             Some(1) => (0, self.process_tx(dom_id, ram)),
             _ => (0, None),
         }
     }
 
-    fn process_tx(&mut self, dom_id: u32, ram: &mut [u8]) -> Option<u8> {
+    fn process_tx(&mut self, dom_id: u32, ram: &GuestRam) -> Option<u8> {
         let vq = self.regs.queues[1].as_mut()?;
         let mut done = false;
         while let Some(chain) = next_chain(vq, ram) {
@@ -188,13 +246,13 @@ impl VirtioConsole {
                 if writable {
                     continue; // TX buffers are device-readable
                 }
-                let Some(bytes) = seg_bytes(ram, addr, len) else {
+                let want = (len as usize).min(MAX_LOG_BYTES - n);
+                let mut buf = [0u8; MAX_LOG_BYTES];
+                if ram.read(addr, &mut buf[..want]).is_none() {
                     continue;
-                };
+                }
+                let bytes = &buf[..want];
                 for &b in bytes {
-                    if n >= MAX_LOG_BYTES {
-                        break;
-                    }
                     n += 1;
                     msg.push(match b {
                         0x20..=0x7E => b as char,
@@ -249,7 +307,7 @@ impl VirtioBlk {
         size: u8,
         is_in: bool,
         val: u32,
-        ram: &mut [u8],
+        ram: &GuestRam,
     ) -> (u32, Option<u8>) {
         if is_in {
             let sectors = self
@@ -258,13 +316,13 @@ impl VirtioBlk {
             let cfg = sectors.to_le_bytes();
             return (self.regs.read(off, size, &cfg), None);
         }
-        match self.regs.write(off, val, ram.len()) {
+        match self.regs.write(off, val, ram) {
             Some(0) => (0, self.process_req(ram)),
             _ => (0, None),
         }
     }
 
-    fn process_req(&mut self, ram: &mut [u8]) -> Option<u8> {
+    fn process_req(&mut self, ram: &GuestRam) -> Option<u8> {
         let read_only = self.image.is_some();
         let disk: &mut [u8] = match self.image {
             // SAFETY: guaranteed by `set_readonly_disk`'s contract.
@@ -279,7 +337,7 @@ impl VirtioBlk {
             let (status, written) = Self::serve(disk, read_only, ram, &chain);
             // The status byte is the last descriptor of the chain.
             let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
-                writable && len >= 1 && seg_bytes_mut(ram, addr, 1).map(|s| s[0] = status).is_some()
+                writable && len >= 1 && ram.write(addr, &[status]).is_some()
             });
             let written = if ok { written + 1 } else { 0 };
             if vq.push_used(ram, chain.head, written).is_some() {
@@ -296,15 +354,16 @@ impl VirtioBlk {
 
     /// Execute one request chain: `[header, data..., status]`. Returns (status, data bytes
     /// written into guest memory).
-    fn serve(disk: &mut [u8], read_only: bool, ram: &mut [u8], chain: &DescChain) -> (u8, u32) {
+    fn serve(disk: &mut [u8], read_only: bool, ram: &GuestRam, chain: &DescChain) -> (u8, u32) {
         let segs = &chain.segs;
         if segs.len() < 2 {
             return (VIRTIO_BLK_S_IOERR, 0);
         }
         let (haddr, hlen, hwritable) = segs[0];
-        let Some(h) = seg_bytes(ram, haddr, hlen).filter(|h| h.len() >= 16 && !hwritable) else {
+        let mut h = [0u8; 16];
+        if hwritable || hlen < 16 || ram.read(haddr, &mut h).is_none() {
             return (VIRTIO_BLK_S_IOERR, 0);
-        };
+        }
         let hdr = VirtioBlkReqHdr {
             req_type: u32::from_le_bytes([h[0], h[1], h[2], h[3]]),
             reserved: u32::from_le_bytes([h[4], h[5], h[6], h[7]]),
@@ -334,16 +393,13 @@ impl VirtioBlk {
         let mut pos = start as usize;
         for &(addr, len, _) in data {
             let n = len as usize;
-            if is_read {
-                let Some(dst) = seg_bytes_mut(ram, addr, len) else {
-                    return (VIRTIO_BLK_S_IOERR, 0);
-                };
-                dst.copy_from_slice(&disk[pos..pos + n]);
+            let ok = if is_read {
+                ram.write(addr, &disk[pos..pos + n]).is_some()
             } else {
-                let Some(src) = seg_bytes(ram, addr, len) else {
-                    return (VIRTIO_BLK_S_IOERR, 0);
-                };
-                disk[pos..pos + n].copy_from_slice(src);
+                ram.read(addr, &mut disk[pos..pos + n]).is_some()
+            };
+            if !ok {
+                return (VIRTIO_BLK_S_IOERR, 0);
             }
             pos += n;
         }
@@ -374,7 +430,7 @@ impl VirtioDevices {
         size: u8,
         is_in: bool,
         val: u32,
-        ram: &mut [u8],
+        ram: &GuestRam,
     ) -> (u32, Option<u8>) {
         if port >= BLK_BASE {
             self.blk.handle_io(port - BLK_BASE, size, is_in, val, ram)

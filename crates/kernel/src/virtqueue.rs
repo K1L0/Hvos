@@ -3,6 +3,7 @@
 //! All accesses go through checked slice indexing on the domain's RAM, so a
 //! hostile guest can never make the walker touch memory outside `0..ram.len()`.
 
+use crate::virtio::GuestRam;
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 use virtio_defs::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtqUsedElem, used_ring_offset};
@@ -29,27 +30,26 @@ pub struct SplitVirtqueue {
     pub last_avail_idx: u16,
 }
 
-fn rd_u16(ram: &[u8], off: usize) -> Option<u16> {
-    let b = ram.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([b[0], b[1]]))
+fn rd_u16(ram: &GuestRam, off: usize) -> Option<u16> {
+    let mut b = [0u8; 2];
+    ram.read(off as u64, &mut b)?;
+    Some(u16::from_le_bytes(b))
 }
 
-fn rd_u32(ram: &[u8], off: usize) -> Option<u32> {
-    let b = ram.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+fn rd_u32(ram: &GuestRam, off: usize) -> Option<u32> {
+    let mut b = [0u8; 4];
+    ram.read(off as u64, &mut b)?;
+    Some(u32::from_le_bytes(b))
 }
 
-fn rd_u64(ram: &[u8], off: usize) -> Option<u64> {
-    let b = ram.get(off..off.checked_add(8)?)?;
-    let mut a = [0u8; 8];
-    a.copy_from_slice(b);
-    Some(u64::from_le_bytes(a))
+fn rd_u64(ram: &GuestRam, off: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    ram.read(off as u64, &mut b)?;
+    Some(u64::from_le_bytes(b))
 }
 
-fn wr(ram: &mut [u8], off: usize, bytes: &[u8]) -> Option<()> {
-    ram.get_mut(off..off.checked_add(bytes.len())?)?
-        .copy_from_slice(bytes);
-    Some(())
+fn wr(ram: &GuestRam, off: usize, bytes: &[u8]) -> Option<()> {
+    ram.write(off as u64, bytes)
 }
 
 impl SplitVirtqueue {
@@ -59,14 +59,14 @@ impl SplitVirtqueue {
     }
 
     /// Create a queue at `pfn` (`gpa >> 12`); `None` when the pfn is zero or the
-    /// entire ring does not lie inside `0..ram_bytes`.
-    pub fn new(pfn: u32, ram_bytes: usize) -> Option<Self> {
+    /// entire ring is not mapped by the domain's RAM extents.
+    pub fn new(pfn: u32, ram: &GuestRam) -> Option<Self> {
         if pfn == 0 {
             return None;
         }
         let base = (pfn as usize).checked_mul(4096)?;
         let end = base.checked_add(Self::footprint(QUEUE_SIZE))?;
-        if end > ram_bytes {
+        if !ram.contains(base as u64, (end - base) as u64) {
             return None;
         }
         Some(Self {
@@ -91,7 +91,7 @@ impl SplitVirtqueue {
     /// Pop the next available descriptor chain, or `None` when the ring is empty
     /// or the chain is malformed (out-of-range descriptor/buffer, loop).
     /// A malformed chain is consumed so the device does not spin on it.
-    pub fn pop_chain(&mut self, ram: &mut [u8]) -> Option<DescChain> {
+    pub fn pop_chain(&mut self, ram: &GuestRam) -> Option<DescChain> {
         let size = self.size as usize;
         let avail = self.avail_off();
         let avail_idx = rd_u16(ram, avail + 2)?;
@@ -113,8 +113,7 @@ impl SplitVirtqueue {
             let len = rd_u32(ram, d + 8)?;
             let flags = rd_u16(ram, d + 12)?;
             let next = rd_u16(ram, d + 14)?;
-            let end = addr.checked_add(len as u64)?;
-            if end > ram.len() as u64 {
+            if !ram.contains(addr, len as u64) {
                 return None;
             }
             segs.push((addr, len, flags & VIRTQ_DESC_F_WRITE != 0));
@@ -128,7 +127,7 @@ impl SplitVirtqueue {
     }
 
     /// Publish a completed chain in the used ring.
-    pub fn push_used(&mut self, ram: &mut [u8], head_idx: u16, written_len: u32) -> Option<()> {
+    pub fn push_used(&mut self, ram: &GuestRam, head_idx: u16, written_len: u32) -> Option<()> {
         let used = self.used_off();
         let idx = rd_u16(ram, used + 2)?;
         let slot = used + 4 + (idx as usize % self.size as usize) * 8;

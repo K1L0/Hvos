@@ -87,6 +87,38 @@ impl Extents {
         None
     }
 
+    /// Longest run starting at `gpa` that lies in ONE extent, capped at `max_len`.
+    /// Returns `(hpa, run_len)`; `None` when `gpa` is unmapped or `max_len == 0`.
+    pub fn run(&self, gpa: u64, max_len: u64) -> Option<(u64, u64)> {
+        if max_len == 0 {
+            return None;
+        }
+        for e in &self.entries[..self.count] {
+            if gpa >= e.gpa && gpa - e.gpa < e.len {
+                let off = gpa - e.gpa;
+                let hpa = e.hpa.checked_add(off)?;
+                return Some((hpa, max_len.min(e.len - off)));
+            }
+        }
+        None
+    }
+
+    /// True when every byte of `gpa..gpa+len` is mapped, possibly spanning several
+    /// extents. An empty range is trivially covered.
+    pub fn covers(&self, gpa: u64, len: u64) -> bool {
+        let Some(end) = gpa.checked_add(len) else {
+            return false;
+        };
+        let mut cur = gpa;
+        while cur < end {
+            match self.run(cur, end - cur) {
+                Some((_, n)) => cur += n,
+                None => return false,
+            }
+        }
+        true
+    }
+
     pub fn contains(&self, gpa: u64, len: u64) -> bool {
         self.translate(gpa, len).is_some()
     }
@@ -147,4 +179,68 @@ pub fn zero_guest(
         len -= chunk as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod multi_extent_tests {
+    use super::*;
+    /// Two non-contiguous extents: GPA 0..0x4000 -> HPA 0x10000, GPA 0x10000..0x12000 -> HPA 0x80000.
+    fn two() -> Extents {
+        let mut ex = Extents::new();
+        ex.add(Extent {
+            gpa: 0,
+            hpa: 0x10000,
+            len: 0x4000,
+        })
+        .unwrap();
+        ex.add(Extent {
+            gpa: 0x10000,
+            hpa: 0x80000,
+            len: 0x2000,
+        })
+        .unwrap();
+        ex
+    }
+
+    #[test]
+    fn gpa_to_hva_across_two_extents() {
+        let ex = two();
+        assert_eq!(ex.run(0x100, 0x10), Some((0x10100, 0x10)));
+        assert_eq!(ex.run(0x10010, 0x20), Some((0x80010, 0x20)));
+        // run is clipped at the extent end
+        assert_eq!(ex.run(0x3ff0, 0x100), Some((0x13ff0, 0x10)));
+        // hole between the extents, and past the end
+        assert_eq!(ex.run(0x4000, 8), None);
+        assert_eq!(ex.run(0x12000, 8), None);
+        assert_eq!(ex.run(0x100, 0), None);
+    }
+
+    #[test]
+    fn covers_requires_every_byte_mapped() {
+        let ex = two();
+        assert!(ex.covers(0, 0x4000));
+        assert!(ex.covers(0x10000, 0x2000));
+        assert!(ex.covers(0x5000, 0)); // empty
+        assert!(!ex.covers(0x3ff0, 0x20)); // crosses into the hole
+        assert!(!ex.covers(0xff00, 0x200));
+        assert!(!ex.covers(u64::MAX - 4, 16));
+
+        // Adjacent-in-GPA but not-in-HPA extents are covered as one range.
+        let mut adj = Extents::new();
+        adj.add(Extent {
+            gpa: 0,
+            hpa: 0x40000,
+            len: 0x1000,
+        })
+        .unwrap();
+        adj.add(Extent {
+            gpa: 0x1000,
+            hpa: 0x20000,
+            len: 0x1000,
+        })
+        .unwrap();
+        assert!(adj.covers(0xff0, 0x20));
+        assert_eq!(adj.run(0xff0, 0x20), Some((0x40ff0, 0x10)));
+        assert_eq!(adj.run(0x1000, 0x10), Some((0x20000, 0x10)));
+    }
 }
