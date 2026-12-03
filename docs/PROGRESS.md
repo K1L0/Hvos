@@ -100,3 +100,13 @@
 | 13.3 | Disk image pipeline + /dev/vda root mount | done | gate-13.3 PASS; ext2 image behind virtio-blk, frame-tracked, _PRT in DSDT, 64 MiB contiguous guest RAM - see DECISIONS |
 | 13.4 | vm-linux-live (human-verified) + regression gate | done | gate-13.4/13.3/12.4 PASS; vm-linux-live added (shell.rs); interactive path pending human verification per 13.4.md (see DECISIONS) |
 | 13.5 | Docs + Batch 3-13 regression | done | gate-13.5 PASS; 5 docs updated; BATCH 13 COMPLETE. NB: gate-13.5's `1[0-2]\.` arg is quoted so gate-all.sh matches nothing ("no gates found"); 10-12 were run by hand instead |
+
+## Batch 14 - MicroVM & Containerized App Foundations
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 14.0 | Live console TX flush + clean shutdown (IRQ 4 fix) | todo | card: docs/cards/14.0.md |
+| 14.1 | Multi-extent guest RAM support for virtio | todo | card: docs/cards/14.1.md |
+| 14.2 | Writable virtio-blk (VIRTIO_BLK_T_OUT + FLUSH) | todo | card: docs/cards/14.2.md |
+| 14.3 | virtio-vsock host<->guest transport | todo | card: docs/cards/14.3.md |
+| 14.4 | MicroVM app runner (vm-app) | todo | card: docs/cards/14.4.md |
+| 14.5 | Docs + Batch 3-14 full regression | todo | card: docs/cards/14.5.md |
