@@ -30,7 +30,7 @@ pub fn config_byte(i: u32) -> u8 {
     }
 }
 
-fn put_hdr(out: &mut [u8], ty: u32, req: &[u8]) {
+pub(crate) fn put_hdr(out: &mut [u8], ty: u32, req: &[u8]) {
     out[..HDR_LEN].fill(0);
     out[0..4].copy_from_slice(&ty.to_le_bytes());
     let flags = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);

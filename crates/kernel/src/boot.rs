@@ -3,7 +3,7 @@
 //! The statics are placed in the `.requests` section (bounded by the start/end
 //! markers) so Limine can find and fill them in before jumping to `_start`.
 
-use limine::request::{HhdmRequest, MemmapRequest, RsdpRequest};
+use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, RsdpRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 /// Request base revision 6 (the crate's `MAX_SUPPORTED`).
@@ -34,6 +34,11 @@ pub static RSDP: RsdpRequest = RsdpRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 pub static MODULES: limine::request::ModulesRequest = limine::request::ModulesRequest::new();
+
+/// Request the host framebuffer (the target of virtio-gpu scanout flushes).
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 
 /// Limine must ignore requests before this marker.
 #[used]

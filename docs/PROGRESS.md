@@ -115,7 +115,7 @@
 | ID | Task | Status | Notes |
 |---|---|---|---|
 | 15.0 | Modern VirtIO 1.0 PCI transport + virtio-gpu skeleton | done | gate-15.0 PASS; virtio-modern crate, gpu 00:04.0 1af4:1050 GSI 13, GET_DISPLAY_INFO, HVOS_GPU_PROBE_OK, mem free identical |
-| 15.1 | virtio-gpu 2D scanout blit to host Limine framebuffer | todo | card: docs/cards/15.1.md |
+| 15.1 | virtio-gpu 2D scanout blit to host Limine framebuffer | done | gate-15.1 PASS; gpu2d.rs (7 cmds, SG backing, heap-only), Limine FB blit, fb-fill -> HVOS_GPU_SCANOUT_OK, mem free identical (115851); gate-14.3 vsock already failing at baseline |
 | 15.2 | virtio-input keyboard/pointer device | todo | card: docs/cards/15.2.md |
 | 15.3 | Graphical Linux app runner (vm-gfx) | todo | card: docs/cards/15.3.md |
 | 15.4 | Docs + fast parallel Batch 14-15 regression | todo | card: docs/cards/15.4.md |

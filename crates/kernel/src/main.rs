@@ -15,6 +15,8 @@ mod echo;
 #[cfg(not(test))]
 mod event;
 #[cfg(not(test))]
+mod fb;
+#[cfg(not(test))]
 mod grant;
 #[cfg(not(test))]
 mod guest;

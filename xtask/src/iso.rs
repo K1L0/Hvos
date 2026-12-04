@@ -503,6 +503,7 @@ CONFIG_VSOCKETS=y
 CONFIG_VIRTIO_VSOCKETS=y
 CONFIG_SHMEM=y
 CONFIG_FB=y
+CONFIG_FB_DEVICE=y
 CONFIG_DRM=y
 CONFIG_DRM_FBDEV_EMULATION=y
 CONFIG_DRM_VIRTIO_GPU=y
@@ -596,6 +597,7 @@ while [ $i -lt 60 ] && [ $g = 0 ]; do
   [ $g = 1 ] || { i=$((i+1)); sleep 1; }
 done
 [ $g = 1 ] && echo HVOS_GPU_PROBE_OK
+[ $g = 1 ] && /bin/fb-fill && echo HVOS_GPU_SCANOUT_OK
 exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1
 ";
 
@@ -645,10 +647,66 @@ fn build_vsock_ping() -> Result<Vec<u8>, String> {
     fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
 }
 
+/// Guest-side framebuffer exerciser for `/init`: paints a non-zero gradient into `/dev/fb0` with
+/// `write(2)` (the DRM fbdev emulation turns that into a damage flush: `TRANSFER_TO_HOST_2D` +
+/// `RESOURCE_FLUSH` on virtio-gpu), pans the display, then gives the dirty worker time to run.
+/// Compiled with the host `gcc -static` while building the initramfs.
+const FB_FILL_C: &str = r#"#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/fb.h>
+int main(void) {
+    struct fb_var_screeninfo v;
+    struct fb_fix_screeninfo f;
+    uint8_t *buf;
+    size_t size, done = 0;
+    unsigned x, y;
+    int fd;
+    alarm(20);
+    fd = open("/dev/fb0", O_RDWR);
+    if (fd < 0) { perror("open /dev/fb0"); return 1; }
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &v) < 0 || ioctl(fd, FBIOGET_FSCREENINFO, &f) < 0) {
+        perror("fb ioctl"); return 1;
+    }
+    if (v.bits_per_pixel != 32) { fputs("fb is not 32bpp\n", stderr); return 1; }
+    size = (size_t)f.line_length * v.yres;
+    buf = malloc(size);
+    if (!buf) return 1;
+    for (y = 0; y < v.yres; y++) {
+        uint32_t *row = (uint32_t *)(buf + (size_t)y * f.line_length);
+        for (x = 0; x < v.xres; x++)
+            row[x] = 0x00400000u | ((x * 255 / v.xres) << 8) | (y * 255 / v.yres);
+    }
+    while (done < size) {
+        ssize_t n = write(fd, buf + done, size - done);
+        if (n <= 0) { perror("fb write"); return 1; }
+        done += (size_t)n;
+    }
+    v.yoffset = 0;
+    if (ioctl(fd, FBIOPAN_DISPLAY, &v) < 0) perror("FBIOPAN_DISPLAY");
+    usleep(1000000);
+    printf("fb painted %ux%u\n", v.xres, v.yres);
+    return 0;
+}
+"#;
+
+/// Compile [`FB_FILL_C`] into `target/linux-guest/fb-fill` and return the ELF bytes.
+fn build_fb_fill() -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/fb-fill.c");
+    let bin = format!("{LINUX_GUEST_DIR}/fb-fill");
+    fs::write(&src, FB_FILL_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    run_cmd("gcc", &["-static", "-Os", "-s", "-o", &bin, &src])?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
+
 /// Static BusyBox initramfs: `/init`, `/bin/busybox` plus applet symlinks, and basic nodes.
 fn build_real_initramfs() -> Result<Vec<u8>, String> {
     let busybox = fs::read(BUSYBOX).map_err(|e| format!("failed to read {BUSYBOX}: {e}"))?;
     let vsock_ping = build_vsock_ping()?;
+    let fb_fill = build_fb_fill()?;
     let mut out = Vec::new();
     let mut ino = 1;
     let mut next = || {
@@ -669,6 +727,7 @@ fn build_real_initramfs() -> Result<Vec<u8>, String> {
         (0, 0),
         next(),
     );
+    cpio_node(&mut out, "bin/fb-fill", &fb_fill, 0o100755, (0, 0), next());
     for applet in [
         "sh", "mount", "umount", "sync", "uname", "echo", "poweroff", "halt", "cat", "ls", "dmesg",
         "sleep",

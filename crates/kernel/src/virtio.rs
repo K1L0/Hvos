@@ -19,6 +19,7 @@ use virtio_defs::{
     VIRTIO_REG_QUEUE_PFN, VIRTIO_REG_QUEUE_SELECT, VIRTIO_REG_QUEUE_SIZE, VirtioBlkReqHdr,
 };
 use virtio_modern::gpu;
+use virtio_modern::gpu2d::{self, Gpu2d, GuestMem};
 use virtio_modern::{self as vm, CommonCfg, Event};
 
 /// I/O window of the console and of the blk device.
@@ -216,6 +217,12 @@ impl<'a> GuestRam<'a> {
             done += n;
         }
         Some(())
+    }
+}
+
+impl GuestMem for GuestRam<'_> {
+    fn read(&self, gpa: u64, out: &mut [u8]) -> Option<()> {
+        GuestRam::read(self, gpa, out)
     }
 }
 
@@ -636,6 +643,8 @@ pub struct VirtioGpu {
     cfg: CommonCfg<2>,
     isr: u8,
     queues: [Option<SplitVirtqueue>; 2],
+    /// 2D resources, scanout and flush statistics (15.1).
+    pub g2d: Gpu2d,
 }
 
 impl VirtioGpu {
@@ -644,6 +653,7 @@ impl VirtioGpu {
             cfg: CommonCfg::new(vm::VIRTIO_F_VERSION_1),
             isr: 0,
             queues: [const { None }; 2],
+            g2d: Gpu2d::new(),
         }
     }
 
@@ -651,6 +661,7 @@ impl VirtioGpu {
         self.cfg.reset();
         self.isr = 0;
         self.queues = [const { None }; 2];
+        self.g2d.reset();
     }
 
     /// Read `size` bytes at BAR offset `off`.
@@ -718,21 +729,38 @@ impl VirtioGpu {
         };
         let mut done = false;
         while let Some(chain) = next_chain(vq, ram) {
-            // Concatenate the device-readable segments (header + payload, bounded).
-            let mut req = [0u8; 64];
-            let mut have = 0usize;
+            // Concatenate the device-readable segments (header + payload, bounded; the
+            // largest legal request is ATTACH_BACKING with `MAX_BACKING_ENTRIES` entries).
+            let mut req: Vec<u8> = Vec::new();
             for &(addr, len, writable) in &chain.segs {
-                if writable || have == req.len() {
+                if writable {
                     continue;
                 }
-                let n = (len as usize).min(req.len() - have);
-                if ram.read(addr, &mut req[have..have + n]).is_none() {
+                let n = (len as usize).min(gpu2d::MAX_REQ_LEN - req.len());
+                let at = req.len();
+                if n == 0 || req.try_reserve(n).is_err() {
                     break;
                 }
-                have += n;
+                req.resize(at + n, 0);
+                if ram.read(addr, &mut req[at..]).is_none() {
+                    req.truncate(at);
+                    break;
+                }
             }
             let mut resp = [0u8; gpu::DISPLAY_INFO_LEN];
-            let rlen = gpu::handle_ctrl(&req[..have], &mut resp);
+            let before = self.g2d.stats.nonzero_px;
+            let g2d = &mut self.g2d;
+            let rlen = crate::fb::with_host_fb(|fb| g2d.handle_ctrl(&req, ram, fb, &mut resp));
+            if before == 0 && self.g2d.stats.nonzero_px != 0 {
+                let s = &self.g2d.stats;
+                arch_x86_64::serial_println!(
+                    "[virtio-gpu] scanout flush: flushes={} px={} nonzero={} checksum=0x{:08x}",
+                    s.flushes,
+                    s.blit_px,
+                    s.nonzero_px,
+                    s.checksum
+                );
+            }
             // Scatter the reply over the device-writable segments.
             let mut sent = 0usize;
             for &(addr, len, writable) in &chain.segs {

@@ -6,7 +6,10 @@
 //! replies. The hypervisor wires these to a BAR that is never mapped, so every guest access
 //! is an `#NPF` that gets decoded and emulated.
 
+extern crate alloc;
+
 pub mod gpu;
+pub mod gpu2d;
 pub mod mmio;
 
 /// Feature bit 32: the device follows the VirtIO 1.0 specification.
