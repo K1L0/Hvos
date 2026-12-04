@@ -54,6 +54,9 @@ const DUAL_LEFT_ARGB: u32 = 0x0022_AAFF;
 const DUAL_RIGHT: (u32, u32, u32, u32) = (660, 60, 600, 680);
 const DUAL_RIGHT_ARGB: u32 = 0x00FF_8800;
 const BORDER_PX: u32 = 4;
+/// `vm-desktop` panes (card 17.3): below the status bar (rows 0..36); borders span rows 44..752.
+const DESK_LEFT: (u32, u32, u32, u32) = (20, 48, 600, 700);
+const DESK_RIGHT: (u32, u32, u32, u32) = (660, 48, 600, 700);
 /// `vm-app-gui` trust borders: blue (left, `app-gfx.img`) and emerald (right, `app-gfx-alt.img`),
 /// each with a brighter variant drawn while that window has the input focus.
 const GUI_LEFT_ARGB: u32 = DUAL_LEFT_ARGB;
@@ -737,6 +740,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-app-gui",
         usage: "vm-app-gui",
         help: "run app-gfx.img (left, blue border) and app-gfx-alt.img (right, green border) side by side, switch the highlighted focus, then destroy both",
+    },
+    CmdSpec {
+        name: "vm-desktop",
+        usage: "vm-desktop",
+        help: "interactive desktop: status bar + app-gfx (left, blue) and app-gfx-alt (right, emerald), live host PS/2 polling, F1/F2 and click focus switches, then destroy both",
     },
     CmdSpec {
         name: "win-focus",
@@ -1840,6 +1848,222 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-desktop` (card 17.3): the interactive side-by-side session. Boots `app-gfx.img`
+    /// (left pane, blue border) and `app-gfx-alt.img` (right pane, emerald border) under the
+    /// top status bar, drives the host HID bridge (live i8042 polling plus a scripted
+    /// F1/F2/click sequence) across focus changes, then runs both apps to exit. The focus is
+    /// always cleared and both domains are always destroyed.
+    fn vm_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let a = self.spawn_linux_app(
+            b"desk-left",
+            LINUX_DISK_GFX,
+            Some((DESK_LEFT, GUI_LEFT_ARGB)),
+        )?;
+        let b = match self.spawn_linux_app(
+            b"desk-right",
+            LINUX_DISK_GFX_ALT,
+            Some((DESK_RIGHT, GUI_RIGHT_ARGB)),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, a as u64, 0);
+                return Err(e);
+            }
+        };
+        let res = Self::run_desktop(a, b, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let da = hc(Hc::DomDestroy, a as u64, 0);
+        let db = hc(Hc::DomDestroy, b as u64, 0);
+        let (px_a, px_b) = res?;
+        if da < 0 {
+            return Err(errmsg(da));
+        }
+        if db < 0 {
+            return Err(errmsg(db));
+        }
+        let _ = writeln!(out, "desk-left px={px_a} desk-right px={px_b}");
+        let _ = writeln!(out, "HVOS_DESKTOP_LIVE_OK");
+        Ok(())
+    }
+
+    /// Repaints both window borders (the focused one highlighted) and the status bar badges
+    /// for the current focus (`slot` 0 = left, 1 = right).
+    fn desk_paint(a: i64, b: i64, focus: Option<usize>) -> Result<(), CmdError> {
+        let (la, lb) = (
+            if focus == Some(0) {
+                GUI_LEFT_FOCUS_ARGB
+            } else {
+                GUI_LEFT_ARGB
+            },
+            if focus == Some(1) {
+                GUI_RIGHT_FOCUS_ARGB
+            } else {
+                GUI_RIGHT_ARGB
+            },
+        );
+        Self::set_viewport(a, DESK_LEFT, la)?;
+        Self::set_viewport(b, DESK_RIGHT, lb)?;
+        let written = hc3(Hc::DomSetFocus, a as u64, FOCUS_DRAW_BAR, b as u64);
+        if written < 0 {
+            return Err(errmsg(written));
+        }
+        if written == 0 {
+            return Err(CmdError::Msg("desktop: status bar drew no pixels"));
+        }
+        Ok(())
+    }
+
+    /// Polls the host i8042 and, when the bridge changed the focus, repaints the badge and
+    /// borders. Returns true when a repaint happened.
+    fn desk_sync(
+        br: &mut HidBridge,
+        drawn: &mut Option<usize>,
+        a: i64,
+        b: i64,
+    ) -> Result<bool, CmdError> {
+        br.pump_host()?;
+        Self::desk_resync(br, drawn, a, b)
+    }
+
+    fn desk_resync(
+        br: &HidBridge,
+        drawn: &mut Option<usize>,
+        a: i64,
+        b: i64,
+    ) -> Result<bool, CmdError> {
+        if br.focus == *drawn {
+            return Ok(false);
+        }
+        Self::desk_paint(a, b, br.focus)?;
+        *drawn = br.focus;
+        Ok(true)
+    }
+
+    fn run_desktop(a: i64, b: i64, out: &mut dyn Write) -> Result<(u64, u64), CmdError> {
+        let mut br = HidBridge::new([(a as u64, DESK_LEFT), (b as u64, DESK_RIGHT)]);
+        // Initial state: left window focused, bar and borders drawn for d{a} / d{b}.
+        br.focus_slot(0)?;
+        Self::desk_paint(a, b, br.focus)?;
+        let mut drawn = br.focus;
+        let _ = writeln!(out, "desktop: bar drawn for d{a} d{b}, focus=left");
+        let mut switches = 0u32;
+        // Both guests must be drawing (virtio-input armed); the host i8042 is polled each slice.
+        let mut slices = 0u32;
+        while Self::flushed_px(a)? == 0 || Self::flushed_px(b)? == 0 {
+            for id in [a, b] {
+                if Self::is_dying(id)? {
+                    return Err(CmdError::Msg("desktop app exited before the input test"));
+                }
+                let r = hc(Hc::DomUnpause, id as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            switches += u32::from(Self::desk_sync(&mut br, &mut drawn, a, b)?);
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("desktop apps did not start drawing"));
+            }
+        }
+        // Live keystrokes may already have moved the focus: the scripted checks need a known
+        // start, so re-focus the left window and compare event deltas from here.
+        if br.focus != Some(0) {
+            br.focus_slot(0)?;
+            switches += u32::from(Self::desk_resync(&br, &mut drawn, a, b)?);
+        }
+        let (ea0, eb0) = (Self::input_events(a)?, Self::input_events(b)?);
+        let (k0, p0, h0, f0) = (br.keys_fwd, br.ptr_fwd, br.hotkeys, br.auto_focus);
+        let mut step = |br: &mut HidBridge,
+                        what: &str,
+                        bytes: &[u8],
+                        aux: bool,
+                        want_focus: Option<usize>,
+                        want: (i64, i64)|
+         -> Result<(), CmdError> {
+            for &x in bytes {
+                br.feed(x, aux)?;
+            }
+            switches += u32::from(Self::desk_resync(br, &mut drawn, a, b)?);
+            let (ea, eb) = (Self::input_events(a)?, Self::input_events(b)?);
+            let _ = writeln!(
+                out,
+                "desktop {what}: focus={:?} left=+{} right=+{}",
+                br.focus,
+                ea - ea0,
+                eb - eb0
+            );
+            if br.focus != want_focus || (ea - ea0, eb - eb0) != want {
+                return Err(CmdError::Msg("desktop input misrouted"));
+            }
+            Ok(())
+        };
+        step(&mut br, "F1", &[0x3B, 0xBB], false, Some(0), (0, 0))?;
+        step(&mut br, "Enter", &[0x1C, 0x9C], false, Some(0), (4, 0))?;
+        step(&mut br, "F2", &[0x3C, 0xBC], false, Some(1), (4, 0))?;
+        step(&mut br, "Space", &[0x39, 0xB9], false, Some(1), (4, 4))?;
+        // The cursor starts mid-screen, in the gap between the panes; two packets move it into
+        // the left pane, which is not forwarded while the right window has focus.
+        let mut moves = [0u8; 6];
+        moves[..3].copy_from_slice(&virtio_input::mouse_bytes(-160, 0, false));
+        moves[3..].copy_from_slice(&virtio_input::mouse_bytes(-160, 0, false));
+        step(&mut br, "ptr-move", &moves, true, Some(1), (4, 4))?;
+        // Click-to-focus: the left window takes the focus, then gets press + release.
+        let mut click = [0u8; 6];
+        click[..3].copy_from_slice(&virtio_input::mouse_bytes(0, 0, true));
+        click[3..].copy_from_slice(&virtio_input::mouse_bytes(0, 0, false));
+        step(&mut br, "click", &click, true, Some(0), (12, 4))?;
+        step(&mut br, "Enter", &[0x1C, 0x9C], false, Some(0), (16, 4))?;
+        if br.auto_focus - f0 != 1
+            || br.hotkeys - h0 != 2
+            || br.keys_fwd - k0 != 6
+            || br.ptr_fwd - p0 != 2
+        {
+            return Err(CmdError::Msg("desktop bridge counters are off"));
+        }
+        // F2 -> right, click -> left: two repaints at least (more only from live input).
+        if switches < 2 {
+            return Err(CmdError::Msg("desktop badge did not follow the focus"));
+        }
+        let _ = writeln!(
+            out,
+            "desktop summary: hotkeys={} keys={} ptr={} auto_focus={} repaints={}",
+            br.hotkeys - h0,
+            br.keys_fwd - k0,
+            br.ptr_fwd - p0,
+            br.auto_focus - f0,
+            switches
+        );
+        // Run both apps to exit, still polling live host input and following focus changes.
+        let mut slices = 0u32;
+        loop {
+            let (mut da, mut db) = (Self::is_dying(a)?, Self::is_dying(b)?);
+            if da && db {
+                break;
+            }
+            for (id, dying) in [(a, &mut da), (b, &mut db)] {
+                if !*dying {
+                    let r = hc(Hc::DomUnpause, id as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+            }
+            Self::desk_sync(&mut br, &mut drawn, a, b)?;
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("desktop apps did not exit"));
+            }
+        }
+        let (pa, pb) = (Self::flushed_px(a)?, Self::flushed_px(b)?);
+        if pa == 0 || pb == 0 {
+            return Err(CmdError::Msg("a desktop window flushed no pixels"));
+        }
+        Ok((pa, pb))
+    }
+
     /// Non-zero pixels domain `id` has flushed to the host framebuffer so far.
     fn flushed_px(id: i64) -> Result<u64, CmdError> {
         let req = ViewportReq {
@@ -2489,6 +2713,7 @@ impl Backend for Dom0Backend {
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),
+            "vm-desktop" => self.vm_desktop(args, out),
             "win-layout" => self.win_layout(args, out),
             "win-focus" => self.win_focus(args, out),
             "win-bar" => self.win_bar(args, out),
