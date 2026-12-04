@@ -100,3 +100,11 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - dom0-rt also embeds `target/linux-guest/app-gfx.img` (`LINUX_DISK_GFX`) next to `app-hello.img`; the staging buffers at `0x0100_0000..` still sit above the embedded images. The bigger initramfs (static `fb-fill` / `input-read`, ~4.35 MB) is why the `DomLoadLinux` initrd cap is 8 MiB (docs/LINUX_GUEST.md section 9).
 - `vm-linux-real` and `vm-app` need no new commands for the GPU/input markers: the guest `/init` prints them (docs/GRAPHICS.md). dom0 has no framebuffer-read command; check the `[virtio-gpu] scanout flush:` log line.
 - `scripts/gate-15.4.sh` runs the Batch 14-15 regressions (14.2, 14.3, 14.4, 15.1, 15.2, 15.3) three at a time against one ISO.
+
+## Batch 16 commands (compositor)
+- `win-layout tile|full` (16.0): one-shot; `tile` makes the next `vm-gfx` guest use `Hc::DomSetViewport` (40, 60, 580, 680, blue border) after `DomCreate`.
+- `win-focus <dom_id|none>` (16.2): `Hc::DomSetFocus` `FOCUS_SET`.
+- `vm-gfx-dual` (16.1): two `gfx` guests side by side, left blue / right amber, interleaved with `DomUnpause`, flushed pixels checked via `VIEWPORT_QUERY`; prints `HVOS_COMP_MULTI_OK`.
+- `vm-focus-test` (16.2): key events injected via `FOCUS_INJECT` reach only the focused guest; prints `HVOS_COMP_FOCUS_OK`.
+- `vm-app-gui` (16.3): `app-gfx.img` left (blue `0x0022AAFF`) and `app-gfx-alt.img` right (emerald `0x0000A86B`), focus-highlighted borders, both destroyed on exit, `mem` free frames identical; prints `HVOS_COMP_APP_GUI_OK`. dom0-rt embeds `app-gfx-alt.img` next to `app-gfx.img`.
+- `scripts/gate-16.4.sh` runs the Batch 15-16 regressions (p151, p153, p160-p163) three at a time against one ISO.
