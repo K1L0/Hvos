@@ -811,6 +811,15 @@ impl VirtioGpu {
     }
 }
 
+/// Compositor focus: the domain that owns keyboard/pointer input, or `hv_abi::FOCUS_NONE`.
+pub static FOCUSED_DOM: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(hv_abi::FOCUS_NONE);
+
+/// True when the compositor lets domain `id` receive virtio-input events.
+pub fn input_allowed(id: u32) -> bool {
+    input::focus_allows(FOCUSED_DOM.load(core::sync::atomic::Ordering::Relaxed), id)
+}
+
 /// virtio-input event queue (queue 0, device -> driver) and status queue (queue 1).
 const INPUT_EVENTQ: usize = 0;
 const INPUT_STATUSQ: usize = 1;
@@ -833,6 +842,9 @@ pub struct VirtioInput {
     injected: bool,
     /// Events delivered since the last reset (for the log line).
     pub delivered: u32,
+    /// Compositor gate: false while another domain holds the focus (refreshed by the scheduler
+    /// before every register write, so a stale value never outlives one access).
+    pub allowed: bool,
 }
 
 impl VirtioInput {
@@ -846,6 +858,7 @@ impl VirtioInput {
             pending: VecDeque::new(),
             injected: false,
             delivered: 0,
+            allowed: true,
         }
     }
 
@@ -945,6 +958,7 @@ impl VirtioInput {
                 if let Some(ev) = InputEvent::from_bytes(&b)
                     && ev.ty == input::EV_LED
                     && !self.injected
+                    && self.allowed
                 {
                     self.injected = true;
                     self.pending.extend(input::ENTER_SEQUENCE);
@@ -952,6 +966,17 @@ impl VirtioInput {
             }
             let _ = vq.push_used(ram, chain.head, 0);
         }
+    }
+
+    /// Compositor injection: queue `evs` and deliver them into armed event queue buffers.
+    /// Returns true when at least one event reached the driver (the caller raises the vIRQ).
+    pub fn inject(&mut self, evs: &[InputEvent], ram: &GuestRam) -> bool {
+        self.pending.extend(evs.iter().copied());
+        let done = self.deliver(ram);
+        if done {
+            self.isr |= 1;
+        }
+        done
     }
 
     /// Move pending events into armed event queue buffers. True when at least one was delivered.

@@ -36,6 +36,7 @@ pub enum Hc {
     Shutdown = 31,
     DomConsoleInput = 32,
     DomSetViewport = 33,
+    DomSetFocus = 34,
 }
 
 impl Hc {
@@ -63,6 +64,7 @@ impl Hc {
             31 => Self::Shutdown,
             32 => Self::DomConsoleInput,
             33 => Self::DomSetViewport,
+            34 => Self::DomSetFocus,
             _ => return None,
         })
     }
@@ -209,6 +211,15 @@ pub const VIEWPORT_VISIBLE: u32 = 1 << 0;
 
 /// `ViewportReq.flags` bit: do not change the viewport; return the target's non-zero flushed pixel count.
 pub const VIEWPORT_QUERY: u32 = 1 << 1;
+/// `Hc::DomSetFocus` op (rsi): make `rdi` the focused domain (`FOCUS_NONE` clears focus).
+pub const FOCUS_SET: u64 = 0;
+/// `Hc::DomSetFocus` op: inject the synthetic key sequence; only the focused domain gets it.
+/// Returns the number of events delivered (rdi ignored).
+pub const FOCUS_INJECT: u64 = 1;
+/// `Hc::DomSetFocus` op: events delivered so far to the virtio-input device of domain `rdi`.
+pub const FOCUS_QUERY: u64 = 2;
+/// Domain id meaning "no focused domain" (input is not focus-gated).
+pub const FOCUS_NONE: u32 = u32::MAX;
 
 /// `GrantOffer` flag: the grantee may map the page read-write (otherwise read-only).
 pub const GRANT_FLAG_WRITE: u64 = 1 << 0;
@@ -307,6 +318,12 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(33), Some(Hc::DomSetViewport));
         assert_eq!(Hc::DomSetViewport as u64, 33);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
+    }
+
+    #[test]
+    fn dom_set_focus_number() {
+        assert_eq!(Hc::from_u64(34), Some(Hc::DomSetFocus));
+        assert_eq!(Hc::DomSetFocus as u64, 34);
     }
 
     #[test]

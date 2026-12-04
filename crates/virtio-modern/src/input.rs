@@ -73,6 +73,12 @@ pub const ENTER_SEQUENCE: [InputEvent; 4] = [
     InputEvent::new(EV_SYN, SYN_REPORT, 0),
 ];
 
+/// Compositor focus rule: with no focused domain (`focused == u32::MAX`) input is ungated;
+/// otherwise only the focused domain may receive events.
+pub const fn focus_allows(focused: u32, dom: u32) -> bool {
+    focused == u32::MAX || focused == dom
+}
+
 /// Answer of the device for one (select, subsel) pair: `size` valid bytes in `data`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CfgReply {
@@ -147,6 +153,13 @@ pub fn config_byte(select: u8, subsel: u8, off: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_rule() {
+        assert!(focus_allows(u32::MAX, 3));
+        assert!(focus_allows(3, 3));
+        assert!(!focus_allows(3, 4));
+    }
 
     #[test]
     fn event_roundtrip_is_8_bytes_le() {

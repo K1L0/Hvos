@@ -803,7 +803,10 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
                     crate::pci::GPU_GSI,
                 ),
                 ModernDev::Input => (
-                    d.virtio.input.mmio_write(off, insn.size, val, &ram),
+                    {
+                        d.virtio.input.allowed = crate::virtio::input_allowed(d.id);
+                        d.virtio.input.mmio_write(off, insn.size, val, &ram)
+                    },
                     crate::pci::INPUT_GSI,
                 ),
             };

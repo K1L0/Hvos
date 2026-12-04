@@ -79,6 +79,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         }
         Some(Hc::DomConsoleInput) => dom_console_input(dom),
         Some(Hc::DomSetViewport) => dom_set_viewport(hhdm, dom),
+        Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::GrantOffer) => {
             let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
             crate::grant::offer(hhdm, dom, gpa, flags)
@@ -245,6 +246,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::VirqInject
             | Hc::DomConsoleInput
             | Hc::DomSetViewport
+            | Hc::DomSetFocus
     )
 }
 
@@ -285,6 +287,68 @@ fn dom_set_viewport(hhdm: u64, dom: &mut Domain) -> HvResult {
         .ok_or(Errno::NoEnt)?;
     d.virtio.gpu.g2d.viewport = vp;
     Ok(0)
+}
+
+/// `DomSetFocus`: rdi = dom_id, rsi = op (`FOCUS_SET` / `FOCUS_INJECT` / `FOCUS_QUERY`).
+/// SET makes `dom_id` the focused domain (`FOCUS_NONE` clears it; unknown ids are `NoEnt`).
+/// INJECT delivers the synthetic key sequence to the focused domain only and returns the
+/// number of events delivered (`NoEnt` when nothing is focused); unfocused domains get none.
+/// QUERY returns the events delivered so far to `dom_id`'s virtio-input.
+fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
+    use virtio_modern::input;
+    let (arg, op) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
+    let exists =
+        |t: &crate::domain::DomTable, id: u32| id == dom.id || t.doms.iter().any(|d| d.id == id);
+    match op {
+        hv_abi::FOCUS_SET => {
+            let id = domid_arg(arg)?;
+            if id != hv_abi::FOCUS_NONE && !exists(&crate::domain::TABLE.lock(), id) {
+                return Err(Errno::NoEnt);
+            }
+            crate::virtio::FOCUSED_DOM.store(id, Ordering::Relaxed);
+            Ok(0)
+        }
+        hv_abi::FOCUS_INJECT => {
+            let focused = crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed);
+            if focused == hv_abi::FOCUS_NONE {
+                return Err(Errno::NoEnt);
+            }
+            let route = |d: &mut Domain| -> u64 {
+                // Only the focused domain is eligible; every other domain is left untouched.
+                if !input::focus_allows(focused, d.id) {
+                    return 0;
+                }
+                let before = d.virtio.input.delivered;
+                let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+                if d.virtio.input.inject(&input::ENTER_SEQUENCE, &ram)
+                    && let Some(vec) = d.ioapic.route_gsi(crate::pci::INPUT_GSI)
+                {
+                    d.pending_virq = Some(vec);
+                    d.halted = false;
+                }
+                (d.virtio.input.delivered - before) as u64
+            };
+            if focused == dom.id {
+                return Ok(route(dom) as u64);
+            }
+            let mut t = crate::domain::TABLE.lock();
+            let mut n = 0;
+            for d in t.doms.iter_mut() {
+                n += route(d);
+            }
+            Ok(n as u64)
+        }
+        hv_abi::FOCUS_QUERY => {
+            let id = domid_arg(arg)?;
+            if id == dom.id {
+                return Ok(dom.virtio.input.delivered as u64);
+            }
+            let t = crate::domain::TABLE.lock();
+            let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            Ok(d.virtio.input.delivered as u64)
+        }
+        _ => Err(Errno::Inval),
+    }
 }
 
 /// `DomConsoleInput`: rdi = dom_id, rsi = byte. Feeds the target's COM1 RX ring and raises
@@ -536,6 +600,13 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
         t.doms.remove(pos)
     };
     victim.destroy();
+    // A destroyed domain cannot keep the compositor focus.
+    let _ = crate::virtio::FOCUSED_DOM.compare_exchange(
+        id,
+        hv_abi::FOCUS_NONE,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
     Ok(0)
 }
 
