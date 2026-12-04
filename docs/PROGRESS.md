@@ -137,3 +137,12 @@
 | 17.2 | Compositor top status bar & window badges (win-bar) | done | gate-17.2 PASS (KVM); 8x16 font + render_status_bar in gpu2d.rs, FOCUS_DRAW_BAR=4/FOCUS_FB_SUM=5, win-bar; mem free identical before/after |
 | 17.3 | Interactive side-by-side desktop session (vm-desktop) | done | gate-17.3 PASS (KVM); vm-desktop: bar + blue/emerald panes (y=48), scripted F1/F2/click via HidBridge with badge+border repaint, live pump_host each slice; mem free=115470 before/after |
 | 17.4 | Docs + fast parallel Batch 16-17 regression | done | gate-17.4 PASS (KVM); 5 docs have Batch 17; p160,p163,p170-p173 parallel pass |
+
+## Batch 18 - Full Keyboard Matrix, Cursor Sprite & Live Interactive Desktop
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 18.0 | Full US-QWERTY EV_KEY matrix + extended PS/2 decoder | todo | card: docs/cards/18.0.md |
+| 18.1 | Non-destructive compositor cursor sprite overlay (win-cursor-test) | todo | card: docs/cards/18.1.md |
+| 18.2 | Persistent live interactive desktop loop (vm-desktop-live) | todo | card: docs/cards/18.2.md |
+| 18.3 | End-to-end interactive desktop self-test (vm-desktop-live --self-test) | todo | card: docs/cards/18.3.md |
+| 18.4 | Docs + fast parallel Batch 17-18 regression | todo | card: docs/cards/18.4.md |
