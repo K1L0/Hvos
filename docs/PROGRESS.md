@@ -144,5 +144,5 @@
 | 18.0 | Full US-QWERTY EV_KEY matrix + extended PS/2 decoder | done | gate-18.0 PASS (KVM); EV_KEY bitmap KEY 1..=127 + BTN_LEFT/RIGHT; Set-1/E0 tests added; app-gfx logs keycodes (42 35 47 24 31 105 28); vm-keymap-test; mem free=115461 before/after |
 | 18.1 | Non-destructive compositor cursor sprite overlay (win-cursor-test) | done | gate-18.1 PASS (KVM); CursorOverlay (12x19, save/restore, edge clip) + 5 host tests; FOCUS_DRAW_CURSOR=6; fb::with_host_fb lifts/recomposes cursor around flush/bar; mem free=115458 before/after |
 | 18.2 | Persistent live interactive desktop loop (vm-desktop-live) | done | gate-18.2 PASS (KVM); Ctrl+Alt+Q = KeyAction::Exit in Hotkeys (Q make/break swallowed); vm-desktop-live [--ticks N] respawns exited panes, cursor via FOCUS_DRAW_CURSOR; mem free=115448 before/after |
-| 18.3 | End-to-end interactive desktop self-test (vm-desktop-live --self-test) | todo | card: docs/cards/18.3.md |
+| 18.3 | End-to-end interactive desktop self-test (vm-desktop-live --self-test) | done | gate-18.3 PASS (KVM); vm-desktop-live --self-test: hvos, Alt+Tab, click-to-focus, ok; domA +34 domB +2 events; mem free identical |
 | 18.4 | Docs + fast parallel Batch 17-18 regression | todo | card: docs/cards/18.4.md |

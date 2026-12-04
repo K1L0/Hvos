@@ -749,7 +749,7 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-desktop-live",
-        usage: "vm-desktop-live [--ticks N]",
+        usage: "vm-desktop-live [--ticks N | --self-test]",
         help: "persistent live desktop: status bar, cursor sprite and both panes re-spawned if they exit, live keyboard/mouse until Ctrl+Alt+Q; --ticks N runs N loop iterations and exits",
     },
     CmdSpec {
@@ -2068,6 +2068,9 @@ impl Dom0Backend {
     /// HID polling, cursor movement, focus repaints, and a clean re-spawn of a pane whose demo
     /// exited. Without `--ticks` it runs until `Ctrl+Alt+Q`; with it, `N` iterations.
     fn vm_desktop_live(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args == ["--self-test"] {
+            return self.vm_desktop_selftest(out);
+        }
         let ticks = match args {
             [] => None,
             ["--ticks", n] => Some(n.parse::<u32>().map_err(|_| CmdError::Usage)?),
@@ -2091,6 +2094,179 @@ impl Dom0Backend {
         let _ = writeln!(out, "desktop-live: {n} loop iterations");
         let _ = writeln!(out, "HVOS_DESKTOP_LOOP_OK");
         Ok(())
+    }
+
+    /// `vm-desktop-live --self-test` (card 18.3): scripted end-to-end desktop session. Boots
+    /// `domA` (left) and `domB` (right), draws the bar and cursor sprite, types `hvos` into
+    /// `domA`, `Alt+Tab`s to `domB`, moves the cursor into `domA` and clicks (auto-focus),
+    /// types `ok`, then checks the per-guest event counts and bridge counters. The cursor is
+    /// hidden, the focus cleared and both domains are always destroyed.
+    fn vm_desktop_selftest(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let a = self.spawn_linux_app(b"domA", LINUX_DISK_GFX, Some((DESK_LEFT, GUI_LEFT_ARGB)))?;
+        let b = match self.spawn_linux_app(
+            b"domB",
+            LINUX_DISK_GFX_ALT,
+            Some((DESK_RIGHT, GUI_RIGHT_ARGB)),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, a as u64, 0);
+                return Err(e);
+            }
+        };
+        let res = Self::run_desktop_selftest(a, b, out);
+        let hide = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let da = hc(Hc::DomDestroy, a as u64, 0);
+        let db = hc(Hc::DomDestroy, b as u64, 0);
+        res?;
+        if hide < 0 {
+            return Err(errmsg(hide));
+        }
+        if da < 0 {
+            return Err(errmsg(da));
+        }
+        if db < 0 {
+            return Err(errmsg(db));
+        }
+        let _ = writeln!(out, "HVOS_DESKTOP_E2E_OK");
+        Ok(())
+    }
+
+    fn show_cursor(x: i32, y: i32) -> Result<(), CmdError> {
+        let pos = ((y.max(0) as u64) << 16) | (x.max(0) as u64 & 0xFFFF);
+        let r = hc3(Hc::DomSetFocus, pos, FOCUS_DRAW_CURSOR, 1);
+        if r < 0 { Err(errmsg(r)) } else { Ok(()) }
+    }
+
+    fn run_desktop_selftest(a: i64, b: i64, out: &mut dyn Write) -> Result<(), CmdError> {
+        let mut br = HidBridge::new([(a as u64, DESK_LEFT), (b as u64, DESK_RIGHT)]);
+        br.focus_slot(0)?;
+        Self::desk_paint(a, b, br.focus)?;
+        let mut drawn = br.focus;
+        Self::show_cursor(br.cursor.x, br.cursor.y)?;
+        let _ = writeln!(out, "e2e: bar + cursor drawn for d{a} d{b}");
+        // Both guests must be drawing (virtio-input armed) before any input is sent.
+        let mut slices = 0u32;
+        while Self::flushed_px(a)? == 0 || Self::flushed_px(b)? == 0 {
+            for id in [a, b] {
+                if Self::is_dying(id)? {
+                    return Err(CmdError::Msg("e2e: guest exited before the input test"));
+                }
+                let r = hc(Hc::DomUnpause, id as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            br.pump_host()?;
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("e2e: guests did not start drawing"));
+            }
+        }
+        // Live host input may have moved the focus: restart from a known state.
+        if br.focus != Some(0) {
+            br.focus_slot(0)?;
+        }
+        Self::desk_resync(&br, &mut drawn, a, b)?;
+        let (ea0, eb0) = (Self::input_events(a)?, Self::input_events(b)?);
+        let (k0, p0, h0, f0) = (br.keys_fwd, br.ptr_fwd, br.hotkeys, br.auto_focus);
+        let mut step = |br: &mut HidBridge,
+                        what: &str,
+                        bytes: &[u8],
+                        aux: bool,
+                        want_focus: Option<usize>,
+                        want: (i64, i64)|
+         -> Result<(), CmdError> {
+            for &x in bytes {
+                br.feed(x, aux)?;
+            }
+            Self::desk_resync(br, &mut drawn, a, b)?;
+            Self::show_cursor(br.cursor.x, br.cursor.y)?;
+            let (ea, eb) = (Self::input_events(a)?, Self::input_events(b)?);
+            let _ = writeln!(
+                out,
+                "e2e {what}: focus={:?} domA=+{} domB=+{} cursor=({},{})",
+                br.focus,
+                ea - ea0,
+                eb - eb0,
+                br.cursor.x,
+                br.cursor.y
+            );
+            if br.focus != want_focus || (ea - ea0, eb - eb0) != want {
+                return Err(CmdError::Msg("e2e: desktop input misrouted"));
+            }
+            Ok(())
+        };
+        // Set-1 make/break pairs; each key is 4 guest events (press+SYN, release+SYN).
+        // h v o s
+        step(
+            &mut br,
+            "type hvos",
+            &[0x23, 0xA3, 0x2F, 0xAF, 0x18, 0x98, 0x1F, 0x9F],
+            false,
+            Some(0),
+            (16, 0),
+        )?;
+        // Alt+Tab: the Alt make goes to domA, Tab is consumed, focus moves to domB which then
+        // gets the Alt break.
+        step(
+            &mut br,
+            "Alt+Tab",
+            &[0x38, 0x0F, 0x8F, 0xB8],
+            false,
+            Some(1),
+            (18, 2),
+        )?;
+        // The cursor starts mid-screen and moves into domA's pane; domB has focus, so the
+        // moves are not forwarded.
+        let mut moves = [0u8; 6];
+        moves[..3].copy_from_slice(&virtio_input::mouse_bytes(-160, 0, false));
+        moves[3..].copy_from_slice(&virtio_input::mouse_bytes(-160, 0, false));
+        step(&mut br, "ptr-move", &moves, true, Some(1), (18, 2))?;
+        if Self::window_slot_at(&br) != Some(0) {
+            return Err(CmdError::Msg("e2e: cursor did not enter domA's pane"));
+        }
+        // Click-to-focus: domA takes the focus, then gets pointer press + release.
+        let mut click = [0u8; 6];
+        click[..3].copy_from_slice(&virtio_input::mouse_bytes(0, 0, true));
+        click[3..].copy_from_slice(&virtio_input::mouse_bytes(0, 0, false));
+        step(&mut br, "click", &click, true, Some(0), (26, 2))?;
+        // o k
+        step(
+            &mut br,
+            "type ok",
+            &[0x18, 0x98, 0x25, 0xA5],
+            false,
+            Some(0),
+            (34, 2),
+        )?;
+        // Forwarded keys: hvos 8 + Alt make/break 2 + ok 4 = 14.
+        if br.auto_focus - f0 != 1
+            || br.hotkeys - h0 != 1
+            || br.keys_fwd - k0 != 14
+            || br.ptr_fwd - p0 != 2
+        {
+            return Err(CmdError::Msg("e2e: bridge counters are off"));
+        }
+        let _ = writeln!(
+            out,
+            "e2e summary: hotkeys={} keys={} ptr={} auto_focus={}",
+            br.hotkeys - h0,
+            br.keys_fwd - k0,
+            br.ptr_fwd - p0,
+            br.auto_focus - f0
+        );
+        let r = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let _ = writeln!(out, "e2e: cursor hidden");
+        Ok(())
+    }
+
+    fn window_slot_at(br: &HidBridge) -> Option<usize> {
+        br.window_at(br.cursor.x, br.cursor.y).map(|(i, _)| i)
     }
 
     /// Spawns the pane for window `slot` (0 = left, 1 = right).
