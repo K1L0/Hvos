@@ -146,3 +146,12 @@
 | 18.2 | Persistent live interactive desktop loop (vm-desktop-live) | done | gate-18.2 PASS (KVM); Ctrl+Alt+Q = KeyAction::Exit in Hotkeys (Q make/break swallowed); vm-desktop-live [--ticks N] respawns exited panes, cursor via FOCUS_DRAW_CURSOR; mem free=115448 before/after |
 | 18.3 | End-to-end interactive desktop self-test (vm-desktop-live --self-test) | done | gate-18.3 PASS (KVM); vm-desktop-live --self-test: hvos, Alt+Tab, click-to-focus, ok; domA +34 domB +2 events; mem free identical |
 | 18.4 | Docs + fast parallel Batch 17-18 regression | done | gate-18.4 PASS (KVM); 6 docs have Batch 18; p170,p173,p180-p183 parallel pass |
+
+## Batch 19 - Block-Backed Rich GUI App Container & Framebuffer Terminal
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 19.0 | Block-backed container rootfs (virtio-blk ext4 term-rootfs.img) | todo | card: docs/cards/19.0.md |
+| 19.1 | Native static framebuffer terminal emulator (/bin/hvos-fbterm) | todo | card: docs/cards/19.1.md |
+| 19.2 | PTY shell execution & virtio-input keystroke loop in hvos-fbterm | todo | card: docs/cards/19.2.md |
+| 19.3 | Side-by-side interactive framebuffer terminal desktop (vm-term-desktop) | todo | card: docs/cards/19.3.md |
+| 19.4 | Docs + fast parallel Batch 18-19 regression | todo | card: docs/cards/19.4.md |
