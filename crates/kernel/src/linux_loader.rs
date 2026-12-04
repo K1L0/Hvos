@@ -61,14 +61,25 @@ fn ensure_ram(dom: &mut Domain, hhdm: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Copy `disk` into freshly allocated frames and serve it read-only from the domain's
-/// virtio-blk. The frames are never mapped into the guest and are recorded in `dom.allocs`
-/// (even on failure), so `Domain::destroy` frees all of them.
-fn install_disk(dom: &mut Domain, hhdm: u64, disk: &[u8]) -> Result<(), i64> {
-    if disk.is_empty() {
+/// Disk image to serve from the domain's virtio-blk: `len` bytes at `gpa` in the caller's RAM
+/// (`src`), copied straight into the disk frames (never through the kernel heap), inside a disk
+/// of `cap_bytes` (`>= len`; the tail reads as zeroes).
+pub struct DiskSrc<'a> {
+    pub src: &'a gmem::Extents,
+    pub gpa: u64,
+    pub len: u64,
+    pub cap_bytes: u64,
+}
+
+/// Copy the disk into freshly allocated frames and serve it from the domain's virtio-blk. The
+/// frames are never mapped into the guest and are recorded in `dom.allocs` (even on failure),
+/// so `Domain::destroy` frees all of them.
+fn install_disk(dom: &mut Domain, hhdm: u64, disk: &DiskSrc) -> Result<(), i64> {
+    let total = disk.cap_bytes.max(disk.len);
+    if total == 0 {
         return Ok(());
     }
-    let padded = (disk.len() as u64).next_multiple_of(4096);
+    let padded = total.next_multiple_of(4096);
     let mut rec = Recorder::new();
     let hpa = rec.alloc_zeroed_contiguous(padded / 4096, 1);
     dom.allocs.extend_from_slice(&rec.log);
@@ -78,13 +89,19 @@ fn install_disk(dom: &mut Domain, hhdm: u64, disk: &[u8]) -> Result<(), i64> {
     // SAFETY: `hpa..hpa+padded` was just allocated, is HHDM-mapped, and nothing else uses it.
     let frames =
         unsafe { core::slice::from_raw_parts_mut((hhdm + hpa) as *mut u8, padded as usize) };
-    frames[..disk.len()].copy_from_slice(disk);
+    gmem::copy_from_guest(
+        disk.src,
+        &HhdmMem { hhdm },
+        disk.gpa,
+        &mut frames[..disk.len as usize],
+    )
+    .map_err(|_| err(Errno::Fault))?;
     // SAFETY: the frames stay allocated until `dom.allocs` is freed in `Domain::destroy`,
     // which also drops the virtio-blk holding this pointer.
     unsafe {
         dom.virtio
             .blk
-            .set_readonly_disk(frames.as_mut_ptr(), (disk.len() / 512 * 512).max(512))
+            .set_readonly_disk(frames.as_mut_ptr(), ((total / 512 * 512) as usize).max(512))
     };
     Ok(())
 }
@@ -100,7 +117,7 @@ pub fn load_linux_guest(
     bzimage: &[u8],
     initrd: &[u8],
     cmdline: &[u8],
-    disk: &[u8],
+    disk: &DiskSrc,
 ) -> Result<(), i64> {
     dom.pci.set_linux_irq_lines();
     let hhdm = crate::hv::KernelFrames.phys_to_virt(0) as u64;

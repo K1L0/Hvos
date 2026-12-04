@@ -92,6 +92,13 @@ static LINUX_DISK_APP: &[u8] = include_bytes!("../../../target/linux-guest/app-h
 static LINUX_DISK_GFX: &[u8] = include_bytes!("../../../target/linux-guest/app-gfx.img");
 /// Second graphical app disk (card 16.3): ext2 with `/app/run` drawing a checkerboard/plasma; empty when not built.
 static LINUX_DISK_GFX_ALT: &[u8] = include_bytes!("../../../target/linux-guest/app-gfx-alt.img");
+/// Block-backed terminal rootfs (card 19.0): `term-rootfs.img` without its all-zero tail (the
+/// full 16 MiB would not fit below the staging buffers); empty when not built. The hypervisor
+/// restores the capacity from `LinuxLoadReq.disk_cap_mib` = `TERM_DISK_MIB`.
+static LINUX_DISK_TERM: &[u8] = include_bytes!("../../../target/linux-guest/term-rootfs.head");
+const TERM_DISK_MIB: u32 = 16;
+/// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
+static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// Same as `LINUX_CMDLINE_REAL` plus `hvos.app=`: `/init` mounts `/dev/vda`, runs the app, powers off.
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
@@ -778,6 +785,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot a tiled graphical guest, click inside its viewport through DomSendInput and check the guest receives EV_ABS + BTN_LEFT",
     },
     CmdSpec {
+        name: "vm-blk-rootfs-test",
+        usage: "vm-blk-rootfs-test",
+        help: "boot the real guest on the 16 MiB ext4 term-rootfs.img (virtio-blk), switch_root into it, run /sbin/init, then destroy it",
+    },
+    CmdSpec {
         name: "vm-keymap-test",
         usage: "vm-keymap-test",
         help: "boot a tiled graphical guest, inject Shift+H,V,O,S, Left and Enter as Set-1 scancodes through the HID bridge and check the guest receives the full QWERTY keymap",
@@ -1158,7 +1170,7 @@ impl Dom0Backend {
         }
         let load = LinuxLoadReq {
             dom_id: id as u32,
-            _pad: 0,
+            disk_cap_mib: 0,
             bzimage_gpa: LINUX_BZIMAGE.as_ptr() as u64,
             bzimage_len: LINUX_BZIMAGE.len() as u64,
             initrd_gpa: LINUX_INITRAMFS.as_ptr() as u64,
@@ -1208,7 +1220,7 @@ impl Dom0Backend {
         }
         let load = LinuxLoadReq {
             dom_id: id as u32,
-            _pad: 0,
+            disk_cap_mib: 0,
             bzimage_gpa: LINUX_BZIMAGE_SH.as_ptr() as u64,
             bzimage_len: LINUX_BZIMAGE_SH.len() as u64,
             initrd_gpa: LINUX_INITRAMFS.as_ptr() as u64,
@@ -1271,7 +1283,7 @@ impl Dom0Backend {
         }
         let load = LinuxLoadReq {
             dom_id: id as u32,
-            _pad: 0,
+            disk_cap_mib: 0,
             bzimage_gpa: LINUX_BZIMAGE_REAL.as_ptr() as u64,
             bzimage_len: LINUX_BZIMAGE_REAL.len() as u64,
             initrd_gpa: LINUX_INITRAMFS_REAL.as_ptr() as u64,
@@ -1361,7 +1373,7 @@ impl Dom0Backend {
         }
         let load = LinuxLoadReq {
             dom_id: id as u32,
-            _pad: 0,
+            disk_cap_mib: 0,
             bzimage_gpa: LINUX_BZIMAGE_REAL.as_ptr() as u64,
             bzimage_len: LINUX_BZIMAGE_REAL.len() as u64,
             initrd_gpa: LINUX_INITRAMFS_REAL.as_ptr() as u64,
@@ -1462,6 +1474,27 @@ impl Dom0Backend {
             return Err(CmdError::Usage);
         }
         self.run_app_guest(out, b"app", LINUX_DISK_APP, "app guest exited cleanly")
+    }
+
+    /// `vm-blk-rootfs-test` (card 19.0): boots the real guest with `hvos_blk_root=1` and the
+    /// block-backed `term-rootfs.img` as `/dev/vda`. The initramfs `/init` mounts it and runs
+    /// `switch_root`; `/sbin/init` of that filesystem checks `/dev/vda` is `/`, reads
+    /// `/etc/hvos-term-release`, executes `/bin/sh` and the BusyBox applets, and powers the guest
+    /// off only if all of that worked (a failing guest hangs and hits the slice limit). dom0 has
+    /// no channel to read guest output, so the marker is printed after that clean power-off and
+    /// a successful `DomDestroy`.
+    fn vm_blk_rootfs_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        self.run_linux_guest(
+            out,
+            b"blkroot",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_BLK,
+            "HVOS_BLK_ROOTFS_OK",
+        )
     }
 
     /// Same flow as `vm-app` with `app-gfx.img`; the guest's virtio-gpu / virtio-input devices
@@ -2760,6 +2793,18 @@ impl Dom0Backend {
         disk: &'static [u8],
         viewport: Option<((u32, u32, u32, u32), u32)>,
     ) -> Result<i64, CmdError> {
+        Self::spawn_linux_guest(dom_name, disk, 0, LINUX_CMDLINE_APP, viewport)
+    }
+
+    /// Creates a real Linux guest with `disk` (`disk_cap_mib` MiB of virtio-blk capacity, 0 = the
+    /// image size) and `cmdline`, loaded and paused.
+    fn spawn_linux_guest(
+        dom_name: &[u8],
+        disk: &'static [u8],
+        disk_cap_mib: u32,
+        cmdline: &'static [u8],
+        viewport: Option<((u32, u32, u32, u32), u32)>,
+    ) -> Result<i64, CmdError> {
         if LINUX_BZIMAGE_REAL.is_empty() || LINUX_INITRAMFS_REAL.is_empty() || disk.is_empty() {
             return Err(CmdError::Msg(
                 "app guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
@@ -2789,13 +2834,13 @@ impl Dom0Backend {
         }
         let load = LinuxLoadReq {
             dom_id: id as u32,
-            _pad: 0,
+            disk_cap_mib,
             bzimage_gpa: LINUX_BZIMAGE_REAL.as_ptr() as u64,
             bzimage_len: LINUX_BZIMAGE_REAL.len() as u64,
             initrd_gpa: LINUX_INITRAMFS_REAL.as_ptr() as u64,
             initrd_len: LINUX_INITRAMFS_REAL.len() as u64,
-            cmdline_gpa: LINUX_CMDLINE_APP.as_ptr() as u64,
-            cmdline_len: LINUX_CMDLINE_APP.len() as u64,
+            cmdline_gpa: cmdline.as_ptr() as u64,
+            cmdline_len: cmdline.len() as u64,
             disk_gpa: disk.as_ptr() as u64,
             disk_len: disk.len() as u64,
         };
@@ -2824,6 +2869,26 @@ impl Dom0Backend {
             disk,
             tile.then_some((TILE_VIEWPORT, TILE_BORDER_ARGB)),
         )?;
+        Self::run_to_exit(out, id, done_msg)
+    }
+
+    /// `run_app_guest` for a guest with its own disk capacity and command line, no viewport.
+    fn run_linux_guest(
+        &mut self,
+        out: &mut dyn Write,
+        dom_name: &[u8],
+        disk: &'static [u8],
+        disk_cap_mib: u32,
+        cmdline: &'static [u8],
+        done_msg: &str,
+    ) -> Result<(), CmdError> {
+        let id = Self::spawn_linux_guest(dom_name, disk, disk_cap_mib, cmdline, None)?;
+        Self::run_to_exit(out, id, done_msg)
+    }
+
+    /// Runs guest `id` until it powers off (or the slice limit hits), always destroys it, and
+    /// prints `done_msg` only if it ended and the destroy succeeded.
+    fn run_to_exit(out: &mut dyn Write, id: i64, done_msg: &str) -> Result<(), CmdError> {
         let mut r = 0;
         let mut slices = 0u32;
         while r >= 0 {
@@ -3177,6 +3242,7 @@ impl Backend for Dom0Backend {
             "vm-linux-real" => self.vm_linux_real(args, out),
             "vm-linux-live" => self.vm_linux_live(args, out),
             "vm-app" => self.vm_app(args, out),
+            "vm-blk-rootfs-test" => self.vm_blk_rootfs_test(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),

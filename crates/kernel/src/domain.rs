@@ -25,6 +25,10 @@ pub struct Domain {
     pub built: bool,
     /// External interrupt vector waiting to be injected into the guest.
     pub pending_virq: Option<u8>,
+    /// Vectors raised while `pending_virq` held a different one (oldest first, no duplicates).
+    /// `prepare_virq` promotes them one at a time, so a device completion IRQ is not lost when
+    /// the vLAPIC timer (or another device) fires before the guest can take it.
+    pub virq_backlog: alloc::vec::Vec<u8>,
     /// The guest executed `hlt` with interrupts enabled and awaits a virtual interrupt.
     pub halted: bool,
     /// Virtual PCI bus (config ports 0xCF8..=0xCFF).
@@ -111,6 +115,20 @@ impl Status {
 }
 
 impl Domain {
+    /// Queue external interrupt `vec` for injection without discarding an undelivered one.
+    pub fn raise_virq(&mut self, vec: u8) {
+        const MAX_BACKLOG: usize = 8;
+        match self.pending_virq {
+            None => self.pending_virq = Some(vec),
+            Some(v) if v == vec => {}
+            Some(_) => {
+                if !self.virq_backlog.contains(&vec) && self.virq_backlog.len() < MAX_BACKLOG {
+                    self.virq_backlog.push(vec);
+                }
+            }
+        }
+    }
+
     /// Build a domain with 1 MiB RAM at GPA 0, `payload` at 0x1000 and ASID = `id`.
     pub fn new(hhdm: u64, caps: svm::SvmCaps, id: u32, payload: &[u8]) -> Self {
         Self::create(hhdm, caps, id, id, String::new(), "", payload)
@@ -143,6 +161,7 @@ impl Domain {
             privileged: false,
             built: false,
             pending_virq: None,
+            virq_backlog: alloc::vec::Vec::new(),
             halted: false,
             pci: crate::pci::PciBus::new(),
             virtio: crate::virtio::VirtioDevices::new(),
@@ -184,6 +203,7 @@ impl Domain {
             privileged: false,
             built: false,
             pending_virq: None,
+            virq_backlog: alloc::vec::Vec::new(),
             halted: false,
             pci: crate::pci::PciBus::new(),
             virtio: crate::virtio::VirtioDevices::new(),

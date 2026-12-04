@@ -315,7 +315,10 @@ mod event_tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinuxLoadReq {
     pub dom_id: u32,
-    pub _pad: u32,
+    /// Virtio-blk capacity in MiB (card 19.0). `0`: capacity = `disk_len`. Otherwise the disk is
+    /// `disk_cap_mib` MiB: `disk_len` bytes are copied to its start and the rest reads as zeroes,
+    /// so a mostly-empty image can be embedded trimmed (must be `>= disk_len`, at most 32).
+    pub disk_cap_mib: u32,
     pub bzimage_gpa: u64,
     pub bzimage_len: u64,
     pub initrd_gpa: u64,

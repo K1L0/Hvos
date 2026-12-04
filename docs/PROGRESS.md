@@ -150,7 +150,7 @@
 ## Batch 19 - Block-Backed Rich GUI App Container & Framebuffer Terminal
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 19.0 | Block-backed container rootfs (virtio-blk ext4 term-rootfs.img) | todo | card: docs/cards/19.0.md |
+| 19.0 | Block-backed container rootfs (virtio-blk ext4 term-rootfs.img) | done | gate-19.0 PASS (KVM, mem free equal); 16 MiB deterministic ext4 via disk_cap_mib; fixed lost virtio IRQ (virq_backlog); see DECISIONS |
 | 19.1 | Native static framebuffer terminal emulator (/bin/hvos-fbterm) | todo | card: docs/cards/19.1.md |
 | 19.2 | PTY shell execution & virtio-input keystroke loop in hvos-fbterm | todo | card: docs/cards/19.2.md |
 | 19.3 | Side-by-side interactive framebuffer terminal desktop (vm-term-desktop) | todo | card: docs/cards/19.3.md |

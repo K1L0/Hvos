@@ -200,6 +200,9 @@ const COM1_GSI: u8 = 4;
 /// an interrupt now, otherwise arm `V_IRQ` + the VINTR intercept so it exits at `sti`.
 pub(crate) fn prepare_virq(d: &mut Domain) {
     use svm_defs::*;
+    if d.pending_virq.is_none() && !d.virq_backlog.is_empty() {
+        d.pending_virq = Some(d.virq_backlog.remove(0));
+    }
     if d.pending_virq.is_none() && d.uart.irq_pending() {
         d.pending_virq = Some(d.ioapic.route_gsi(COM1_GSI).unwrap_or(COM1_LEGACY_VECTOR));
     }
@@ -428,7 +431,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                             crate::pci::CONSOLE_GSI
                         };
                         if let Some(vec) = d.ioapic.route_gsi(gsi) {
-                            d.pending_virq = Some(vec);
+                            d.raise_virq(vec);
                         }
                     }
                     v
@@ -734,7 +737,7 @@ pub(crate) fn vlapic_sync(d: &mut Domain) {
     };
     let delta = (now.wrapping_sub(last) >> shift).min(u32::MAX as u64) as u32;
     if let Some(vec) = d.vlapic.tick(delta) {
-        d.pending_virq = Some(vec);
+        d.raise_virq(vec);
     }
 }
 
@@ -813,7 +816,7 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
             if raised.is_some() {
                 // PCI INTx on GSI 13/14; a masked pin is not delivered (the guest sees ISR/used ring).
                 if let Some(vec) = d.ioapic.route_gsi(gsi) {
-                    d.pending_virq = Some(vec);
+                    d.raise_virq(vec);
                 }
             }
         }

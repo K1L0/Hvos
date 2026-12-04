@@ -452,6 +452,8 @@ fn write_linux_guest(
         APP_DISK,
         GFX_DISK,
         GFX_ALT_DISK,
+        TERM_DISK,
+        TERM_DISK_HEAD,
     ] {
         if !Path::new(&format!("{LINUX_GUEST_DIR}/{name}")).exists() {
             write(name, Vec::new())?;
@@ -471,6 +473,44 @@ const GFX_DISK: &str = "app-gfx.img";
 /// Second graphical app disk (card 16.3): ext2 holding `/app/run`, the static `gfx-alt` binary
 /// (scrolling checkerboard over an integer plasma), shown next to `app-gfx.img` by `vm-app-gui`.
 const GFX_ALT_DISK: &str = "app-gfx-alt.img";
+/// Block-backed terminal rootfs (card 19.0): a deterministic 16 MiB ext4 image behind the guest's
+/// virtio-blk. `/init` mounts it and `switch_root`s into it when the command line has
+/// `hvos_blk_root=1`.
+const TERM_DISK: &str = "term-rootfs.img";
+/// `TERM_DISK` without its all-zero tail: what dom0-rt embeds (a 16 MiB image would not fit
+/// below dom0's staging buffers, and the hypervisor heap never sees it). The hypervisor
+/// restores the capacity (`LinuxLoadReq.disk_cap_mib`) and zero-fills the rest.
+const TERM_DISK_HEAD: &str = "term-rootfs.head";
+const TERM_DISK_MIB: usize = 16;
+/// Fixed timestamp stamped on everything in the image (`debugfs set_current_time` format).
+const TERM_STAMP: &str = "20010909014640";
+/// The same instant as a Unix time, for `E2FSPROGS_FAKE_TIME` / `SOURCE_DATE_EPOCH`.
+const TERM_EPOCH: &str = "1000000000";
+const TERM_UUID: &str = "6b8b4567-327b-43c6-943c-986966334873";
+const TERM_RELEASE: &str = "HVOS-TERM 19.0 block-rootfs\n";
+const TERM_APPLETS: [&str; 15] = [
+    "sh", "ls", "cat", "echo", "uname", "ps", "free", "grep", "mount", "umount", "sync", "sleep",
+    "poweroff", "halt", "mkdir",
+];
+/// `/sbin/init` of the block rootfs. It runs after `switch_root` and ends the guest only when
+/// every check passed (dom0's `vm-blk-rootfs-test` treats a clean end of the guest as success).
+const TERM_INIT: &str = r#"#!/bin/sh
+export PATH=/bin:/sbin
+echo HVOS_BLK_SWITCH_OK
+ok=1
+grep -q '^/dev/vda / ext4 ' /proc/mounts && echo HVOS_BLK_ROOT_VDA || ok=0
+rel=$(cat /etc/hvos-term-release) && [ -n "$rel" ] && echo "HVOS_BLK_RELEASE $rel" || ok=0
+out=$(/bin/sh -c 'echo HVOS_BLK_SH_EXEC')
+[ "$out" = HVOS_BLK_SH_EXEC ] && echo HVOS_BLK_SH_OK || ok=0
+uname -s >/dev/null && ls /bin >/dev/null && ps >/dev/null && free >/dev/null && echo x | grep -q x || ok=0
+if [ $ok = 1 ]; then
+  echo HVOS_BLK_ROOTFS_GUEST_OK
+  sync
+  exec poweroff -f
+fi
+echo HVOS_BLK_ROOTFS_GUEST_FAIL
+exec sleep 3600
+"#;
 const APP_RUN: &[u8] = b"#!/bin/sh\necho HVOS_APP_OK\nexit 0\n";
 /// Contents of the marker file on the disk image (`/marker`), printed by the guest's `/init`.
 const DISK_MARKER: &[u8] = b"HVOS_VDA_OK\n";
@@ -567,7 +607,21 @@ const REAL_INIT: &str = "#!/bin/busybox sh
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 echo HVOS_REAL_LINUX_READY
 app=
-for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; esac; done
+bro=0
+for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; esac; done
+if [ $bro = 1 ]; then
+  i=0
+  while [ $i -lt 60 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
+  if /bin/busybox mount -t ext4 /dev/vda /mnt; then
+    /bin/busybox mount --move /dev /mnt/dev
+    /bin/busybox mount --move /proc /mnt/proc
+    /bin/busybox mount --move /sys /mnt/sys
+    echo HVOS_BLK_SWITCHING
+    exec /bin/busybox switch_root /mnt /sbin/init
+  fi
+  echo HVOS_BLK_ROOT_FAIL
+  exec /bin/busybox sleep 3600
+fi
 if [ -n \"$app\" ]; then
   i=0
   while [ $i -lt 60 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
@@ -1134,6 +1188,103 @@ fn build_gfx_app_image(path: &str, name: &str, code: &str) -> Result<(), String>
     build_ext2(path, &stage, DISK_BLOCKS)
 }
 
+/// Build the block-backed terminal rootfs (card 19.0): `path` is a 16 MiB ext4 image holding
+/// BusyBox with its applet symlinks, `/etc/hvos-term-release` and `/sbin/init`; `head_path` is the
+/// same image cut after its last non-zero 4 KiB block. Needs no root: `mke2fs` creates the empty
+/// filesystem and `debugfs -w` populates it. Unlike `mke2fs -d` the result is byte-for-byte
+/// reproducible, because every inode timestamp comes from `TERM_STAMP` instead of the staged
+/// files (their ctime cannot be set).
+fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let stage = format!("{path}.stage");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("failed to create {stage}: {e}"))?;
+    let release = format!("{stage}/hvos-term-release");
+    let init = format!("{stage}/init");
+    fs::write(&release, TERM_RELEASE).map_err(|e| format!("failed to write {release}: {e}"))?;
+    fs::write(&init, TERM_INIT).map_err(|e| format!("failed to write {init}: {e}"))?;
+    for (f, mode) in [(&release, 0o644), (&init, 0o755)] {
+        fs::set_permissions(f, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("failed to chmod {f}: {e}"))?;
+    }
+    let mut cmds = format!("set_current_time {TERM_STAMP}\n");
+    for d in [
+        "bin", "sbin", "etc", "dev", "proc", "sys", "mnt", "tmp", "root",
+    ] {
+        cmds.push_str(&format!("mkdir {d}\n"));
+    }
+    cmds.push_str(&format!("write {BUSYBOX} bin/busybox\n"));
+    for applet in TERM_APPLETS {
+        cmds.push_str(&format!("symlink bin/{applet} busybox\n"));
+    }
+    cmds.push_str(&format!("write {release} etc/hvos-term-release\n"));
+    cmds.push_str(&format!("write {init} sbin/init\n"));
+    let script = format!("{path}.cmds");
+    fs::write(&script, cmds).map_err(|e| format!("failed to write {script}: {e}"))?;
+
+    let _ = fs::remove_file(path);
+    let blocks = (TERM_DISK_MIB * 256).to_string();
+    let extra = format!("root_owner=0:0,hash_seed={TERM_UUID},lazy_itable_init=0");
+    let run = |program: &str, args: &[&str]| -> Result<(), String> {
+        let out = Command::new(program)
+            .args(args)
+            .env("E2FSPROGS_FAKE_TIME", TERM_EPOCH)
+            .env("SOURCE_DATE_EPOCH", TERM_EPOCH)
+            .output()
+            .map_err(|e| format!("failed to spawn {program}: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "`{program} {}` exited with {}\n{}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    };
+    let res = run(
+        "mke2fs",
+        &[
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-N",
+            "64",
+            "-m",
+            "0",
+            "-L",
+            "hvos-term",
+            "-U",
+            TERM_UUID,
+            "-E",
+            &extra,
+            "-O",
+            "^has_journal,^resize_inode,^metadata_csum,^64bit",
+            path,
+            &blocks,
+        ],
+    )
+    .and_then(|()| run("debugfs", &["-w", "-f", &script, path]));
+    let _ = fs::remove_dir_all(&stage);
+    let _ = fs::remove_file(&script);
+    res?;
+    let img = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if img.len() != TERM_DISK_MIB * 1024 * 1024 {
+        return Err(format!("{path}: unexpected image size {}", img.len()));
+    }
+    let used = img
+        .chunks(4096)
+        .rposition(|c| c.iter().any(|&b| b != 0))
+        .map_or(0, |i| (i + 1) * 4096);
+    if used == 0 || used > 4 * 1024 * 1024 {
+        return Err(format!("{path}: {used} used bytes (limit 4 MiB)"));
+    }
+    fs::write(head_path, &img[..used]).map_err(|e| format!("failed to write {head_path}: {e}"))
+}
+
 /// `mke2fs -d <stage>` into a `blocks` x 1 KiB ext2 image at `path`; removes `stage`.
 fn build_ext2(path: &str, stage: &str, blocks: u32) -> Result<(), String> {
     let _ = fs::remove_file(path);
@@ -1211,6 +1362,8 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
     let app = format!("{LINUX_GUEST_DIR}/{APP_DISK}");
     let gfx = format!("{LINUX_GUEST_DIR}/{GFX_DISK}");
     let gfx_alt = format!("{LINUX_GUEST_DIR}/{GFX_ALT_DISK}");
+    let term = format!("{LINUX_GUEST_DIR}/{TERM_DISK}");
+    let term_head = format!("{LINUX_GUEST_DIR}/{TERM_DISK_HEAD}");
     if !force && nonempty(&bz) && nonempty(&rd) && nonempty(&disk) && nonempty(&app) {
         if !nonempty(&gfx) {
             build_gfx_image(&gfx)?;
@@ -1220,6 +1373,15 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
             build_gfx_alt_image(&gfx_alt)?;
             println!("build-linux-guest: wrote {gfx_alt}");
         }
+        // `/init` lives in the initramfs and the block rootfs is cheap and reproducible, so both
+        // are refreshed here without rebuilding the kernel (card 19.0).
+        let cpio = build_real_initramfs()?;
+        if fs::read(&rd).ok().as_deref() != Some(cpio.as_slice()) {
+            fs::write(&rd, cpio).map_err(|e| format!("failed to write {rd}: {e}"))?;
+            println!("build-linux-guest: updated {rd}");
+        }
+        build_term_rootfs(&term, &term_head)?;
+        println!("build-linux-guest: wrote {term} and {term_head}");
         println!("build-linux-guest: {bz} and {rd} exist (use --force to rebuild)");
         return Ok(());
     }
@@ -1258,6 +1420,7 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
     build_app_image(&app)?;
     build_gfx_image(&gfx)?;
     build_gfx_alt_image(&gfx_alt)?;
+    build_term_rootfs(&term, &term_head)?;
     println!("build-linux-guest: wrote {bz}, {rd} and {disk}");
     Ok(())
 }

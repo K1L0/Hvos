@@ -116,6 +116,9 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - `vm-desktop` (17.3): interactive side-by-side session (blue left, emerald right) under the bar; live host i8042 polling (`FOCUS_POLL_HID = 3`) plus scripted `F1`/`F2`/click; focus cleared and both domains destroyed on exit, `mem` free frames identical. Prints `HVOS_DESKTOP_LIVE_OK`.
 - `scripts/gate-17.4.sh` runs the Batch 16-17 regressions (p160, p163, p170-p173) three at a time. Details: docs/DESKTOP.md, docs/ABI.md.
 
+## Batch 19 commands (block-backed container rootfs)
+- `vm-blk-rootfs-test` (19.0): boots the real guest with `hvos_blk_root=1` and `term-rootfs.head` (the 16 MiB ext4 `term-rootfs.img` without its zero tail, `LinuxLoadReq.disk_cap_mib = 16`) as `/dev/vda`. `/init` mounts it, moves /dev /proc /sys and runs `switch_root`; the block rootfs `/sbin/init` verifies `/dev/vda` is `/`, `/etc/hvos-term-release` and `/bin/sh` and powers off. dom0 prints `HVOS_BLK_ROOTFS_OK` after that power-off and a clean `DomDestroy`; `mem` free frames (including the 16 MiB disk) are identical before and after. Build: `cargo xtask build-linux-guest` (writes `target/linux-guest/term-rootfs.img` + `.head`, deterministic), then rebuild the ISO. Gate: `scripts/gate-19.0.sh`.
+
 ## Batch 18 commands (keyboard, cursor, live desktop)
 - `vm-keymap-test` (18.0): injects a range of QWERTY/modifier keys via `DomSendInput` key ops; the guest logs the keycodes it receives. Prints `HVOS_KEYMAP_FULL_OK`.
 - `win-cursor-test` (18.1): moves the cursor sprite (`FOCUS_DRAW_CURSOR = 6`) and checks that restore leaves no trail and the bar is intact. Prints `HVOS_CURSOR_SPRITE_OK`.
