@@ -235,6 +235,14 @@ pub const INPUT_KEY_RELEASE: u64 = 4;
 /// `byte | 1 << 8` when it came from the mouse (aux) port, `byte` for the keyboard, `NoEnt`
 /// when nothing is pending.
 pub const FOCUS_POLL_HID: u64 = 3;
+/// `Hc::DomSetFocus` op (dom0-only): render the top status bar (rows 0..36) on the host
+/// framebuffer. `rdi` = left pane domain id, `rdx` = right pane domain id (`FOCUS_NONE` = no
+/// badge); the focused domain is the compositor's. Returns the non-zero pixels written, or
+/// `NoEnt` without a host framebuffer.
+pub const FOCUS_DRAW_BAR: u64 = 4;
+/// `Hc::DomSetFocus` op (dom0-only): 32-bit checksum of host framebuffer rows `rdi..height`
+/// (`NoEnt` without a host framebuffer), so dom0 can prove a region was left untouched.
+pub const FOCUS_FB_SUM: u64 = 5;
 /// Domain id meaning "no focused domain" (input is not focus-gated).
 pub const FOCUS_NONE: u32 = u32::MAX;
 

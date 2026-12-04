@@ -297,7 +297,7 @@ fn dom_set_viewport(hhdm: u64, dom: &mut Domain) -> HvResult {
 /// number of events delivered (`NoEnt` when nothing is focused); unfocused domains get none.
 /// QUERY returns the events delivered so far to `dom_id`'s virtio-input.
 fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
-    use virtio_modern::input;
+    use virtio_modern::{gpu2d, input};
     let (arg, op) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
     let exists =
         |t: &crate::domain::DomTable, id: u32| id == dom.id || t.doms.iter().any(|d| d.id == id);
@@ -350,6 +350,23 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             Ok(d.virtio.input.delivered as u64)
         }
         hv_abi::FOCUS_POLL_HID => i8042_poll().ok_or(Errno::NoEnt),
+        hv_abi::FOCUS_DRAW_BAR => {
+            let id = |v: u64| u32::try_from(v).ok().filter(|&v| v != hv_abi::FOCUS_NONE);
+            let st = gpu2d::BarState {
+                left: id(dom.vcpu.regs.rdi),
+                right: id(dom.vcpu.regs.rdx),
+                focused: crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed),
+            };
+            crate::fb::with_host_fb(|fb| fb.map(|fb| gpu2d::render_status_bar(fb, &st)))
+                .map(u64::from)
+                .ok_or(Errno::NoEnt)
+        }
+        hv_abi::FOCUS_FB_SUM => {
+            let y0 = u32::try_from(dom.vcpu.regs.rdi).map_err(|_| Errno::Inval)?;
+            crate::fb::with_host_fb(|fb| fb.map(|fb| gpu2d::checksum_rows(fb, y0)))
+                .map(u64::from)
+                .ok_or(Errno::NoEnt)
+        }
         _ => Err(Errno::Inval),
     }
 }

@@ -3,7 +3,9 @@ use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
-use hv_abi::{FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET};
+use hv_abi::{
+    FOCUS_DRAW_BAR, FOCUS_FB_SUM, FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET,
+};
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
 /// path: depending on the `virtio-modern` crate would pull in `alloc`, which dom0 has no heap for.
@@ -742,6 +744,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "give virtio-input focus to a domain (only it receives key events); none removes the focus",
     },
     CmdSpec {
+        name: "win-bar",
+        usage: "win-bar",
+        help: "draw the compositor top status bar (rows 0..36) and verify rows >= 44 are untouched",
+    },
+    CmdSpec {
         name: "vm-focus-test",
         usage: "vm-focus-test",
         help: "boot domA and domB, route a synthetic key sequence to the focused one only, switch focus, then destroy both",
@@ -1466,6 +1473,36 @@ impl Dom0Backend {
         } else {
             let _ = writeln!(out, "win-focus: d{id}");
         }
+        Ok(())
+    }
+
+    /// `win-bar`: render the status bar (badges d2/d3), prove pixels landed in rows 0..36 and
+    /// the checksum of rows >= 44 is unchanged.
+    fn win_bar(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        const GUARD_Y: u64 = 44;
+        let before = hc(Hc::DomSetFocus, GUARD_Y, FOCUS_FB_SUM);
+        if before < 0 {
+            return Err(errmsg(before));
+        }
+        let written = hc3(Hc::DomSetFocus, 2, FOCUS_DRAW_BAR, 3);
+        if written < 0 {
+            return Err(errmsg(written));
+        }
+        let after = hc(Hc::DomSetFocus, GUARD_Y, FOCUS_FB_SUM);
+        if after < 0 {
+            return Err(errmsg(after));
+        }
+        if written == 0 {
+            return Err(CmdError::Msg("win-bar: no pixels written in rows 0..36"));
+        }
+        if before != after {
+            return Err(CmdError::Msg("win-bar: rows >= 44 were modified"));
+        }
+        let _ = writeln!(out, "win-bar: {written} px in y=0..36, y>=44 untouched");
+        let _ = writeln!(out, "HVOS_DESKTOP_BAR_OK");
         Ok(())
     }
 
@@ -2454,6 +2491,7 @@ impl Backend for Dom0Backend {
             "vm-app-gui" => self.vm_app_gui(args, out),
             "win-layout" => self.win_layout(args, out),
             "win-focus" => self.win_focus(args, out),
+            "win-bar" => self.win_bar(args, out),
             "vm-focus-test" => self.vm_focus_test(args, out),
             "vm-ptr-test" => self.vm_ptr_test(args, out),
             "vm-hid-test" => self.vm_hid_test(args, out),
