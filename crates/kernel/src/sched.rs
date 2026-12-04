@@ -201,20 +201,26 @@ const COM1_GSI: u8 = 4;
 pub(crate) fn prepare_virq(d: &mut Domain) {
     use svm_defs::*;
     if d.pending_virq.is_none() && d.uart.irq_pending() {
-        d.pending_virq = Some(COM1_LEGACY_VECTOR);
+        d.pending_virq = Some(d.ioapic.route_gsi(COM1_GSI).unwrap_or(COM1_LEGACY_VECTOR));
     }
     let Some(mut vec) = d.pending_virq else {
         return;
     };
+    // 0x24 is also a vector the guest may program for another device (Linux handed it to
+    // virtio-blk once virtio-input shifted the allocation); it only means "COM1" when no IOAPIC
+    // pin routes to it.
+    let com1_sentinel = vec == COM1_LEGACY_VECTOR
+        && !(0..24u8).any(|gsi| d.ioapic.route_gsi(gsi) == Some(COM1_LEGACY_VECTOR));
     // COM1 IRQ 4 is level-like: once the guest clears IER (ttyS0 shutdown) or drains RX,
     // deassert the stale vector instead of injecting it into a guest with no handler.
-    if vec == COM1_LEGACY_VECTOR && !d.uart.irq_pending() {
+    let com1_routed = d.ioapic.route_gsi(COM1_GSI) == Some(vec);
+    if (com1_sentinel || com1_routed) && !d.uart.irq_pending() {
         d.pending_virq = None;
         disarm_vintr(d);
         return;
     }
     // COM1 RX is raised as legacy vector 0x24 (GSI 4); honour an unmasked IOAPIC route.
-    if vec == COM1_LEGACY_VECTOR {
+    if com1_sentinel {
         if let Some(routed) = d.ioapic.route_gsi(COM1_GSI) {
             vec = routed;
             d.pending_virq = Some(vec);
@@ -504,7 +510,12 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     continue;
                 }
                 if let Some(off) = d.pci.gpu_bar4_offset(n.gpa)
-                    && handle_gpu_mmio(hhdm, d, off)
+                    && handle_modern_mmio(hhdm, d, ModernDev::Gpu, off)
+                {
+                    continue;
+                }
+                if let Some(off) = d.pci.input_bar4_offset(n.gpa)
+                    && handle_modern_mmio(hhdm, d, ModernDev::Input, off)
                 {
                     continue;
                 }
@@ -752,10 +763,17 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
     true
 }
 
-/// Emulate the guest instruction at RIP that faulted on the virtio-gpu BAR4 window (modern
-/// virtio-pci registers). Handles 8/16/32-bit loads and stores; returns false when the
+/// Modern virtio-pci devices that live behind a BAR4 MMIO window.
+#[derive(Clone, Copy)]
+enum ModernDev {
+    Gpu,
+    Input,
+}
+
+/// Emulate the guest instruction at RIP that faulted on a modern virtio device's BAR4 window
+/// (virtio-gpu or virtio-input registers). Handles 8/16/32-bit loads and stores; returns false when the
 /// instruction cannot be decoded (caller treats the NPF as fatal).
-fn handle_gpu_mmio(hhdm: u64, d: &mut Domain, off: u32) -> bool {
+fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bool {
     let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
     let Some(buf) = fetch_insn(hhdm, d, rip) else {
         return false;
@@ -765,7 +783,10 @@ fn handle_gpu_mmio(hhdm: u64, d: &mut Domain, off: u32) -> bool {
     };
     match insn.access {
         virtio_modern::mmio::Access::Load { reg, .. } => {
-            let v = d.virtio.gpu.mmio_read(off, insn.size);
+            let v = match dev {
+                ModernDev::Gpu => d.virtio.gpu.mmio_read(off, insn.size),
+                ModernDev::Input => d.virtio.input.mmio_read(off, insn.size),
+            };
             let new = insn.apply_load(gpr_get(d, reg), v);
             gpr_set(d, reg, new);
         }
@@ -776,9 +797,19 @@ fn handle_gpu_mmio(hhdm: u64, d: &mut Domain, off: u32) -> bool {
             };
             let val = insn.store_value(regval);
             let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
-            if d.virtio.gpu.mmio_write(off, insn.size, val, &ram).is_some() {
-                // PCI INTx on GSI 13; a masked pin is not delivered (the guest sees ISR/used ring).
-                if let Some(vec) = d.ioapic.route_gsi(crate::pci::GPU_GSI) {
+            let (raised, gsi) = match dev {
+                ModernDev::Gpu => (
+                    d.virtio.gpu.mmio_write(off, insn.size, val, &ram),
+                    crate::pci::GPU_GSI,
+                ),
+                ModernDev::Input => (
+                    d.virtio.input.mmio_write(off, insn.size, val, &ram),
+                    crate::pci::INPUT_GSI,
+                ),
+            };
+            if raised.is_some() {
+                // PCI INTx on GSI 13/14; a masked pin is not delivered (the guest sees ISR/used ring).
+                if let Some(vec) = d.ioapic.route_gsi(gsi) {
                     d.pending_virq = Some(vec);
                 }
             }

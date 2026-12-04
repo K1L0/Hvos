@@ -17,7 +17,7 @@ pub enum Outcome {
 const MAX_CONSOLE: u64 = 256;
 const MAX_IMAGE: u64 = 512 * 1024;
 const MAX_LINUX_BZIMAGE: u64 = 8 * 1024 * 1024;
-const MAX_LINUX_INITRD: u64 = 4 * 1024 * 1024;
+const MAX_LINUX_INITRD: u64 = 8 * 1024 * 1024;
 const MAX_LINUX_CMDLINE: u64 = 1024;
 const MAX_LINUX_DISK: u64 = 4 * 1024 * 1024;
 /// Up to 64 MiB: a Linux guest needs one contiguous extent so its virtio devices can see all RAM.

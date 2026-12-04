@@ -20,6 +20,7 @@ use virtio_defs::{
 };
 use virtio_modern::gpu;
 use virtio_modern::gpu2d::{self, Gpu2d, GuestMem};
+use virtio_modern::input::{self, InputEvent};
 use virtio_modern::{self as vm, CommonCfg, Event};
 
 /// I/O window of the console and of the blk device.
@@ -35,6 +36,8 @@ pub const BLK_IRQ: u8 = 0x42;
 pub const VSOCK_IRQ: u8 = 0x43;
 /// Legacy vector reported for the virtio-gpu interrupt (GSI 13) in synthetic domains.
 pub const GPU_IRQ: u8 = 0x44;
+/// Legacy vector reported for the virtio-input interrupt (GSI 14) in synthetic domains.
+pub const INPUT_IRQ: u8 = 0x45;
 
 /// `VIRTIO_BLK_T_FLUSH` request type (virtio spec 5.2.6).
 const BLK_T_FLUSH: u32 = 4;
@@ -795,12 +798,184 @@ impl VirtioGpu {
     }
 }
 
+/// virtio-input event queue (queue 0, device -> driver) and status queue (queue 1).
+const INPUT_EVENTQ: usize = 0;
+const INPUT_STATUSQ: usize = 1;
+
+/// Modern `virtio-input` keyboard behind its own MMIO BAR4 window (same layout as the gpu).
+///
+/// The synthetic Enter press is queued once per reset, when the guest writes an `EV_LED` event
+/// to the status queue (the point where a guest reader has `/dev/input/event0` open: events sent
+/// earlier would reach no evdev client). It is delivered into the buffers the driver armed on
+/// the event queue; events that find no buffer wait for the next event queue kick.
+pub struct VirtioInput {
+    cfg: CommonCfg<2>,
+    isr: u8,
+    queues: [Option<SplitVirtqueue>; 2],
+    select: u8,
+    subsel: u8,
+    /// Events still to be delivered to the driver.
+    pending: VecDeque<InputEvent>,
+    /// The sequence has been queued since the last reset.
+    injected: bool,
+    /// Events delivered since the last reset (for the log line).
+    pub delivered: u32,
+}
+
+impl VirtioInput {
+    pub const fn new() -> Self {
+        Self {
+            cfg: CommonCfg::new(vm::VIRTIO_F_VERSION_1),
+            isr: 0,
+            queues: [const { None }; 2],
+            select: 0,
+            subsel: 0,
+            pending: VecDeque::new(),
+            injected: false,
+            delivered: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cfg.reset();
+        self.isr = 0;
+        self.queues = [const { None }; 2];
+        self.select = 0;
+        self.subsel = 0;
+        self.pending.clear();
+        self.injected = false;
+        self.delivered = 0;
+    }
+
+    /// Read `size` bytes at BAR offset `off`.
+    pub fn mmio_read(&mut self, off: u32, size: u8) -> u32 {
+        let mut out = 0u32;
+        match off {
+            vm::COMMON_OFF..=0x0FFF => out = self.cfg.read(off - vm::COMMON_OFF, size),
+            vm::ISR_OFF..=0x1FFF => {
+                if off == vm::ISR_OFF {
+                    out = self.isr as u32;
+                    self.isr = 0;
+                }
+            }
+            vm::DEVICE_OFF..=0x2FFF => {
+                for i in 0..size as u32 {
+                    let b = input::config_byte(self.select, self.subsel, off - vm::DEVICE_OFF + i);
+                    out |= (b as u32) << (8 * i);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Write `size` bytes at BAR offset `off`. Returns the vector to raise when a queue
+    /// completed work.
+    pub fn mmio_write(&mut self, off: u32, size: u8, val: u32, ram: &GuestRam) -> Option<u8> {
+        match off {
+            vm::COMMON_OFF..=0x0FFF => {
+                match self.cfg.write(off - vm::COMMON_OFF, size, val) {
+                    Event::None => {}
+                    Event::Reset => self.reset(),
+                    Event::QueueEnable(q) => {
+                        let c = self.cfg.queues[q as usize];
+                        match SplitVirtqueue::new_modern(c.size, c.desc, c.avail, c.used, ram) {
+                            Some(vq) => self.queues[q as usize] = Some(vq),
+                            None => self.cfg.clear_enable(q),
+                        }
+                    }
+                }
+                None
+            }
+            vm::DEVICE_OFF..=0x2FFF => {
+                // Only `select` (byte 0) and `subsel` (byte 1) are writable.
+                for i in 0..size as u32 {
+                    let b = (val >> (8 * i)) as u8;
+                    match off - vm::DEVICE_OFF + i {
+                        0 => self.select = b,
+                        1 => self.subsel = b,
+                        _ => {}
+                    }
+                }
+                None
+            }
+            vm::NOTIFY_OFF..=0x3FFF => {
+                let q = ((off - vm::NOTIFY_OFF) / vm::NOTIFY_MULT) as usize;
+                if q == INPUT_STATUSQ {
+                    self.process_status(ram);
+                }
+                if q > INPUT_STATUSQ {
+                    return None;
+                }
+                if self.deliver(ram) {
+                    self.isr |= 1;
+                    Some(INPUT_IRQ)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Consume the status queue; the first `EV_LED` event queues the Enter sequence.
+    fn process_status(&mut self, ram: &GuestRam) {
+        let Some(vq) = self.queues[INPUT_STATUSQ].as_mut() else {
+            return;
+        };
+        while let Some(chain) = next_chain(vq, ram) {
+            for &(addr, len, writable) in &chain.segs {
+                let mut b = [0u8; input::EVENT_LEN];
+                if writable || (len as usize) < b.len() || ram.read(addr, &mut b).is_none() {
+                    continue;
+                }
+                if let Some(ev) = InputEvent::from_bytes(&b)
+                    && ev.ty == input::EV_LED
+                    && !self.injected
+                {
+                    self.injected = true;
+                    self.pending.extend(input::ENTER_SEQUENCE);
+                }
+            }
+            let _ = vq.push_used(ram, chain.head, 0);
+        }
+    }
+
+    /// Move pending events into armed event queue buffers. True when at least one was delivered.
+    fn deliver(&mut self, ram: &GuestRam) -> bool {
+        let Some(vq) = self.queues[INPUT_EVENTQ].as_mut() else {
+            return false;
+        };
+        let mut done = false;
+        while let Some(ev) = self.pending.front().copied() {
+            let Some(chain) = next_chain(vq, ram) else {
+                break; // driver has no buffer armed; retry on the next kick
+            };
+            let bytes = ev.to_bytes();
+            let mut written = 0u32;
+            for &(addr, len, writable) in &chain.segs {
+                if writable && len as usize >= bytes.len() && ram.write(addr, &bytes).is_some() {
+                    written = bytes.len() as u32;
+                    break;
+                }
+            }
+            if vq.push_used(ram, chain.head, written).is_some() && written != 0 {
+                done = true;
+                self.delivered += 1;
+            }
+            self.pending.pop_front();
+        }
+        done
+    }
+}
+
 /// All devices of one domain.
 pub struct VirtioDevices {
     pub console: VirtioConsole,
     pub blk: VirtioBlk,
     pub vsock: VirtioVsock,
     pub gpu: VirtioGpu,
+    pub input: VirtioInput,
 }
 
 impl VirtioDevices {
@@ -810,6 +985,7 @@ impl VirtioDevices {
             blk: VirtioBlk::new(),
             vsock: VirtioVsock::new(),
             gpu: VirtioGpu::new(),
+            input: VirtioInput::new(),
         }
     }
 

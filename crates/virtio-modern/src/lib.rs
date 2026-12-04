@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod gpu;
 pub mod gpu2d;
+pub mod input;
 pub mod mmio;
 
 /// Feature bit 32: the device follows the VirtIO 1.0 specification.

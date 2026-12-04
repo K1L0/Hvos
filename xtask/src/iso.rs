@@ -508,6 +508,9 @@ CONFIG_DRM=y
 CONFIG_DRM_FBDEV_EMULATION=y
 CONFIG_DRM_VIRTIO_GPU=y
 CONFIG_DRM_VIRTIO_GPU_KMS=y
+CONFIG_INPUT=y
+CONFIG_INPUT_EVDEV=y
+CONFIG_VIRTIO_INPUT=y
 ";
 
 fn nonempty(path: &str) -> bool {
@@ -598,6 +601,7 @@ while [ $i -lt 60 ] && [ $g = 0 ]; do
 done
 [ $g = 1 ] && echo HVOS_GPU_PROBE_OK
 [ $g = 1 ] && /bin/fb-fill && echo HVOS_GPU_SCANOUT_OK
+[ $g = 1 ] && /bin/input-read && echo HVOS_INPUT_OK
 exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1
 ";
 
@@ -702,11 +706,63 @@ fn build_fb_fill() -> Result<Vec<u8>, String> {
     fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
 }
 
+/// Guest-side virtio-input reader for `/init`: opens `/dev/input/event0`, writes an `EV_LED` event
+/// (the driver forwards it on the virtio-input status queue, which makes the hypervisor deliver the
+/// synthetic Enter press on the event queue) and waits for the `KEY_ENTER` press and release to
+/// come back through evdev. Compiled with the host `gcc -static` while building the initramfs.
+const INPUT_READ_C: &str = r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/input.h>
+int main(void) {
+    struct input_event ev;
+    char name[64] = {0};
+    int fd = -1, i, pressed = 0, released = 0;
+    alarm(30);
+    for (i = 0; i < 30; i++) {
+        fd = open("/dev/input/event0", O_RDWR);
+        if (fd >= 0) break;
+        sleep(1);
+    }
+    if (fd < 0) { perror("open /dev/input/event0"); return 1; }
+    if (ioctl(fd, EVIOCGNAME(sizeof name - 1), name) < 0) { perror("EVIOCGNAME"); return 1; }
+    printf("input device: %s\n", name);
+    memset(&ev, 0, sizeof ev);
+    ev.type = EV_LED;
+    ev.code = LED_CAPSL;
+    ev.value = 1;
+    if (write(fd, &ev, sizeof ev) != (ssize_t)sizeof ev) { perror("write EV_LED"); return 1; }
+    while (!(pressed && released)) {
+        ssize_t n = read(fd, &ev, sizeof ev);
+        if (n != (ssize_t)sizeof ev) { perror("read event"); return 1; }
+        if (ev.type == EV_KEY && ev.code == KEY_ENTER) {
+            if (ev.value == 1) pressed = 1;
+            if (ev.value == 0 && pressed) released = 1;
+            printf("input event: EV_KEY code=%u value=%d\n", ev.code, ev.value);
+        }
+    }
+    return 0;
+}
+"#;
+
+/// Compile [`INPUT_READ_C`] into `target/linux-guest/input-read` and return the ELF bytes.
+fn build_input_read() -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/input-read.c");
+    let bin = format!("{LINUX_GUEST_DIR}/input-read");
+    fs::write(&src, INPUT_READ_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    run_cmd("gcc", &["-static", "-Os", "-s", "-o", &bin, &src])?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
+
 /// Static BusyBox initramfs: `/init`, `/bin/busybox` plus applet symlinks, and basic nodes.
 fn build_real_initramfs() -> Result<Vec<u8>, String> {
     let busybox = fs::read(BUSYBOX).map_err(|e| format!("failed to read {BUSYBOX}: {e}"))?;
     let vsock_ping = build_vsock_ping()?;
     let fb_fill = build_fb_fill()?;
+    let input_read = build_input_read()?;
     let mut out = Vec::new();
     let mut ino = 1;
     let mut next = || {
@@ -728,6 +784,14 @@ fn build_real_initramfs() -> Result<Vec<u8>, String> {
         next(),
     );
     cpio_node(&mut out, "bin/fb-fill", &fb_fill, 0o100755, (0, 0), next());
+    cpio_node(
+        &mut out,
+        "bin/input-read",
+        &input_read,
+        0o100755,
+        (0, 0),
+        next(),
+    );
     for applet in [
         "sh", "mount", "umount", "sync", "uname", "echo", "poweroff", "halt", "cat", "ls", "dmesg",
         "sleep",
