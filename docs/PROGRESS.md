@@ -128,3 +128,12 @@
 | 16.2 | Compositor window focus + focus-routed virtio-input | done | gate-16.2 PASS (KVM); Hc::DomSetFocus=34 (SET/INJECT/QUERY), virtio::FOCUSED_DOM + input.focus_allows, vm-focus-test + win-focus; mem free=115567 before/after |
 | 16.3 | Containerized side-by-side GUI app launcher (vm-app-gui) | done | gate-16.3 PASS (KVM); app-gfx-alt.img (freestanding checkerboard+plasma) built+embedded, vm-app-gui: blue left + emerald right, focus-highlighted borders, mem free identical |
 | 16.4 | Docs + fast parallel Batch 15-16 regression | done | gate-16.4 PASS; 5 docs have Batch 16; p151,p153,p160-p163 parallel pass |
+
+## Batch 17 - Live Host Input, Pointer Routing & Interactive Desktop
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 17.0 | VirtIO-input pointer axes (EV_ABS) + viewport coordinate routing | todo | card: docs/cards/17.0.md |
+| 17.1 | Host PS/2 keyboard & mouse bridge (i8042 -> virtio-input) | todo | card: docs/cards/17.1.md |
+| 17.2 | Compositor top status bar & window badges (win-bar) | todo | card: docs/cards/17.2.md |
+| 17.3 | Interactive side-by-side desktop session (vm-desktop) | todo | card: docs/cards/17.3.md |
+| 17.4 | Docs + fast parallel Batch 16-17 regression | todo | card: docs/cards/17.4.md |
