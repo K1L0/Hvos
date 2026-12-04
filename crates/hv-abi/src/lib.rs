@@ -207,6 +207,9 @@ pub struct ViewportReq {
 /// `ViewportReq.flags` bit: the viewport is shown.
 pub const VIEWPORT_VISIBLE: u32 = 1 << 0;
 
+/// `ViewportReq.flags` bit: do not change the viewport; return the target's non-zero flushed pixel count.
+pub const VIEWPORT_QUERY: u32 = 1 << 1;
+
 /// `GrantOffer` flag: the grantee may map the page read-write (otherwise read-only).
 pub const GRANT_FLAG_WRITE: u64 = 1 << 0;
 

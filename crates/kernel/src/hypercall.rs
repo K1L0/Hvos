@@ -253,6 +253,15 @@ fn needs_privilege(hc: &Hc) -> bool {
 fn dom_set_viewport(hhdm: u64, dom: &mut Domain) -> HvResult {
     let target = domid_arg(dom.vcpu.regs.rdi)?;
     let req = read_struct::<hv_abi::ViewportReq>(hhdm, dom, dom.vcpu.regs.rsi)?;
+    if req.flags & hv_abi::VIEWPORT_QUERY != 0 {
+        let px = |d: &Domain| Ok(d.virtio.gpu.g2d.stats.nonzero_px.min(i64::MAX as u64));
+        if target == dom.id {
+            return px(dom);
+        }
+        let t = crate::domain::TABLE.lock();
+        let d = t.doms.iter().find(|d| d.id == target).ok_or(Errno::NoEnt)?;
+        return px(d);
+    }
     let vp = virtio_modern::gpu2d::ScanoutViewport {
         x: req.x,
         y: req.y,
