@@ -498,8 +498,8 @@ const TERM_APPLETS: [&str; 15] = [
 /// (retrying until virtio-gpu has probed), creates a dumb buffer (`CREATE_DUMB`, `ADDFB`,
 /// `MAP_DUMB` + mmap), sets the CRTC, and renders an 8x16 cell grid with ANSI SGR colours,
 /// scrolling and a block cursor, flushing with `DIRTYFB`. Opens `/dev/input/event*`
-/// non-blocking. `--render-only` draws the banner + prompt, flushes and exits 0; without it the
-/// terminal polls input and echoes typed keys until Ctrl+D (shell wiring is card 19.2).
+/// non-blocking. `--render-only` draws the banner + prompt, flushes and exits 0; without it opens `/dev/ptmx`, forks `/bin/sh -i` onto the PTY slave,
+/// translates `KEY_*` events into VT100 bytes for the master and renders the shell output (card 19.2); exits 0 when the shell exits.
 const FBTERM_C: &str = r#"#include <stdint.h>
 #include <stddef.h>
 #include <linux/input.h>
@@ -513,7 +513,12 @@ const FBTERM_C: &str = r#"#include <stdint.h>
 #define SYS_poll 7
 #define SYS_mmap 9
 #define SYS_ioctl 16
+#define SYS_dup2 33
 #define SYS_nanosleep 35
+#define SYS_fork 57
+#define SYS_execve 59
+#define SYS_wait4 61
+#define SYS_setsid 112
 #define SYS_exit_group 231
 #define HV_O_RDWR 2
 #define HV_O_NONBLOCK 04000
@@ -724,6 +729,7 @@ static void sgr(void) {
         else if (p >= 100 && p <= 107) a_bg = p - 100 + 8;
     }
 }
+static void (*term_reply)(const char *, int);
 static int arg(int i, int def) { return (i < pn && pv[i] > 0) ? pv[i] : def; }
 static void csi(unsigned char f) {
     int n, c;
@@ -743,6 +749,11 @@ static void csi(unsigned char f) {
         else { row_clear(cur_r, cur_c); for (c = cur_r + 1; c < rows; c++) row_clear(c, 0); }
         break;
     case 'K': row_clear(cur_r, (pn > 0 && pv[0] == 2) ? 0 : cur_c); break;
+    case 'G': cur_c = arg(0, 1) - 1; if (cur_c >= cols) cur_c = cols - 1; break;
+    case 'P': n = arg(0, 1); for (c = cur_c; c < cols; c++) { int sidx = c + n; cell_ch[cur_r][c] = sidx < cols ? cell_ch[cur_r][sidx] : ' '; cell_fg[cur_r][c] = sidx < cols ? cell_fg[cur_r][sidx] : 7; cell_bg[cur_r][c] = sidx < cols ? cell_bg[cur_r][sidx] : 0; } break;
+    case 'n':
+        if (pn > 0 && pv[0] == 6 && term_reply) { char b[24]; int k = 0, v; b[k++] = 0x1B; b[k++] = '['; v = cur_r + 1; if (v >= 10) b[k++] = (char)('0' + v / 10); b[k++] = (char)('0' + v % 10); b[k++] = ';'; v = (cur_c >= cols ? cols - 1 : cur_c) + 1; if (v >= 100) b[k++] = (char)('0' + v / 100); if (v >= 10) b[k++] = (char)('0' + (v / 10) % 10); b[k++] = (char)('0' + v % 10); b[k++] = 'R'; term_reply(b, k); }
+        break;
     default: break;
     }
 }
@@ -888,71 +899,213 @@ static int drm_setup(void) {
     return 0;
 }
 
-/* /dev/input/event* reader: non-blocking; keyboard events become terminal input. */
-static int in_fd = -1;
+/* /dev/input/event* readers: non-blocking; EV_KEY events become VT100 bytes for the PTY master. */
+#define MAX_IN 8
+static int in_fds[MAX_IN], n_in;
 static int input_open(void) {
     static char path[] = "/dev/input/event0";
     int i;
-    for (i = 0; i < 8; i++) {
+    n_in = 0;
+    for (i = 0; i < MAX_IN; i++) {
+        int fd;
         path[16] = (char)('0' + i);
-        in_fd = (int)sc(SYS_open, (long)path, HV_O_NONBLOCK, 0);
-        if (in_fd >= 0) return 0;
+        fd = (int)sc(SYS_open, (long)path, HV_O_NONBLOCK, 0);
+        if (fd >= 0) in_fds[n_in++] = fd;
     }
-    in_fd = -1;
-    return -1;
+    return n_in ? 0 : -1;
 }
 struct pfd { int fd; short events, revents; };
-static int input_poll(int timeout_ms) {
-    struct pfd p;
-    p.fd = in_fd; p.events = HV_POLLIN; p.revents = 0;
-    if (in_fd < 0) { sleep_ms(timeout_ms); return 0; }
-    return (int)sc(SYS_poll, (long)&p, 1, timeout_ms);
-}
 static const char km_plain[] = "\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
 static const char km_shift[] = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
-static int shift, ctrl;
-/* Returns 1 when the user asked to quit (Ctrl+D). */
-static int input_drain(void) {
+static int shift, ctrl, caps;
+static int master = -1, child_pid;
+
+static void pty_put(const char *s, int n) {
+    while (n > 0) {
+        long w = sc(SYS_write, master, (long)s, n);
+        if (w <= 0) break;
+        s += w; n -= (int)w;
+    }
+}
+/* Linux KEY_* code -> terminal bytes (Shift / Ctrl / CapsLock aware). Returns the byte count. */
+static int key_bytes(unsigned code, char *o) {
+    const char *e = 0;
+    char ch, base;
+    int n = 0;
+    switch (code) {
+    case KEY_UP: e = "\033[A"; break;
+    case KEY_DOWN: e = "\033[B"; break;
+    case KEY_RIGHT: e = "\033[C"; break;
+    case KEY_LEFT: e = "\033[D"; break;
+    case KEY_HOME: e = "\033[H"; break;
+    case KEY_END: e = "\033[F"; break;
+    case KEY_DELETE: e = "\033[3~"; break;
+    case KEY_PAGEUP: e = "\033[5~"; break;
+    case KEY_PAGEDOWN: e = "\033[6~"; break;
+    default: break;
+    }
+    if (e) { while (e[n]) { o[n] = e[n]; n++; } return n; }
+    if (code == 0 || code >= sizeof km_plain - 1) return 0;
+    base = km_plain[code];
+    ch = shift ? km_shift[code] : base;
+    if (caps && base >= 'a' && base <= 'z') ch = shift ? base : km_shift[code];
+    if (ch == '\n') ch = '\r';
+    else if (ch == '\b') ch = 0x7F;
+    if (ctrl) {
+        if (base >= 'a' && base <= 'z') ch = base & 0x1F;
+        else if (base == '[') ch = 0x1B;
+        else if (base == '\\') ch = 0x1C;
+        else if (base == ']') ch = 0x1D;
+        else if (base == ' ') ch = 0;
+    }
+    if (ch == 0 && !(ctrl && base == ' ')) return 0;
+    o[0] = ch;
+    return 1;
+}
+static void input_drain(int fd) {
     struct input_event ev[16];
-    int quit = 0;
     for (;;) {
-        long n = sc(SYS_read, in_fd, (long)ev, sizeof ev);
-        long i;
+        long n = sc(SYS_read, fd, (long)ev, sizeof ev), i;
         if (n <= 0) break;
         for (i = 0; i < n / (long)sizeof ev[0]; i++) {
             unsigned code = ev[i].code;
+            char b[8];
+            int k;
             if (ev[i].type != EV_KEY) continue;
             if (code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT) { shift = ev[i].value != 0; continue; }
             if (code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL) { ctrl = ev[i].value != 0; continue; }
-            if (ev[i].value == 0 || code >= sizeof km_plain - 1) continue;
-            {
-                char ch = shift ? km_shift[code] : km_plain[code];
-                if (ctrl && code == KEY_D) { quit = 1; continue; }
-                if (ch == '\n') term_write("\r\n\033[1;32mhvos-term:~$ \033[0m");
-                else if (ch == '\b') { if (cur_c > 13) { cur_c--; cell_ch[cur_r][cur_c] = ' '; } }
-                else if (ch >= 0x20) term_byte((unsigned char)ch);
-            }
+            if (code == KEY_CAPSLOCK) { if (ev[i].value == 1) caps = !caps; continue; }
+            if (ev[i].value == 0) continue;
+            k = key_bytes(code, b);
+            if (k > 0 && master >= 0) pty_put(b, k);
         }
     }
-    return quit;
 }
 
-static void banner(void) {
+/* PTY: /dev/ptmx + TIOCGPTN/TIOCSPTLCK, child on /dev/pts/N with /bin/sh -i. */
+#define TIOCSCTTY_ 0x540E
+#define TIOCGPTN_ 0x80045430
+#define TIOCSPTLCK_ 0x40045431
+#define TIOCSWINSZ_ 0x5414
+struct hv_winsize { unsigned short row, col, xpix, ypix; };
+static char *sh_argv[] = { "/bin/sh", "-i", 0 };
+static char *sh_envp[] = { "PATH=/bin:/sbin", "TERM=linux", "HOME=/root", "SHELL=/bin/sh", "PS1=hvos-term:~$ ", 0 };
+/* Returns 0, or -step on failure. */
+static int pty_spawn(void) {
+    unsigned n = 0, lock = 0;
+    char path[32] = "/dev/pts/";
+    char dg[12];
+    struct hv_winsize ws;
+    int len = 9, di = 0, slave, i;
+    long pid;
+    master = (int)sc(SYS_open, (long)"/dev/ptmx", HV_O_RDWR | HV_O_NONBLOCK, 0);
+    if (master < 0) { master = -1; return -1; }
+    if (sc(SYS_ioctl, master, TIOCGPTN_, (long)&n) < 0) return -2;
+    if (sc(SYS_ioctl, master, TIOCSPTLCK_, (long)&lock) < 0) return -3;
+    do { dg[di++] = (char)('0' + n % 10); n /= 10; } while (n);
+    while (di) path[len++] = dg[--di];
+    path[len] = 0;
+    slave = (int)sc(SYS_open, (long)path, HV_O_RDWR | 0400, 0); /* O_NOCTTY */
+    if (slave < 0) return -4;
+    ws.row = (unsigned short)rows; ws.col = (unsigned short)cols;
+    ws.xpix = (unsigned short)(cols * FW); ws.ypix = (unsigned short)(rows * FH);
+    sc(SYS_ioctl, slave, TIOCSWINSZ_, (long)&ws);
+    pid = sc(SYS_fork, 0, 0, 0);
+    if (pid < 0) return -5;
+    if (pid == 0) {
+        sc(SYS_close, master, 0, 0);
+        if (drm_fd >= 0) sc(SYS_close, drm_fd, 0, 0);
+        for (i = 0; i < n_in; i++) sc(SYS_close, in_fds[i], 0, 0);
+        sc(SYS_setsid, 0, 0, 0);
+        sc(SYS_ioctl, slave, TIOCSCTTY_, 0);
+        sc(SYS_dup2, slave, 0, 0);
+        sc(SYS_dup2, slave, 1, 0);
+        sc(SYS_dup2, slave, 2, 0);
+        if (slave > 2) sc(SYS_close, slave, 0, 0);
+        sc6(SYS_execve, (long)"/bin/sh", (long)sh_argv, (long)sh_envp, 0, 0, 0);
+        sc(SYS_exit_group, 127, 0, 0);
+    }
+    child_pid = (int)pid;
+    sc(SYS_close, slave, 0, 0);
+    return 0;
+}
+static const char *want_text;
+static int want_seen;
+/* True when a row starts with the wanted text (the command output, not the echoed command line). */
+static void check_marker(void) {
+    int r, i;
+    if (!want_text || want_seen) return;
+    for (r = 0; r < rows; r++) {
+        for (i = 0; want_text[i]; i++) if (i >= cols || cell_ch[r][i] != (uint8_t)want_text[i]) break;
+        if (!want_text[i] && (i >= cols || cell_ch[r][i] == ' ')) {
+            want_seen = 1;
+            say("HVOS_FBTERM_GUEST_EXEC_OK\n");
+            return;
+        }
+    }
+}
+/* Feeds all pending PTY output to the grid. Returns 1 when the shell side closed, and sets *got. */
+static int pty_drain(int *got) {
+    char buf[2048];
+    for (;;) {
+        long n = sc(SYS_read, master, (long)buf, sizeof buf), i;
+        if (n > 0) {
+            for (i = 0; i < n; i++) term_byte((unsigned char)buf[i]);
+            *got = 1;
+        } else if (n == 0 || n == -5) return 1; /* EIO: every slave fd closed */
+        else if (n == -4) continue;
+        else break;
+    }
+    check_marker();
+    return 0;
+}
+static int shell_loop(void) {
+    int presented = 0, idle = 0, exited = 0, i;
+    while (!exited) {
+        struct pfd p[MAX_IN + 1];
+        int np = 0, mi, r, got = 0, st = 0;
+        for (i = 0; i < n_in; i++) { p[np].fd = in_fds[i]; p[np].events = HV_POLLIN; p[np].revents = 0; np++; }
+        mi = np;
+        p[np].fd = master; p[np].events = HV_POLLIN; p[np].revents = 0; np++;
+        r = (int)sc(SYS_poll, (long)p, np, 500);
+        if (r > 0) {
+            idle = 0;
+            for (i = 0; i < mi; i++) if (p[i].revents & HV_POLLIN) input_drain(p[i].fd);
+            if (p[mi].revents & (HV_POLLIN | 8 | 16)) { if (pty_drain(&got)) exited = 1; }
+        } else if (r == 0) idle++;
+        if (!exited && sc6(SYS_wait4, child_pid, (long)&st, 1, 0, 0, 0) == child_pid) {
+            exited = 1;
+            pty_drain(&got);
+        }
+        /* Nothing is shown until the shell has printed its first output (it is then listening). */
+        if (got || exited || idle >= 240) presented = 1;
+        if (!presented) continue;
+        if (r > 0 || exited) cur_vis = 1; else if (r == 0) cur_vis = !cur_vis;
+        if (got || r >= 0) refresh();
+    }
+    sleep_ms(300);
+    return 0;
+}
+
+static void banner(int prompt) {
     int i;
     term_write("\033[2J\033[H");
-    term_write("\033[1;36mHVOS-TERM\033[0m framebuffer terminal \033[1;33m19.1\033[0m  ");
+    term_write("\033[1;36mHVOS-TERM\033[0m framebuffer terminal \033[1;33m19.2\033[0m  ");
     term_write("\033[90mvirtio-gpu DRM dumb scanout\033[0m\r\n");
     term_write("\033[32m8x16 font\033[0m, \033[1;31mANSI\033[0m \033[1;34mSGR\033[0m colours, scrolling grid, block cursor\r\n\r\n");
     for (i = 0; i < 8; i++) { char s[16] = "\033[4Xm  "; s[3] = (char)('0' + i); term_write(s); }
     term_write("\033[0m\r\n");
     for (i = 0; i < 8; i++) { char s[20] = "\033[10Xm  "; s[4] = (char)('0' + i); term_write(s); }
     term_write("\033[0m\r\n\r\n");
-    term_write("\033[1;32mhvos-term:~$ \033[0m");
+    if (prompt) term_write("\033[1;32mhvos-term:~$ \033[0m");
 }
 
 static int fbterm_main(int argc, char **argv) {
     int render_only = 0, tries, i;
-    for (i = 1; i < argc; i++) if (seq(argv[i], "--render-only")) render_only = 1;
+    for (i = 1; i < argc; i++) {
+        if (seq(argv[i], "--render-only")) render_only = 1;
+        else if (seq(argv[i], "--expect") && i + 1 < argc) want_text = argv[++i];
+    }
     for (tries = 0; tries < 90; tries++) {
         if (drm_setup() == 0) break;
         if (tries == 0) say("hvos-fbterm: waiting for virtio-gpu DRM scanout\n");
@@ -967,13 +1120,12 @@ static int fbterm_main(int argc, char **argv) {
     say(" cells "); say_u((unsigned)cols); say("x"); say_u((unsigned)rows); say("\n");
     for (i = 0; i < (int)(fb_stride * fb_h); i++) fb[i] = 0;
     grid_clear();
-    banner();
+    banner(render_only);
     cur_vis = 1;
-    refresh();
+    if (render_only) refresh();
     if (input_open() == 0) say("hvos-fbterm: input ready\n");
     else say("hvos-fbterm: no /dev/input/event device\n");
     if (render_only) {
-        if (in_fd >= 0) { input_poll(0); input_drain(); }
         sleep_ms(100);
         cur_vis = 0; refresh();
         sleep_ms(100);
@@ -982,12 +1134,15 @@ static int fbterm_main(int argc, char **argv) {
         say("HVOS_FBTERM_GUEST_RENDER_DONE\n");
         return 0;
     }
-    for (;;) {
-        int r = input_poll(500);
-        if (r > 0 && input_drain()) break;
-        if (r == 0) cur_vis = !cur_vis; else cur_vis = 1;
-        refresh();
-    }
+    i = pty_spawn();
+    if (i < 0) { say("hvos-fbterm: PTY setup failed step "); say_u((unsigned)-i); say(" rc="); say_u((unsigned)-last_rc); say("\n"); return 1; }
+    term_reply = pty_put;
+    say("hvos-fbterm: PTY shell started\n");
+    shell_loop();
+    refresh();
+    sleep_ms(200);
+    if (want_text && !want_seen) { say("hvos-fbterm: expected output not rendered\n"); return 3; }
+    say("HVOS_FBTERM_GUEST_SHELL_EXIT\n");
     return 0;
 }
 #ifndef FBTERM_NO_ENTRY
@@ -1005,7 +1160,17 @@ __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n mov %rsp,%rdi\n and $-16,%rsp\
 const TERM_INIT: &str = r#"#!/bin/sh
 export PATH=/bin:/sbin
 echo HVOS_BLK_SWITCH_OK
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 case " $(cat /proc/cmdline) " in
+  *" hvos_fbterm=2 "*)
+    if /bin/hvos-fbterm --expect HVOS_SHELL_EXEC_OK; then
+      echo HVOS_FBTERM_GUEST_SHELL_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_FBTERM_GUEST_FAIL
+    exec sleep 3600
+    ;;
   *" hvos_fbterm=1 "*)
     if /bin/hvos-fbterm --render-only; then
       echo HVOS_FBTERM_GUEST_OK

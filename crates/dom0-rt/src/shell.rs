@@ -102,6 +102,10 @@ static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
 /// `/bin/hvos-fbterm --render-only` and powers off only if it rendered and flushed.
 static LINUX_CMDLINE_FBTERM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=1";
+/// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=2` (card 19.2): the rootfs `/sbin/init` runs the
+/// interactive `/bin/hvos-fbterm --expect HVOS_SHELL_EXEC_OK` and powers off only if the shell
+/// printed that output and exited.
+static LINUX_CMDLINE_FBTERM_SHELL: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2";
 /// Same as `LINUX_CMDLINE_REAL` plus `hvos.app=`: `/init` mounts `/dev/vda`, runs the app, powers off.
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
@@ -796,6 +800,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-fbterm-render-test",
         usage: "vm-fbterm-render-test",
         help: "boot term-rootfs.img in a tiled viewport, let /bin/hvos-fbterm render its banner and prompt through virtio-gpu DRM dumb buffers, check the flushed pixels, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-fbterm-shell-test",
+        usage: "vm-fbterm-shell-test",
+        help: "boot term-rootfs.img with the interactive /bin/hvos-fbterm, type `echo HVOS_SHELL_EXEC_OK` + Enter and `exit` + Enter via HidBridge, check the PTY shell ran it and the terminal blitted new pixels, then destroy it",
     },
     CmdSpec {
         name: "vm-keymap-test",
@@ -1538,6 +1547,142 @@ impl Dom0Backend {
         );
         let _ = writeln!(out, "HVOS_FBTERM_RENDER_OK");
         Ok(())
+    }
+
+    /// `vm-fbterm-shell-test` (card 19.2): boots `term-rootfs.img` with `hvos_fbterm=2` in the
+    /// tiled viewport. `/bin/hvos-fbterm` forks `/bin/sh -i` on a PTY and shows nothing until the
+    /// shell printed its first output, so a non-zero flushed pixel count means the shell is
+    /// listening. dom0 then types `echo HVOS_SHELL_EXEC_OK` + Enter and `exit` + Enter through the
+    /// `HidBridge` (Set-1 scancodes -> virtio-input -> evdev -> PTY master). The guest powers off
+    /// only if the command's output line was rendered and the shell exited, so a clean power-off
+    /// plus more flushed pixels than before typing proves the round trip.
+    fn vm_fbterm_shell_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = Self::spawn_linux_guest(
+            b"fbshell",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_FBTERM_SHELL,
+            Some((TILE_VIEWPORT, TILE_BORDER_ARGB)),
+        )?;
+        let res = Self::run_fbterm_shell(id, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let (before, after) = res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(
+            out,
+            "fbterm: shell ran the command and exited cleanly, pixels {before} -> {after}"
+        );
+        let _ = writeln!(out, "HVOS_FBTERM_SHELL_OK");
+        Ok(())
+    }
+
+    /// Set-1 make code of a printable ASCII byte for the text this test types: `(code, shift)`.
+    fn set1_for(c: u8) -> Option<(u8, bool)> {
+        const ROWS: [(&[u8], u8); 3] = [
+            (b"qwertyuiop", 0x10),
+            (b"asdfghjkl", 0x1E),
+            (b"zxcvbnm", 0x2C),
+        ];
+        let lower = c.to_ascii_lowercase();
+        for (row, base) in ROWS {
+            if let Some(i) = row.iter().position(|&k| k == lower) {
+                return Some((base + i as u8, c.is_ascii_uppercase()));
+            }
+        }
+        match c {
+            b' ' => Some((0x39, false)),
+            b'_' => Some((0x0C, true)),
+            _ => None,
+        }
+    }
+
+    /// Runs `n` scheduler slices of `id`; stops early (true) when the guest reached `Dying`.
+    fn run_slices(id: i64, n: u32) -> Result<bool, CmdError> {
+        for _ in 0..n {
+            if Self::is_dying(id)? {
+                return Ok(true);
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        Self::is_dying(id)
+    }
+
+    /// Types `text` + Enter through the bridge, letting the guest run between keys so its evdev
+    /// reader drains the events. Does not destroy the domain.
+    fn type_line(br: &mut HidBridge, id: i64, text: &[u8]) -> Result<(), CmdError> {
+        for &c in text {
+            let (code, shift) =
+                Self::set1_for(c).ok_or(CmdError::Msg("untypable character in the shell test"))?;
+            if shift {
+                br.feed(0x2A, false)?;
+            }
+            br.feed(code, false)?;
+            br.feed(code | 0x80, false)?;
+            if shift {
+                br.feed(0xAA, false)?;
+            }
+            Self::run_slices(id, 2)?;
+        }
+        br.feed(0x1C, false)?;
+        br.feed(0x9C, false)?;
+        Self::run_slices(id, 2)?;
+        Ok(())
+    }
+
+    /// Returns the flushed pixel counts before typing and after the guest exited.
+    fn run_fbterm_shell(id: i64, out: &mut dyn Write) -> Result<(u64, u64), CmdError> {
+        let mut slices = 0u32;
+        while Self::flushed_px(id)? == 0 {
+            if Self::is_dying(id)? {
+                return Err(CmdError::Msg(
+                    "fbterm guest exited before the shell started",
+                ));
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg(
+                    "fbterm shell never rendered its first output",
+                ));
+            }
+        }
+        let before = Self::flushed_px(id)?;
+        let _ = writeln!(out, "fbterm: shell is up, {before} pixels flushed so far");
+        let mut br = HidBridge::new([(id as u64, TILE_VIEWPORT), (id as u64, TILE_VIEWPORT)]);
+        br.focus_slot(0)?;
+        Self::type_line(&mut br, id, b"echo HVOS_SHELL_EXEC_OK")?;
+        Self::type_line(&mut br, id, b"exit")?;
+        let _ = writeln!(out, "fbterm: typed {} key transitions", br.keys_fwd);
+        let mut slices = 0u32;
+        while !Self::is_dying(id)? {
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg(
+                    "fbterm shell did not execute the command and exit",
+                ));
+            }
+        }
+        let after = Self::flushed_px(id)?;
+        if after <= before {
+            return Err(CmdError::Msg("fbterm blitted no new pixels after typing"));
+        }
+        Ok((before, after))
     }
 
     /// Runs guest `id` until it powers off (slice limit = error) and returns its non-zero
@@ -3311,6 +3456,7 @@ impl Backend for Dom0Backend {
             "vm-app" => self.vm_app(args, out),
             "vm-blk-rootfs-test" => self.vm_blk_rootfs_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
+            "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),
