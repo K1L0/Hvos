@@ -118,4 +118,4 @@
 | 15.1 | virtio-gpu 2D scanout blit to host Limine framebuffer | done | gate-15.1 PASS; gpu2d.rs (7 cmds, SG backing, heap-only), Limine FB blit, fb-fill -> HVOS_GPU_SCANOUT_OK, mem free identical (115851); gate-14.3 vsock already failing at baseline |
 | 15.2 | virtio-input keyboard/pointer device | done | gate-15.2 PASS; virtio-input 00:05.0 1af4:1052 GSI 14, EV_LED on statusq triggers Enter seq on eventq, input-read -> HVOS_INPUT_OK, mem free identical (115639); fixed 0x24 vector collision in prepare_virq, initrd cap 8 MiB |
 | 15.3 | Graphical Linux app runner (vm-gfx) | done | gate-15.3 PASS; app-gfx.img (freestanding static /app/run, 24 fb frames+PAN -> 24 flushes), vm-gfx shares run_app_guest with vm-app, mem free identical (115607) |
-| 15.4 | Docs + fast parallel Batch 14-15 regression | todo | card: docs/cards/15.4.md |
+| 15.4 | Docs + fast parallel Batch 14-15 regression | done | docs written (5 files have Batch 15); gate-15.4 fixed (xargs -d) and passes: PASS: 15.4. |

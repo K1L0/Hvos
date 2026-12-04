@@ -82,3 +82,11 @@ Details: docs/MICROVM_APP.md, docs/VIRTIO.md.
 - `app-hello.img`: ext2 built with the shared `build_ext2` (`mke2fs -d`); `/app/run` prints `HVOS_APP_OK`. Embedded by dom0-rt for `vm-app`.
 - New frozen markers: `HVOS_BLK_RW_OK`, `HVOS_VSOCK_OK`, `HVOS_APP_OK`.
 - Superseded by Batch 14: section 3 line buffering (UART is byte-immediate since 14.0), section 7 read-only disk and single-extent requirement (14.1/14.2), and the post-`poweroff -f` vector 36 storm (14.0).
+
+## 9. Batch 15: graphics, input and limits
+Details: docs/GRAPHICS.md, docs/VIRTIO.md section 7.
+- Initramfs cap: `MAX_LINUX_INITRD` is now 8 MiB (was 4 MiB; the 4 MiB figures in sections 2 and 6 predate card 15.2). The static glibc `input-read` helper pushed `initramfs-real.cpio` to about 4.35 MB. `bzimage_len` <= 8 MiB, `disk_len` <= 4 MiB and `cmdline_len` <= 1024 are unchanged. The 8 MiB kernel heap holds copies of bzImage and initrd during `DomLoadLinux`, which is why `app-gfx.img` is tiny.
+- Kernel fragment additions: `CONFIG_SHMEM`, `CONFIG_FB`, `CONFIG_DRM_VIRTIO_GPU` and `CONFIG_DRM_VIRTIO_GPU_KMS` (allnoconfig leaves KMS off, so there is no display query and no scanout).
+- New guest devices: virtio-gpu (`00:04.0`, GSI 13) and virtio-input (`00:05.0`, GSI 14), wired via MADT overrides and DSDT `_PRT` entries 4 and 5.
+- `/init` tail (no `hvos.app=`): after `HVOS_VDA_OK` and the vsock step it waits up to 60 s for a virtio device of type `0x0010` with a driver and `/dev/dri/card0`, prints `HVOS_GPU_PROBE_OK`, runs `/bin/fb-fill` (`HVOS_GPU_SCANOUT_OK`) and `/bin/input-read` (`HVOS_INPUT_OK`), then starts the shell. Both helpers are static C programs built with host `gcc` by `build-linux-guest`.
+- `vm-gfx` boots this guest with `hvos.app=/app/run` and `app-gfx.img` (`HVOS_GFX_DEMO_OK`); same leak-free lifecycle as `vm-app`.

@@ -132,3 +132,10 @@ Details: docs/MICROVM_APP.md, docs/VIRTIO.md, docs/LINUX_GUEST.md. No hypercall 
 - Guest cmdline contract: `vm-app` loads the real Linux guest with `console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run` and the app ext2 image as `disk_gpa`/`disk_len` (<= 4 MiB). The guest `/init` mounts `/dev/vda`, executes `/mnt<hvos.app value>`, syncs, unmounts and powers off with `poweroff -f`. The payload reports success on ttyS0 (`HVOS_APP_OK` for `app-hello.img`). Without `hvos.app=` the normal `vm-linux-real` boot runs.
 - vsock convention: guest CID 3, hypervisor echo service CID 2, port 1234. Any stream payload (<= 4096 bytes per packet) sent to CID 2:1234 is returned unchanged. Device: `00:03.0` `1af4:1012`, BAR0 `0xC081`, GSI 12.
 - virtio-blk is writable (`T_OUT`, `T_FLUSH`) for Linux guests; guest RAM may span several extents.
+
+## Batch 15: modern virtio devices and limits
+No hypercall numbers or struct layouts change (`LinuxLoadReq` stays 72 bytes). Details: docs/VIRTIO.md section 7, docs/GRAPHICS.md.
+- `MAX_LINUX_INITRD` raised to 8 MiB (card 15.2); a larger `initrd_len` still returns `Inval`. Other caps unchanged (`bzimage_len` <= 8 MiB, `cmdline_len` <= 1024, `disk_len` <= 4 MiB, `MAX_MEM_PAGES` 16384).
+- Guest-visible hardware added in every domain: virtio-gpu `00:04.0` `1af4:1050` (GSI 13, vector `0x44` for synthetic domains) and virtio-input `00:05.0` `1af4:1052` (GSI 14, vector `0x45`), each with a 16 KiB 64-bit BAR4 MMIO window outside guest RAM. Accesses cause `#NPF` exits that the hypervisor decodes (1/2/4-byte `mov`/`movzx`) and emulates; they are not hypercalls.
+- Host framebuffer: the hypervisor requests a Limine framebuffer and blits virtio-gpu `RESOURCE_FLUSH` rectangles into it (`crates/kernel/src/fb.rs`); there is no other guest-visible ABI.
+- New frozen markers (guest userland): `HVOS_GPU_PROBE_OK`, `HVOS_GPU_SCANOUT_OK`, `HVOS_INPUT_OK`, `HVOS_GFX_DEMO_OK`. New hypervisor log line: `[virtio-gpu] scanout flush: flushes=<n> px=<n> nonzero=<n> checksum=0x<hex>`.

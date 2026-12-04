@@ -94,3 +94,9 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - Leak-free lifecycle: guest RAM and the disk frames (`Domain.allocs`) are freed by `DomDestroy`, so `mem` free frames after `vm-app` equal the count before it (gate-14.4 checks this).
 - `vm-linux-live` `ConsoleRead` cap (fixed in 13.4, `shell.rs`): each read requests `min(LIVE_PENDING - npend, CHUNK)` bytes, so it never overflows the 64-byte hold buffer. The old condition `npend + CHUNK <= LIVE_PENDING` was never true, so nothing was read.
 - Since 14.0 `vm-linux-live` echoes typed characters immediately (byte-immediate UART) and `poweroff -f` no longer triggers the vector 36 storm; the quirks listed above are fixed.
+
+## Batch 15: `vm-gfx` and embedded images
+- `vm-gfx` (card 15.3, `shell.rs::vm_gfx`, no arguments): `run_app_guest`, shared with `vm-app`. `DomCreate` 16384 pages (name `gfx`), `DomLoadLinux` with the real bzImage/initramfs, `hvos.app=/app/run` and `app-gfx.img` as disk, `DomUnpause` slices until Dying, `DomDestroy`, then `gfx guest exited cleanly`. Guest output (`HVOS_GFX_DEMO_OK`) appears as `[linux-ttyS0] (d<id>) ...`. Empty artifacts print a hint to run `cargo xtask build-linux-guest` and rebuild the ISO. `mem` free frames are identical before and after.
+- dom0-rt also embeds `target/linux-guest/app-gfx.img` (`LINUX_DISK_GFX`) next to `app-hello.img`; the staging buffers at `0x0100_0000..` still sit above the embedded images. The bigger initramfs (static `fb-fill` / `input-read`, ~4.35 MB) is why the `DomLoadLinux` initrd cap is 8 MiB (docs/LINUX_GUEST.md section 9).
+- `vm-linux-real` and `vm-app` need no new commands for the GPU/input markers: the guest `/init` prints them (docs/GRAPHICS.md). dom0 has no framebuffer-read command; check the `[virtio-gpu] scanout flush:` log line.
+- `scripts/gate-15.4.sh` runs the Batch 14-15 regressions (14.2, 14.3, 14.4, 15.1, 15.2, 15.3) three at a time against one ISO.
