@@ -445,7 +445,7 @@ fn write_linux_guest(
     }
     // Placeholders so dom0-rt's `include_bytes!` always resolves (card 12.4); an empty
     // artifact means "not built" and `cargo xtask build-linux-guest` replaces it.
-    for name in [REAL_BZIMAGE, REAL_INITRAMFS, REAL_DISK, APP_DISK] {
+    for name in [REAL_BZIMAGE, REAL_INITRAMFS, REAL_DISK, APP_DISK, GFX_DISK] {
         if !Path::new(&format!("{LINUX_GUEST_DIR}/{name}")).exists() {
             write(name, Vec::new())?;
         }
@@ -459,6 +459,8 @@ const REAL_DISK: &str = "disk-real.img";
 /// Microvm app disk (card 14.4): ext2 holding an executable `/app/run`, run by `/init` when the
 /// kernel command line carries `hvos.app=/app/run`.
 const APP_DISK: &str = "app-hello.img";
+/// Graphical demo app disk (card 15.3): ext2 holding `/app/run`, the static `gfx-demo` binary.
+const GFX_DISK: &str = "app-gfx.img";
 const APP_RUN: &[u8] = b"#!/bin/sh\necho HVOS_APP_OK\nexit 0\n";
 /// Contents of the marker file on the disk image (`/marker`), printed by the guest's `/init`.
 const DISK_MARKER: &[u8] = b"HVOS_VDA_OK\n";
@@ -757,6 +759,133 @@ fn build_input_read() -> Result<Vec<u8>, String> {
     fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
 }
 
+/// Graphical demo app (card 15.3), installed as `/app/run` on `app-gfx.img`. Opens `/dev/fb0`
+/// (waiting for the virtio-gpu fbdev to appear) and `/dev/input/event0` if present (non-blocking),
+/// paints `GFX_FRAMES` animated gradient/bar frames and pans after each one so the hypervisor
+/// sees one `RESOURCE_FLUSH` per frame, then prints the marker. Freestanding (raw syscalls, no
+/// libc, ~10 KiB) because `DomLoadLinux` stages bzImage + initramfs + disk on the 8 MiB kernel
+/// heap and a glibc-static binary no longer fits next to the 4.3 MiB initramfs.
+const GFX_DEMO_C: &str = r#"#include <stdint.h>
+#include <stddef.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <time.h>
+#define GFX_FRAMES 24
+#define SYS_read 0
+#define SYS_write 1
+#define SYS_open 2
+#define SYS_close 3
+#define SYS_ioctl 16
+#define SYS_nanosleep 35
+#define SYS_alarm 37
+#define SYS_exit_group 231
+#define SYS_lseek 8
+static long sc(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+static void sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    sc(SYS_nanosleep, (long)&ts, 0, 0);
+}
+static void say(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    sc(SYS_write, 1, (long)s, (long)n);
+}
+static void say_u(unsigned v) {
+    char b[12];
+    int i = 11;
+    b[i] = 0;
+    do { b[--i] = '0' + v % 10; v /= 10; } while (v);
+    say(b + i);
+}
+static uint8_t row[16384];
+static void gfx_main(void) {
+    struct fb_var_screeninfo v;
+    struct fb_fix_screeninfo f;
+    struct input_event ev;
+    unsigned x, y, frame, keys = 0, i;
+    long fd = -1, in;
+    sc(SYS_alarm, 60, 0, 0);
+    for (i = 0; i < 50; i++) {
+        fd = sc(SYS_open, (long)"/dev/fb0", O_RDWR, 0);
+        if (fd >= 0) break;
+        sleep_ms(1000);
+    }
+    if (fd < 0) { say("gfx: cannot open /dev/fb0\n"); sc(SYS_exit_group, 1, 0, 0); }
+    in = sc(SYS_open, (long)"/dev/input/event0", O_RDONLY | O_NONBLOCK, 0);
+    if (sc(SYS_ioctl, fd, FBIOGET_VSCREENINFO, (long)&v) < 0 || sc(SYS_ioctl, fd, FBIOGET_FSCREENINFO, (long)&f) < 0) {
+        say("gfx: fb ioctl failed\n"); sc(SYS_exit_group, 1, 0, 0);
+    }
+    if (v.bits_per_pixel != 32 || f.line_length > sizeof row) {
+        say("gfx: unsupported fb format\n"); sc(SYS_exit_group, 1, 0, 0);
+    }
+    for (frame = 0; frame < GFX_FRAMES; frame++) {
+        unsigned shift = frame * 16;
+        if (sc(SYS_lseek, fd, 0, 0) < 0) { say("gfx: lseek failed\n"); sc(SYS_exit_group, 1, 0, 0); }
+        for (y = 0; y < v.yres; y++) {
+            uint32_t *px = (uint32_t *)row;
+            for (x = 0; x < v.xres; x++) {
+                unsigned bar = ((x + shift) / 80) & 7;
+                uint32_t c;
+                if (y < v.yres / 2) {
+                    c = ((bar & 1) ? 0xFF0000u : 0) | ((bar & 2) ? 0x00FF00u : 0) | ((bar & 4) ? 0x0000FFu : 0);
+                    if (!c) c = 0x303030u;
+                } else {
+                    c = ((((x + shift) * 255 / v.xres) & 255) << 8) | ((y * 255 / v.yres) & 255) | (((frame * 10) & 255) << 16);
+                }
+                px[x] = c;
+            }
+            if (sc(SYS_write, fd, (long)row, (long)f.line_length) != (long)f.line_length) {
+                say("gfx: fb write failed\n"); sc(SYS_exit_group, 1, 0, 0);
+            }
+        }
+        v.yoffset = 0;
+        if (sc(SYS_ioctl, fd, FBIOPAN_DISPLAY, (long)&v) < 0) { say("gfx: FBIOPAN_DISPLAY failed\n"); sc(SYS_exit_group, 1, 0, 0); }
+        if (in >= 0)
+            while (sc(SYS_read, in, (long)&ev, (long)sizeof ev) == (long)sizeof ev)
+                if (ev.type == EV_KEY && ev.value == 1) keys++;
+        sleep_ms(50);
+    }
+    say("gfx: "); say_u(GFX_FRAMES); say(" frames "); say_u(v.xres); say("x"); say_u(v.yres);
+    say(", "); say_u(keys); say(" key presses\n");
+    say("HVOS_GFX_DEMO_OK\n");
+    sc(SYS_close, fd, 0, 0);
+    if (in >= 0) sc(SYS_close, in, 0, 0);
+    sc(SYS_exit_group, 0, 0, 0);
+}
+__asm__(".globl _start\n_start:\n xor %ebp,%ebp\n and $-16,%rsp\n call gfx_main_entry\n");
+void gfx_main_entry(void) { gfx_main(); for (;;) {} }
+"#;
+
+/// Compile [`GFX_DEMO_C`] into `target/linux-guest/gfx-demo` and return the ELF bytes.
+fn build_gfx_demo() -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/gfx-demo.c");
+    let bin = format!("{LINUX_GUEST_DIR}/gfx-demo");
+    fs::write(&src, GFX_DEMO_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    run_cmd(
+        "gcc",
+        &[
+            "-static",
+            "-nostdlib",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-fno-tree-loop-distribute-patterns",
+            "-fno-pic",
+            "-no-pie",
+            "-Os",
+            "-s",
+            "-o",
+            &bin,
+            &src,
+        ],
+    )?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
+
 /// Static BusyBox initramfs: `/init`, `/bin/busybox` plus applet symlinks, and basic nodes.
 fn build_real_initramfs() -> Result<Vec<u8>, String> {
     let busybox = fs::read(BUSYBOX).map_err(|e| format!("failed to read {BUSYBOX}: {e}"))?;
@@ -822,7 +951,7 @@ fn build_disk_image(path: &str) -> Result<(), String> {
     fs::create_dir_all(&stage).map_err(|e| format!("failed to create {stage}: {e}"))?;
     fs::write(format!("{stage}/marker"), DISK_MARKER)
         .map_err(|e| format!("failed to write marker: {e}"))?;
-    build_ext2(path, &stage)
+    build_ext2(path, &stage, DISK_BLOCKS)
 }
 
 /// Build the microVM app disk: an ext2 image whose `/app/run` (mode 0755) prints `HVOS_APP_OK`.
@@ -836,13 +965,28 @@ fn build_app_image(path: &str) -> Result<(), String> {
     fs::write(&run, APP_RUN).map_err(|e| format!("failed to write {run}: {e}"))?;
     fs::set_permissions(&run, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("failed to chmod {run}: {e}"))?;
-    build_ext2(path, &stage)
+    build_ext2(path, &stage, DISK_BLOCKS)
 }
 
-/// `mke2fs -d <stage>` into a `DISK_BLOCKS` KiB ext2 image at `path`; removes `stage`.
-fn build_ext2(path: &str, stage: &str) -> Result<(), String> {
+/// Build the graphical app disk: an ext2 image whose `/app/run` (mode 0755) is the `gfx-demo` binary.
+fn build_gfx_image(path: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let demo = build_gfx_demo()?;
+    let stage = format!("{path}.stage");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(format!("{stage}/app"))
+        .map_err(|e| format!("failed to create {stage}/app: {e}"))?;
+    let run = format!("{stage}/app/run");
+    fs::write(&run, demo).map_err(|e| format!("failed to write {run}: {e}"))?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("failed to chmod {run}: {e}"))?;
+    build_ext2(path, &stage, DISK_BLOCKS)
+}
+
+/// `mke2fs -d <stage>` into a `blocks` x 1 KiB ext2 image at `path`; removes `stage`.
+fn build_ext2(path: &str, stage: &str, blocks: u32) -> Result<(), String> {
     let _ = fs::remove_file(path);
-    let size = DISK_BLOCKS.to_string();
+    let size = blocks.to_string();
     let res = run_cmd(
         "mke2fs",
         &[
@@ -871,7 +1015,7 @@ fn build_ext2(path: &str, stage: &str) -> Result<(), String> {
     let len = fs::metadata(path)
         .map_err(|e| format!("{path}: {e}"))?
         .len();
-    if len != DISK_BLOCKS as u64 * 1024 {
+    if len != blocks as u64 * 1024 {
         return Err(format!("{path}: unexpected image size {len}"));
     }
     Ok(())
@@ -914,7 +1058,12 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
         .map_err(|e| format!("failed to create {LINUX_GUEST_DIR}: {e}"))?;
     let disk = format!("{LINUX_GUEST_DIR}/{REAL_DISK}");
     let app = format!("{LINUX_GUEST_DIR}/{APP_DISK}");
+    let gfx = format!("{LINUX_GUEST_DIR}/{GFX_DISK}");
     if !force && nonempty(&bz) && nonempty(&rd) && nonempty(&disk) && nonempty(&app) {
+        if !nonempty(&gfx) {
+            build_gfx_image(&gfx)?;
+            println!("build-linux-guest: wrote {gfx}");
+        }
         println!("build-linux-guest: {bz} and {rd} exist (use --force to rebuild)");
         return Ok(());
     }
@@ -951,6 +1100,7 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
     fs::write(&rd, cpio).map_err(|e| format!("failed to write {rd}: {e}"))?;
     build_disk_image(&disk)?;
     build_app_image(&app)?;
+    build_gfx_image(&gfx)?;
     println!("build-linux-guest: wrote {bz}, {rd} and {disk}");
     Ok(())
 }

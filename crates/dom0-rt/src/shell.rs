@@ -41,6 +41,8 @@ static LINUX_INITRAMFS_REAL: &[u8] =
 static LINUX_DISK_REAL: &[u8] = include_bytes!("../../../target/linux-guest/disk-real.img");
 /// MicroVM app disk (card 14.4): ext2 with an executable `/app/run`; empty when not built.
 static LINUX_DISK_APP: &[u8] = include_bytes!("../../../target/linux-guest/app-hello.img");
+/// Graphical demo app disk (card 15.3): ext2 with `/app/run` painting `/dev/fb0`; empty when not built.
+static LINUX_DISK_GFX: &[u8] = include_bytes!("../../../target/linux-guest/app-gfx.img");
 /// Same as `LINUX_CMDLINE_REAL` plus `hvos.app=`: `/init` mounts `/dev/vda`, runs the app, powers off.
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
@@ -670,6 +672,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-app",
         usage: "vm-app",
         help: "boot the real guest with app-hello.img as /dev/vda and run /app/run (hvos.app), then destroy it",
+    },
+    CmdSpec {
+        name: "vm-gfx",
+        usage: "vm-gfx",
+        help: "boot the real guest with app-gfx.img as /dev/vda and run the graphical /app/run (virtio-gpu + virtio-input), then destroy it",
     },
     CmdSpec {
         name: "vm-list",
@@ -1342,16 +1349,34 @@ impl Dom0Backend {
         if !args.is_empty() {
             return Err(CmdError::Usage);
         }
-        if LINUX_BZIMAGE_REAL.is_empty()
-            || LINUX_INITRAMFS_REAL.is_empty()
-            || LINUX_DISK_APP.is_empty()
-        {
+        self.run_app_guest(out, b"app", LINUX_DISK_APP, "app guest exited cleanly")
+    }
+
+    /// Same flow as `vm-app` with `app-gfx.img`; the guest's virtio-gpu / virtio-input devices
+    /// and the disk frames are released by the `DomDestroy` that `run_app_guest` always issues.
+    fn vm_gfx(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        self.run_app_guest(out, b"gfx", LINUX_DISK_GFX, "gfx guest exited cleanly")
+    }
+
+    /// Boots the real guest with `disk` as `/dev/vda` and `hvos.app=/app/run`, runs it until it
+    /// powers off and always destroys the domain.
+    fn run_app_guest(
+        &mut self,
+        out: &mut dyn Write,
+        dom_name: &[u8],
+        disk: &'static [u8],
+        done_msg: &str,
+    ) -> Result<(), CmdError> {
+        if LINUX_BZIMAGE_REAL.is_empty() || LINUX_INITRAMFS_REAL.is_empty() || disk.is_empty() {
             return Err(CmdError::Msg(
                 "app guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
             ));
         }
         let mut name = [0u8; 16];
-        name[..3].copy_from_slice(b"app");
+        name[..dom_name.len()].copy_from_slice(dom_name);
         let req = DomCreate {
             abi: ABI_VERSION,
             flags: 0,
@@ -1375,8 +1400,8 @@ impl Dom0Backend {
             initrd_len: LINUX_INITRAMFS_REAL.len() as u64,
             cmdline_gpa: LINUX_CMDLINE_APP.as_ptr() as u64,
             cmdline_len: LINUX_CMDLINE_APP.len() as u64,
-            disk_gpa: LINUX_DISK_APP.as_ptr() as u64,
-            disk_len: LINUX_DISK_APP.len() as u64,
+            disk_gpa: disk.as_ptr() as u64,
+            disk_len: disk.len() as u64,
         };
         // SAFETY: LINUXREQ_GPA is identity-mapped dom0 RAM reserved for this request.
         unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, load) };
@@ -1415,7 +1440,7 @@ impl Dom0Backend {
         if d < 0 {
             return Err(errmsg(d));
         }
-        let _ = writeln!(out, "app guest exited cleanly");
+        let _ = writeln!(out, "{done_msg}");
         Ok(())
     }
 
@@ -1578,6 +1603,7 @@ impl Backend for Dom0Backend {
             "vm-linux-real" => self.vm_linux_real(args, out),
             "vm-linux-live" => self.vm_linux_live(args, out),
             "vm-app" => self.vm_app(args, out),
+            "vm-gfx" => self.vm_gfx(args, out),
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),
