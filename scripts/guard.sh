@@ -3,7 +3,7 @@
 source "$(dirname "$0")/lib.sh"
 BASE=handoff-baseline
 git rev-parse -q --verify "refs/tags/$BASE" >/dev/null || fail "missing tag $BASE"
-PROT="scripts :^scripts/host-crates.txt crates/mm/tests crates/svm-defs/tests crates/kernel/linker.ld crates/kernel/build.rs AGENTS.md crates/npt/tests crates/gmem/tests crates/hv-abi/tests crates/kernel/src/payloads.rs crates/hvsh/tests crates/elf64/tests"
+PROT="scripts :^scripts/host-crates.txt crates/mm/tests crates/svm-defs/tests crates/kernel/linker.ld crates/kernel/build.rs AGENTS.md crates/npt/tests crates/gmem/tests crates/hv-abi/tests crates/kernel/src/payloads.rs crates/hvsh/tests crates/elf64/tests crates/ioapic/tests"
 if ! git diff --quiet "$BASE" -- $PROT; then
   git diff --stat "$BASE" -- $PROT
   fail "protected files changed since $BASE"
