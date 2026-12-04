@@ -4,7 +4,8 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_FB_SUM, FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_SUM, FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID,
+    FOCUS_QUERY, FOCUS_SET,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
@@ -757,6 +758,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "draw the compositor top status bar (rows 0..36) and verify rows >= 44 are untouched",
     },
     CmdSpec {
+        name: "win-cursor-test",
+        usage: "win-cursor-test",
+        help: "draw the status bar, move the cursor sprite over it and the desktop, hide it, and verify the framebuffer is restored exactly",
+    },
+    CmdSpec {
         name: "vm-focus-test",
         usage: "vm-focus-test",
         help: "boot domA and domB, route a synthetic key sequence to the focused one only, switch focus, then destroy both",
@@ -1486,6 +1492,69 @@ impl Dom0Backend {
         } else {
             let _ = writeln!(out, "win-focus: d{id}");
         }
+        Ok(())
+    }
+
+    /// `win-cursor-test`: draw the bar, then move the cursor sprite across three positions
+    /// (over the bar, on the boundary, on the desktop), hide it and prove the whole
+    /// framebuffer checksum is identical to the baseline (no trails, backing restored).
+    fn win_cursor_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let sum = || hc(Hc::DomSetFocus, 0, FOCUS_FB_SUM);
+        let cursor = |x: u64, y: u64, show: bool| {
+            hc3(
+                Hc::DomSetFocus,
+                (y << 16) | x,
+                FOCUS_DRAW_CURSOR,
+                u64::from(show),
+            )
+        };
+        let bar = hc3(Hc::DomSetFocus, 2, FOCUS_DRAW_BAR, 3);
+        if bar < 0 {
+            return Err(errmsg(bar));
+        }
+        let base = sum();
+        if base < 0 {
+            return Err(errmsg(base));
+        }
+        let mut last = base;
+        for (x, y) in [(40u64, 10u64), (500, 300), (700, 20)] {
+            let r = cursor(x, y, true);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let s = sum();
+            if s < 0 {
+                return Err(errmsg(s));
+            }
+            if s == last {
+                return Err(CmdError::Msg("win-cursor-test: cursor not drawn"));
+            }
+            last = s;
+        }
+        // Redrawing the bar under the visible cursor must keep it composited (checksum differs
+        // from the baseline) and must not corrupt the saved backing.
+        let r = hc3(Hc::DomSetFocus, 2, FOCUS_DRAW_BAR, 3);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let r = cursor(0, 0, false);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let after = sum();
+        if after != base {
+            return Err(CmdError::Msg(
+                "win-cursor-test: framebuffer not restored after hide",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "win-cursor-test: 3 moves, hide restored fb sum {base:#x}"
+        );
+        let _ = writeln!(out, "HVOS_CURSOR_SPRITE_OK");
         Ok(())
     }
 
@@ -2817,6 +2886,7 @@ impl Backend for Dom0Backend {
             "win-layout" => self.win_layout(args, out),
             "win-focus" => self.win_focus(args, out),
             "win-bar" => self.win_bar(args, out),
+            "win-cursor-test" => self.win_cursor_test(args, out),
             "vm-focus-test" => self.vm_focus_test(args, out),
             "vm-ptr-test" => self.vm_ptr_test(args, out),
             "vm-keymap-test" => self.vm_keymap_test(args, out),

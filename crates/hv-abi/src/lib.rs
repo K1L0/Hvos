@@ -243,6 +243,11 @@ pub const FOCUS_DRAW_BAR: u64 = 4;
 /// `Hc::DomSetFocus` op (dom0-only): 32-bit checksum of host framebuffer rows `rdi..height`
 /// (`NoEnt` without a host framebuffer), so dom0 can prove a region was left untouched.
 pub const FOCUS_FB_SUM: u64 = 5;
+/// `Hc::DomSetFocus` op (dom0-only): move/hide the compositor cursor sprite (12x19 arrow). `rdi` =
+/// packed position `(cy << 16) | cx`, `rdx` = 1 show at that position (the old backing pixels
+/// are restored first), 0 hide (backing restored, `rdi` ignored). Returns 0, or `NoEnt`
+/// without a host framebuffer. Host flushes and bar redraws keep the cursor intact.
+pub const FOCUS_DRAW_CURSOR: u64 = 6;
 /// Domain id meaning "no focused domain" (input is not focus-gated).
 pub const FOCUS_NONE: u32 = u32::MAX;
 

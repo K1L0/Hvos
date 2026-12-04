@@ -911,6 +911,153 @@ pub fn checksum_rows(fb: &HostFb, y0: u32) -> u32 {
     (h ^ (h >> 32)) as u32
 }
 
+/// Cursor sprite width in pixels.
+pub const CURSOR_W: u32 = 12;
+/// Cursor sprite height in pixels.
+pub const CURSOR_H: u32 = 19;
+const CURSOR_PX: usize = (CURSOR_W * CURSOR_H) as usize;
+const CURSOR_WHITE: u32 = 0x00FF_FFFF;
+const CURSOR_BLACK: u32 = 0x0000_0000;
+/// Arrow sprite: `W` white outline, `B` black fill, `.` transparent (hotspot = top-left).
+const CURSOR_SPRITE: [&[u8; CURSOR_W as usize]; CURSOR_H as usize] = [
+    b"W...........",
+    b"WW..........",
+    b"WBW.........",
+    b"WBBW........",
+    b"WBBBW.......",
+    b"WBBBBW......",
+    b"WBBBBBW.....",
+    b"WBBBBBBW....",
+    b"WBBBBBBBW...",
+    b"WBBBBBBBBW..",
+    b"WBBBBBWWWWW.",
+    b"WBBWBBW.....",
+    b"WBW.WBBW....",
+    b"WW..WBBW....",
+    b"W....WBBW...",
+    b".....WBBW...",
+    b"......WBBW..",
+    b"......WBBW..",
+    b".......WW...",
+];
+
+/// Software cursor over the host framebuffer. The pixels under the sprite are saved before it
+/// is drawn and put back before every move, hide or foreign write (`lift`), so no trail is
+/// left behind. Fixed-size state only: no heap, usable from the hypervisor's static.
+pub struct CursorOverlay {
+    x: i32,
+    y: i32,
+    /// The caller wants the cursor visible.
+    shown: bool,
+    /// The sprite is currently painted into the framebuffer (`saved` is valid).
+    drawn: bool,
+    saved: [u32; CURSOR_PX],
+}
+
+impl Default for CursorOverlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CursorOverlay {
+    pub const fn new() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            shown: false,
+            drawn: false,
+            saved: [0; CURSOR_PX],
+        }
+    }
+
+    /// The cursor is meant to be visible.
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    /// Visits every on-screen pixel of the sprite box as `(saved index, byte offset, sprite
+    /// cell)`, clipped to the framebuffer.
+    fn for_each(&self, fb: &HostFb, mut f: impl FnMut(usize, usize, u8)) {
+        for sy in 0..CURSOR_H as i32 {
+            let py = self.y + sy;
+            if py < 0 || py >= fb.height as i32 {
+                continue;
+            }
+            for sx in 0..CURSOR_W as i32 {
+                let px = self.x + sx;
+                if px < 0 || px >= fb.width as i32 {
+                    continue;
+                }
+                let off = py as usize * fb.pitch as usize + px as usize * 4;
+                let cell = CURSOR_SPRITE[sy as usize][sx as usize];
+                f(sy as usize * CURSOR_W as usize + sx as usize, off, cell);
+            }
+        }
+    }
+
+    /// Put the saved pixels back (no-op when the sprite is not painted). The cursor stays
+    /// "shown", so `compose` can paint it again after other drawing.
+    pub fn lift(&mut self, fb: &mut HostFb) {
+        if !self.drawn {
+            return;
+        }
+        self.drawn = false;
+        let mut hits = [(0usize, 0usize); CURSOR_PX];
+        let mut n = 0;
+        self.for_each(fb, |i, off, _| {
+            hits[n] = (i, off);
+            n += 1;
+        });
+        for &(i, off) in &hits[..n] {
+            if let Some(d) = fb.pixels.get_mut(off..off + 4) {
+                d.copy_from_slice(&self.saved[i].to_le_bytes());
+            }
+        }
+    }
+
+    /// Save the pixels under the sprite and paint it, if the cursor is shown.
+    pub fn compose(&mut self, fb: &mut HostFb) {
+        if !self.shown || self.drawn {
+            return;
+        }
+        let mut hits = [(0usize, 0usize, 0u8); CURSOR_PX];
+        let mut n = 0;
+        self.for_each(fb, |i, off, c| {
+            hits[n] = (i, off, c);
+            n += 1;
+        });
+        for &(i, off, cell) in &hits[..n] {
+            let Some(d) = fb.pixels.get_mut(off..off + 4) else {
+                continue;
+            };
+            self.saved[i] = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+            let v = match cell {
+                b'W' => CURSOR_WHITE,
+                b'B' => CURSOR_BLACK,
+                _ => continue,
+            };
+            d.copy_from_slice(&v.to_le_bytes());
+        }
+        self.drawn = true;
+    }
+
+    /// Restore the old backing, then show the cursor with its hotspot at `(x, y)`.
+    pub fn move_to(&mut self, fb: &mut HostFb, x: i32, y: i32) {
+        self.lift(fb);
+        self.x = x;
+        self.y = y;
+        self.shown = true;
+        self.compose(fb);
+    }
+
+    /// Restore the backing and hide the cursor.
+    pub fn hide(&mut self, fb: &mut HostFb) {
+        self.lift(fb);
+        self.shown = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,5 +1448,113 @@ mod tests {
             focused: u32::MAX,
         };
         assert!(render_status_bar(&mut fb, &st) > 0);
+    }
+
+    fn cursor_fb(buf: &mut [u8]) -> HostFb<'_> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u32).wrapping_mul(2_654_435_761) as u8 | 1;
+        }
+        HostFb {
+            pixels: buf,
+            width: FULL_W,
+            height: FULL_H,
+            pitch: FULL_W * 4,
+        }
+    }
+
+    #[test]
+    fn cursor_sprite_is_12x19() {
+        assert_eq!(CURSOR_SPRITE.len(), 19);
+        assert!(CURSOR_SPRITE.iter().all(|r| r.len() == 12));
+        assert!(
+            CURSOR_SPRITE
+                .iter()
+                .flat_map(|r| r.iter())
+                .all(|c| b"WB.".contains(c))
+        );
+    }
+
+    #[test]
+    fn cursor_draws_and_hide_restores() {
+        let mut buf = vec![0u8; (FULL_W * FULL_H * 4) as usize];
+        let mut fb = cursor_fb(&mut buf);
+        let base = checksum_rows(&fb, 0);
+        let mut c = CursorOverlay::new();
+        c.move_to(&mut fb, 100, 50);
+        assert_ne!(checksum_rows(&fb, 0), base);
+        let off = 50 * fb.pitch as usize + 100 * 4;
+        assert_eq!(&fb.pixels[off..off + 4], &CURSOR_WHITE.to_le_bytes());
+        let off = 52 * fb.pitch as usize + 101 * 4;
+        assert_eq!(&fb.pixels[off..off + 4], &CURSOR_BLACK.to_le_bytes());
+        c.hide(&mut fb);
+        assert_eq!(checksum_rows(&fb, 0), base);
+        assert!(!c.is_shown());
+    }
+
+    #[test]
+    fn cursor_moves_leave_no_trail() {
+        let mut buf = vec![0u8; (FULL_W * FULL_H * 4) as usize];
+        let mut fb = cursor_fb(&mut buf);
+        let base = checksum_rows(&fb, 0);
+        let mut c = CursorOverlay::new();
+        for &(x, y) in &[(10, 10), (11, 12), (600, 30), (601, 44), (900, 700)] {
+            c.move_to(&mut fb, x, y);
+        }
+        c.hide(&mut fb);
+        assert_eq!(checksum_rows(&fb, 0), base);
+        // Rows below the cursor's last position are never touched while it is there.
+        c.move_to(&mut fb, 5, 5);
+        let below = checksum_rows(&fb, 5 + CURSOR_H);
+        c.hide(&mut fb);
+        c.move_to(&mut fb, 5, 5);
+        assert_eq!(checksum_rows(&fb, 5 + CURSOR_H), below);
+    }
+
+    #[test]
+    fn cursor_clips_at_every_edge() {
+        let mut buf = vec![0u8; (FULL_W * FULL_H * 4) as usize];
+        let mut fb = cursor_fb(&mut buf);
+        let base = checksum_rows(&fb, 0);
+        let mut c = CursorOverlay::new();
+        for &(x, y) in &[
+            (1275, 10),
+            (10, 795),
+            (1279, 799),
+            (1280, 800),
+            (-5, -5),
+            (-12, 3),
+            (3, -19),
+            (100_000, 100_000),
+        ] {
+            c.move_to(&mut fb, x, y);
+            c.move_to(&mut fb, 0, 0);
+            c.hide(&mut fb);
+            assert_eq!(checksum_rows(&fb, 0), base, "({x},{y})");
+        }
+        c.move_to(&mut fb, 1275, 795);
+        let off = 795 * fb.pitch as usize + 1275 * 4;
+        assert_eq!(&fb.pixels[off..off + 4], &CURSOR_WHITE.to_le_bytes());
+    }
+
+    #[test]
+    fn cursor_survives_foreign_draws_when_lifted() {
+        let mut buf = vec![0u8; (FULL_W * FULL_H * 4) as usize];
+        let mut fb = cursor_fb(&mut buf);
+        let mut c = CursorOverlay::new();
+        c.move_to(&mut fb, 20, 10);
+        // A bar redraw over the cursor, bracketed by lift/compose.
+        c.lift(&mut fb);
+        let st = BarState {
+            left: Some(2),
+            right: Some(3),
+            focused: 2,
+        };
+        render_status_bar(&mut fb, &st);
+        let bar = checksum_rows(&fb, 0);
+        c.compose(&mut fb);
+        assert_ne!(checksum_rows(&fb, 0), bar);
+        c.hide(&mut fb);
+        // Backing was re-saved from the new bar, so hiding yields exactly the bar.
+        assert_eq!(checksum_rows(&fb, 0), bar);
     }
 }

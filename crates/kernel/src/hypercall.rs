@@ -363,9 +363,22 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
         }
         hv_abi::FOCUS_FB_SUM => {
             let y0 = u32::try_from(dom.vcpu.regs.rdi).map_err(|_| Errno::Inval)?;
-            crate::fb::with_host_fb(|fb| fb.map(|fb| gpu2d::checksum_rows(fb, y0)))
+            crate::fb::with_host_fb_raw(|fb| fb.map(|fb| gpu2d::checksum_rows(fb, y0)))
                 .map(u64::from)
                 .ok_or(Errno::NoEnt)
+        }
+        hv_abi::FOCUS_DRAW_CURSOR => {
+            let pos = if dom.vcpu.regs.rdx != 0 {
+                let p = dom.vcpu.regs.rdi;
+                Some(((p & 0xFFFF) as i32, ((p >> 16) & 0xFFFF) as i32))
+            } else {
+                None
+            };
+            if crate::fb::set_cursor(pos) {
+                Ok(0)
+            } else {
+                Err(Errno::NoEnt)
+            }
         }
         _ => Err(Errno::Inval),
     }
