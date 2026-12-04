@@ -99,6 +99,9 @@ static LINUX_DISK_TERM: &[u8] = include_bytes!("../../../target/linux-guest/term
 const TERM_DISK_MIB: u32 = 16;
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
+/// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
+/// `/bin/hvos-fbterm --render-only` and powers off only if it rendered and flushed.
+static LINUX_CMDLINE_FBTERM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=1";
 /// Same as `LINUX_CMDLINE_REAL` plus `hvos.app=`: `/init` mounts `/dev/vda`, runs the app, powers off.
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
@@ -788,6 +791,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-blk-rootfs-test",
         usage: "vm-blk-rootfs-test",
         help: "boot the real guest on the 16 MiB ext4 term-rootfs.img (virtio-blk), switch_root into it, run /sbin/init, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-fbterm-render-test",
+        usage: "vm-fbterm-render-test",
+        help: "boot term-rootfs.img in a tiled viewport, let /bin/hvos-fbterm render its banner and prompt through virtio-gpu DRM dumb buffers, check the flushed pixels, then destroy it",
     },
     CmdSpec {
         name: "vm-keymap-test",
@@ -1495,6 +1503,65 @@ impl Dom0Backend {
             LINUX_CMDLINE_BLK,
             "HVOS_BLK_ROOTFS_OK",
         )
+    }
+
+    /// `vm-fbterm-render-test` (card 19.1): boots the block-backed `term-rootfs.img` with
+    /// `hvos_fbterm=1` in the tiled viewport. The rootfs `/sbin/init` runs
+    /// `/bin/hvos-fbterm --render-only`, which sets up a virtio-gpu DRM dumb-buffer scanout,
+    /// draws the terminal header and the `hvos-term:~$ ` prompt and flushes it (`DIRTYFB`); the
+    /// guest powers off only if that worked. dom0 then checks that the domain's flushes blitted
+    /// non-zero pixels into the viewport, destroys the domain, and prints the marker.
+    fn vm_fbterm_render_test(
+        &mut self,
+        args: &[&str],
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = Self::spawn_linux_guest(
+            b"fbterm",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_FBTERM,
+            Some((TILE_VIEWPORT, TILE_BORDER_ARGB)),
+        )?;
+        let res = Self::run_fbterm(id);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let px = res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(
+            out,
+            "fbterm: guest exited cleanly, {px} non-zero pixels blitted"
+        );
+        let _ = writeln!(out, "HVOS_FBTERM_RENDER_OK");
+        Ok(())
+    }
+
+    /// Runs guest `id` until it powers off (slice limit = error) and returns its non-zero
+    /// flushed pixel count; errors when nothing was flushed. Does not destroy the domain.
+    fn run_fbterm(id: i64) -> Result<u64, CmdError> {
+        let mut slices = 0u32;
+        loop {
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            if Self::is_dying(id)? {
+                break;
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("fbterm guest did not exit"));
+            }
+        }
+        let px = Self::flushed_px(id)?;
+        if px == 0 {
+            return Err(CmdError::Msg("fbterm flushed no pixels"));
+        }
+        Ok(px)
     }
 
     /// Same flow as `vm-app` with `app-gfx.img`; the guest's virtio-gpu / virtio-input devices
@@ -3243,6 +3310,7 @@ impl Backend for Dom0Backend {
             "vm-linux-live" => self.vm_linux_live(args, out),
             "vm-app" => self.vm_app(args, out),
             "vm-blk-rootfs-test" => self.vm_blk_rootfs_test(args, out),
+            "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),
