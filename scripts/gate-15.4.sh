@@ -11,7 +11,7 @@ printf '%s\n' \
   "p151|--input '\r\r\rmem\nvm-linux-real\nmem\nquit\n' --expect 'dom0> ' --expect HVOS_GPU_PROBE_OK --expect HVOS_GPU_SCANOUT_OK --expect HVOS_REAL_OK --expect bye" \
   "p152|--input '\r\r\rmem\nvm-linux-real\nmem\nquit\n' --expect 'dom0> ' --expect HVOS_GPU_SCANOUT_OK --expect HVOS_INPUT_OK --expect HVOS_REAL_OK --expect bye" \
   "p153|--input '\r\r\rmem\nvm-gfx\nmem\nquit\n' --expect 'dom0> ' --expect HVOS_GFX_DEMO_OK --expect bye" \
-| xargs -d '\n' -P 3 -I {} bash -c '
+| xargs -P 3 -I {} bash -c '
   line="{}"
   name="${line%%|*}"
   args="${line#*|}"
