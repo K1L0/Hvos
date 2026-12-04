@@ -34,6 +34,12 @@ const DUAL_LEFT_ARGB: u32 = 0x0022_AAFF;
 const DUAL_RIGHT: (u32, u32, u32, u32) = (660, 60, 600, 680);
 const DUAL_RIGHT_ARGB: u32 = 0x00FF_8800;
 const BORDER_PX: u32 = 4;
+/// `vm-app-gui` trust borders: blue (left, `app-gfx.img`) and emerald (right, `app-gfx-alt.img`),
+/// each with a brighter variant drawn while that window has the input focus.
+const GUI_LEFT_ARGB: u32 = DUAL_LEFT_ARGB;
+const GUI_LEFT_FOCUS_ARGB: u32 = 0x0099_DDFF;
+const GUI_RIGHT_ARGB: u32 = 0x0000_A86B;
+const GUI_RIGHT_FOCUS_ARGB: u32 = 0x0066_FFB8;
 /// Events in the synthetic key sequence (press, sync, release, sync).
 const KEY_SEQUENCE_EVENTS: i64 = 4;
 const LINUXREQ_GPA: u64 = 0x0100_5000;
@@ -58,6 +64,8 @@ static LINUX_DISK_REAL: &[u8] = include_bytes!("../../../target/linux-guest/disk
 static LINUX_DISK_APP: &[u8] = include_bytes!("../../../target/linux-guest/app-hello.img");
 /// Graphical demo app disk (card 15.3): ext2 with `/app/run` painting `/dev/fb0`; empty when not built.
 static LINUX_DISK_GFX: &[u8] = include_bytes!("../../../target/linux-guest/app-gfx.img");
+/// Second graphical app disk (card 16.3): ext2 with `/app/run` drawing a checkerboard/plasma; empty when not built.
+static LINUX_DISK_GFX_ALT: &[u8] = include_bytes!("../../../target/linux-guest/app-gfx-alt.img");
 /// Same as `LINUX_CMDLINE_REAL` plus `hvos.app=`: `/init` mounts `/dev/vda`, runs the app, powers off.
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
@@ -702,6 +710,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-gfx-dual",
         usage: "vm-gfx-dual",
         help: "boot two graphical guests (domA left, domB right) concurrently, composite both panes, then destroy both",
+    },
+    CmdSpec {
+        name: "vm-app-gui",
+        usage: "vm-app-gui",
+        help: "run app-gfx.img (left, blue border) and app-gfx-alt.img (right, green border) side by side, switch the highlighted focus, then destroy both",
     },
     CmdSpec {
         name: "win-focus",
@@ -1611,6 +1624,123 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Boots `app-gfx.img` (left pane, blue border) and `app-gfx-alt.img` (right pane, green
+    /// border) as two concurrent containerized GUI apps, moves the focus (and the highlighted
+    /// border) from the left window to the right one with key events routed to the focused
+    /// window only, waits for both apps to exit and then destroys both domains.
+    fn vm_app_gui(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let a = self.spawn_linux_app(
+            b"gui-left",
+            LINUX_DISK_GFX,
+            Some((DUAL_LEFT, GUI_LEFT_ARGB)),
+        )?;
+        let b = match self.spawn_linux_app(
+            b"gui-right",
+            LINUX_DISK_GFX_ALT,
+            Some((DUAL_RIGHT, GUI_RIGHT_ARGB)),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, a as u64, 0);
+                return Err(e);
+            }
+        };
+        let res = Self::run_app_gui(a, b, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let da = hc(Hc::DomDestroy, a as u64, 0);
+        let db = hc(Hc::DomDestroy, b as u64, 0);
+        let (px_a, px_b) = res?;
+        if da < 0 {
+            return Err(errmsg(da));
+        }
+        if db < 0 {
+            return Err(errmsg(db));
+        }
+        let _ = writeln!(out, "gui-left px={px_a} gui-right px={px_b}");
+        let _ = writeln!(out, "HVOS_COMP_APP_GUI_OK");
+        Ok(())
+    }
+
+    /// Focuses window `id` (`a` = left, `b` = right) and redraws both borders so only the
+    /// focused window carries the highlight colour.
+    fn focus_window(id: i64, a: i64, b: i64) -> Result<(), CmdError> {
+        Self::set_focus(id as u64)?;
+        let (la, lb) = if id == a {
+            (GUI_LEFT_FOCUS_ARGB, GUI_RIGHT_ARGB)
+        } else {
+            (GUI_LEFT_ARGB, GUI_RIGHT_FOCUS_ARGB)
+        };
+        Self::set_viewport(a, DUAL_LEFT, la)?;
+        Self::set_viewport(b, DUAL_RIGHT, lb)
+    }
+
+    /// Interleaves both apps until each has flushed a frame, walks the focus left -> right
+    /// (checking that key events reach only the focused window), then runs both to exit.
+    /// Returns the non-zero pixels each app flushed.
+    fn run_app_gui(a: i64, b: i64, out: &mut dyn Write) -> Result<(u64, u64), CmdError> {
+        let mut slices = 0u32;
+        while Self::flushed_px(a)? == 0 || Self::flushed_px(b)? == 0 {
+            for id in [a, b] {
+                if Self::is_dying(id)? {
+                    return Err(CmdError::Msg("gui app exited before the focus switch"));
+                }
+                let r = hc(Hc::DomUnpause, id as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("gui apps did not start drawing"));
+            }
+        }
+        let want = KEY_SEQUENCE_EVENTS;
+        for (id, name, expect_other) in [(a, "gui-left", 0), (b, "gui-right", want)] {
+            Self::focus_window(id, a, b)?;
+            let sent = Self::inject_keys()?;
+            let (ea, eb) = (Self::input_events(a)?, Self::input_events(b)?);
+            let _ = writeln!(
+                out,
+                "focus d{id} ({name}): border highlighted, sent={sent} left={ea} right={eb}"
+            );
+            let (want_a, want_b) = if id == a {
+                (want, expect_other)
+            } else {
+                (expect_other, want)
+            };
+            if sent != want || ea != want_a || eb != want_b {
+                return Err(CmdError::Msg("gui focus: key sequence misrouted"));
+            }
+        }
+        let mut slices = 0u32;
+        loop {
+            let (mut da, mut db) = (Self::is_dying(a)?, Self::is_dying(b)?);
+            if da && db {
+                break;
+            }
+            for (id, dying) in [(a, &mut da), (b, &mut db)] {
+                if !*dying {
+                    let r = hc(Hc::DomUnpause, id as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("gui apps did not exit"));
+            }
+        }
+        let (pa, pb) = (Self::flushed_px(a)?, Self::flushed_px(b)?);
+        if pa == 0 || pb == 0 {
+            return Err(CmdError::Msg("a gui window flushed no pixels"));
+        }
+        Ok((pa, pb))
+    }
+
     /// Runs `a` and `b` alternately until both are dying; returns the non-zero pixels each
     /// flushed. Fails if the panes (borders included) overlap or either guest flushed nothing.
     fn run_dual(a: i64, b: i64) -> Result<(u64, u64), CmdError> {
@@ -1925,6 +2055,7 @@ impl Backend for Dom0Backend {
             "vm-app" => self.vm_app(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
+            "vm-app-gui" => self.vm_app_gui(args, out),
             "win-layout" => self.win_layout(args, out),
             "win-focus" => self.win_focus(args, out),
             "vm-focus-test" => self.vm_focus_test(args, out),

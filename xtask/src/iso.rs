@@ -445,7 +445,14 @@ fn write_linux_guest(
     }
     // Placeholders so dom0-rt's `include_bytes!` always resolves (card 12.4); an empty
     // artifact means "not built" and `cargo xtask build-linux-guest` replaces it.
-    for name in [REAL_BZIMAGE, REAL_INITRAMFS, REAL_DISK, APP_DISK, GFX_DISK] {
+    for name in [
+        REAL_BZIMAGE,
+        REAL_INITRAMFS,
+        REAL_DISK,
+        APP_DISK,
+        GFX_DISK,
+        GFX_ALT_DISK,
+    ] {
         if !Path::new(&format!("{LINUX_GUEST_DIR}/{name}")).exists() {
             write(name, Vec::new())?;
         }
@@ -461,6 +468,9 @@ const REAL_DISK: &str = "disk-real.img";
 const APP_DISK: &str = "app-hello.img";
 /// Graphical demo app disk (card 15.3): ext2 holding `/app/run`, the static `gfx-demo` binary.
 const GFX_DISK: &str = "app-gfx.img";
+/// Second graphical app disk (card 16.3): ext2 holding `/app/run`, the static `gfx-alt` binary
+/// (scrolling checkerboard over an integer plasma), shown next to `app-gfx.img` by `vm-app-gui`.
+const GFX_ALT_DISK: &str = "app-gfx-alt.img";
 const APP_RUN: &[u8] = b"#!/bin/sh\necho HVOS_APP_OK\nexit 0\n";
 /// Contents of the marker file on the disk image (`/marker`), printed by the guest's `/init`.
 const DISK_MARKER: &[u8] = b"HVOS_VDA_OK\n";
@@ -861,11 +871,113 @@ __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n and $-16,%rsp\n call gfx_main_
 void gfx_main_entry(void) { gfx_main(); for (;;) {} }
 "#;
 
-/// Compile [`GFX_DEMO_C`] into `target/linux-guest/gfx-demo` and return the ELF bytes.
-fn build_gfx_demo() -> Result<Vec<u8>, String> {
-    let src = format!("{LINUX_GUEST_DIR}/gfx-demo.c");
-    let bin = format!("{LINUX_GUEST_DIR}/gfx-demo");
-    fs::write(&src, GFX_DEMO_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+/// Second graphical app (card 16.3), installed as `/app/run` on `app-gfx-alt.img`: same fbdev /
+/// virtio-input contract and freestanding build as [`GFX_DEMO_C`], but renders a scrolling
+/// checkerboard over an integer-only plasma and prints `HVOS_GFX_ALT_OK`.
+const GFX_ALT_C: &str = r#"#include <stdint.h>
+#include <stddef.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <time.h>
+#define ALT_FRAMES 24
+#define SYS_read 0
+#define SYS_write 1
+#define SYS_open 2
+#define SYS_close 3
+#define SYS_lseek 8
+#define SYS_ioctl 16
+#define SYS_nanosleep 35
+#define SYS_alarm 37
+#define SYS_exit_group 231
+static long sc(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+static void sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    sc(SYS_nanosleep, (long)&ts, 0, 0);
+}
+static void say(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    sc(SYS_write, 1, (long)s, (long)n);
+}
+static void say_u(unsigned v) {
+    char b[12];
+    int i = 11;
+    b[i] = 0;
+    do { b[--i] = '0' + v % 10; v /= 10; } while (v);
+    say(b + i);
+}
+/* Triangle wave 0..255 with period 512; integer-only plasma building block. */
+static unsigned tri(unsigned v) {
+    v &= 511;
+    return v < 256 ? v : 511 - v;
+}
+static uint8_t row[16384];
+static void alt_main(void) {
+    struct fb_var_screeninfo v;
+    struct fb_fix_screeninfo f;
+    struct input_event ev;
+    unsigned x, y, frame, keys = 0, i;
+    long fd = -1, in;
+    sc(SYS_alarm, 60, 0, 0);
+    for (i = 0; i < 50; i++) {
+        fd = sc(SYS_open, (long)"/dev/fb0", O_RDWR, 0);
+        if (fd >= 0) break;
+        sleep_ms(1000);
+    }
+    if (fd < 0) { say("gfx-alt: cannot open /dev/fb0\n"); sc(SYS_exit_group, 1, 0, 0); }
+    in = sc(SYS_open, (long)"/dev/input/event0", O_RDONLY | O_NONBLOCK, 0);
+    if (sc(SYS_ioctl, fd, FBIOGET_VSCREENINFO, (long)&v) < 0 || sc(SYS_ioctl, fd, FBIOGET_FSCREENINFO, (long)&f) < 0) {
+        say("gfx-alt: fb ioctl failed\n"); sc(SYS_exit_group, 1, 0, 0);
+    }
+    if (v.bits_per_pixel != 32 || f.line_length > sizeof row) {
+        say("gfx-alt: unsupported fb format\n"); sc(SYS_exit_group, 1, 0, 0);
+    }
+    for (frame = 0; frame < ALT_FRAMES; frame++) {
+        unsigned t = frame * 12;
+        if (sc(SYS_lseek, fd, 0, 0) < 0) { say("gfx-alt: lseek failed\n"); sc(SYS_exit_group, 1, 0, 0); }
+        for (y = 0; y < v.yres; y++) {
+            uint32_t *px = (uint32_t *)row;
+            for (x = 0; x < v.xres; x++) {
+                unsigned r = tri(x + y + t * 2);
+                unsigned g = tri(2 * x - t * 3 + (y >> 1));
+                unsigned b = tri(3 * y + t * 4 - (x >> 1));
+                uint32_t c = (r << 16) | (g << 8) | b;
+                /* Checkerboard of 64 px cells that scrolls with t and dims alternate cells. */
+                if ((((x + t * 4) >> 6) ^ (y >> 6)) & 1) c = (c >> 1) & 0x7F7F7Fu;
+                px[x] = c;
+            }
+            if (sc(SYS_write, fd, (long)row, (long)f.line_length) != (long)f.line_length) {
+                say("gfx-alt: fb write failed\n"); sc(SYS_exit_group, 1, 0, 0);
+            }
+        }
+        v.yoffset = 0;
+        if (sc(SYS_ioctl, fd, FBIOPAN_DISPLAY, (long)&v) < 0) { say("gfx-alt: FBIOPAN_DISPLAY failed\n"); sc(SYS_exit_group, 1, 0, 0); }
+        if (in >= 0)
+            while (sc(SYS_read, in, (long)&ev, (long)sizeof ev) == (long)sizeof ev)
+                if (ev.type == EV_KEY && ev.value == 1) keys++;
+        sleep_ms(50);
+    }
+    say("gfx-alt: "); say_u(ALT_FRAMES); say(" frames "); say_u(v.xres); say("x"); say_u(v.yres);
+    say(", "); say_u(keys); say(" key presses\n");
+    say("HVOS_GFX_ALT_OK\n");
+    sc(SYS_close, fd, 0, 0);
+    if (in >= 0) sc(SYS_close, in, 0, 0);
+    sc(SYS_exit_group, 0, 0, 0);
+}
+__asm__(".globl _start\n_start:\n xor %ebp,%ebp\n and $-16,%rsp\n call alt_main_entry\n");
+void alt_main_entry(void) { alt_main(); for (;;) {} }
+"#;
+
+/// Compile the C source `code` into `target/linux-guest/<name>` and return the ELF bytes.
+fn build_gfx_demo(name: &str, code: &str) -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/{name}.c");
+    let bin = format!("{LINUX_GUEST_DIR}/{name}");
+    fs::write(&src, code).map_err(|e| format!("failed to write {src}: {e}"))?;
     run_cmd(
         "gcc",
         &[
@@ -970,8 +1082,17 @@ fn build_app_image(path: &str) -> Result<(), String> {
 
 /// Build the graphical app disk: an ext2 image whose `/app/run` (mode 0755) is the `gfx-demo` binary.
 fn build_gfx_image(path: &str) -> Result<(), String> {
+    build_gfx_app_image(path, "gfx-demo", GFX_DEMO_C)
+}
+
+/// Build the second graphical app disk (card 16.3) from the `gfx-alt` binary.
+fn build_gfx_alt_image(path: &str) -> Result<(), String> {
+    build_gfx_app_image(path, "gfx-alt", GFX_ALT_C)
+}
+
+fn build_gfx_app_image(path: &str, name: &str, code: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let demo = build_gfx_demo()?;
+    let demo = build_gfx_demo(name, code)?;
     let stage = format!("{path}.stage");
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(format!("{stage}/app"))
@@ -1059,10 +1180,15 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
     let disk = format!("{LINUX_GUEST_DIR}/{REAL_DISK}");
     let app = format!("{LINUX_GUEST_DIR}/{APP_DISK}");
     let gfx = format!("{LINUX_GUEST_DIR}/{GFX_DISK}");
+    let gfx_alt = format!("{LINUX_GUEST_DIR}/{GFX_ALT_DISK}");
     if !force && nonempty(&bz) && nonempty(&rd) && nonempty(&disk) && nonempty(&app) {
         if !nonempty(&gfx) {
             build_gfx_image(&gfx)?;
             println!("build-linux-guest: wrote {gfx}");
+        }
+        if !nonempty(&gfx_alt) {
+            build_gfx_alt_image(&gfx_alt)?;
+            println!("build-linux-guest: wrote {gfx_alt}");
         }
         println!("build-linux-guest: {bz} and {rd} exist (use --force to rebuild)");
         return Ok(());
@@ -1101,6 +1227,7 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
     build_disk_image(&disk)?;
     build_app_image(&app)?;
     build_gfx_image(&gfx)?;
+    build_gfx_alt_image(&gfx_alt)?;
     println!("build-linux-guest: wrote {bz}, {rd} and {disk}");
     Ok(())
 }

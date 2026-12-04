@@ -126,5 +126,5 @@
 | 16.0 | Per-domain scanout viewport + trust border compositing | done | gate-16.0 PASS (KVM); DomSetViewport=33, ScanoutViewport + blit_tiled in gpu2d.rs, win-layout tile; mem free=115597 before/after |
 | 16.1 | Concurrent side-by-side graphical microVMs (vm-gfx-dual) | done | gate-16.1 PASS (KVM); vm-gfx-dual: domA left (20,60,600,680) + domB right (660,60,600,680) interleaved via DomUnpause, VIEWPORT_QUERY flag on DomSetViewport reads flushed px; mem free=115591 before/after |
 | 16.2 | Compositor window focus + focus-routed virtio-input | done | gate-16.2 PASS (KVM); Hc::DomSetFocus=34 (SET/INJECT/QUERY), virtio::FOCUSED_DOM + input.focus_allows, vm-focus-test + win-focus; mem free=115567 before/after |
-| 16.3 | Containerized side-by-side GUI app launcher (vm-app-gui) | todo | card: docs/cards/16.3.md |
+| 16.3 | Containerized side-by-side GUI app launcher (vm-app-gui) | done | gate-16.3 PASS (KVM); app-gfx-alt.img (freestanding checkerboard+plasma) built+embedded, vm-app-gui: blue left + emerald right, focus-highlighted borders, mem free identical |
 | 16.4 | Docs + fast parallel Batch 15-16 regression | todo | card: docs/cards/16.4.md |
