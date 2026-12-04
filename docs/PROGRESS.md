@@ -119,3 +119,12 @@
 | 15.2 | virtio-input keyboard/pointer device | done | gate-15.2 PASS; virtio-input 00:05.0 1af4:1052 GSI 14, EV_LED on statusq triggers Enter seq on eventq, input-read -> HVOS_INPUT_OK, mem free identical (115639); fixed 0x24 vector collision in prepare_virq, initrd cap 8 MiB |
 | 15.3 | Graphical Linux app runner (vm-gfx) | done | gate-15.3 PASS; app-gfx.img (freestanding static /app/run, 24 fb frames+PAN -> 24 flushes), vm-gfx shares run_app_guest with vm-app, mem free identical (115607) |
 | 15.4 | Docs + fast parallel Batch 14-15 regression | done | docs written (5 files have Batch 15); gate-15.4 fixed (xargs -d) and passes: PASS: 15.4. |
+
+## Batch 16 - Multi-Window Framebuffer Compositor & Focus-Routed Input
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 16.0 | Per-domain scanout viewport + trust border compositing | todo | card: docs/cards/16.0.md |
+| 16.1 | Concurrent side-by-side graphical microVMs (vm-gfx-dual) | todo | card: docs/cards/16.1.md |
+| 16.2 | Compositor window focus + focus-routed virtio-input | todo | card: docs/cards/16.2.md |
+| 16.3 | Containerized side-by-side GUI app launcher (vm-app-gui) | todo | card: docs/cards/16.3.md |
+| 16.4 | Docs + fast parallel Batch 15-16 regression | todo | card: docs/cards/16.4.md |
