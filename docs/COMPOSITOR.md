@@ -21,3 +21,9 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 - `vm-app-gui`: `vm-gfx-dual` layout with `app-gfx.img` left (blue) and `app-gfx-alt.img` right (emerald `0x0000A86B`), focus-highlighted borders, both destroyed on exit; `mem` free frames identical before and after.
 - Hypercalls: `Hc::DomSetViewport = 33` (flags bit0 visible, bit1 `VIEWPORT_QUERY`), `Hc::DomSetFocus = 34`; see docs/ABI.md.
 - Regression: `scripts/gate-16.4.sh` runs p151, p153, p160-p163 three at a time against one ISO.
+
+## Batch 17: status bar, click-to-focus, desktop (cards 17.0-17.3)
+- Top status bar (`win-bar`, `Hc::DomSetFocus` op `FOCUS_DRAW_BAR = 4`): rows `0..36` of the host framebuffer; tiled viewports must start at `y >= 44` (`BAR_GUARD_Y`). `FOCUS_FB_SUM = 5` checksums rows `rdi..height` to prove nothing below the bar changes. Badges `[F1] dN: left` / `[F2] dN: right` use the pane trust colours; the focused one is brighter.
+- Focus changes now also come from the host: `F1` / `F2` / `Alt+Tab` (consumed by dom0, never forwarded) and click-to-focus (a left press inside an unfocused window's viewport focuses it, then is delivered). Pointer coordinates go through `screen_to_viewport_abs` into the focused domain via `Hc::DomSendInput = 35`.
+- `vm-desktop`: bar + `app-gfx.img` left (20, 48, 600, 700) blue and `app-gfx-alt.img` right (660, 48, 600, 700) emerald, border repaint on each focus change. See docs/DESKTOP.md.
+- `scripts/gate-17.4.sh` runs the Batch 16-17 regressions (p160, p163, p170-p173) three at a time.

@@ -136,4 +136,4 @@
 | 17.1 | Host PS/2 keyboard & mouse bridge (i8042 -> virtio-input) | done | gate-17.1 PASS (KVM); Set-1 decoder + Hotkeys + PS/2 mouse decoder in input.rs, FOCUS_POLL_HID=3 + DomSendInput key ops 3/4, HidBridge + vm-hid-test; mem free=115505 before/after |
 | 17.2 | Compositor top status bar & window badges (win-bar) | done | gate-17.2 PASS (KVM); 8x16 font + render_status_bar in gpu2d.rs, FOCUS_DRAW_BAR=4/FOCUS_FB_SUM=5, win-bar; mem free identical before/after |
 | 17.3 | Interactive side-by-side desktop session (vm-desktop) | done | gate-17.3 PASS (KVM); vm-desktop: bar + blue/emerald panes (y=48), scripted F1/F2/click via HidBridge with badge+border repaint, live pump_host each slice; mem free=115470 before/after |
-| 17.4 | Docs + fast parallel Batch 16-17 regression | todo | card: docs/cards/17.4.md |
+| 17.4 | Docs + fast parallel Batch 16-17 regression | done | gate-17.4 PASS (KVM); 5 docs have Batch 17; p160,p163,p170-p173 parallel pass |

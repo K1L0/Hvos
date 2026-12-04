@@ -108,3 +108,10 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - `vm-focus-test` (16.2): key events injected via `FOCUS_INJECT` reach only the focused guest; prints `HVOS_COMP_FOCUS_OK`.
 - `vm-app-gui` (16.3): `app-gfx.img` left (blue `0x0022AAFF`) and `app-gfx-alt.img` right (emerald `0x0000A86B`), focus-highlighted borders, both destroyed on exit, `mem` free frames identical; prints `HVOS_COMP_APP_GUI_OK`. dom0-rt embeds `app-gfx-alt.img` next to `app-gfx.img`.
 - `scripts/gate-16.4.sh` runs the Batch 15-16 regressions (p151, p153, p160-p163) three at a time against one ISO.
+
+## Batch 17 commands (host input and desktop)
+- `vm-ptr-test` (17.0): boots a tiled graphical guest, clicks the centre of its viewport via `Hc::DomSendInput = 35` (`screen_to_viewport_abs`; a click outside the viewport must not translate); the guest logs `EV_ABS` + `BTN_LEFT`. Prints `HVOS_INPUT_PTR_OK`.
+- `vm-hid-test` (17.1): boots domA/domB, feeds simulated Set-1 scancodes and a 3-byte mouse click through `HidBridge` (`F1`, `F2`, `Alt+Tab` are consumed; a click auto-focuses the window under the cursor); per-domain event counts checked. Prints `HVOS_HOST_HID_OK`.
+- `win-bar` (17.2): `FOCUS_DRAW_BAR = 4`; checks pixels landed in rows 0..36 and rows >= 44 are unchanged (`FOCUS_FB_SUM = 5`). Prints `HVOS_DESKTOP_BAR_OK`.
+- `vm-desktop` (17.3): interactive side-by-side session (blue left, emerald right) under the bar; live host i8042 polling (`FOCUS_POLL_HID = 3`) plus scripted `F1`/`F2`/click; focus cleared and both domains destroyed on exit, `mem` free frames identical. Prints `HVOS_DESKTOP_LIVE_OK`.
+- `scripts/gate-17.4.sh` runs the Batch 16-17 regressions (p160, p163, p170-p173) three at a time. Details: docs/DESKTOP.md, docs/ABI.md.
