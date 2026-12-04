@@ -143,6 +143,9 @@ pub const fn focus_allows(focused: u32, dom: u32) -> bool {
 pub const KEY_TAB: u16 = 15;
 pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_RIGHTALT: u16 = 100;
+pub const KEY_LEFTCTRL: u16 = 29;
+pub const KEY_RIGHTCTRL: u16 = 97;
+pub const KEY_Q: u16 = 16;
 pub const KEY_F1: u16 = 59;
 pub const KEY_F2: u16 = 60;
 
@@ -256,6 +259,8 @@ pub enum KeyAction {
     Focus(usize),
     /// `Alt+Tab`: focus the next window slot; never forwarded.
     Cycle,
+    /// `Ctrl+Alt+Q`: leave the live desktop; the Q make/break never reach a guest.
+    Exit,
     /// The release of a hotkey that was handled by dom0; dropped.
     Swallow,
 }
@@ -265,6 +270,7 @@ pub enum KeyAction {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Hotkeys {
     alt: u8,
+    ctrl: u8,
     swallowed: u128,
 }
 
@@ -272,6 +278,7 @@ impl Hotkeys {
     pub const fn new() -> Self {
         Self {
             alt: 0,
+            ctrl: 0,
             swallowed: 0,
         }
     }
@@ -281,6 +288,8 @@ impl Hotkeys {
         match ev.code {
             KEY_LEFTALT => self.alt = (self.alt & !1) | u8::from(ev.down),
             KEY_RIGHTALT => self.alt = (self.alt & !2) | (u8::from(ev.down) << 1),
+            KEY_LEFTCTRL => self.ctrl = (self.ctrl & !1) | u8::from(ev.down),
+            KEY_RIGHTCTRL => self.ctrl = (self.ctrl & !2) | (u8::from(ev.down) << 1),
             _ => {}
         }
         if !ev.down {
@@ -294,6 +303,7 @@ impl Hotkeys {
             KEY_F1 => KeyAction::Focus(0),
             KEY_F2 => KeyAction::Focus(1),
             KEY_TAB if self.alt != 0 => KeyAction::Cycle,
+            KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
             _ => return KeyAction::Forward(ev),
         };
         self.swallowed |= bit;
@@ -665,6 +675,26 @@ mod tests {
 
     fn act(h: &mut Hotkeys, code: u16, down: bool) -> KeyAction {
         h.on_key(KeyEvent { code, down })
+    }
+
+    #[test]
+    fn ctrl_alt_q_exits_and_is_never_forwarded() {
+        let mut h = Hotkeys::new();
+        // Plain Q and Alt+Q / Ctrl+Q go to the guest.
+        assert!(matches!(act(&mut h, KEY_Q, true), KeyAction::Forward(_)));
+        assert!(matches!(act(&mut h, KEY_Q, false), KeyAction::Forward(_)));
+        let _ = act(&mut h, KEY_LEFTCTRL, true);
+        assert!(matches!(act(&mut h, KEY_Q, true), KeyAction::Forward(_)));
+        assert!(matches!(act(&mut h, KEY_Q, false), KeyAction::Forward(_)));
+        let _ = act(&mut h, KEY_RIGHTALT, true);
+        assert_eq!(act(&mut h, KEY_Q, true), KeyAction::Exit);
+        assert_eq!(act(&mut h, KEY_Q, false), KeyAction::Swallow);
+        // Releasing the modifiers first still swallows the Q break.
+        assert_eq!(act(&mut h, KEY_Q, true), KeyAction::Exit);
+        let _ = act(&mut h, KEY_LEFTCTRL, false);
+        assert_eq!(act(&mut h, KEY_Q, false), KeyAction::Swallow);
+        // Ctrl is released now: Alt+Q alone is a normal key again.
+        assert!(matches!(act(&mut h, KEY_Q, true), KeyAction::Forward(_)));
     }
 
     #[test]

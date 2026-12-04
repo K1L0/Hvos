@@ -748,6 +748,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "interactive desktop: status bar + app-gfx (left, blue) and app-gfx-alt (right, emerald), live host PS/2 polling, F1/F2 and click focus switches, then destroy both",
     },
     CmdSpec {
+        name: "vm-desktop-live",
+        usage: "vm-desktop-live [--ticks N]",
+        help: "persistent live desktop: status bar, cursor sprite and both panes re-spawned if they exit, live keyboard/mouse until Ctrl+Alt+Q; --ticks N runs N loop iterations and exits",
+    },
+    CmdSpec {
         name: "win-focus",
         usage: "win-focus <dom_id|none>",
         help: "give virtio-input focus to a domain (only it receives key events); none removes the focus",
@@ -2058,6 +2063,119 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-desktop-live [--ticks N]` (card 18.2): the persistent desktop. Draws the status bar
+    /// and cursor sprite, boots both panes and loops: one scheduler slice per pane, live host
+    /// HID polling, cursor movement, focus repaints, and a clean re-spawn of a pane whose demo
+    /// exited. Without `--ticks` it runs until `Ctrl+Alt+Q`; with it, `N` iterations.
+    fn vm_desktop_live(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let ticks = match args {
+            [] => None,
+            ["--ticks", n] => Some(n.parse::<u32>().map_err(|_| CmdError::Usage)?),
+            _ => return Err(CmdError::Usage),
+        };
+        let mut ids = [-1i64; 2];
+        let res = self.run_desktop_live(&mut ids, ticks, out);
+        let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let mut destroy_err = None;
+        for id in ids.into_iter().filter(|&id| id >= 0) {
+            let r = hc(Hc::DomDestroy, id as u64, 0);
+            if r < 0 {
+                destroy_err = Some(errmsg(r));
+            }
+        }
+        let n = res?;
+        if let Some(e) = destroy_err {
+            return Err(e);
+        }
+        let _ = writeln!(out, "desktop-live: {n} loop iterations");
+        let _ = writeln!(out, "HVOS_DESKTOP_LOOP_OK");
+        Ok(())
+    }
+
+    /// Spawns the pane for window `slot` (0 = left, 1 = right).
+    fn spawn_pane(&mut self, slot: usize) -> Result<i64, CmdError> {
+        if slot == 0 {
+            self.spawn_linux_app(
+                b"desk-left",
+                LINUX_DISK_GFX,
+                Some((DESK_LEFT, GUI_LEFT_ARGB)),
+            )
+        } else {
+            self.spawn_linux_app(
+                b"desk-right",
+                LINUX_DISK_GFX_ALT,
+                Some((DESK_RIGHT, GUI_RIGHT_ARGB)),
+            )
+        }
+    }
+
+    fn run_desktop_live(
+        &mut self,
+        ids: &mut [i64; 2],
+        ticks: Option<u32>,
+        out: &mut dyn Write,
+    ) -> Result<u32, CmdError> {
+        let show = |x: i32, y: i32| {
+            let pos = ((y.max(0) as u64) << 16) | (x.max(0) as u64 & 0xFFFF);
+            let r = hc3(Hc::DomSetFocus, pos, FOCUS_DRAW_CURSOR, 1);
+            if r < 0 { Err(errmsg(r)) } else { Ok(()) }
+        };
+        ids[0] = self.spawn_pane(0)?;
+        ids[1] = self.spawn_pane(1)?;
+        let mut br = HidBridge::new([(ids[0] as u64, DESK_LEFT), (ids[1] as u64, DESK_RIGHT)]);
+        br.focus_slot(0)?;
+        Self::desk_paint(ids[0], ids[1], br.focus)?;
+        let mut drawn = br.focus;
+        let mut shown = (br.cursor.x, br.cursor.y);
+        show(shown.0, shown.1)?;
+        let _ = writeln!(out, "desktop-live: bar drawn for d{} d{}", ids[0], ids[1]);
+        let mut n = 0u32;
+        let mut respawns = 0u32;
+        while !br.exit && ticks.is_none_or(|t| n < t) {
+            for slot in 0..2 {
+                if Self::is_dying(ids[slot])? {
+                    // The demo exited: replace it so the desktop stays populated.
+                    let dead = core::mem::replace(&mut ids[slot], -1);
+                    let r = hc(Hc::DomDestroy, dead as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                    ids[slot] = self.spawn_pane(slot)?;
+                    br.win[slot].0 = ids[slot] as u64;
+                    if br.focus == Some(slot) {
+                        br.focus_slot(slot)?;
+                    }
+                    drawn = None;
+                    respawns += 1;
+                }
+                let r = hc(Hc::DomUnpause, ids[slot] as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                // Poll live host input on every slice.
+                br.pump_host()?;
+                if br.exit {
+                    break;
+                }
+            }
+            if drawn != br.focus {
+                Self::desk_paint(ids[0], ids[1], br.focus)?;
+                drawn = br.focus;
+            }
+            let at = (br.cursor.x, br.cursor.y);
+            if at != shown {
+                show(at.0, at.1)?;
+                shown = at;
+            }
+            n += 1;
+        }
+        if respawns > 0 {
+            let _ = writeln!(out, "desktop-live: {respawns} pane respawn(s)");
+        }
+        Ok(n)
+    }
+
     /// Repaints both window borders (the focused one highlighted) and the status bar badges
     /// for the current focus (`slot` 0 = left, 1 = right).
     fn desk_paint(a: i64, b: i64, focus: Option<usize>) -> Result<(), CmdError> {
@@ -2732,6 +2850,8 @@ struct HidBridge {
     auto_focus: u32,
     keys_fwd: u32,
     ptr_fwd: u32,
+    /// Set when the `Ctrl+Alt+Q` exit chord was seen (never forwarded to a guest).
+    exit: bool,
 }
 
 /// `Errno::NoEnt` as returned by a hypercall.
@@ -2752,6 +2872,7 @@ impl HidBridge {
             auto_focus: 0,
             keys_fwd: 0,
             ptr_fwd: 0,
+            exit: false,
         }
     }
 
@@ -2812,6 +2933,7 @@ impl HidBridge {
                 let next = self.focus.map_or(0, |f| (f + 1) % self.win.len());
                 self.focus_slot(next)?;
             }
+            KeyAction::Exit => self.exit = true,
             KeyAction::Swallow => {}
         }
         Ok(())
@@ -2883,6 +3005,7 @@ impl Backend for Dom0Backend {
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),
             "vm-desktop" => self.vm_desktop(args, out),
+            "vm-desktop-live" => self.vm_desktop_live(args, out),
             "win-layout" => self.win_layout(args, out),
             "win-focus" => self.win_focus(args, out),
             "win-bar" => self.win_bar(args, out),
