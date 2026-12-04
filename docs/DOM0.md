@@ -115,3 +115,9 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - `win-bar` (17.2): `FOCUS_DRAW_BAR = 4`; checks pixels landed in rows 0..36 and rows >= 44 are unchanged (`FOCUS_FB_SUM = 5`). Prints `HVOS_DESKTOP_BAR_OK`.
 - `vm-desktop` (17.3): interactive side-by-side session (blue left, emerald right) under the bar; live host i8042 polling (`FOCUS_POLL_HID = 3`) plus scripted `F1`/`F2`/click; focus cleared and both domains destroyed on exit, `mem` free frames identical. Prints `HVOS_DESKTOP_LIVE_OK`.
 - `scripts/gate-17.4.sh` runs the Batch 16-17 regressions (p160, p163, p170-p173) three at a time. Details: docs/DESKTOP.md, docs/ABI.md.
+
+## Batch 18 commands (keyboard, cursor, live desktop)
+- `vm-keymap-test` (18.0): injects a range of QWERTY/modifier keys via `DomSendInput` key ops; the guest logs the keycodes it receives. Prints `HVOS_KEYMAP_FULL_OK`.
+- `win-cursor-test` (18.1): moves the cursor sprite (`FOCUS_DRAW_CURSOR = 6`) and checks that restore leaves no trail and the bar is intact. Prints `HVOS_CURSOR_SPRITE_OK`.
+- `vm-desktop-live [--ticks N | --self-test]` (18.2-18.3): persistent desktop (bar, cursor, two panes re-spawned if they exit, live host keyboard/mouse) until `Ctrl+Alt+Q`, or `N` loop iterations; `--self-test` runs the scripted end-to-end session. Prints `HVOS_DESKTOP_LOOP_OK` / `HVOS_DESKTOP_E2E_OK`; `mem` free frames identical before and after. Details: docs/LIVE_DESKTOP.md.
+- `scripts/gate-18.4.sh` runs the Batch 17-18 regressions (p170, p173, p180-p183) three at a time.

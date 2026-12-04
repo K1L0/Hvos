@@ -27,3 +27,9 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 - Focus changes now also come from the host: `F1` / `F2` / `Alt+Tab` (consumed by dom0, never forwarded) and click-to-focus (a left press inside an unfocused window's viewport focuses it, then is delivered). Pointer coordinates go through `screen_to_viewport_abs` into the focused domain via `Hc::DomSendInput = 35`.
 - `vm-desktop`: bar + `app-gfx.img` left (20, 48, 600, 700) blue and `app-gfx-alt.img` right (660, 48, 600, 700) emerald, border repaint on each focus change. See docs/DESKTOP.md.
 - `scripts/gate-17.4.sh` runs the Batch 16-17 regressions (p160, p163, p170-p173) three at a time.
+
+## Batch 18: cursor overlay and live desktop (cards 18.0-18.3)
+- `CursorOverlay` (`crates/virtio-modern/src/gpu2d.rs`, 12x19 arrow, fixed 228-px backing, edge-clipped) is held in one static in `crates/kernel/src/fb.rs`. `Hc::DomSetFocus` op `FOCUS_DRAW_CURSOR = 6`: rdi = `(cy << 16) | cx`, rdx = 1 show/move, 0 hide; returns 0, `NoEnt` without a host fb.
+- `fb::with_host_fb` automatically lifts the cursor (restores backing pixels) before its closure and re-composites it after, so flushes and bar draws never overwrite or capture sprite pixels. `FOCUS_FB_SUM` reads via `with_host_fb_raw` (no lift) and so includes the sprite while shown; hide it first for a clean checksum.
+- `win-cursor-test` prints `HVOS_CURSOR_SPRITE_OK`; `vm-desktop-live [--ticks N | --self-test]` (docs/LIVE_DESKTOP.md) runs the persistent desktop; `Ctrl+Alt+Q` exits.
+- `scripts/gate-18.4.sh` runs the Batch 17-18 regressions (p170, p173, p180-p183) three at a time.

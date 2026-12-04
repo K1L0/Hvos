@@ -14,3 +14,9 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 - **Status bar (17.2):** `win-bar` / `Hc::DomSetFocus` op `FOCUS_DRAW_BAR = 4` renders a `BAR_H = 36` px bar (rows `0..36`; `BAR_GUARD_Y = 44` is the first row tiled viewports may use) with an 8x16 bitmap font: `HVOS DESKTOP` plus badges `[F1] dN: left` / `[F2] dN: right` with a trust-colour swatch; the focused badge is outlined and brighter. `FOCUS_FB_SUM = 5` (checksum of rows `rdi..height`) lets dom0 prove rows below the bar stay untouched.
 - **`vm-desktop` (17.3):** draws the bar, boots `app-gfx.img` (left, (20, 48, 600, 700), blue `0x0022AAFF`) and `app-gfx-alt.img` (right, (660, 48, 600, 700), emerald `0x0000A86B`) side by side, runs a scripted `F1` / `F2` / click sequence through `HidBridge` with badge and border repaint on each focus change, pumps live host i8042 input each slice, then clears focus and destroys both domains (`mem` free frames identical before/after). Prints `HVOS_DESKTOP_LIVE_OK`.
 - **Regression (17.4):** `scripts/gate-17.4.sh` checks that DESKTOP/COMPOSITOR/VIRTIO/ABI/DOM0 mention Batch 17 and runs p160, p163, p170-p173 three at a time against one ISO.
+
+## Batch 18: full keyboard, cursor sprite, persistent desktop (cards 18.0-18.3)
+- The Batch 17 limit (only ENTER/ESC/SPACE reach guests) is lifted: virtio-input advertises Linux `KEY_*` `1..=127` plus `BTN_LEFT`/`BTN_RIGHT`, and `Set1Decoder` covers the full US-QWERTY Set-1 + `0xE0` extended set. `vm-keymap-test` proves it.
+- `Ctrl+Alt+Q` joins `F1`/`F2`/`Alt+Tab` in `Hotkeys` as the exit chord (consumed, never forwarded).
+- Host cursor sprite: `CursorOverlay` + `FOCUS_DRAW_CURSOR = 6` (`win-cursor-test`). `vm-desktop-live [--ticks N | --self-test]` is the persistent desktop; see docs/LIVE_DESKTOP.md.
+- `scripts/gate-18.4.sh` runs the Batch 17-18 regressions (p170, p173, p180-p183) three at a time.
