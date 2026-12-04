@@ -80,6 +80,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomConsoleInput) => dom_console_input(dom),
         Some(Hc::DomSetViewport) => dom_set_viewport(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
+        Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::GrantOffer) => {
             let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
             crate::grant::offer(hhdm, dom, gpa, flags)
@@ -247,6 +248,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomConsoleInput
             | Hc::DomSetViewport
             | Hc::DomSetFocus
+            | Hc::DomSendInput
     )
 }
 
@@ -349,6 +351,61 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
         }
         _ => Err(Errno::Inval),
     }
+}
+
+// The ABI op numbers must match the pure event builder in `virtio-modern`.
+const _: () = {
+    use virtio_modern::input as vi;
+    assert!(hv_abi::INPUT_PTR_MOVE == vi::PTR_MOVE);
+    assert!(hv_abi::INPUT_PTR_PRESS == vi::PTR_PRESS);
+    assert!(hv_abi::INPUT_PTR_RELEASE == vi::PTR_RELEASE);
+};
+
+/// `DomSendInput`: rdi = normalized x, rsi = normalized y (`0..=32767`), rdx = op
+/// (`INPUT_PTR_MOVE` / `INPUT_PTR_PRESS` / `INPUT_PTR_RELEASE`). Dom0-only. Injects the pointer
+/// packet into the focused domain's virtio-input event queue and returns the number of events
+/// delivered; `NoEnt` when no domain is focused, `Inval` for out-of-range coordinates or an
+/// unknown op. Unfocused domains are left untouched.
+fn dom_send_input(hhdm: u64, dom: &mut Domain) -> HvResult {
+    use virtio_modern::input;
+    let (x, y, op) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi, dom.vcpu.regs.rdx);
+    let max = input::ABS_MAX as u64;
+    if x > max || y > max {
+        return Err(Errno::Inval);
+    }
+    let Some((evs, n)) = input::pointer_events(x as i32, y as i32, op) else {
+        return Err(Errno::Inval);
+    };
+    let focused = crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed);
+    if focused == hv_abi::FOCUS_NONE {
+        return Err(Errno::NoEnt);
+    }
+    let route = |d: &mut Domain| -> u64 {
+        if d.id != focused {
+            return 0;
+        }
+        let before = d.virtio.input.delivered;
+        let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+        if d.virtio.input.inject(&evs[..n], &ram)
+            && let Some(vec) = d.ioapic.route_gsi(crate::pci::INPUT_GSI)
+        {
+            d.pending_virq = Some(vec);
+            d.halted = false;
+        }
+        (d.virtio.input.delivered - before) as u64
+    };
+    if focused == dom.id {
+        return Ok(route(dom));
+    }
+    let mut t = crate::domain::TABLE.lock();
+    if !t.doms.iter().any(|d| d.id == focused) {
+        return Err(Errno::NoEnt);
+    }
+    let mut got = 0;
+    for d in t.doms.iter_mut() {
+        got += route(d);
+    }
+    Ok(got)
 }
 
 /// `DomConsoleInput`: rdi = dom_id, rsi = byte. Feeds the target's COM1 RX ring and raises

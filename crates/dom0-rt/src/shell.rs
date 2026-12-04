@@ -5,6 +5,13 @@ use core::fmt::{self, Write};
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{FOCUS_INJECT, FOCUS_NONE, FOCUS_QUERY, FOCUS_SET};
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
+/// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
+/// path: depending on the `virtio-modern` crate would pull in `alloc`, which dom0 has no heap for.
+#[path = "../../virtio-modern/src/input.rs"]
+#[allow(dead_code)]
+mod virtio_input;
+
+use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, LineEditor, Outcome};
 
 use super::{CHILD_LOAD_GPA, DOMBUILD_GPA, DOMCREATE_GPA, SYSINFO_GPA, hc, hello_end, hello_start};
@@ -17,6 +24,17 @@ const CHILD_PAGES: u64 = 256;
 /// RAM of the real Linux guest (64 MiB = `LINUX_GUEST_RAM_BYTES`) as ONE contiguous extent,
 /// which the virtio devices require (they map guest RAM from GPA 0 as a single slice).
 const LINUX_REAL_PAGES: u64 = 16384;
+/// Hypercall with a third argument (RDX); `hc` always passes zero there.
+fn hc3(n: Hc, a0: u64, a1: u64, a2: u64) -> i64 {
+    let mut rax = n as u64;
+    // SAFETY: VMMCALL is the hypervisor ABI (docs/ABI.md); it only changes RAX.
+    unsafe {
+        asm!("vmmcall", inout("rax") rax, in("rdi") a0, in("rsi") a1,
+             in("rdx") a2, in("r10") 0u64, in("r8") 0u64, options(nostack));
+    }
+    rax as i64
+}
+
 /// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
 const CHUNK: usize = 128;
 /// Request struct for `Hc::GrantMap`, in dom0 RAM after the other staging buffers.
@@ -40,6 +58,8 @@ const GUI_LEFT_ARGB: u32 = DUAL_LEFT_ARGB;
 const GUI_LEFT_FOCUS_ARGB: u32 = 0x0099_DDFF;
 const GUI_RIGHT_ARGB: u32 = 0x0000_A86B;
 const GUI_RIGHT_FOCUS_ARGB: u32 = 0x0066_FFB8;
+/// Events in one pointer press/release packet (ABS_X, ABS_Y, BTN_LEFT, SYN_REPORT).
+const PTR_PACKET_EVENTS: i64 = 4;
 /// Events in the synthetic key sequence (press, sync, release, sync).
 const KEY_SEQUENCE_EVENTS: i64 = 4;
 const LINUXREQ_GPA: u64 = 0x0100_5000;
@@ -725,6 +745,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-focus-test",
         usage: "vm-focus-test",
         help: "boot domA and domB, route a synthetic key sequence to the focused one only, switch focus, then destroy both",
+    },
+    CmdSpec {
+        name: "vm-ptr-test",
+        usage: "vm-ptr-test",
+        help: "boot a tiled graphical guest, click inside its viewport through DomSendInput and check the guest receives EV_ABS + BTN_LEFT",
     },
     CmdSpec {
         name: "vm-list",
@@ -1538,6 +1563,107 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Sends one pointer packet at normalized `(x, y)` to the focused domain; returns the number
+    /// of events it received.
+    fn send_pointer(x: i32, y: i32, op: u64) -> Result<i64, CmdError> {
+        let r = hc3(Hc::DomSendInput, x as u64, y as u64, op);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        Ok(r)
+    }
+
+    /// Boots one graphical guest in the tiled viewport, focuses it and clicks the centre of its
+    /// window: the host screen position is translated into normalized tablet coordinates and
+    /// `DomSendInput` queues move + `BTN_LEFT` press and release (`EV_ABS`, `EV_KEY`, `EV_SYN`)
+    /// on its virtio-input. A click outside the viewport must not translate, and the guest must
+    /// have received exactly the expected packets (it logs what its evdev node saw on ttyS0).
+    /// The domain is always destroyed and the focus cleared.
+    fn vm_ptr_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = self.spawn_linux_app(
+            b"ptr",
+            LINUX_DISK_GFX,
+            Some((TILE_VIEWPORT, TILE_BORDER_ARGB)),
+        )?;
+        let res = Self::run_ptr(id, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "HVOS_INPUT_PTR_OK");
+        Ok(())
+    }
+
+    fn run_ptr(id: i64, out: &mut dyn Write) -> Result<(), CmdError> {
+        use virtio_input::screen_to_viewport_abs;
+        let (vx, vy, vw, vh) = TILE_VIEWPORT;
+        // Wait until the guest draws: its virtio-input driver and evdev reader are armed by then.
+        let mut slices = 0u32;
+        while Self::flushed_px(id)? == 0 {
+            if Self::is_dying(id)? {
+                return Err(CmdError::Msg("guest exited before the pointer test"));
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("guest did not start drawing"));
+            }
+        }
+        // No focus: the hypervisor refuses to route (NoEnt).
+        if Self::send_pointer(0, 0, INPUT_PTR_MOVE).is_ok() {
+            return Err(CmdError::Msg("pointer injected without a focused domain"));
+        }
+        Self::set_focus(id as u64)?;
+        // A click on the status/desktop area outside the window does not translate.
+        if screen_to_viewport_abs(5, 5, TILE_VIEWPORT).is_some() {
+            return Err(CmdError::Msg("click outside the viewport was translated"));
+        }
+        let (sx, sy) = ((vx + vw / 2) as i32, (vy + vh / 2) as i32);
+        let Some((ax, ay)) = screen_to_viewport_abs(sx, sy, TILE_VIEWPORT) else {
+            return Err(CmdError::Msg(
+                "click inside the viewport was not translated",
+            ));
+        };
+        let _ = writeln!(out, "ptr click screen=({sx},{sy}) abs=({ax},{ay})");
+        let before = Self::input_events(id)?;
+        let press = Self::send_pointer(ax, ay, INPUT_PTR_PRESS)?;
+        let release = Self::send_pointer(ax, ay, INPUT_PTR_RELEASE)?;
+        let after = Self::input_events(id)?;
+        let _ = writeln!(
+            out,
+            "ptr press={press} release={release} delivered={}",
+            after - before
+        );
+        if press != PTR_PACKET_EVENTS
+            || release != PTR_PACKET_EVENTS
+            || after - before != 2 * PTR_PACKET_EVENTS
+        {
+            return Err(CmdError::Msg("pointer events not delivered to the guest"));
+        }
+        // Let the guest consume the events and exit (it logs them on ttyS0).
+        let _ = vh;
+        let mut slices = 0u32;
+        while !Self::is_dying(id)? {
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("guest did not exit after the pointer click"));
+            }
+        }
+        Ok(())
+    }
+
     /// Sets domain `id`'s scanout viewport to `(x, y, w, h)` with a trust border of `border`.
     fn set_viewport(id: i64, rect: (u32, u32, u32, u32), border: u32) -> Result<(), CmdError> {
         let (x, y, w, h) = rect;
@@ -2059,6 +2185,7 @@ impl Backend for Dom0Backend {
             "win-layout" => self.win_layout(args, out),
             "win-focus" => self.win_focus(args, out),
             "vm-focus-test" => self.vm_focus_test(args, out),
+            "vm-ptr-test" => self.vm_ptr_test(args, out),
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),

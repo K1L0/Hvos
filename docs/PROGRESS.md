@@ -132,7 +132,7 @@
 ## Batch 17 - Live Host Input, Pointer Routing & Interactive Desktop
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 17.0 | VirtIO-input pointer axes (EV_ABS) + viewport coordinate routing | todo | card: docs/cards/17.0.md |
+| 17.0 | VirtIO-input pointer axes (EV_ABS) + viewport coordinate routing | done | gate-17.0 PASS (KVM); EV_ABS/ABS_INFO/BTN_LEFT, screen_to_viewport_abs, Hc::DomSendInput=35, vm-ptr-test; guest logs abs+BTN_LEFT; mem free=115519 before/after |
 | 17.1 | Host PS/2 keyboard & mouse bridge (i8042 -> virtio-input) | todo | card: docs/cards/17.1.md |
 | 17.2 | Compositor top status bar & window badges (win-bar) | todo | card: docs/cards/17.2.md |
 | 17.3 | Interactive side-by-side desktop session (vm-desktop) | todo | card: docs/cards/17.3.md |

@@ -37,6 +37,7 @@ pub enum Hc {
     DomConsoleInput = 32,
     DomSetViewport = 33,
     DomSetFocus = 34,
+    DomSendInput = 35,
 }
 
 impl Hc {
@@ -65,6 +66,7 @@ impl Hc {
             32 => Self::DomConsoleInput,
             33 => Self::DomSetViewport,
             34 => Self::DomSetFocus,
+            35 => Self::DomSendInput,
             _ => return None,
         })
     }
@@ -218,6 +220,13 @@ pub const FOCUS_SET: u64 = 0;
 pub const FOCUS_INJECT: u64 = 1;
 /// `Hc::DomSetFocus` op: events delivered so far to the virtio-input device of domain `rdi`.
 pub const FOCUS_QUERY: u64 = 2;
+/// `Hc::DomSendInput` op (rdx): pointer move to normalized `(rdi, rsi)` in `0..=32767`:
+/// `EV_ABS ABS_X`, `EV_ABS ABS_Y`, `EV_SYN SYN_REPORT`.
+pub const INPUT_PTR_MOVE: u64 = 0;
+/// `Hc::DomSendInput` op: move + `EV_KEY BTN_LEFT` value 1 (press) + `SYN_REPORT`.
+pub const INPUT_PTR_PRESS: u64 = 1;
+/// `Hc::DomSendInput` op: move + `EV_KEY BTN_LEFT` value 0 (release) + `SYN_REPORT`.
+pub const INPUT_PTR_RELEASE: u64 = 2;
 /// Domain id meaning "no focused domain" (input is not focus-gated).
 pub const FOCUS_NONE: u32 = u32::MAX;
 
@@ -324,6 +333,13 @@ mod linux_abi_tests {
     fn dom_set_focus_number() {
         assert_eq!(Hc::from_u64(34), Some(Hc::DomSetFocus));
         assert_eq!(Hc::DomSetFocus as u64, 34);
+    }
+
+    #[test]
+    fn dom_send_input_number() {
+        assert_eq!(Hc::from_u64(35), Some(Hc::DomSendInput));
+        assert_eq!(Hc::DomSendInput as u64, 35);
+        assert_eq!(Hc::from_u64(36), None);
     }
 
     #[test]

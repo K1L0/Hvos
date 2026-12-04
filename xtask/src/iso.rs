@@ -818,6 +818,7 @@ static void gfx_main(void) {
     struct fb_fix_screeninfo f;
     struct input_event ev;
     unsigned x, y, frame, keys = 0, i;
+    unsigned ev_total = 0, abs_x = 0, abs_y = 0, abs_ev = 0, btn_dn = 0, btn_up = 0;
     long fd = -1, in;
     sc(SYS_alarm, 60, 0, 0);
     for (i = 0; i < 50; i++) {
@@ -857,11 +858,25 @@ static void gfx_main(void) {
         if (sc(SYS_ioctl, fd, FBIOPAN_DISPLAY, (long)&v) < 0) { say("gfx: FBIOPAN_DISPLAY failed\n"); sc(SYS_exit_group, 1, 0, 0); }
         if (in >= 0)
             while (sc(SYS_read, in, (long)&ev, (long)sizeof ev) == (long)sizeof ev)
-                if (ev.type == EV_KEY && ev.value == 1) keys++;
+            {
+                ev_total++;
+                if (ev.type == EV_KEY && ev.code == BTN_LEFT) {
+                    if (ev.value == 1) btn_dn++;
+                    else if (ev.value == 0) btn_up++;
+                } else if (ev.type == EV_KEY && ev.value == 1) keys++;
+                else if (ev.type == EV_ABS && ev.code == ABS_X) { abs_x = ev.value; abs_ev++; }
+                else if (ev.type == EV_ABS && ev.code == ABS_Y) { abs_y = ev.value; abs_ev++; }
+            }
         sleep_ms(50);
     }
     say("gfx: "); say_u(GFX_FRAMES); say(" frames "); say_u(v.xres); say("x"); say_u(v.yres);
     say(", "); say_u(keys); say(" key presses\n");
+    say("gfx: evdev "); say(in >= 0 ? "open" : "missing"); say(" events="); say_u(ev_total); say("\n");
+    if (abs_ev || btn_dn || btn_up) {
+        say("gfx: ptr EV_ABS x="); say_u(abs_x); say(" y="); say_u(abs_y);
+        say(" abs_events="); say_u(abs_ev);
+        say(" BTN_LEFT down="); say_u(btn_dn); say(" up="); say_u(btn_up); say("\n");
+    }
     say("HVOS_GFX_DEMO_OK\n");
     sc(SYS_close, fd, 0, 0);
     if (in >= 0) sc(SYS_close, in, 0, 0);

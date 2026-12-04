@@ -14,11 +14,18 @@ pub const CFG_ABS_INFO: u8 = 0x12;
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
+pub const EV_ABS: u16 = 0x03;
 pub const EV_LED: u16 = 0x11;
 pub const SYN_REPORT: u16 = 0;
 pub const KEY_ESC: u16 = 1;
 pub const KEY_ENTER: u16 = 28;
 pub const KEY_SPACE: u16 = 57;
+pub const BTN_LEFT: u16 = 0x110;
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
+/// Range of the absolute pointer axes: `0..=ABS_MAX` spans the whole domain viewport.
+pub const ABS_MIN: i32 = 0;
+pub const ABS_MAX: i32 = 32767;
 pub const LED_CAPSL: u16 = 1;
 pub const BUS_VIRTUAL: u16 = 0x06;
 
@@ -73,6 +80,53 @@ pub const ENTER_SEQUENCE: [InputEvent; 4] = [
     InputEvent::new(EV_SYN, SYN_REPORT, 0),
 ];
 
+/// Pointer op for `Hc::DomSendInput`: move only (`ABS_X`, `ABS_Y`, `SYN_REPORT`).
+pub const PTR_MOVE: u64 = 0;
+/// Pointer op: move + `BTN_LEFT` pressed (value 1) + `SYN_REPORT`.
+pub const PTR_PRESS: u64 = 1;
+/// Pointer op: move + `BTN_LEFT` released (value 0) + `SYN_REPORT`.
+pub const PTR_RELEASE: u64 = 2;
+
+/// Event packet for one pointer op at normalized `(x, y)` (clamped to `0..=ABS_MAX`).
+/// Returns the events and how many of them are used, or `None` for an unknown op.
+pub fn pointer_events(x: i32, y: i32, op: u64) -> Option<([InputEvent; 4], usize)> {
+    let (x, y) = (x.clamp(ABS_MIN, ABS_MAX), y.clamp(ABS_MIN, ABS_MAX));
+    let sync = InputEvent::new(EV_SYN, SYN_REPORT, 0);
+    let (ax, ay) = (
+        InputEvent::new(EV_ABS, ABS_X, x),
+        InputEvent::new(EV_ABS, ABS_Y, y),
+    );
+    match op {
+        PTR_MOVE => Some(([ax, ay, sync, sync], 3)),
+        PTR_PRESS => Some(([ax, ay, InputEvent::new(EV_KEY, BTN_LEFT, 1), sync], 4)),
+        PTR_RELEASE => Some(([ax, ay, InputEvent::new(EV_KEY, BTN_LEFT, 0), sync], 4)),
+        _ => None,
+    }
+}
+
+/// Translate host screen coordinates into the normalized `0..=ABS_MAX` tablet coordinates of a
+/// domain whose scanout is shown in `viewport = (x, y, w, h)`. `None` outside the rectangle
+/// (or for an empty one). The first pixel maps to 0 and the last to `ABS_MAX`.
+pub fn screen_to_viewport_abs(
+    sx: i32,
+    sy: i32,
+    viewport: (u32, u32, u32, u32),
+) -> Option<(i32, i32)> {
+    let (vx, vy, w, h) = viewport;
+    let (dx, dy) = (i64::from(sx) - i64::from(vx), i64::from(sy) - i64::from(vy));
+    if dx < 0 || dy < 0 || dx >= i64::from(w) || dy >= i64::from(h) {
+        return None;
+    }
+    let norm = |d: i64, len: u32| -> i32 {
+        if len <= 1 {
+            0
+        } else {
+            (d * i64::from(ABS_MAX) / (i64::from(len) - 1)) as i32
+        }
+    };
+    Some((norm(dx, w), norm(dy, h)))
+}
+
 /// Compositor focus rule: with no focused domain (`focused == u32::MAX`) input is ungated;
 /// otherwise only the focused domain may receive events.
 pub const fn focus_allows(focused: u32, dom: u32) -> bool {
@@ -122,11 +176,19 @@ pub fn config_reply(select: u8, subsel: u8) -> CfgReply {
         }
         CFG_EV_BITS => match subsel as u16 {
             // Supported event types (EV_SYN + EV_KEY, plus EV_LED for the host -> guest status path).
-            EV_SYN => return bitmap(&[EV_SYN, EV_KEY, EV_LED]),
-            EV_KEY => return bitmap(&[KEY_ESC, KEY_ENTER, KEY_SPACE]),
+            EV_SYN => return bitmap(&[EV_SYN, EV_KEY, EV_ABS, EV_LED]),
+            EV_KEY => return bitmap(&[KEY_ESC, KEY_ENTER, KEY_SPACE, BTN_LEFT]),
+            EV_ABS => return bitmap(&[ABS_X, ABS_Y]),
             EV_LED => return bitmap(&[LED_CAPSL]),
             _ => {}
         },
+        CFG_ABS_INFO if subsel as u16 == ABS_X || subsel as u16 == ABS_Y => {
+            // struct virtio_input_absinfo: min, max, fuzz, flat, res (u32 each).
+            for (i, v) in [ABS_MIN, ABS_MAX, 0, 0, 0].into_iter().enumerate() {
+                r.data[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            r.size = 20;
+        }
         _ => {}
     }
     r
@@ -189,12 +251,68 @@ mod tests {
     #[test]
     fn ev_bits() {
         let k = config_reply(CFG_EV_BITS, EV_KEY as u8);
-        assert_eq!(k.size, 8); // highest key 57 -> byte 7
+        assert_eq!(k.size, (BTN_LEFT / 8 + 1) as u8); // highest key BTN_LEFT -> byte 34
+        assert_ne!(k.data[(BTN_LEFT / 8) as usize] & (1 << (BTN_LEFT % 8)), 0);
         assert_ne!(k.data[(KEY_ENTER / 8) as usize] & (1 << (KEY_ENTER % 8)), 0);
         let t = config_reply(CFG_EV_BITS, 0);
         assert_eq!(t.data[0] & 0b11, 0b11);
+        assert_ne!(t.data[0] & (1 << EV_ABS), 0);
         assert_eq!(config_reply(CFG_EV_BITS, 2).size, 0); // no EV_REL
         assert_eq!(config_reply(CFG_UNSET, 0).size, 0);
+    }
+
+    #[test]
+    fn abs_axes_and_info() {
+        let a = config_reply(CFG_EV_BITS, EV_ABS as u8);
+        assert_eq!(a.size, 1);
+        assert_eq!(a.data[0], 0b11);
+        for axis in [ABS_X, ABS_Y] {
+            let i = config_reply(CFG_ABS_INFO, axis as u8);
+            assert_eq!(i.size, 20);
+            assert_eq!(&i.data[0..4], &0i32.to_le_bytes());
+            assert_eq!(&i.data[4..8], &32767i32.to_le_bytes());
+            assert_eq!(&i.data[8..20], &[0u8; 12]);
+        }
+        assert_eq!(config_reply(CFG_ABS_INFO, 2).size, 0);
+    }
+
+    #[test]
+    fn mapper_corners_center_and_outside() {
+        let vp = (40, 60, 580, 680);
+        assert_eq!(screen_to_viewport_abs(40, 60, vp), Some((0, 0)));
+        assert_eq!(screen_to_viewport_abs(619, 739, vp), Some((32767, 32767)));
+        let (cx, cy) = screen_to_viewport_abs(330, 400, vp).unwrap();
+        assert!((16000..17000).contains(&cx) && (16000..17000).contains(&cy));
+        assert_eq!(screen_to_viewport_abs(39, 100, vp), None);
+        assert_eq!(screen_to_viewport_abs(100, 59, vp), None);
+        assert_eq!(screen_to_viewport_abs(620, 100, vp), None);
+        assert_eq!(screen_to_viewport_abs(100, 740, vp), None);
+        assert_eq!(screen_to_viewport_abs(-5, -5, vp), None);
+        assert_eq!(screen_to_viewport_abs(0, 0, (0, 0, 0, 10)), None);
+        assert_eq!(screen_to_viewport_abs(5, 5, (5, 5, 1, 1)), Some((0, 0)));
+    }
+
+    #[test]
+    fn mapper_is_monotonic_and_in_range() {
+        let vp = (20, 60, 600, 680);
+        let mut last = -1;
+        for sx in 20..620 {
+            let (x, _) = screen_to_viewport_abs(sx, 60, vp).unwrap();
+            assert!((0..=32767).contains(&x) && x > last);
+            last = x;
+        }
+    }
+
+    #[test]
+    fn pointer_packets() {
+        let (e, n) = pointer_events(100, 200, PTR_PRESS).unwrap();
+        let v: [(u16, u16, i32); 4] = e.map(|e| (e.ty, e.code, e.value));
+        assert_eq!(n, 4);
+        assert_eq!(v, [(3, 0, 100), (3, 1, 200), (1, 0x110, 1), (0, 0, 0)]);
+        let (e, n) = pointer_events(-1, 99999, PTR_RELEASE).unwrap();
+        assert_eq!((n, e[0].value, e[1].value, e[2].value), (4, 0, 32767, 0));
+        assert_eq!(pointer_events(1, 2, PTR_MOVE).unwrap().1, 3);
+        assert!(pointer_events(1, 2, 9).is_none());
     }
 
     #[test]
