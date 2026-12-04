@@ -141,7 +141,7 @@
 ## Batch 18 - Full Keyboard Matrix, Cursor Sprite & Live Interactive Desktop
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 18.0 | Full US-QWERTY EV_KEY matrix + extended PS/2 decoder | todo | card: docs/cards/18.0.md |
+| 18.0 | Full US-QWERTY EV_KEY matrix + extended PS/2 decoder | done | gate-18.0 PASS (KVM); EV_KEY bitmap KEY 1..=127 + BTN_LEFT/RIGHT; Set-1/E0 tests added; app-gfx logs keycodes (42 35 47 24 31 105 28); vm-keymap-test; mem free=115461 before/after |
 | 18.1 | Non-destructive compositor cursor sprite overlay (win-cursor-test) | todo | card: docs/cards/18.1.md |
 | 18.2 | Persistent live interactive desktop loop (vm-desktop-live) | todo | card: docs/cards/18.2.md |
 | 18.3 | End-to-end interactive desktop self-test (vm-desktop-live --self-test) | todo | card: docs/cards/18.3.md |

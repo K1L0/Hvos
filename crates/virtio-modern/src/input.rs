@@ -18,9 +18,13 @@ pub const EV_ABS: u16 = 0x03;
 pub const EV_LED: u16 = 0x11;
 pub const SYN_REPORT: u16 = 0;
 pub const KEY_ESC: u16 = 1;
+/// Range of Linux `KEY_*` codes advertised in the `EV_KEY` bitmap.
+pub const KEY_FIRST: u16 = 1;
+pub const KEY_LAST: u16 = 127;
 pub const KEY_ENTER: u16 = 28;
 pub const KEY_SPACE: u16 = 57;
 pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 /// Range of the absolute pointer axes: `0..=ABS_MAX` spans the whole domain viewport.
@@ -395,6 +399,16 @@ fn bitmap(bits: &[u16]) -> CfgReply {
     r
 }
 
+/// `EV_KEY` capabilities: Linux `KEY_*` codes `1..=127` (full US-QWERTY, modifiers,
+/// navigation) plus `BTN_LEFT` and `BTN_RIGHT`.
+fn key_bitmap() -> CfgReply {
+    let mut r = bitmap(&[BTN_LEFT, BTN_RIGHT]);
+    for code in KEY_FIRST..=KEY_LAST {
+        r.data[(code / 8) as usize] |= 1 << (code % 8);
+    }
+    r
+}
+
 /// Reply for `select`/`subsel`; size 0 means "not supported".
 pub fn config_reply(select: u8, subsel: u8) -> CfgReply {
     let mut r = CfgReply {
@@ -419,7 +433,7 @@ pub fn config_reply(select: u8, subsel: u8) -> CfgReply {
         CFG_EV_BITS => match subsel as u16 {
             // Supported event types (EV_SYN + EV_KEY, plus EV_LED for the host -> guest status path).
             EV_SYN => return bitmap(&[EV_SYN, EV_KEY, EV_ABS, EV_LED]),
-            EV_KEY => return bitmap(&[KEY_ESC, KEY_ENTER, KEY_SPACE, BTN_LEFT]),
+            EV_KEY => return key_bitmap(),
             EV_ABS => return bitmap(&[ABS_X, ABS_Y]),
             EV_LED => return bitmap(&[LED_CAPSL]),
             _ => {}
@@ -585,6 +599,68 @@ mod tests {
             keys(&[0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5, 0x1C]),
             [(KEY_ENTER, true)]
         );
+    }
+
+    #[test]
+    fn full_key_bitmap() {
+        let k = config_reply(CFG_EV_BITS, EV_KEY as u8);
+        let has = |c: u16| k.data[(c / 8) as usize] & (1 << (c % 8)) != 0;
+        for c in 1..=127u16 {
+            assert!(has(c), "KEY {c}");
+        }
+        assert!(has(BTN_LEFT) && has(BTN_RIGHT));
+        assert!(!has(0) && !has(128) && !has(BTN_RIGHT + 1));
+        assert_eq!(k.size, (BTN_RIGHT / 8 + 1) as u8);
+    }
+
+    #[test]
+    fn every_decoded_key_is_advertised() {
+        for ext in [false, true] {
+            for make in 0..0x80u8 {
+                let mut d = Set1Decoder::new();
+                let bytes: &[u8] = if ext { &[0xE0, make] } else { &[make] };
+                let mut out = None;
+                for &b in bytes {
+                    out = d.feed(b).or(out);
+                }
+                if let Some(e) = out {
+                    assert!((KEY_FIRST..=KEY_LAST).contains(&e.code), "{ext} {make:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn set1_qwerty_and_modifiers() {
+        // Make codes for the US-QWERTY rows map to the Linux KEY_* numbering.
+        let k = |b: u8| keys(&[b])[0].0;
+        assert_eq!(k(0x02), 2); // 1
+        assert_eq!(k(0x0B), 11); // 0
+        assert_eq!(k(0x10), 16); // Q
+        assert_eq!(k(0x1E), 30); // A
+        assert_eq!(k(0x23), 35); // H
+        assert_eq!(k(0x2F), 47); // V
+        assert_eq!(k(0x18), 24); // O
+        assert_eq!(k(0x1F), 31); // S
+        assert_eq!(k(0x2C), 44); // Z
+        assert_eq!(k(0x2A), 42); // LEFTSHIFT
+        assert_eq!(k(0x36), 54); // RIGHTSHIFT
+        assert_eq!(k(0x1D), 29); // LEFTCTRL
+        assert_eq!(k(0x0E), 14); // BACKSPACE
+        assert_eq!(k(0x0F), 15); // TAB
+        assert_eq!(k(0x29), 41); // GRAVE
+        assert_eq!(k(0x35), 53); // SLASH
+        // Shift+H (make, make, break, break) and the extended Left arrow / Delete / Home.
+        assert_eq!(
+            keys(&[0x2A, 0x23, 0xA3, 0xAA]),
+            [(42, true), (35, true), (35, false), (42, false)]
+        );
+        assert_eq!(keys(&[0xE0, 0x4B, 0xE0, 0xCB]), [(105, true), (105, false)]);
+        assert_eq!(keys(&[0xE0, 0x53]), [(111, true)]);
+        assert_eq!(keys(&[0xE0, 0x47]), [(102, true)]);
+        assert_eq!(keys(&[0xE0, 0x1D]), [(97, true)]);
+        // Fake shift (E0 2A) from numlock/print-screen sequences is dropped.
+        assert!(keys(&[0xE0, 0x2A, 0xE0, 0xAA]).is_empty());
     }
 
     fn act(h: &mut Hotkeys, code: u16, down: bool) -> KeyAction {

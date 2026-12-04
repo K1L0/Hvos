@@ -767,6 +767,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot a tiled graphical guest, click inside its viewport through DomSendInput and check the guest receives EV_ABS + BTN_LEFT",
     },
     CmdSpec {
+        name: "vm-keymap-test",
+        usage: "vm-keymap-test",
+        help: "boot a tiled graphical guest, inject Shift+H,V,O,S, Left and Enter as Set-1 scancodes through the HID bridge and check the guest receives the full QWERTY keymap",
+    },
+    CmdSpec {
         name: "vm-hid-test",
         usage: "vm-hid-test",
         help: "boot domA (left) and domB (right), feed PS/2 scancodes and a mouse click through the host HID bridge, check focus switches and per-domain event counts",
@@ -1709,6 +1714,101 @@ impl Dom0Backend {
             slices += 1;
             if slices >= REAL_MAX_SLICES {
                 return Err(CmdError::Msg("guest did not exit after the pointer click"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `vm-keymap-test` (card 18.0): boots one tiled graphical guest and injects
+    /// `Shift`, `H`, `V`, `O`, `S`, `Left`, `Enter` (Set-1 scancodes, `0xE0` for the arrow)
+    /// through the host HID bridge. Every transition is one EV_KEY + SYN_REPORT packet
+    /// (2 events); the guest logs the received key codes on ttyS0. The domain is always
+    /// destroyed and the focus cleared.
+    fn vm_keymap_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = self.spawn_linux_app(
+            b"keymap",
+            LINUX_DISK_GFX,
+            Some((TILE_VIEWPORT, TILE_BORDER_ARGB)),
+        )?;
+        let res = Self::run_keymap(id, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "HVOS_KEYMAP_FULL_OK");
+        Ok(())
+    }
+
+    fn run_keymap(id: i64, out: &mut dyn Write) -> Result<(), CmdError> {
+        // Wait until the guest draws: its virtio-input driver and evdev reader are armed by then.
+        let mut slices = 0u32;
+        while Self::flushed_px(id)? == 0 {
+            if Self::is_dying(id)? {
+                return Err(CmdError::Msg("guest exited before the keymap test"));
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("guest did not start drawing"));
+            }
+        }
+        let mut br = HidBridge::new([(id as u64, TILE_VIEWPORT), (id as u64, TILE_VIEWPORT)]);
+        br.focus_slot(0)?;
+        // (name, Set-1 bytes, transitions): Shift down, H V O S down+up, Shift up, Left, Enter.
+        let seq: [(&str, &[u8], i64); 7] = [
+            ("Shift", &[0x2A], 1),
+            ("H", &[0x23, 0xA3], 2),
+            ("V", &[0x2F, 0xAF], 2),
+            ("O", &[0x18, 0x98], 2),
+            ("S", &[0x1F, 0x9F], 2),
+            ("Shift-up", &[0xAA], 1),
+            ("Left+Enter", &[0xE0, 0x4B, 0xE0, 0xCB, 0x1C, 0x9C], 4),
+        ];
+        let before = Self::input_events(id)?;
+        let mut sent = 0i64;
+        let mut per = [0i64; 7];
+        // Inject back to back (no console output in between) so the guest, which drains its
+        // evdev queue once per frame, is still running when the keys arrive.
+        for (i, (_, bytes, n)) in seq.iter().enumerate() {
+            let e0 = Self::input_events(id)?;
+            for &b in *bytes {
+                br.feed(b, false)?;
+            }
+            per[i] = Self::input_events(id)? - e0;
+            sent += n;
+        }
+        for (i, (name, _, n)) in seq.iter().enumerate() {
+            let _ = writeln!(out, "keymap {name}: events=+{}", per[i]);
+            // Each transition is EV_KEY + SYN_REPORT.
+            if per[i] != 2 * n {
+                return Err(CmdError::Msg(
+                    "key transition was not delivered to the guest",
+                ));
+            }
+        }
+        let total = Self::input_events(id)? - before;
+        let _ = writeln!(out, "keymap total transitions={sent} events={total}");
+        if br.keys_fwd != sent as u32 || total != 2 * sent {
+            return Err(CmdError::Msg("keymap event count mismatch"));
+        }
+        // Let the guest consume the events and exit; it logs the key codes it received.
+        let mut slices = 0u32;
+        while !Self::is_dying(id)? {
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("guest did not exit after the keymap test"));
             }
         }
         Ok(())
@@ -2719,6 +2819,7 @@ impl Backend for Dom0Backend {
             "win-bar" => self.win_bar(args, out),
             "vm-focus-test" => self.vm_focus_test(args, out),
             "vm-ptr-test" => self.vm_ptr_test(args, out),
+            "vm-keymap-test" => self.vm_keymap_test(args, out),
             "vm-hid-test" => self.vm_hid_test(args, out),
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),

@@ -819,6 +819,7 @@ static void gfx_main(void) {
     struct input_event ev;
     unsigned x, y, frame, keys = 0, i;
     unsigned ev_total = 0, abs_x = 0, abs_y = 0, abs_ev = 0, btn_dn = 0, btn_up = 0;
+    unsigned codes[32], ncodes = 0, alnum = 0, mods = 0, arrows = 0;
     long fd = -1, in;
     sc(SYS_alarm, 60, 0, 0);
     for (i = 0; i < 50; i++) {
@@ -863,7 +864,15 @@ static void gfx_main(void) {
                 if (ev.type == EV_KEY && ev.code == BTN_LEFT) {
                     if (ev.value == 1) btn_dn++;
                     else if (ev.value == 0) btn_up++;
-                } else if (ev.type == EV_KEY && ev.value == 1) keys++;
+                } else if (ev.type == EV_KEY && ev.value == 1) {
+                    keys++;
+                    if (ncodes < 32) codes[ncodes++] = ev.code;
+                    if ((ev.code >= KEY_1 && ev.code <= KEY_0) || (ev.code >= KEY_Q && ev.code <= KEY_P) ||
+                        (ev.code >= KEY_A && ev.code <= KEY_L) || (ev.code >= KEY_Z && ev.code <= KEY_M)) alnum++;
+                    else if (ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT || ev.code == KEY_LEFTCTRL ||
+                             ev.code == KEY_RIGHTCTRL || ev.code == KEY_LEFTALT || ev.code == KEY_RIGHTALT) mods++;
+                    else if (ev.code == KEY_UP || ev.code == KEY_DOWN || ev.code == KEY_LEFT || ev.code == KEY_RIGHT) arrows++;
+                }
                 else if (ev.type == EV_ABS && ev.code == ABS_X) { abs_x = ev.value; abs_ev++; }
                 else if (ev.type == EV_ABS && ev.code == ABS_Y) { abs_y = ev.value; abs_ev++; }
             }
@@ -871,6 +880,12 @@ static void gfx_main(void) {
     }
     say("gfx: "); say_u(GFX_FRAMES); say(" frames "); say_u(v.xres); say("x"); say_u(v.yres);
     say(", "); say_u(keys); say(" key presses\n");
+    if (ncodes) {
+        say("gfx: keycodes");
+        for (i = 0; i < ncodes; i++) { say(" "); say_u(codes[i]); }
+        say("\n");
+        say("gfx: keymap alnum="); say_u(alnum); say(" mods="); say_u(mods); say(" arrows="); say_u(arrows); say("\n");
+    }
     say("gfx: evdev "); say(in >= 0 ? "open" : "missing"); say(" events="); say_u(ev_total); say("\n");
     if (abs_ev || btn_dn || btn_up) {
         say("gfx: ptr EV_ABS x="); say_u(abs_x); say(" y="); say_u(abs_y);
