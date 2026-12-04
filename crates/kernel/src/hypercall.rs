@@ -78,6 +78,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
             Ok(0)
         }
         Some(Hc::DomConsoleInput) => dom_console_input(dom),
+        Some(Hc::DomSetViewport) => dom_set_viewport(hhdm, dom),
         Some(Hc::GrantOffer) => {
             let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
             crate::grant::offer(hhdm, dom, gpa, flags)
@@ -243,7 +244,38 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::Shutdown
             | Hc::VirqInject
             | Hc::DomConsoleInput
+            | Hc::DomSetViewport
     )
+}
+
+/// `DomSetViewport`: rdi = dom_id, rsi = GPA of `hv_abi::ViewportReq`. Sets where the target's
+/// virtio-gpu scanout lands on the host framebuffer and its trust border colour.
+fn dom_set_viewport(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let target = domid_arg(dom.vcpu.regs.rdi)?;
+    let req = read_struct::<hv_abi::ViewportReq>(hhdm, dom, dom.vcpu.regs.rsi)?;
+    let vp = virtio_modern::gpu2d::ScanoutViewport {
+        x: req.x,
+        y: req.y,
+        w: req.w,
+        h: req.h,
+        border_argb: req.border_argb,
+        visible: req.flags & hv_abi::VIEWPORT_VISIBLE != 0,
+    };
+    if !vp.is_valid() {
+        return Err(Errno::Inval);
+    }
+    if target == dom.id {
+        dom.virtio.gpu.g2d.viewport = vp;
+        return Ok(0);
+    }
+    let mut t = crate::domain::TABLE.lock();
+    let d = t
+        .doms
+        .iter_mut()
+        .find(|d| d.id == target)
+        .ok_or(Errno::NoEnt)?;
+    d.virtio.gpu.g2d.viewport = vp;
+    Ok(0)
 }
 
 /// `DomConsoleInput`: rdi = dom_id, rsi = byte. Feeds the target's COM1 RX ring and raises

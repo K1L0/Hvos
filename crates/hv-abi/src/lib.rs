@@ -35,6 +35,7 @@ pub enum Hc {
     DomLoadLinux = 30,
     Shutdown = 31,
     DomConsoleInput = 32,
+    DomSetViewport = 33,
 }
 
 impl Hc {
@@ -61,6 +62,7 @@ impl Hc {
             30 => Self::DomLoadLinux,
             31 => Self::Shutdown,
             32 => Self::DomConsoleInput,
+            33 => Self::DomSetViewport,
             _ => return None,
         })
     }
@@ -188,6 +190,23 @@ pub struct DomBuild {
     pub load_gpa: u64,
 }
 
+/// Request struct for `Hc::DomSetViewport` (read from the caller's memory at `rsi`): the
+/// host-framebuffer rectangle a domain's scanout is scaled into plus its 4 px trust border.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportReq {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub border_argb: u32,
+    /// Bit 0: visible.
+    pub flags: u32,
+}
+
+/// `ViewportReq.flags` bit: the viewport is shown.
+pub const VIEWPORT_VISIBLE: u32 = 1 << 0;
+
 /// `GrantOffer` flag: the grantee may map the page read-write (otherwise read-only).
 pub const GRANT_FLAG_WRITE: u64 = 1 << 0;
 
@@ -278,6 +297,13 @@ mod linux_abi_tests {
     fn dom_console_input_number() {
         assert_eq!(Hc::from_u64(32), Some(Hc::DomConsoleInput));
         assert_eq!(Hc::DomConsoleInput as u64, 32);
+    }
+
+    #[test]
+    fn dom_set_viewport_number() {
+        assert_eq!(Hc::from_u64(33), Some(Hc::DomSetViewport));
+        assert_eq!(Hc::DomSetViewport as u64, 33);
+        assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
 
     #[test]

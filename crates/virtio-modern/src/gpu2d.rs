@@ -145,6 +145,57 @@ impl Resource {
     }
 }
 
+/// Host-framebuffer size the default (full-screen) viewport covers.
+pub const FULL_W: u32 = 1280;
+pub const FULL_H: u32 = 800;
+/// Width of the trust-domain border drawn around a tiled viewport.
+pub const BORDER_PX: u32 = 4;
+
+/// Where a domain's scanout lands on the host framebuffer (card 16.0). The default is the full
+/// screen, which keeps the plain 1:1 blit; anything smaller is nearest-neighbour scaled into
+/// `(x, y, w, h)` with a `BORDER_PX` frame of `border_argb` drawn just outside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanoutViewport {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub border_argb: u32,
+    pub visible: bool,
+}
+
+impl ScanoutViewport {
+    pub const FULL: Self = Self {
+        x: 0,
+        y: 0,
+        w: FULL_W,
+        h: FULL_H,
+        border_argb: 0,
+        visible: true,
+    };
+
+    /// True when flushes take the unscaled full-screen path.
+    pub fn is_fullscreen(&self) -> bool {
+        self.w >= FULL_W && self.h >= FULL_H
+    }
+
+    /// Acceptable rectangle: non-empty and inside the `MAX_DIM` square.
+    pub fn is_valid(&self) -> bool {
+        self.w != 0
+            && self.h != 0
+            && self.w <= MAX_DIM
+            && self.h <= MAX_DIM
+            && self.x <= MAX_DIM
+            && self.y <= MAX_DIM
+    }
+}
+
+impl Default for ScanoutViewport {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
 /// Counters of what the scanout has displayed.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Stats {
@@ -158,6 +209,8 @@ pub struct Stats {
     pub nonzero_px: u64,
     /// Running FNV-1a over the flushed RGB pixels.
     pub checksum: u32,
+    /// Host pixels written by flushes through a non-fullscreen viewport.
+    pub tiled_px: u64,
 }
 
 const FNV_BASIS: u32 = 0x811c_9dc5;
@@ -167,6 +220,7 @@ pub struct Gpu2d {
     resources: Vec<Resource>,
     scanout_res: u32,
     scanout: Rect,
+    pub viewport: ScanoutViewport,
     pub stats: Stats,
 }
 
@@ -187,12 +241,14 @@ impl Gpu2d {
                 w: 0,
                 h: 0,
             },
+            viewport: ScanoutViewport::FULL,
             stats: Stats {
                 flushes: 0,
                 transfers: 0,
                 blit_px: 0,
                 nonzero_px: 0,
                 checksum: FNV_BASIS,
+                tiled_px: 0,
             },
         }
     }
@@ -403,6 +459,17 @@ impl Gpu2d {
         }
         let mut stats = self.stats;
         stats.flushes += 1;
+        let vp = self.viewport;
+        if !vp.visible || !vp.is_fullscreen() {
+            if vp.visible
+                && !r.backing.is_empty()
+                && let Some(vis) = rect.intersect(&self.scanout)
+            {
+                blit_tiled(r, &vis, &self.scanout, &vp, mem, fb, &mut stats);
+            }
+            self.stats = stats;
+            return RESP_OK_NODATA;
+        }
         if let Some(vis) = rect.intersect(&self.scanout)
             && !r.backing.is_empty()
         {
@@ -410,6 +477,94 @@ impl Gpu2d {
         }
         self.stats = stats;
         RESP_OK_NODATA
+    }
+}
+
+/// Nearest-neighbour scale the scanout into `vp` on the host framebuffer and draw the trust
+/// border just outside it. Only destination pixels whose source pixel lies in `vis` (resource
+/// coordinates) are rewritten, so a partial flush costs a partial redraw; everything is clipped
+/// to the host framebuffer and nothing outside `vp` plus its border is touched.
+fn blit_tiled(
+    r: &Resource,
+    vis: &Rect,
+    scanout: &Rect,
+    vp: &ScanoutViewport,
+    mem: &dyn GuestMem,
+    mut fb: Option<&mut HostFb>,
+    stats: &mut Stats,
+) {
+    let (sw, sh) = (scanout.w as u64, scanout.h as u64);
+    let (vw, vh) = (vp.w as u64, vp.h as u64);
+    if sw == 0 || sh == 0 || sw as usize > ROW_PX {
+        return;
+    }
+    let (max_w, max_h) = match fb.as_deref() {
+        Some(f) => (f.width as u64, f.height as u64),
+        None => (u64::MAX, u64::MAX),
+    };
+    if let Some(f) = fb.as_deref_mut() {
+        draw_border(f, vp);
+    }
+    let mut row = [0u8; ROW_PX * 4];
+    let buf = &mut row[..sw as usize * 4];
+    for dy in 0..vh {
+        let hy = vp.y as u64 + dy;
+        if hy >= max_h {
+            break;
+        }
+        let sy = scanout.y as u64 + dy * sh / vh;
+        if sy < vis.y as u64 || sy >= vis.y as u64 + vis.h as u64 {
+            continue;
+        }
+        let src = sy * r.stride() + scanout.x as u64 * 4;
+        if r.read(mem, src, buf).is_none() {
+            continue; // unreadable guest page: skip the row
+        }
+        for dx in 0..vw {
+            let hx = vp.x as u64 + dx;
+            if hx >= max_w {
+                break;
+            }
+            let sxo = dx * sw / vw;
+            let sx = scanout.x as u64 + sxo;
+            if sx < vis.x as u64 || sx >= vis.x as u64 + vis.w as u64 {
+                continue;
+            }
+            let rgb = u32_at(buf, sxo as usize * 4) & 0x00FF_FFFF;
+            stats.blit_px += 1;
+            stats.tiled_px += 1;
+            if rgb != 0 {
+                stats.nonzero_px += 1;
+            }
+            stats.checksum = (stats.checksum ^ rgb).wrapping_mul(0x0100_0193);
+            if let Some(f) = fb.as_deref_mut() {
+                let dst = hy as usize * f.pitch as usize + hx as usize * 4;
+                if let Some(d) = f.pixels.get_mut(dst..dst + 4) {
+                    d.copy_from_slice(&rgb.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Fill the `BORDER_PX` frame around the viewport rectangle (clipped to the host fb).
+fn draw_border(f: &mut HostFb, vp: &ScanoutViewport) {
+    let color = (vp.border_argb & 0x00FF_FFFF).to_le_bytes();
+    let b = BORDER_PX as i64;
+    let (x0, y0) = (vp.x as i64 - b, vp.y as i64 - b);
+    let (x1, y1) = (vp.x as i64 + vp.w as i64 + b, vp.y as i64 + vp.h as i64 + b);
+    for y in y0.max(0)..y1.min(f.height as i64) {
+        let inner_row = y >= vp.y as i64 && y < vp.y as i64 + vp.h as i64;
+        for x in x0.max(0)..x1.min(f.width as i64) {
+            let inner = inner_row && x >= vp.x as i64 && x < vp.x as i64 + vp.w as i64;
+            if inner {
+                continue;
+            }
+            let dst = y as usize * f.pitch as usize + x as usize * 4;
+            if let Some(d) = f.pixels.get_mut(dst..dst + 4) {
+                d.copy_from_slice(&color);
+            }
+        }
     }
 }
 
@@ -720,5 +875,61 @@ mod tests {
         let n = g.handle_ctrl(&hdr(gpu::CMD_GET_DISPLAY_INFO), &ram, None, &mut out);
         assert_eq!(n, DISPLAY_INFO_LEN);
         assert_eq!(run(&mut g, &hdr(0x0200), &ram, None), RESP_ERR_UNSPEC);
+    }
+
+    #[test]
+    fn tiled_viewport_scales_clips_and_draws_border() {
+        // 4x2 resource shown 1:1 as the scanout, scaled 2x into a 8x4 viewport at (2, 2)
+        // on a 16x10 host fb with a 4px border (clipped at the top-left).
+        let mut ram = Ram(vec![0u8; 32]);
+        for i in 0..8 {
+            ram.0[i * 4] = i as u8 + 1; // distinct non-zero blue per pixel
+        }
+        let mut g = Gpu2d::new();
+        run(
+            &mut g,
+            &cmd(CMD_RESOURCE_CREATE_2D, &[1, 2, 4, 2]),
+            &ram,
+            None,
+        );
+        run(&mut g, &attach(1, &[(0, 32)]), &ram, None);
+        run(
+            &mut g,
+            &cmd(CMD_SET_SCANOUT, &[0, 0, 4, 2, 0, 1]),
+            &ram,
+            None,
+        );
+        g.viewport = ScanoutViewport {
+            x: 2,
+            y: 2,
+            w: 8,
+            h: 4,
+            border_argb: 0x0022_AAFF,
+            visible: true,
+        };
+        let mut px = vec![0u8; 16 * 10 * 4];
+        let mut fb = HostFb {
+            pixels: &mut px,
+            width: 16,
+            height: 10,
+            pitch: 64,
+        };
+        let f = cmd(CMD_RESOURCE_FLUSH, &[0, 0, 4, 2, 1, 0]);
+        run(&mut g, &f, &ram, Some(&mut fb));
+        assert_eq!(g.stats.tiled_px, 32);
+        let at =
+            |x: usize, y: usize| u32::from_le_bytes(px[y * 64 + x * 4..][..4].try_into().unwrap());
+        assert_eq!(at(2, 2), 1); // top-left source pixel, scaled 2x
+        assert_eq!(at(3, 3), 1);
+        assert_eq!(at(4, 2), 2);
+        assert_eq!(at(9, 5), 8);
+        assert_eq!(at(1, 2), 0x0022_AAFF); // border, left of the viewport
+        assert_eq!(at(10, 6), 0x0022_AAFF); // border, below-right corner
+        assert_eq!(at(14, 9), 0); // outside border untouched
+        // Hidden viewport: no pixels written.
+        g.viewport.visible = false;
+        let before = g.stats.tiled_px;
+        run(&mut g, &f, &ram, None);
+        assert_eq!(g.stats.tiled_px, before);
     }
 }

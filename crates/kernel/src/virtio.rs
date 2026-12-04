@@ -752,6 +752,7 @@ impl VirtioGpu {
             }
             let mut resp = [0u8; gpu::DISPLAY_INFO_LEN];
             let before = self.g2d.stats.nonzero_px;
+            let tiled_before = self.g2d.stats.tiled_px;
             let g2d = &mut self.g2d;
             let rlen = crate::fb::with_host_fb(|fb| g2d.handle_ctrl(&req, ram, fb, &mut resp));
             if before == 0 && self.g2d.stats.nonzero_px != 0 {
@@ -762,6 +763,18 @@ impl VirtioGpu {
                     s.blit_px,
                     s.nonzero_px,
                     s.checksum
+                );
+            }
+            if tiled_before == 0 && self.g2d.stats.tiled_px != 0 {
+                let v = &self.g2d.viewport;
+                arch_x86_64::serial_println!(
+                    "HVOS_COMP_VIEWPORT_OK viewport=({}, {}, {}, {}) border=0x{:08x} px={}",
+                    v.x,
+                    v.y,
+                    v.w,
+                    v.h,
+                    v.border_argb,
+                    self.g2d.stats.tiled_px
                 );
             }
             // Scatter the reply over the device-writable segments.

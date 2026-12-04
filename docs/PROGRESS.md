@@ -123,7 +123,7 @@
 ## Batch 16 - Multi-Window Framebuffer Compositor & Focus-Routed Input
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 16.0 | Per-domain scanout viewport + trust border compositing | todo | card: docs/cards/16.0.md |
+| 16.0 | Per-domain scanout viewport + trust border compositing | done | gate-16.0 PASS (KVM); DomSetViewport=33, ScanoutViewport + blit_tiled in gpu2d.rs, win-layout tile; mem free=115597 before/after |
 | 16.1 | Concurrent side-by-side graphical microVMs (vm-gfx-dual) | todo | card: docs/cards/16.1.md |
 | 16.2 | Compositor window focus + focus-routed virtio-input | todo | card: docs/cards/16.2.md |
 | 16.3 | Containerized side-by-side GUI app launcher (vm-app-gui) | todo | card: docs/cards/16.3.md |
