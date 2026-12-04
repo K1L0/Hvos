@@ -88,3 +88,9 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
     bye
 
 `vm-run` on `spin` returns after its preemption budget (timer-preempted) instead of hanging. `mem` reports the same free-frame count before `vm-create` and after `vm-kill`.
+
+## Batch 14: `vm-app` and `vm-linux-live` fix
+- `vm-app` (card 14.4, `shell.rs::vm_app`, no arguments): `DomCreate` (16384 pages, name `app`), `DomLoadLinux` with the real bzImage/initramfs, a command line ending in `hvos.app=/app/run` and `app-hello.img` as disk, then `DomUnpause` slices until the domain is Dying, then `DomDestroy`. No console script is typed. Guest output (`[linux-ttyS0] (d<id>) HVOS_APP_OK`) appears on the console. If the artifacts are empty it prints a hint to run `cargo xtask build-linux-guest` and rebuild the ISO.
+- Leak-free lifecycle: guest RAM and the disk frames (`Domain.allocs`) are freed by `DomDestroy`, so `mem` free frames after `vm-app` equal the count before it (gate-14.4 checks this).
+- `vm-linux-live` `ConsoleRead` cap (fixed in 13.4, `shell.rs`): each read requests `min(LIVE_PENDING - npend, CHUNK)` bytes, so it never overflows the 64-byte hold buffer. The old condition `npend + CHUNK <= LIVE_PENDING` was never true, so nothing was read.
+- Since 14.0 `vm-linux-live` echoes typed characters immediately (byte-immediate UART) and `poweroff -f` no longer triggers the vector 36 storm; the quirks listed above are fixed.

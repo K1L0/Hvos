@@ -72,3 +72,13 @@ It needs a human at a real terminal, so gate-13.4 only covers the scripted `vm-l
 5. `poweroff -f` (or `Ctrl-]` to detach): expect `dom0> `; after `vm-kill <id>` (detach case), `vm-list` is clean and `mem` `free=` equals the step 2 value (no leaked frames).
 - Result recorded for 13.4 (Linux 6.12.10, KVM): all steps passed; `mem` free was `509724` before and after; Ctrl-] showed `[live] detached from d2 ...`, `vm-list` showed `2 linux paused 16384`, `vm-kill 2` freed it. A 13.4 bug found here (`npend + CHUNK <= LIVE_PENDING` was never true, so nothing was read) was fixed in `shell.rs`.
 - Known quirks (not fixed): COM1 output is line-buffered by `uart16550.rs`, so typed characters and the prompt appear only after Enter, and terminal cursor-position reports (`^[[36;24R`) can leak into the prompt line. After `poweroff -f` Linux unbinds `ttyS0` and enters a vector 36 (COM1 IRQ 4) storm (`No irq handler for vector`) instead of staying halted; `Ctrl-]` + `vm-kill` recovers cleanly.
+
+## 8. Batch 14: vsock, writable disk, app images
+Details: docs/MICROVM_APP.md, docs/VIRTIO.md.
+- Kernel fragment (`build-linux-guest`) adds `CONFIG_NET=y`, `CONFIG_VSOCKETS=y`, `CONFIG_VIRTIO_VSOCKETS=y` (VSOCKETS depends on NET).
+- `/bin/vsock-ping`: BusyBox has no AF_VSOCK client, so `build-linux-guest` compiles a small C program (`VSOCK_PING_C` in `xtask/src/iso.rs`) with host `gcc -static` into the initramfs. Host `gcc` is now a build requirement. It connects to CID 2 port 1234, sends a payload and checks the echo.
+- `/init` order: `HVOS_REAL_LINUX_READY`; `hvos.app=` hook (below); `HVOS_VIRTIO_PROBE_OK`; `HVOS_VDA_OK`; remount `/dev/vda` rw and print `HVOS_BLK_RW_OK`; wait for virtio device type `0x0013`, run `/bin/vsock-ping` and print `HVOS_VSOCK_OK`; then the shell.
+- `hvos.app=<path>` hook: `/init` parses `/proc/cmdline` right after `HVOS_REAL_LINUX_READY`. If set, it waits for `/dev/vda`, mounts it on `/mnt`, runs `/mnt<path>`, syncs, unmounts and `exec poweroff -f`; the normal marker sequence is skipped.
+- `app-hello.img`: ext2 built with the shared `build_ext2` (`mke2fs -d`); `/app/run` prints `HVOS_APP_OK`. Embedded by dom0-rt for `vm-app`.
+- New frozen markers: `HVOS_BLK_RW_OK`, `HVOS_VSOCK_OK`, `HVOS_APP_OK`.
+- Superseded by Batch 14: section 3 line buffering (UART is byte-immediate since 14.0), section 7 read-only disk and single-extent requirement (14.1/14.2), and the post-`poweroff -f` vector 36 storm (14.0).

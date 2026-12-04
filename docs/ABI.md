@@ -126,3 +126,9 @@ Full detail: docs/LINUX_GUEST.md section 7, docs/ACPI_IRQ.md, docs/VIRTIO.md, do
 - CPUID `0x4000_0010` `EAX` is the calibrated host TSC kHz (fallback 2_500_000), not a constant; `EBX` stays 1_000_000. Hypervisor prints `HVOS_TSC_CAL_OK khz=<n> source=<pit|cpuid|fallback>` at boot.
 - Guest XSAVE: guests may enable XCR0 x87|SSE|AVX; `XSETBV` is intercepted and validated (`#UD` without CR4.OSXSAVE, `#GP` on a bad index/value); AVX-512/PKU/XSAVES are hidden. OSXSAVE starts cleared in new guests.
 - Linux guest devices added in Batch 13: DSDT with `PCI0` and a static `_PRT`, MADT overrides for GSI 10/11, virtio-blk (GSI 10) and virtio-console (GSI 11) interrupts routed through the IOAPIC.
+
+## Batch 14: `vm-app` / `hvos.app=` guest contract and vsock echo
+Details: docs/MICROVM_APP.md, docs/VIRTIO.md, docs/LINUX_GUEST.md. No hypercall or struct changes (`LinuxLoadReq` stays 72 bytes).
+- Guest cmdline contract: `vm-app` loads the real Linux guest with `console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run` and the app ext2 image as `disk_gpa`/`disk_len` (<= 4 MiB). The guest `/init` mounts `/dev/vda`, executes `/mnt<hvos.app value>`, syncs, unmounts and powers off with `poweroff -f`. The payload reports success on ttyS0 (`HVOS_APP_OK` for `app-hello.img`). Without `hvos.app=` the normal `vm-linux-real` boot runs.
+- vsock convention: guest CID 3, hypervisor echo service CID 2, port 1234. Any stream payload (<= 4096 bytes per packet) sent to CID 2:1234 is returned unchanged. Device: `00:03.0` `1af4:1012`, BAR0 `0xC081`, GSI 12.
+- virtio-blk is writable (`T_OUT`, `T_FLUSH`) for Linux guests; guest RAM may span several extents.

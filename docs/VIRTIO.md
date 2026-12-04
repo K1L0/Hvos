@@ -1,6 +1,6 @@
 # Virtual PCI Bus (`0x0CF8`/`0x0CFC`) & Paravirtualized VirtIO Devices
 
-Updated in Batch 13 (cards 13.1-13.3; see the final section). Sources: `crates/kernel/src/pci.rs`, `virtio.rs`, `virtqueue.rs`, `sched.rs` (IOIO), `crates/virtio-defs`, `crates/dom0-rt/src/shell.rs`.
+Updated in Batch 14 (cards 14.1-14.3; see the end of section 6) and Batch 13 (cards 13.1-13.3). Sources: `crates/kernel/src/pci.rs`, `virtio.rs`, `virtqueue.rs`, `sched.rs` (IOIO), `crates/virtio-defs`, `crates/dom0-rt/src/shell.rs`.
 
 ## 1. Virtual PCI Configuration Space (`0x0CF8` / `0x0CFC`)
 - Each `Domain` owns a `PciBus` (config mechanism #1). The VMCB IOIO intercept handles ports `0x0CF8..=0x0CFF`; only non-string, non-REP accesses of size 1/2/4 are supported (anything else: `[p3] unexpected exit`, Fatal).
@@ -54,3 +54,8 @@ Sections 1-5 describe the synthetic-domain behaviour, which is unchanged (gate-9
 - Markers (printed on ttyS0 by the real-guest `/init`, `REAL_INIT` in `xtask/src/iso.rs`; gates grep these, never dmesg text):
   - `HVOS_VIRTIO_PROBE_OK`: after `/sys/bus/virtio/devices/*/device` shows both `0x0002` (blk) and `0x0003` (console); `/init` polls once a second for up to 100 s. Printed after `HVOS_REAL_LINUX_READY`.
   - `HVOS_VDA_OK`: `/init` waits up to 30 s for `/dev/vda`, mounts it `-t ext4 -o ro` on `/mnt` and `cat`s `/mnt/marker`, whose contents are exactly `HVOS_VDA_OK\n`; so the marker proves a real read through the virtqueue and the interrupt path. Printed after `HVOS_VIRTIO_PROBE_OK` and before the scripted `HVOS_REAL_OK`.
+
+### Batch 14 updates to section 6
+- Writable blk (14.2): section 6's read-only statement is superseded. `VIRTIO_BLK_T_OUT` (1) now writes and `VIRTIO_BLK_T_FLUSH` (4) returns OK (memory-backed, so flush does no work) on the frame-backed disk image; `F_RO` and `F_FLUSH` are not advertised. Access beyond the image still returns IOERR. The backing frames are in `Domain.allocs` and freed by `DomDestroy`.
+- Multi-extent RAM (14.1): the single-extent requirement in section 6 no longer applies. `virtio::GuestRam` translates GPA ranges per extent (`gmem` `Extents::run` / `covers`) and copies each run through the HHDM, so queues, descriptors and buffers may span extents. `virtqueue.rs` walks queues through `GuestRam` instead of a flat slice.
+- virtio-vsock (14.3): `00:03.0`, `1af4:1012`, subsystem ID `0x0013` (virtio type 19, which the legacy Linux driver reads), BAR0 `0xC081` (I/O, ports `0xC080..=0xC0BF`; relocation not honored), GSI 12 (MADT override + DSDT `_PRT`), vector `0x43` for synthetic domains, present in every domain (so `pci-ls` prints a fourth line). Device config at `0x14` is the guest CID (3, u64 LE). The hypervisor serves a stateless echo on host CID 2: `REQUEST` -> `RESPONSE`, `RW` -> same payload, `CREDIT_REQUEST` -> `CREDIT_UPDATE`, `SHUTDOWN`/other -> `RST`; payload <= 4096 per packet, at most 32 queued replies, event queue unused. Guest marker: `HVOS_VSOCK_OK`.
