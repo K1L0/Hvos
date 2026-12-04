@@ -227,6 +227,14 @@ pub const INPUT_PTR_MOVE: u64 = 0;
 pub const INPUT_PTR_PRESS: u64 = 1;
 /// `Hc::DomSendInput` op: move + `EV_KEY BTN_LEFT` value 0 (release) + `SYN_REPORT`.
 pub const INPUT_PTR_RELEASE: u64 = 2;
+/// `Hc::DomSendInput` op: key press of Linux `KEY_*` code `rdi` (`EV_KEY` value 1 + `SYN_REPORT`).
+pub const INPUT_KEY_PRESS: u64 = 3;
+/// `Hc::DomSendInput` op: key release of Linux `KEY_*` code `rdi` (`EV_KEY` value 0 + `SYN_REPORT`).
+pub const INPUT_KEY_RELEASE: u64 = 4;
+/// `Hc::DomSetFocus` op (dom0-only): pop one byte from the host i8042 output buffer. Returns
+/// `byte | 1 << 8` when it came from the mouse (aux) port, `byte` for the keyboard, `NoEnt`
+/// when nothing is pending.
+pub const FOCUS_POLL_HID: u64 = 3;
 /// Domain id meaning "no focused domain" (input is not focus-gated).
 pub const FOCUS_NONE: u32 = u32::MAX;
 

@@ -3,7 +3,7 @@ use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
-use hv_abi::{FOCUS_INJECT, FOCUS_NONE, FOCUS_QUERY, FOCUS_SET};
+use hv_abi::{FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET};
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
 /// path: depending on the `virtio-modern` crate would pull in `alloc`, which dom0 has no heap for.
@@ -750,6 +750,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-ptr-test",
         usage: "vm-ptr-test",
         help: "boot a tiled graphical guest, click inside its viewport through DomSendInput and check the guest receives EV_ABS + BTN_LEFT",
+    },
+    CmdSpec {
+        name: "vm-hid-test",
+        usage: "vm-hid-test",
+        help: "boot domA (left) and domB (right), feed PS/2 scancodes and a mouse click through the host HID bridge, check focus switches and per-domain event counts",
     },
     CmdSpec {
         name: "vm-list",
@@ -1664,6 +1669,120 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Boots `domA` (left pane) and `domB` (right pane), then drives the host HID bridge with
+    /// the bytes a real i8042 would deliver: `F1`, `Enter`, `F2`, `Space` and a mouse click in
+    /// `domA`'s viewport while `domB` has focus. Checks that hotkeys switch focus without
+    /// reaching any guest, that each key/click is delivered only to the focused domain and
+    /// that the click focuses `domA` first. Both domains are always destroyed.
+    fn vm_hid_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let a = self.spawn_linux_app(b"domA", LINUX_DISK_GFX, Some((DUAL_LEFT, DUAL_LEFT_ARGB)))?;
+        let b = match self.spawn_linux_app(
+            b"domB",
+            LINUX_DISK_GFX,
+            Some((DUAL_RIGHT, DUAL_RIGHT_ARGB)),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, a as u64, 0);
+                return Err(e);
+            }
+        };
+        let res = Self::run_hid(a, b, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let da = hc(Hc::DomDestroy, a as u64, 0);
+        let db = hc(Hc::DomDestroy, b as u64, 0);
+        res?;
+        if da < 0 {
+            return Err(errmsg(da));
+        }
+        if db < 0 {
+            return Err(errmsg(db));
+        }
+        let _ = writeln!(out, "HVOS_HOST_HID_OK");
+        Ok(())
+    }
+
+    fn run_hid(a: i64, b: i64, out: &mut dyn Write) -> Result<(), CmdError> {
+        let mut br = HidBridge::new([(a as u64, DUAL_LEFT), (b as u64, DUAL_RIGHT)]);
+        // Both guests must be drawing: their virtio-input drivers are armed by then. The host
+        // i8042 is polled on every slice, as the live bridge does (nothing is pending here).
+        let mut slices = 0u32;
+        while Self::flushed_px(a)? == 0 || Self::flushed_px(b)? == 0 {
+            for id in [a, b] {
+                if Self::is_dying(id)? {
+                    return Err(CmdError::Msg("guest exited before the HID test"));
+                }
+                let r = hc(Hc::DomUnpause, id as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            br.pump_host()?;
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("guests did not start drawing"));
+            }
+        }
+        let (ea0, eb0) = (Self::input_events(a)?, Self::input_events(b)?);
+        let mut step = |br: &mut HidBridge,
+                        what: &str,
+                        bytes: &[u8],
+                        aux: bool,
+                        want_focus: Option<usize>,
+                        want: (i64, i64)|
+         -> Result<(), CmdError> {
+            for &x in bytes {
+                br.feed(x, aux)?;
+            }
+            let (ea, eb) = (Self::input_events(a)?, Self::input_events(b)?);
+            let _ = writeln!(
+                out,
+                "hid {what}: focus={:?} domA=+{} domB=+{}",
+                br.focus,
+                ea - ea0,
+                eb - eb0
+            );
+            if br.focus != want_focus || (ea - ea0, eb - eb0) != want {
+                return Err(CmdError::Msg("host HID bridge misrouted input"));
+            }
+            Ok(())
+        };
+        // Key presses and releases are 2 events each (EV_KEY + SYN_REPORT).
+        step(&mut br, "F1", &[0x3B, 0xBB], false, Some(0), (0, 0))?;
+        step(&mut br, "Enter", &[0x1C, 0x9C], false, Some(0), (4, 0))?;
+        step(&mut br, "F2", &[0x3C, 0xBC], false, Some(1), (4, 0))?;
+        step(&mut br, "Space", &[0x39, 0xB9], false, Some(1), (4, 4))?;
+        // The cursor starts at the screen centre (640, 400), in the gap between the panes.
+        // Two packets move it to (320, 400) inside domA's viewport; domB is still focused, so
+        // the moves are not forwarded.
+        let mut moves = [0u8; 6];
+        moves[..3].copy_from_slice(&virtio_input::mouse_bytes(-160, 0, false));
+        moves[3..].copy_from_slice(&virtio_input::mouse_bytes(-160, 0, false));
+        step(&mut br, "ptr-move", &moves, true, Some(1), (4, 4))?;
+        // Left click: auto-focus domA, then press + release (4 events each) for domA only.
+        let mut click = [0u8; 6];
+        click[..3].copy_from_slice(&virtio_input::mouse_bytes(0, 0, true));
+        click[3..].copy_from_slice(&virtio_input::mouse_bytes(0, 0, false));
+        step(&mut br, "click", &click, true, Some(0), (12, 4))?;
+        if br.auto_focus != 1 {
+            return Err(CmdError::Msg("click did not auto-focus domA once"));
+        }
+        // The focus really moved: the next key goes to domA.
+        step(&mut br, "Enter", &[0x1C, 0x9C], false, Some(0), (16, 4))?;
+        if br.hotkeys != 2 || br.keys_fwd != 6 || br.ptr_fwd != 2 {
+            return Err(CmdError::Msg("host HID bridge counters are off"));
+        }
+        let _ = writeln!(
+            out,
+            "hid summary: hotkeys={} keys={} ptr={} auto_focus={}",
+            br.hotkeys, br.keys_fwd, br.ptr_fwd, br.auto_focus
+        );
+        Ok(())
+    }
+
     /// Sets domain `id`'s scanout viewport to `(x, y, w, h)` with a trust border of `border`.
     fn set_viewport(id: i64, rect: (u32, u32, u32, u32), border: u32) -> Result<(), CmdError> {
         let (x, y, w, h) = rect;
@@ -2166,6 +2285,157 @@ impl Dom0Backend {
     }
 }
 
+/// Host HID bridge (card 17.1): turns raw host i8042 bytes into focus changes and
+/// `Hc::DomSendInput` packets for the focused window. `F1`/`F2`/`Alt+Tab` are handled here
+/// and never forwarded; a left click inside an unfocused window's viewport focuses it first.
+struct HidBridge {
+    kbd: virtio_input::Set1Decoder,
+    mouse: virtio_input::MouseDecoder,
+    hot: virtio_input::Hotkeys,
+    cursor: virtio_input::Cursor,
+    /// Window slots: (domain id, viewport on the host screen).
+    win: [(u64, (u32, u32, u32, u32)); 2],
+    focus: Option<usize>,
+    left: bool,
+    last_abs: (i32, i32),
+    hotkeys: u32,
+    auto_focus: u32,
+    keys_fwd: u32,
+    ptr_fwd: u32,
+}
+
+/// `Errno::NoEnt` as returned by a hypercall.
+const ERR_NOENT: i64 = -2;
+
+impl HidBridge {
+    fn new(win: [(u64, (u32, u32, u32, u32)); 2]) -> Self {
+        Self {
+            kbd: virtio_input::Set1Decoder::new(),
+            mouse: virtio_input::MouseDecoder::new(),
+            hot: virtio_input::Hotkeys::new(),
+            cursor: virtio_input::Cursor::centered(),
+            win,
+            focus: None,
+            left: false,
+            last_abs: (0, 0),
+            hotkeys: 0,
+            auto_focus: 0,
+            keys_fwd: 0,
+            ptr_fwd: 0,
+        }
+    }
+
+    fn focus_slot(&mut self, slot: usize) -> Result<(), CmdError> {
+        Dom0Backend::set_focus(self.win[slot].0)?;
+        self.focus = Some(slot);
+        Ok(())
+    }
+
+    /// Pulls every byte the host i8042 has pending (`FOCUS_POLL_HID`) through the bridge.
+    fn pump_host(&mut self) -> Result<(), CmdError> {
+        loop {
+            let r = hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID);
+            if r == ERR_NOENT {
+                return Ok(());
+            }
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            self.feed((r & 0xFF) as u8, r & 0x100 != 0)?;
+        }
+    }
+
+    /// Feeds one host byte (`aux` = it came from the mouse port).
+    fn feed(&mut self, byte: u8, aux: bool) -> Result<(), CmdError> {
+        use virtio_input::KeyAction;
+        if aux {
+            if let Some(p) = self.mouse.feed(byte) {
+                self.on_mouse(&p)?;
+            }
+            return Ok(());
+        }
+        let Some(ev) = self.kbd.feed(byte) else {
+            return Ok(());
+        };
+        match self.hot.on_key(ev) {
+            KeyAction::Forward(ev) => {
+                if self.focus.is_none() {
+                    return Ok(());
+                }
+                let op = if ev.down {
+                    virtio_input::KEY_PRESS
+                } else {
+                    virtio_input::KEY_RELEASE
+                };
+                let r = hc3(Hc::DomSendInput, u64::from(ev.code), 0, op);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                self.keys_fwd += 1;
+            }
+            KeyAction::Focus(n) => {
+                self.hotkeys += 1;
+                self.focus_slot(n % self.win.len())?;
+            }
+            KeyAction::Cycle => {
+                self.hotkeys += 1;
+                let next = self.focus.map_or(0, |f| (f + 1) % self.win.len());
+                self.focus_slot(next)?;
+            }
+            KeyAction::Swallow => {}
+        }
+        Ok(())
+    }
+
+    fn window_at(&self, x: i32, y: i32) -> Option<(usize, (i32, i32))> {
+        self.win
+            .iter()
+            .enumerate()
+            .find_map(|(i, w)| virtio_input::screen_to_viewport_abs(x, y, w.1).map(|a| (i, a)))
+    }
+
+    fn send_ptr(&mut self, abs: (i32, i32), op: u64) -> Result<(), CmdError> {
+        let r = hc3(Hc::DomSendInput, abs.0 as u64, abs.1 as u64, op);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        self.last_abs = abs;
+        self.ptr_fwd += 1;
+        Ok(())
+    }
+
+    fn on_mouse(&mut self, p: &virtio_input::MousePacket) -> Result<(), CmdError> {
+        self.cursor.apply(p);
+        let at = self.window_at(self.cursor.x, self.cursor.y);
+        if p.left && !self.left {
+            self.left = true;
+            if let Some((i, abs)) = at {
+                if self.focus != Some(i) {
+                    self.auto_focus += 1;
+                    self.focus_slot(i)?;
+                }
+                self.send_ptr(abs, INPUT_PTR_PRESS)?;
+            }
+        } else if !p.left && self.left {
+            self.left = false;
+            if self.focus.is_some() {
+                // Release over the focused window where the pointer is, else where it last was.
+                let abs = match at {
+                    Some((i, abs)) if Some(i) == self.focus => abs,
+                    _ => self.last_abs,
+                };
+                self.send_ptr(abs, INPUT_PTR_RELEASE)?;
+            }
+        } else if let Some((i, abs)) = at
+            && self.focus == Some(i)
+            && (p.dx != 0 || p.dy != 0)
+        {
+            self.send_ptr(abs, INPUT_PTR_MOVE)?;
+        }
+        Ok(())
+    }
+}
+
 impl Backend for Dom0Backend {
     fn commands(&self) -> &'static [CmdSpec] {
         COMMANDS
@@ -2186,6 +2456,7 @@ impl Backend for Dom0Backend {
             "win-focus" => self.win_focus(args, out),
             "vm-focus-test" => self.vm_focus_test(args, out),
             "vm-ptr-test" => self.vm_ptr_test(args, out),
+            "vm-hid-test" => self.vm_hid_test(args, out),
             "vm-list" if args.is_empty() => self.vm_list(out),
             "vm-run" => self.vm_run(args, out),
             "vm-kill" => self.vm_kill(args, out),

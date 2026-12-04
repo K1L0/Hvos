@@ -349,8 +349,64 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
             Ok(d.virtio.input.delivered as u64)
         }
+        hv_abi::FOCUS_POLL_HID => i8042_poll().ok_or(Errno::NoEnt),
         _ => Err(Errno::Inval),
     }
+}
+
+const I8042_DATA: u16 = 0x60;
+const I8042_CMD: u16 = 0x64;
+static I8042_READY: AtomicBool = AtomicBool::new(false);
+
+/// Waits (bounded) until the controller accepts a write.
+fn i8042_wait_write() {
+    for _ in 0..100_000 {
+        // SAFETY: reading the i8042 status port has no side effects.
+        if unsafe { arch_x86_64::cpu::inb(I8042_CMD) } & 2 == 0 {
+            return;
+        }
+    }
+}
+
+/// One-time host PS/2 setup: enable the mouse port and its data reporting, drop the ack.
+fn i8042_init() {
+    use arch_x86_64::cpu::{inb, outb};
+    // SAFETY: ports 0x60/0x64 are the host's i8042; the hypervisor owns them (guests only see
+    // emulated ports) and these are the standard controller commands.
+    unsafe {
+        while inb(I8042_CMD) & 1 != 0 {
+            let _ = inb(I8042_DATA);
+        }
+        i8042_wait_write();
+        outb(I8042_CMD, 0xA8); // enable the aux (mouse) port
+        i8042_wait_write();
+        outb(I8042_CMD, 0xD4); // next data byte goes to the mouse
+        i8042_wait_write();
+        outb(I8042_DATA, 0xF4); // enable data reporting
+        for _ in 0..100_000 {
+            if inb(I8042_CMD) & 1 != 0 {
+                let _ = inb(I8042_DATA); // 0xFA ack
+                break;
+            }
+        }
+    }
+}
+
+/// Pops one pending host i8042 byte: `byte`, plus `1 << 8` when it is from the mouse.
+fn i8042_poll() -> Option<u64> {
+    use arch_x86_64::cpu::inb;
+    if !I8042_READY.swap(true, Ordering::Relaxed) {
+        i8042_init();
+    }
+    // SAFETY: see `i8042_init`; reading the data port pops the controller's output buffer.
+    let (st, b) = unsafe {
+        let st = inb(I8042_CMD);
+        if st & 1 == 0 {
+            return None;
+        }
+        (st, inb(I8042_DATA))
+    };
+    Some(u64::from(b) | if st & 0x20 != 0 { 1 << 8 } else { 0 })
 }
 
 // The ABI op numbers must match the pure event builder in `virtio-modern`.
@@ -359,6 +415,8 @@ const _: () = {
     assert!(hv_abi::INPUT_PTR_MOVE == vi::PTR_MOVE);
     assert!(hv_abi::INPUT_PTR_PRESS == vi::PTR_PRESS);
     assert!(hv_abi::INPUT_PTR_RELEASE == vi::PTR_RELEASE);
+    assert!(hv_abi::INPUT_KEY_PRESS == vi::KEY_PRESS);
+    assert!(hv_abi::INPUT_KEY_RELEASE == vi::KEY_RELEASE);
 };
 
 /// `DomSendInput`: rdi = normalized x, rsi = normalized y (`0..=32767`), rdx = op
@@ -369,12 +427,22 @@ const _: () = {
 fn dom_send_input(hhdm: u64, dom: &mut Domain) -> HvResult {
     use virtio_modern::input;
     let (x, y, op) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi, dom.vcpu.regs.rdx);
-    let max = input::ABS_MAX as u64;
-    if x > max || y > max {
-        return Err(Errno::Inval);
-    }
-    let Some((evs, n)) = input::pointer_events(x as i32, y as i32, op) else {
-        return Err(Errno::Inval);
+    let (evs, n) = if op == input::KEY_PRESS || op == input::KEY_RELEASE {
+        // rdi = Linux KEY_* code (a pressed key must be one the guest can name).
+        if x == 0 || x > 0x2FF {
+            return Err(Errno::Inval);
+        }
+        let [e0, e1] = input::key_events(x as u16, op == input::KEY_PRESS);
+        ([e0, e1, e1, e1], 2)
+    } else {
+        let max = input::ABS_MAX as u64;
+        if x > max || y > max {
+            return Err(Errno::Inval);
+        }
+        match input::pointer_events(x as i32, y as i32, op) {
+            Some(r) => r,
+            None => return Err(Errno::Inval),
+        }
     };
     let focused = crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed);
     if focused == hv_abi::FOCUS_NONE {
