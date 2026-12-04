@@ -110,3 +110,12 @@
 | 14.3 | virtio-vsock host<->guest transport | done | gate 14.3+9.4 pass, zero leaked frames (116195 free before/after); slot 3 1af4:1012 GSI 12, echo on CID 2, /bin/vsock-ping + HVOS_VSOCK_OK; see DECISIONS |
 | 14.4 | MicroVM app runner (vm-app) | done | gate 14.4 pass, zero leaked frames; app-hello.img (ext2 /app/run), /init hvos.app= runs app + sync + poweroff -f |
 | 14.5 | Docs + Batch 3-14 full regression | done | Batch 14 complete; manual & parallel regression verified |
+
+## Batch 15 - Native 2D Graphics & Input (virtio-gpu + virtio-input)
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 15.0 | Modern VirtIO 1.0 PCI transport + virtio-gpu skeleton | todo | card: docs/cards/15.0.md |
+| 15.1 | virtio-gpu 2D scanout blit to host Limine framebuffer | todo | card: docs/cards/15.1.md |
+| 15.2 | virtio-input keyboard/pointer device | todo | card: docs/cards/15.2.md |
+| 15.3 | Graphical Linux app runner (vm-gfx) | todo | card: docs/cards/15.3.md |
+| 15.4 | Docs + fast parallel Batch 14-15 regression | todo | card: docs/cards/15.4.md |
