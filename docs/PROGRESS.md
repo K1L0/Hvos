@@ -114,7 +114,7 @@
 ## Batch 15 - Native 2D Graphics & Input (virtio-gpu + virtio-input)
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 15.0 | Modern VirtIO 1.0 PCI transport + virtio-gpu skeleton | todo | card: docs/cards/15.0.md |
+| 15.0 | Modern VirtIO 1.0 PCI transport + virtio-gpu skeleton | done | gate-15.0 PASS; virtio-modern crate, gpu 00:04.0 1af4:1050 GSI 13, GET_DISPLAY_INFO, HVOS_GPU_PROBE_OK, mem free identical |
 | 15.1 | virtio-gpu 2D scanout blit to host Limine framebuffer | todo | card: docs/cards/15.1.md |
 | 15.2 | virtio-input keyboard/pointer device | todo | card: docs/cards/15.2.md |
 | 15.3 | Graphical Linux app runner (vm-gfx) | todo | card: docs/cards/15.3.md |

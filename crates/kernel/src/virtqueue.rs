@@ -28,6 +28,10 @@ pub struct SplitVirtqueue {
     pub pfn: u32,
     pub size: u16,
     pub last_avail_idx: u16,
+    /// Guest-physical addresses of the descriptor table, available ring and used ring.
+    desc_gpa: usize,
+    avail_gpa: usize,
+    used_gpa: usize,
 }
 
 fn rd_u16(ram: &GuestRam, off: usize) -> Option<u16> {
@@ -73,19 +77,48 @@ impl SplitVirtqueue {
             pfn,
             size: QUEUE_SIZE,
             last_avail_idx: 0,
+            desc_gpa: base,
+            avail_gpa: base + QUEUE_SIZE as usize * 16,
+            used_gpa: base + used_ring_offset(QUEUE_SIZE),
+        })
+    }
+
+    /// Create a VirtIO 1.0 queue whose three areas sit at independent guest addresses.
+    /// `None` when `size` is not a power of two, an area is misaligned or is not guest RAM.
+    pub fn new_modern(size: u16, desc: u64, avail: u64, used: u64, ram: &GuestRam) -> Option<Self> {
+        let n = size as u64;
+        if size == 0 || !size.is_power_of_two() || size > QUEUE_SIZE {
+            return None;
+        }
+        if desc % 16 != 0 || avail % 2 != 0 || used % 4 != 0 {
+            return None;
+        }
+        if !ram.contains(desc, n * 16)
+            || !ram.contains(avail, 6 + 2 * n)
+            || !ram.contains(used, 6 + 8 * n)
+        {
+            return None;
+        }
+        Some(Self {
+            pfn: 0,
+            size,
+            last_avail_idx: 0,
+            desc_gpa: desc as usize,
+            avail_gpa: avail as usize,
+            used_gpa: used as usize,
         })
     }
 
     fn base(&self) -> usize {
-        self.pfn as usize * 4096
+        self.desc_gpa
     }
 
     fn avail_off(&self) -> usize {
-        self.base() + self.size as usize * 16
+        self.avail_gpa
     }
 
     fn used_off(&self) -> usize {
-        self.base() + used_ring_offset(self.size)
+        self.used_gpa
     }
 
     /// Pop the next available descriptor chain, or `None` when the ring is empty

@@ -11,3 +11,4 @@ virtio-defs
 linux-boot
 vlapic
 ioapic
+virtio-modern

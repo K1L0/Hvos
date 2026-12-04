@@ -1,0 +1,7 @@
+[package]
+name = "virtio-modern"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]

@@ -321,3 +321,4 @@ START 13.0 2026-12-03T19:44:07Z
 13.0 attempt 1: gate FAIL: "error: unexpected argument '--dom0-shell' found / FAIL: kernel build" (scripts/gate-13.0.sh calls `build_iso --dom0-shell`; lib.sh build_iso forwards args to `cargo build`, which has no such flag).
 13.0 diagnosis: gate bug independent of my change (gate-12.4 uses `--features dom0` + `cargo xtask iso --dom0-shell`). Not edited. Ran gate-13.0's QEMU step by hand with that build: HVOS_TSC_CAL_OK khz=4337201 source=pit, [xsave] xcr0=0x7, dom0>, HVOS_REAL_LINUX_READY, HVOS_REAL_OK, bye all present; no PANIC/UNHANDLED/[exc].
 RESULT: stopped: gate-13.0.sh defective (needs human: build_iso args, e.g. use --features dom0 for cargo and xtask iso --dom0-shell). 1 of 2 attempts used. Implementation uncommitted (cpu.rs, cpuid.rs, domain.rs, sched.rs, main.rs, DECISIONS/PROGRESS/RUN_LOG).
+START 15.0 2026-12-04T03:23:11Z

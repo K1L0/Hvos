@@ -18,6 +18,8 @@ use virtio_defs::{
     VIRTIO_REG_GUEST_FEATURES, VIRTIO_REG_ISR_STATUS, VIRTIO_REG_QUEUE_NOTIFY,
     VIRTIO_REG_QUEUE_PFN, VIRTIO_REG_QUEUE_SELECT, VIRTIO_REG_QUEUE_SIZE, VirtioBlkReqHdr,
 };
+use virtio_modern::gpu;
+use virtio_modern::{self as vm, CommonCfg, Event};
 
 /// I/O window of the console and of the blk device.
 pub const CONSOLE_BASE: u16 = 0xC000;
@@ -30,6 +32,8 @@ pub const VIRTIO_PORT_LAST: u16 = VSOCK_BASE + 0x3F;
 pub const CONSOLE_IRQ: u8 = 0x41;
 pub const BLK_IRQ: u8 = 0x42;
 pub const VSOCK_IRQ: u8 = 0x43;
+/// Legacy vector reported for the virtio-gpu interrupt (GSI 13) in synthetic domains.
+pub const GPU_IRQ: u8 = 0x44;
 
 /// `VIRTIO_BLK_T_FLUSH` request type (virtio spec 5.2.6).
 const BLK_T_FLUSH: u32 = 4;
@@ -622,11 +626,153 @@ impl VirtioVsock {
     }
 }
 
+/// virtio-gpu control queue (queue 0) and cursor queue (queue 1).
+const GPU_CTRLQ: usize = 0;
+const GPU_CURSORQ: usize = 1;
+
+/// Modern (VirtIO 1.0) `virtio-gpu` behind the MMIO BAR4 window (`virtio_modern` layout).
+/// Every register access arrives as a decoded `#NPF`; queue work runs inside the notify write.
+pub struct VirtioGpu {
+    cfg: CommonCfg<2>,
+    isr: u8,
+    queues: [Option<SplitVirtqueue>; 2],
+}
+
+impl VirtioGpu {
+    pub const fn new() -> Self {
+        Self {
+            cfg: CommonCfg::new(vm::VIRTIO_F_VERSION_1),
+            isr: 0,
+            queues: [const { None }; 2],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cfg.reset();
+        self.isr = 0;
+        self.queues = [const { None }; 2];
+    }
+
+    /// Read `size` bytes at BAR offset `off`.
+    pub fn mmio_read(&mut self, off: u32, size: u8) -> u32 {
+        let mut out = 0u32;
+        match off {
+            vm::COMMON_OFF..=0x0FFF => out = self.cfg.read(off - vm::COMMON_OFF, size),
+            vm::ISR_OFF..=0x1FFF => {
+                // Reading the ISR byte returns and clears it.
+                if off == vm::ISR_OFF {
+                    out = self.isr as u32;
+                    self.isr = 0;
+                }
+            }
+            vm::DEVICE_OFF..=0x2FFF => {
+                for i in 0..size as u32 {
+                    out |= (gpu::config_byte(off - vm::DEVICE_OFF + i) as u32) << (8 * i);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Write `size` bytes at BAR offset `off`. Returns the vector to raise when a queue
+    /// completed work.
+    pub fn mmio_write(&mut self, off: u32, size: u8, val: u32, ram: &GuestRam) -> Option<u8> {
+        match off {
+            vm::COMMON_OFF..=0x0FFF => {
+                match self.cfg.write(off - vm::COMMON_OFF, size, val) {
+                    Event::None => {}
+                    Event::Reset => self.reset(),
+                    Event::QueueEnable(q) => {
+                        let c = self.cfg.queues[q as usize];
+                        match SplitVirtqueue::new_modern(c.size, c.desc, c.avail, c.used, ram) {
+                            Some(vq) => self.queues[q as usize] = Some(vq),
+                            None => self.cfg.clear_enable(q),
+                        }
+                    }
+                }
+                None
+            }
+            vm::NOTIFY_OFF..=0x3FFF => {
+                let q = ((off - vm::NOTIFY_OFF) / vm::NOTIFY_MULT) as usize;
+                let raised = match q {
+                    GPU_CTRLQ => self.process_ctrl(ram),
+                    GPU_CURSORQ => self.process_cursor(ram),
+                    _ => false,
+                };
+                if raised {
+                    self.isr |= 1;
+                    Some(GPU_IRQ)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Answer every pending control command. True when at least one chain completed.
+    fn process_ctrl(&mut self, ram: &GuestRam) -> bool {
+        let Some(vq) = self.queues[GPU_CTRLQ].as_mut() else {
+            return false;
+        };
+        let mut done = false;
+        while let Some(chain) = next_chain(vq, ram) {
+            // Concatenate the device-readable segments (header + payload, bounded).
+            let mut req = [0u8; 64];
+            let mut have = 0usize;
+            for &(addr, len, writable) in &chain.segs {
+                if writable || have == req.len() {
+                    continue;
+                }
+                let n = (len as usize).min(req.len() - have);
+                if ram.read(addr, &mut req[have..have + n]).is_none() {
+                    break;
+                }
+                have += n;
+            }
+            let mut resp = [0u8; gpu::DISPLAY_INFO_LEN];
+            let rlen = gpu::handle_ctrl(&req[..have], &mut resp);
+            // Scatter the reply over the device-writable segments.
+            let mut sent = 0usize;
+            for &(addr, len, writable) in &chain.segs {
+                if !writable || sent == rlen {
+                    continue;
+                }
+                let n = (len as usize).min(rlen - sent);
+                if ram.write(addr, &resp[sent..sent + n]).is_none() {
+                    break;
+                }
+                sent += n;
+            }
+            if vq.push_used(ram, chain.head, sent as u32).is_some() {
+                done = true;
+            }
+        }
+        done
+    }
+
+    /// Cursor commands have no reply in 15.0: complete them with length 0.
+    fn process_cursor(&mut self, ram: &GuestRam) -> bool {
+        let Some(vq) = self.queues[GPU_CURSORQ].as_mut() else {
+            return false;
+        };
+        let mut done = false;
+        while let Some(chain) = next_chain(vq, ram) {
+            if vq.push_used(ram, chain.head, 0).is_some() {
+                done = true;
+            }
+        }
+        done
+    }
+}
+
 /// All devices of one domain.
 pub struct VirtioDevices {
     pub console: VirtioConsole,
     pub blk: VirtioBlk,
     pub vsock: VirtioVsock,
+    pub gpu: VirtioGpu,
 }
 
 impl VirtioDevices {
@@ -635,6 +781,7 @@ impl VirtioDevices {
             console: VirtioConsole::new(),
             blk: VirtioBlk::new(),
             vsock: VirtioVsock::new(),
+            gpu: VirtioGpu::new(),
         }
     }
 

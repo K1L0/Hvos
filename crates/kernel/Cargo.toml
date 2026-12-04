@@ -25,6 +25,7 @@ elf64 = { path = "../elf64" }
 linux-boot = { path = "../linux-boot" }
 vlapic = { path = "../vlapic" }
 ioapic = { path = "../ioapic" }
+virtio-modern = { path = "../virtio-modern" }
 
 [features]
 selftest-bp = []

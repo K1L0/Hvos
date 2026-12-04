@@ -501,6 +501,12 @@ CONFIG_EXT4_FS=y
 CONFIG_NET=y
 CONFIG_VSOCKETS=y
 CONFIG_VIRTIO_VSOCKETS=y
+CONFIG_SHMEM=y
+CONFIG_FB=y
+CONFIG_DRM=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_DRM_VIRTIO_GPU=y
+CONFIG_DRM_VIRTIO_GPU_KMS=y
 ";
 
 fn nonempty(path: &str) -> bool {
@@ -581,6 +587,15 @@ while [ $i -lt 30 ] && [ $v = 0 ]; do
   [ $v = 1 ] || { i=$((i+1)); sleep 1; }
 done
 [ $v = 1 ] && /bin/vsock-ping && echo HVOS_VSOCK_OK
+g=0; i=0
+while [ $i -lt 60 ] && [ $g = 0 ]; do
+  for d in /sys/bus/virtio/devices/*; do
+    [ -e \"$d\" ] || continue
+    [ \"$(cat $d/device 2>/dev/null)\" = 0x0010 ] && [ -e \"$d/driver\" ] && [ -e /dev/dri/card0 ] && g=1
+  done
+  [ $g = 1 ] || { i=$((i+1)); sleep 1; }
+done
+[ $g = 1 ] && echo HVOS_GPU_PROBE_OK
 exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1
 ";
 

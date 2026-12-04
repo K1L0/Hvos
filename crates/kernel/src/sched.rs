@@ -503,6 +503,11 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 {
                     continue;
                 }
+                if let Some(off) = d.pci.gpu_bar4_offset(n.gpa)
+                    && handle_gpu_mmio(hhdm, d, off)
+                {
+                    continue;
+                }
                 if (ioapic::IOAPIC_BASE_GPA..ioapic::IOAPIC_BASE_GPA + ioapic::IOAPIC_PAGE_SIZE)
                     .contains(&n.gpa)
                     && handle_ioapic_mmio(hhdm, d, n.gpa)
@@ -744,6 +749,44 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
         MovOp::StoreImm { imm } => d.vlapic.mmio_write(off, imm),
     }
     d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
+    true
+}
+
+/// Emulate the guest instruction at RIP that faulted on the virtio-gpu BAR4 window (modern
+/// virtio-pci registers). Handles 8/16/32-bit loads and stores; returns false when the
+/// instruction cannot be decoded (caller treats the NPF as fatal).
+fn handle_gpu_mmio(hhdm: u64, d: &mut Domain, off: u32) -> bool {
+    let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
+    let Some(buf) = fetch_insn(hhdm, d, rip) else {
+        return false;
+    };
+    let Some(insn) = virtio_modern::mmio::decode(&buf) else {
+        return false;
+    };
+    match insn.access {
+        virtio_modern::mmio::Access::Load { reg, .. } => {
+            let v = d.virtio.gpu.mmio_read(off, insn.size);
+            let new = insn.apply_load(gpr_get(d, reg), v);
+            gpr_set(d, reg, new);
+        }
+        access => {
+            let regval = match access {
+                virtio_modern::mmio::Access::Store { reg, .. } => gpr_get(d, reg),
+                _ => 0,
+            };
+            let val = insn.store_value(regval);
+            let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+            if d.virtio.gpu.mmio_write(off, insn.size, val, &ram).is_some() {
+                // PCI INTx on GSI 13; a masked pin is not delivered (the guest sees ISR/used ring).
+                if let Some(vec) = d.ioapic.route_gsi(crate::pci::GPU_GSI) {
+                    d.pending_virq = Some(vec);
+                }
+            }
+        }
+    }
+    d.vcpu
+        .view()
+        .set_u64(svm_defs::OFF_RIP, rip + insn.len as u64);
     true
 }
 
