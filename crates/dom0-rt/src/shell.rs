@@ -164,6 +164,12 @@ static LINUX_CMDLINE_NET_HTTP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial
 static LINUX_CMDLINE_NET_DESK_A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_netdesk=a";
 /// `hvos_netdesk=b` (card 20.3, `domB`): DHCP lease, then `nc -l -p 9000` serving `INTERVM_PONG`.
 static LINUX_CMDLINE_NET_DESK_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_netdesk=b";
+/// `hvos_uplink_desk=a` (card 21.3, `domA`): DHCP lease, fetch `INTERVM_PONG` from `domB` (TCP 9000)
+/// while pinging the SLIRP host through the uplink.
+static LINUX_CMDLINE_UPLINK_DESK_A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_desk=a";
+/// `hvos_uplink_desk=b` (card 21.3, `domB`): DHCP lease, serve `INTERVM_PONG` on TCP 9000 while
+/// fetching the host HTTP responder through the uplink.
+static LINUX_CMDLINE_UPLINK_DESK_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_desk=b";
 /// `LINUX_CMDLINE_TERM_DESKTOP` plus `hvos_term_net=1` (card 20.3): `/sbin/init` runs `udhcpc`
 /// before `/bin/hvos-fbterm`, so the shell has a networked `eth0`.
 static LINUX_CMDLINE_TERM_NET: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1";
@@ -903,7 +909,7 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-net-desktop",
-        usage: "vm-net-desktop [--self-test]",
+        usage: "vm-net-desktop [--self-test | --uplink-test]",
         help: "two networked term-rootfs.img containers (domA left blue, domB right emerald) on a virtual L2 switch + NetGateway; --self-test: both lease via DHCP, domA fetches INTERVM_PONG from domB:9000 over TCP; without it, two live hvos-fbterm terminals until Ctrl+Alt+Q",
     },
     CmdSpec {
@@ -3359,23 +3365,40 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `vm-net-desktop [--self-test]` (card 20.3): two networked `term-rootfs.img` containers,
+    /// `vm-net-desktop [--self-test | --uplink-test]` (cards 20.3, 21.3): two networked `term-rootfs.img` containers,
     /// `domA` left (blue) and `domB` right (emerald), on dom0's virtual L2 switch with the
     /// `NetGateway` (`10.0.2.2`). Without `--self-test` they are interactive `hvos-fbterm` terminals
     /// (each runs `udhcpc` first: `domA` `10.0.2.15`, `domB` `10.0.2.16`) under the status bar and
     /// cursor sprite until `Ctrl+Alt+Q`, so `ping`/`wget`/`nc` work between the panes. With it,
     /// both lease via DHCP, `domB` serves `INTERVM_PONG` on TCP 9000, `domA` fetches it, and both
     /// guests power off. The cursor is hidden, the focus cleared and every domain destroyed on
-    /// every path.
+    /// every path. The host uplink is enabled whenever a host NIC exists (card 21.3), so the panes
+    /// also reach QEMU SLIRP. `--uplink-test` additionally has `domB` fetch `http://10.0.2.100/`
+    /// and `domA` ping `10.0.2.2` over the uplink while they exchange `INTERVM_PONG`; it prints
+    /// `HVOS_UPLINK_DESKTOP_OK`.
     fn vm_net_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
-        let selftest = match args {
-            [] => false,
-            ["--self-test"] => true,
+        let (selftest, uplink_test) = match args {
+            [] => (false, false),
+            ["--self-test"] => (true, false),
+            ["--uplink-test"] => (true, true),
             _ => return Err(CmdError::Usage),
         };
         let mut ids = [-1i64; 2];
         let mut fab = NetFabric::new();
-        let res = self.run_net_desktop(&mut ids, &mut fab, selftest, out);
+        // Card 21.3: with a host uplink NIC the switch also reaches the outside world; without
+        // one (or if the SLIRP gateway does not answer) the desktop is inter-VM only.
+        match fab.enable_uplink() {
+            Ok(()) => {
+                let _ = writeln!(out, "net-desktop: host uplink enabled");
+            }
+            Err(CmdError::Msg(m)) if !uplink_test => {
+                let _ = writeln!(out, "net-desktop: no host uplink ({m})");
+            }
+            Err(e) => {
+                return Err(e);
+            }
+        }
+        let res = self.run_net_desktop(&mut ids, &mut fab, selftest, uplink_test, out);
         let hide = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let mut destroy_err = None;
@@ -3392,7 +3415,9 @@ impl Dom0Backend {
         if let Some(e) = destroy_err {
             return Err(e);
         }
-        if selftest {
+        if uplink_test {
+            let _ = writeln!(out, "HVOS_UPLINK_DESKTOP_OK");
+        } else if selftest {
             let _ = writeln!(out, "HVOS_NET_INTERVM_OK");
         } else {
             let _ = writeln!(out, "net-desktop: exited");
@@ -3405,6 +3430,7 @@ impl Dom0Backend {
         ids: &mut [i64; 2],
         fab: &mut NetFabric,
         selftest: bool,
+        uplink_test: bool,
         out: &mut dyn Write,
     ) -> Result<(), CmdError> {
         if !selftest {
@@ -3417,14 +3443,22 @@ impl Dom0Backend {
             b"domA",
             LINUX_DISK_TERM,
             TERM_DISK_MIB,
-            LINUX_CMDLINE_NET_DESK_A,
+            if uplink_test {
+                LINUX_CMDLINE_UPLINK_DESK_A
+            } else {
+                LINUX_CMDLINE_NET_DESK_A
+            },
             Some((DESK_LEFT, GUI_LEFT_ARGB)),
         )?;
         ids[1] = Self::spawn_linux_guest(
             b"domB",
             LINUX_DISK_TERM,
             TERM_DISK_MIB,
-            LINUX_CMDLINE_NET_DESK_B,
+            if uplink_test {
+                LINUX_CMDLINE_UPLINK_DESK_B
+            } else {
+                LINUX_CMDLINE_NET_DESK_B
+            },
             Some((DESK_RIGHT, GUI_RIGHT_ARGB)),
         )?;
         fab.bind(0, ids[0])?;
@@ -3475,6 +3509,20 @@ impl Dom0Backend {
         let st = fab.sw.stats();
         if st.unicast == 0 && st.flooded == 0 {
             return Err(CmdError::Msg("net-desktop: no frame crossed the switch"));
+        }
+        if uplink_test {
+            // domB's wget (SYN, request, ...) and domA's two echoes all cross the uplink.
+            let us = fab.sw.stats();
+            let _ = writeln!(
+                out,
+                "net-desktop: uplink_tx={} uplink_rx={} proxy_arp={}",
+                us.uplink_tx, us.uplink_rx, us.proxy_arp
+            );
+            if us.uplink_tx < 4 || us.uplink_rx < 4 {
+                return Err(CmdError::Msg(
+                    "net-desktop: too few frames crossed the uplink",
+                ));
+            }
         }
         if fab.pongs[0] == 0 {
             return Err(CmdError::Msg(

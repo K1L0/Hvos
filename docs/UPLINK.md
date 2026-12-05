@@ -14,3 +14,4 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 
 21.1 status: implemented. `vm-uplink-ping` prints `HVOS_UPLINK_PING_OK` (guest `ping -c 2 10.0.2.2`, 0% loss) over `NetSwitch` proxy ARP + L2 MAC-NAT and `Hc::HostNetIo`; gate `scripts/gate-21.1.sh`.
 21.2 status: implemented. `vm-uplink-http` (guest `hvos_uplink_http=1`) fetches `http://10.0.2.100/` with BusyBox `wget` through the uplink; `xtask test-qemu` serves it via QEMU `guestfwd` from a 127.0.0.1 ephemeral-port responder (`HTTP/1.0 200 OK`, body `HVOS_HOST_HTTP_OK`); prints `HVOS_UPLINK_HTTP_OK`; gate `scripts/gate-21.2.sh`.
+21.3 status: implemented. `vm-net-desktop` enables the uplink automatically when a host NIC exists; `--uplink-test` runs domA (.15) and domB (.16) concurrently (inter-VM TCP 9000 + outbound ping/HTTP) and prints `HVOS_UPLINK_DESKTOP_OK`; gate `scripts/gate-21.3.sh`.

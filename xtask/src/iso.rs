@@ -1290,6 +1290,54 @@ case " $(cat /proc/cmdline) " in
     echo HVOS_NET_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_uplink_desk=b "*)
+    # Card 21.3 domB: DHCP lease (10.0.2.16), fetch the host responder through the uplink in the
+    # background while serving INTERVM_PONG on TCP 9000 to domA.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || echo HVOS_NET_GUEST_FAIL
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script; then
+      (wget -q -T 20 -O /tmp/http.out http://10.0.2.100/ && echo ok >/tmp/http.ok) &
+      echo HVOS_NET_GUEST_LEASED
+      echo INTERVM_PONG | nc -l -p 9000 >/tmp/req.out
+      i=0
+      while [ $i -lt 60 ] && [ ! -e /tmp/http.ok ]; do i=$((i+1)); sleep 1; done
+      if [ "$(cat /tmp/req.out)" = PING ] && [ "$(cat /tmp/http.out)" = HVOS_HOST_HTTP_OK ]; then
+        echo HVOS_UPLINK_DESK_GUEST_B_OK
+        sync
+        exec poweroff -f
+      fi
+    fi
+    echo HVOS_UPLINK_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_uplink_desk=a "*)
+    # Card 21.3 domA: DHCP lease (10.0.2.15), ping the SLIRP host through the uplink in the
+    # background while fetching INTERVM_PONG from domB (10.0.2.16:9000).
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || echo HVOS_NET_GUEST_FAIL
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script; then
+      ping -c 2 -W 5 10.0.2.2 >/tmp/ping.out 2>&1 &
+      i=0
+      while [ $i -lt 90 ]; do
+        echo PING | nc -w 5 10.0.2.16 9000 >/tmp/pong.out 2>/dev/null && break
+        i=$((i+1))
+        sleep 1
+      done
+      wait
+      cat /tmp/ping.out
+      if [ "$(cat /tmp/pong.out)" = INTERVM_PONG ] && grep -q '0% packet loss' /tmp/ping.out; then
+        echo HVOS_UPLINK_DESK_GUEST_A_OK
+        sync
+        exec poweroff -f
+      fi
+    fi
+    echo HVOS_UPLINK_GUEST_FAIL
+    exec sleep 3600
+    ;;
   *" hvos_netdesk=b "*)
     # Card 20.3 domB: DHCP lease (10.0.2.16), then serve INTERVM_PONG on TCP 9000 to domA.
     ifconfig lo 127.0.0.1 up
