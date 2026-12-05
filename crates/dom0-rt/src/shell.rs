@@ -72,6 +72,8 @@ const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
 const UPLINK_OWN_IP: [u8; 4] = [10, 0, 2, 15];
 const UPLINK_ARP_TRIES: u32 = 5;
 const UPLINK_POLLS: u32 = 20_000;
+/// Host NIC frames `NetFabric::pump` takes per call (card 21.1).
+const UPLINK_RX_BURST: u32 = 16;
 /// `win-layout tile`: viewport (x, y, w, h) and trust border colour of the next graphical guest.
 const TILE_VIEWPORT: (u32, u32, u32, u32) = (40, 60, 580, 680);
 const TILE_BORDER_ARGB: u32 = 0x0022_AAFF;
@@ -146,6 +148,9 @@ static LINUX_CMDLINE_NET: &[u8] =
 /// gets a DHCP lease with `udhcpc`, runs `ping -c 2` against the gateway and powers off only if
 /// BusyBox reported `0% packet loss`.
 static LINUX_CMDLINE_NET_PING: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_netping=1";
+/// `LINUX_CMDLINE_BLK` plus `hvos_uplink_ping=1` (card 21.1): like `hvos_netping=1`, but the guest
+/// pings QEMU SLIRP's host (10.0.2.2) through the `NetSwitch` uplink port and the host NIC.
+static LINUX_CMDLINE_UPLINK_PING: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_ping=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_nethttp=1` (card 20.2): like `hvos_netping=1`, but the guest
 /// fetches `http://10.0.2.2:8080/` with BusyBox `wget` and powers off only if the body was
 /// `HVOS_GW_HTTP_OK` and `wget` exited 0.
@@ -883,6 +888,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot the term-rootfs guest, serve its DHCP lease, ARP and a TCP/HTTP exchange on 10.0.2.2:8080 through the user-space NetGateway while BusyBox wget fetches it, check clean poweroff, then destroy it",
     },
     CmdSpec {
+        name: "vm-uplink-ping",
+        usage: "vm-uplink-ping",
+        help: "boot the term-rootfs guest on the NetSwitch with the host virtio-net uplink enabled: DHCP from the switch, then ping 10.0.2.2 (QEMU SLIRP) via proxy ARP + L2 MAC-NAT over Hc::HostNetIo; check 0% loss and clean poweroff, then destroy it",
+    },
+    CmdSpec {
         name: "vm-net-desktop",
         usage: "vm-net-desktop [--self-test]",
         help: "two networked term-rootfs.img containers (domA left blue, domB right emerald) on a virtual L2 switch + NetGateway; --self-test: both lease via DHCP, domA fetches INTERVM_PONG from domB:9000 over TCP; without it, two live hvos-fbterm terminals until Ctrl+Alt+Q",
@@ -1006,6 +1016,8 @@ struct NetFabric {
     ids: [i64; net_gw::SWITCH_PORTS],
     /// Frames carrying `PONG_TEXT` delivered to each port.
     pongs: [u32; net_gw::SWITCH_PORTS],
+    /// The `NetSwitch` uplink is enabled: `PORT_UPLINK` frames go to / come from `Hc::HostNetIo`.
+    uplink: bool,
 }
 
 /// Payload `domB` serves on TCP 9000 (`vm-net-desktop --self-test`).
@@ -1017,7 +1029,98 @@ impl NetFabric {
             sw: net_gw::NetSwitch::new(),
             ids: [-1; net_gw::SWITCH_PORTS],
             pongs: [0; net_gw::SWITCH_PORTS],
+            uplink: false,
         }
+    }
+
+    /// Enables the switch's uplink port on the host NIC (card 21.1): reads its MAC with
+    /// `HOST_NET_INFO` and resolves the SLIRP gateway's MAC with an ARP who-has.
+    fn enable_uplink(&mut self) -> Result<(), CmdError> {
+        let r = hc4(Hc::HostNetIo, HOST_NET_INFO, NETSTATS_GPA, 0, 0);
+        if r == -38 {
+            return Err(CmdError::Msg("no host uplink NIC"));
+        }
+        if r != 6 {
+            return Err(errmsg(r));
+        }
+        let mut mac = [0u8; 6];
+        // SAFETY: NETSTATS_GPA is identity-mapped dom0 RAM reserved for staging; the hypervisor
+        // just wrote the 6 MAC bytes there.
+        unsafe { core::ptr::copy_nonoverlapping(NETSTATS_GPA as *const u8, mac.as_mut_ptr(), 6) };
+        let mut req = [0u8; 60];
+        req[0..6].copy_from_slice(&[0xFF; 6]);
+        req[6..12].copy_from_slice(&mac);
+        req[12..14].copy_from_slice(&[0x08, 0x06]);
+        req[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+        req[22..28].copy_from_slice(&mac);
+        req[28..32].copy_from_slice(&UPLINK_OWN_IP);
+        req[38..42].copy_from_slice(&UPLINK_GW_IP);
+        let mut buf = [0u8; NET_FRAME_MAX];
+        for _ in 0..UPLINK_ARP_TRIES {
+            Self::host_tx(&req)?;
+            for _ in 0..UPLINK_POLLS {
+                let Some(n) = Self::host_rx(&mut buf)? else {
+                    hc(Hc::SchedYield, 0, 0);
+                    continue;
+                };
+                let f = &buf[..n];
+                if n >= 42
+                    && f[12..14] == [0x08, 0x06]
+                    && f[20..22] == [0, 2]
+                    && f[28..32] == UPLINK_GW_IP
+                    && f[32..38] == mac
+                {
+                    let mut gw = [0u8; 6];
+                    gw.copy_from_slice(&f[22..28]);
+                    if !self.sw.enable_uplink(mac, Some(gw)) {
+                        return Err(CmdError::Msg("uplink: NIC reported a multicast MAC"));
+                    }
+                    self.uplink = true;
+                    return Ok(());
+                }
+            }
+        }
+        Err(CmdError::Msg("uplink: no ARP reply from the SLIRP gateway"))
+    }
+
+    /// Transmits one frame on the host NIC.
+    fn host_tx(frame: &[u8]) -> Result<(), CmdError> {
+        if frame.len() > NET_FRAME_MAX {
+            return Err(CmdError::Msg("uplink: oversized frame"));
+        }
+        // SAFETY: NETFRAME_GPA is identity-mapped dom0 RAM reserved for one frame, and
+        // `frame` (at most NET_FRAME_MAX bytes) does not overlap it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), NETFRAME_GPA as *mut u8, frame.len())
+        };
+        let r = hc4(
+            Hc::HostNetIo,
+            HOST_NET_TX,
+            NETFRAME_GPA,
+            frame.len() as u64,
+            0,
+        );
+        // A full host TX ring drops the frame like a lossy wire; the guest retransmits.
+        if r < 0 && r != hv_abi::Errno::Busy as i64 {
+            return Err(errmsg(r));
+        }
+        Ok(())
+    }
+
+    /// Polls the host NIC for one received frame.
+    fn host_rx(buf: &mut [u8; NET_FRAME_MAX]) -> Result<Option<usize>, CmdError> {
+        let r = hc4(Hc::HostNetIo, HOST_NET_RX, NETFRAME_GPA, 0, 0);
+        if r == -2 {
+            return Ok(None);
+        }
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let n = (r as usize).min(buf.len());
+        // SAFETY: NETFRAME_GPA is identity-mapped dom0 RAM; the hypervisor wrote `n`
+        // (<= NET_FRAME_MAX) bytes there.
+        unsafe { core::ptr::copy_nonoverlapping(NETFRAME_GPA as *const u8, buf.as_mut_ptr(), n) };
+        Ok(Some(n))
     }
 
     /// Connects domain `id` (MAC `52:54:00:12:34:<id>`) to `port`.
@@ -1033,7 +1136,12 @@ impl NetFabric {
     /// Forwards every frame the live domains transmitted since the last call.
     fn pump(&mut self) -> Result<(), CmdError> {
         let mut rx = [0u8; NET_FRAME_MAX];
-        let NetFabric { sw, ids, pongs } = self;
+        let NetFabric {
+            sw,
+            ids,
+            pongs,
+            uplink,
+        } = self;
         for port in 0..net_gw::SWITCH_PORTS {
             let id = ids[port];
             if id < 0 || Dom0Backend::is_dying(id)? {
@@ -1041,8 +1149,25 @@ impl NetFabric {
             }
             while let Some(n) = Dom0Backend::net_pop(id, &mut rx)? {
                 sw.ingress(port, &rx[..n], &mut |to, frame| {
+                    if to == net_gw::PORT_UPLINK {
+                        return NetFabric::host_tx(frame);
+                    }
                     if net_gw::find(frame, PONG_TEXT) {
                         pongs[to] += 1;
+                    }
+                    Dom0Backend::net_push(ids[to], frame)
+                })?;
+            }
+        }
+        if *uplink {
+            // Bounded per call so a chatty host cannot starve the guest slices.
+            for _ in 0..UPLINK_RX_BURST {
+                let Some(n) = NetFabric::host_rx(&mut rx)? else {
+                    break;
+                };
+                sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                    if to == net_gw::PORT_UPLINK {
+                        return NetFabric::host_tx(frame);
                     }
                     Dom0Backend::net_push(ids[to], frame)
                 })?;
@@ -1908,6 +2033,87 @@ impl Dom0Backend {
             st.rx_frames
         );
         let _ = writeln!(out, "HVOS_NET_DHCP_PING_OK");
+        Ok(())
+    }
+
+    /// `vm-uplink-ping` (card 21.1): boots `term-rootfs.img` with `hvos_uplink_ping=1`. The guest
+    /// leases its address from the `NetSwitch` port's gateway, then runs `ping -c 2 10.0.2.2`
+    /// (QEMU SLIRP's host); the switch proxy-ARPs it, MAC-NATs the echo requests onto the host
+    /// NIC (`Hc::HostNetIo`) and translates SLIRP's replies back to the guest. The guest powers
+    /// off only after `0% packet loss`; dom0 also checks the DHCP and uplink counters.
+    fn vm_uplink_ping(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut fab = NetFabric::new();
+        fab.enable_uplink()?;
+        let id = Self::spawn_linux_guest(
+            b"uplink",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_UPLINK_PING,
+            None,
+        )?;
+        let res = Self::run_uplink_guest(id, &mut fab);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let s = fab.sw.stats();
+        let g = fab.sw.gateway_stats(0).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "uplink: offers={} acks={} proxy_arp={} uplink_tx={} uplink_rx={} dropped={}",
+            g.dhcp_offers, g.dhcp_acks, s.proxy_arp, s.uplink_tx, s.uplink_rx, s.dropped
+        );
+        let _ = writeln!(out, "HVOS_UPLINK_PING_OK");
+        Ok(())
+    }
+
+    /// Runs the `vm-uplink-ping` guest to power-off through `fab` (port 0) and checks counters.
+    fn run_uplink_guest(id: i64, fab: &mut NetFabric) -> Result<(), CmdError> {
+        fab.bind(0, id)?;
+        let mut slices = 0u32;
+        loop {
+            fab.pump()?;
+            if Self::is_dying(id)? {
+                break;
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("uplink ping: guest never powered off"));
+            }
+        }
+        let s = fab.sw.stats();
+        let g = fab.sw.gateway_stats(0).unwrap_or_default();
+        if g.dhcp_offers == 0 || g.dhcp_acks == 0 {
+            return Err(CmdError::Msg("uplink ping: no DHCP lease was served"));
+        }
+        if s.uplink_tx < 2 || s.uplink_rx < 2 {
+            return Err(CmdError::Msg(
+                "uplink ping: fewer than two echoes crossed the uplink",
+            ));
+        }
+        let r = hc4(Hc::DomNetIo, id as u64, NET_STATS, NETSTATS_GPA, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        // SAFETY: NETSTATS_GPA is identity-mapped dom0 RAM reserved for a NetStats the
+        // hypervisor just wrote (repr(C), integers and byte arrays only).
+        let st = unsafe { core::ptr::read_volatile(NETSTATS_GPA as *const NetStats) };
+        if st.status & 4 == 0 {
+            return Err(CmdError::Msg(
+                "uplink ping: virtio-net never reached DRIVER_OK",
+            ));
+        }
+        if st.rx_dropped != 0 {
+            return Err(CmdError::Msg("uplink ping: device dropped switch frames"));
+        }
         Ok(())
     }
 
@@ -4450,6 +4656,7 @@ impl Backend for Dom0Backend {
             "vm-net-probe" => self.vm_net_probe(args, out),
             "vm-net-ping" => self.vm_net_ping(args, out),
             "vm-net-http" => self.vm_net_http(args, out),
+            "vm-uplink-ping" => self.vm_uplink_ping(args, out),
             "vm-net-desktop" => self.vm_net_desktop(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),

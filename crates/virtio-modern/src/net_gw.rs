@@ -589,6 +589,11 @@ impl NetGateway {
 pub const SWITCH_PORTS: usize = 4;
 /// MAC learning table entries.
 const MAC_TABLE: usize = 8;
+/// Pseudo port number of the host uplink NIC (card 21.1): frames from `ingress(PORT_UPLINK, ..)`
+/// came from the uplink, and `deliver(PORT_UPLINK, ..)` must be transmitted on it.
+pub const PORT_UPLINK: usize = SWITCH_PORTS;
+/// Guest IP -> (port, MAC) entries of the uplink MAC-NAT table.
+const NAT_TABLE: usize = 8;
 const ETH_MAX: usize = 1518;
 
 /// What the virtual switch did with the frames it saw.
@@ -606,6 +611,12 @@ pub struct SwitchStats {
     pub dropped: u32,
     /// MAC table entries created or moved.
     pub learned: u32,
+    /// Guest frames sent out of the uplink (source MAC rewritten to the uplink MAC).
+    pub uplink_tx: u32,
+    /// Uplink frames translated back to the owning guest.
+    pub uplink_rx: u32,
+    /// ARP requests answered with `GW_MAC` on behalf of off-switch hosts.
+    pub proxy_arp: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -635,6 +646,12 @@ pub struct NetSwitch {
     ports: [Option<SwitchPort>; SWITCH_PORTS],
     table: [Option<([u8; 6], u8)>; MAC_TABLE],
     next_evict: usize,
+    /// MAC of the host uplink NIC; `Some` enables the uplink (see `enable_uplink`).
+    pub uplink_mac: Option<[u8; 6]>,
+    /// MAC of the next hop behind the uplink (QEMU SLIRP's `GW_IP`); frames are dropped until known.
+    pub uplink_gw_mac: Option<[u8; 6]>,
+    nat: [Option<([u8; 4], u8, [u8; 6])>; NAT_TABLE],
+    next_nat: usize,
     stats: SwitchStats,
     scratch: [u8; ETH_MAX],
 }
@@ -651,6 +668,10 @@ impl NetSwitch {
             ports: [NO_PORT; SWITCH_PORTS],
             table: [None; MAC_TABLE],
             next_evict: 0,
+            uplink_mac: None,
+            uplink_gw_mac: None,
+            nat: [None; NAT_TABLE],
+            next_nat: 0,
             stats: SwitchStats {
                 unicast: 0,
                 flooded: 0,
@@ -658,6 +679,9 @@ impl NetSwitch {
                 routed: 0,
                 dropped: 0,
                 learned: 0,
+                uplink_tx: 0,
+                uplink_rx: 0,
+                proxy_arp: 0,
             },
             scratch: [0; ETH_MAX],
         }
@@ -688,6 +712,193 @@ impl NetSwitch {
                 *e = None;
             }
         }
+        for e in self.nat.iter_mut() {
+            if matches!(e, Some((_, p, _)) if usize::from(*p) == port) {
+                *e = None;
+            }
+        }
+    }
+
+    /// Attaches the host uplink NIC (`mac`, a unicast address) and, when already known, the
+    /// MAC of the next hop behind it. Returns false for a multicast `mac`.
+    pub fn enable_uplink(&mut self, mac: [u8; 6], gw_mac: Option<[u8; 6]>) -> bool {
+        if mac[0] & 1 != 0 {
+            return false;
+        }
+        self.uplink_mac = Some(mac);
+        self.uplink_gw_mac = gw_mac;
+        true
+    }
+
+    /// Detaches the uplink and forgets the NAT table; the switch is local-only again.
+    pub fn disable_uplink(&mut self) {
+        self.uplink_mac = None;
+        self.uplink_gw_mac = None;
+        self.nat = [None; NAT_TABLE];
+    }
+
+    /// `(port, MAC)` the uplink NAT table maps guest `ip` to.
+    pub fn nat_lookup(&self, ip: [u8; 4]) -> Option<(usize, [u8; 6])> {
+        self.nat
+            .iter()
+            .flatten()
+            .find(|(i, _, _)| *i == ip)
+            .map(|(_, p, m)| (usize::from(*p), *m))
+    }
+
+    fn nat_learn(&mut self, ip: [u8; 4], port: usize, mac: [u8; 6]) {
+        let e = Some((ip, port as u8, mac));
+        let slot = match self
+            .nat
+            .iter()
+            .position(|e| matches!(e, Some((i, _, _)) if *i == ip))
+        {
+            Some(s) => s,
+            None => match self.nat.iter().position(Option::is_none) {
+                Some(s) => s,
+                None => {
+                    let s = self.next_nat;
+                    self.next_nat = (s + 1) % NAT_TABLE;
+                    s
+                }
+            },
+        };
+        self.nat[slot] = e;
+    }
+
+    fn is_lease(&self, ip: [u8; 4]) -> bool {
+        self.ports.iter().flatten().any(|e| e.gw.lease_ip() == ip)
+    }
+
+    /// Uplink handling of a frame from guest `port` (card 21.1). `None` = not for the uplink,
+    /// continue with the local switch/gateway rules.
+    fn uplink_egress<E>(
+        &mut self,
+        port: usize,
+        mymac: [u8; 6],
+        frame: &[u8],
+        deliver: &mut dyn FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
+        let uplink = self.uplink_mac?;
+        let ty = u16::from_be_bytes([frame[12], frame[13]]);
+        let p = &frame[ETH_HLEN..];
+        if ty == ETHERTYPE_ARP {
+            // Proxy ARP: every off-switch address resolves to GW_MAC (the gateway itself is
+            // answered by the port's NetGateway, other domains' leases by flooding).
+            if p.len() < 28 || p[..8] != [0, 1, 8, 0, 6, 4, 0, 1] {
+                return None;
+            }
+            let mut spa = [0u8; 4];
+            spa.copy_from_slice(&p[14..18]);
+            let mut tpa = [0u8; 4];
+            tpa.copy_from_slice(&p[24..28]);
+            if tpa == GW_IP || spa == [0; 4] || spa == tpa || self.is_lease(tpa) {
+                return None;
+            }
+            let mut sha = [0u8; 6];
+            sha.copy_from_slice(&p[8..14]);
+            self.scratch[..ETH_MIN].fill(0);
+            eth_header(&mut self.scratch, sha, ETHERTYPE_ARP);
+            let a = &mut self.scratch[ETH_HLEN..];
+            a[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+            a[8..14].copy_from_slice(&GW_MAC);
+            a[14..18].copy_from_slice(&tpa);
+            a[18..24].copy_from_slice(&sha);
+            a[24..28].copy_from_slice(&spa);
+            self.stats.proxy_arp += 1;
+            return Some(deliver(port, &self.scratch[..ETH_MIN]));
+        }
+        if ty != ETHERTYPE_IPV4 || frame[0..6] != GW_MAC || p.len() < IP_HLEN || p[0] >> 4 != 4 {
+            return None;
+        }
+        let ihl = usize::from(p[0] & 0x0F) * 4;
+        if ihl < IP_HLEN || p.len() < ihl {
+            return None;
+        }
+        let dst = [p[16], p[17], p[18], p[19]];
+        // DHCP stays with the local gateway; other domains' leases are routed locally.
+        if p[9] == PROTO_UDP
+            && p.len() >= ihl + 4
+            && u16::from_be_bytes([p[ihl + 2], p[ihl + 3]]) == DHCP_SERVER_PORT
+        {
+            return None;
+        }
+        if dst == [255; 4] || dst == BROADCAST_IP || self.is_lease(dst) {
+            return None;
+        }
+        let src = [p[12], p[13], p[14], p[15]];
+        let owned = self.ports[port]
+            .as_ref()
+            .is_some_and(|e| e.gw.lease_ip() == src);
+        let Some(gw) = self.uplink_gw_mac.filter(|_| owned) else {
+            self.stats.dropped += 1;
+            return Some(Ok(()));
+        };
+        self.nat_learn(src, port, mymac);
+        let n = frame.len();
+        self.scratch[..n].copy_from_slice(frame);
+        self.scratch[0..6].copy_from_slice(&gw);
+        self.scratch[6..12].copy_from_slice(&uplink);
+        self.stats.uplink_tx += 1;
+        Some(deliver(PORT_UPLINK, &self.scratch[..n]))
+    }
+
+    /// A frame received from the uplink NIC: IPv4 for a NAT'd guest IP goes to that guest's
+    /// MAC and port; ARP requests for such an IP are answered back out of the uplink.
+    fn uplink_ingress<E>(
+        &mut self,
+        frame: &[u8],
+        deliver: &mut dyn FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(uplink) = self.uplink_mac else {
+            self.stats.dropped += 1;
+            return Ok(());
+        };
+        if frame.len() < ETH_HLEN
+            || frame.len() > ETH_MAX
+            || (frame[0..6] != uplink && frame[0] & 1 == 0)
+        {
+            self.stats.dropped += 1;
+            return Ok(());
+        }
+        let ty = u16::from_be_bytes([frame[12], frame[13]]);
+        let p = &frame[ETH_HLEN..];
+        if ty == ETHERTYPE_ARP
+            && p.len() >= 28
+            && p[..8] == [0, 1, 8, 0, 6, 4, 0, 1]
+            && self.nat_lookup([p[24], p[25], p[26], p[27]]).is_some()
+        {
+            let mut sha = [0u8; 6];
+            sha.copy_from_slice(&p[8..14]);
+            let mut spa = [0u8; 4];
+            spa.copy_from_slice(&p[14..18]);
+            self.scratch[..ETH_MIN].fill(0);
+            self.scratch[0..6].copy_from_slice(&sha);
+            self.scratch[6..12].copy_from_slice(&uplink);
+            self.scratch[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+            let a = &mut self.scratch[ETH_HLEN..];
+            a[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+            a[8..14].copy_from_slice(&uplink);
+            a[14..18].copy_from_slice(&p[24..28]);
+            a[18..24].copy_from_slice(&sha);
+            a[24..28].copy_from_slice(&spa);
+            return deliver(PORT_UPLINK, &self.scratch[..ETH_MIN]);
+        }
+        if ty == ETHERTYPE_IPV4 && p.len() >= IP_HLEN && p[0] >> 4 == 4 {
+            let dst = [p[16], p[17], p[18], p[19]];
+            if let Some((port, mac)) = self.nat_lookup(dst)
+                && self.ports[port].is_some()
+            {
+                let n = frame.len();
+                self.scratch[..n].copy_from_slice(frame);
+                self.scratch[0..6].copy_from_slice(&mac);
+                self.scratch[6..12].copy_from_slice(&GW_MAC);
+                self.stats.uplink_rx += 1;
+                return deliver(port, &self.scratch[..n]);
+            }
+        }
+        self.stats.dropped += 1;
+        Ok(())
     }
 
     pub const fn stats(&self) -> SwitchStats {
@@ -795,6 +1006,9 @@ impl NetSwitch {
         frame: &[u8],
         deliver: &mut dyn FnMut(usize, &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
+        if port == PORT_UPLINK {
+            return self.uplink_ingress(frame, deliver);
+        }
         let Some(Some(me)) = self.ports.get(port) else {
             self.stats.dropped += 1;
             return Ok(());
@@ -805,6 +1019,9 @@ impl NetSwitch {
             return Ok(());
         }
         self.learn(mymac, port);
+        if let Some(r) = self.uplink_egress(port, mymac, frame, deliver) {
+            return r;
+        }
         let mut dst = [0u8; 6];
         dst.copy_from_slice(&frame[0..6]);
         let ty = u16::from_be_bytes([frame[12], frame[13]]);
@@ -1734,5 +1951,165 @@ mod switch_tests {
         // A MAC that moves ports follows its newest port.
         sw.learn([0x52, 0x54, 0, 0, 1, 9], 3);
         assert_eq!(sw.lookup([0x52, 0x54, 0, 0, 1, 9]), Some(3));
+    }
+
+    const UP: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x36, 0x01];
+    const SLIRP: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+
+    fn with_uplink() -> NetSwitch {
+        let mut sw = three();
+        assert!(sw.enable_uplink(UP, Some(SLIRP)));
+        sw
+    }
+
+    fn echo_req() -> [u8; 16] {
+        let mut m = [0u8; 16];
+        m[0] = 8;
+        let c = checksum(&m, 0);
+        m[2..4].copy_from_slice(&c.to_be_bytes());
+        m
+    }
+
+    #[test]
+    fn local_gateway_still_answers_without_uplink() {
+        let mut sw = three();
+        let echo = ip_frame(GW_MAC, MA, PROTO_ICMP, IPA, GW_IP, &echo_req());
+        let s = run(&mut sw, 0, &echo);
+        assert_eq!(ports(&s), [0]);
+        assert_eq!(s[0].1[ETH_HLEN + IP_HLEN], 0, "echo reply");
+        // Off-link traffic has nowhere to go and is dropped.
+        let f = ip_frame(GW_MAC, MA, PROTO_ICMP, IPA, [8, 8, 8, 8], &echo_req());
+        assert!(run(&mut sw, 0, &f).is_empty());
+        assert_eq!(sw.stats().uplink_tx, 0);
+        // Proxy ARP is an uplink feature only: the request is flooded as before.
+        let s = run(&mut sw, 0, &arp_req(MA, IPA, DNS_IP));
+        assert_eq!(ports(&s), [1, 2]);
+        assert_eq!(sw.stats().proxy_arp, 0);
+    }
+
+    #[test]
+    fn uplink_ping_is_mac_natted_both_ways() {
+        let mut sw = with_uplink();
+        let echo = ip_frame(GW_MAC, MA, PROTO_ICMP, IPA, GW_IP, &echo_req());
+        let s = run(&mut sw, 0, &echo);
+        assert_eq!(ports(&s), [PORT_UPLINK]);
+        let o = &s[0].1;
+        assert_eq!(o[0..6], SLIRP);
+        assert_eq!(o[6..12], UP);
+        assert_eq!(o[12..], echo[12..]);
+        assert_eq!(sw.nat_lookup(IPA), Some((0, MA)));
+        // Not answered locally while the uplink is enabled.
+        assert_eq!(sw.gateway_stats(0).unwrap().icmp_replies, 0);
+        // The reply comes back addressed to the uplink MAC and reaches domA only.
+        let reply = ip_frame(UP, SLIRP, PROTO_ICMP, GW_IP, IPA, &[0u8; 16]);
+        let s = run(&mut sw, PORT_UPLINK, &reply);
+        assert_eq!(ports(&s), [0]);
+        assert_eq!(s[0].1[0..6], MA);
+        assert_eq!(s[0].1[6..12], GW_MAC);
+        assert_eq!(s[0].1[12..], reply[12..]);
+        assert_eq!((sw.stats().uplink_tx, sw.stats().uplink_rx), (1, 1));
+    }
+
+    #[test]
+    fn uplink_replies_follow_the_owning_guest() {
+        let mut sw = with_uplink();
+        for (port, mac, ip) in [(0, MA, IPA), (1, MB, IPB)] {
+            let f = ip_frame(GW_MAC, mac, PROTO_UDP, ip, [8, 8, 8, 8], &[0u8; 12]);
+            let s = run(&mut sw, port, &f);
+            assert_eq!(s[0].1[6..12], UP);
+        }
+        let to_b = ip_frame(UP, SLIRP, PROTO_UDP, [8, 8, 8, 8], IPB, &[0u8; 12]);
+        let s = run(&mut sw, PORT_UPLINK, &to_b);
+        assert_eq!((ports(&s), s[0].1[0..6].to_vec()), (vec![1], MB.to_vec()));
+        // Unknown guest IP, wrong MAC and detached owners are dropped.
+        let unk = ip_frame(UP, SLIRP, PROTO_UDP, GW_IP, [10, 0, 2, 77], &[0u8; 12]);
+        assert!(run(&mut sw, PORT_UPLINK, &unk).is_empty());
+        let wrong = ip_frame(MC, SLIRP, PROTO_UDP, GW_IP, IPA, &[0u8; 12]);
+        assert!(run(&mut sw, PORT_UPLINK, &wrong).is_empty());
+        sw.detach(1);
+        assert_eq!(sw.nat_lookup(IPB), None);
+        assert!(run(&mut sw, PORT_UPLINK, &to_b).is_empty());
+    }
+
+    #[test]
+    fn uplink_proxy_arp_resolves_off_switch_hosts_to_gw_mac() {
+        let mut sw = with_uplink();
+        for target in [DNS_IP, [10, 0, 2, 99]] {
+            let s = run(&mut sw, 0, &arp_req(MA, IPA, target));
+            assert_eq!(ports(&s), [0]);
+            let r = &s[0].1;
+            assert_eq!(r[0..6], MA);
+            assert_eq!(r[6..12], GW_MAC);
+            assert_eq!(r[20..22], [0, 2]);
+            assert_eq!(r[22..28], GW_MAC);
+            assert_eq!(r[28..32], target);
+        }
+        assert_eq!(sw.stats().proxy_arp, 2);
+        // The gateway itself is still answered by the port's NetGateway, and another
+        // domain's lease is still flooded, never proxied.
+        let s = run(&mut sw, 0, &arp_req(MA, IPA, GW_IP));
+        assert_eq!(
+            (ports(&s), s[0].1[22..28].to_vec()),
+            (vec![0], GW_MAC.to_vec())
+        );
+        let s = run(&mut sw, 0, &arp_req(MA, IPA, IPB));
+        assert_eq!(ports(&s), [1, 2]);
+        assert_eq!(sw.stats().proxy_arp, 2);
+    }
+
+    #[test]
+    fn uplink_arp_for_a_guest_is_answered_with_the_uplink_mac() {
+        let mut sw = with_uplink();
+        let _ = run(
+            &mut sw,
+            0,
+            &ip_frame(GW_MAC, MA, PROTO_UDP, IPA, GW_IP, &[0u8; 12]),
+        );
+        let mut req = arp_req(SLIRP, GW_IP, IPA);
+        req[0..6].fill(0xFF);
+        let s = run(&mut sw, PORT_UPLINK, &req);
+        assert_eq!(ports(&s), [PORT_UPLINK]);
+        let r = &s[0].1;
+        assert_eq!(
+            (r[0..6].to_vec(), r[6..12].to_vec()),
+            (SLIRP.to_vec(), UP.to_vec())
+        );
+        assert_eq!(r[20..22], [0, 2]);
+        assert_eq!(r[22..28], UP);
+        assert_eq!(r[28..32], IPA);
+        // Requests for unknown IPs are ignored.
+        assert!(run(&mut sw, PORT_UPLINK, &arp_req(SLIRP, GW_IP, [10, 0, 2, 77])).is_empty());
+    }
+
+    #[test]
+    fn uplink_keeps_dhcp_local_and_blocks_spoofed_sources() {
+        let mut sw = with_uplink();
+        let s = run(&mut sw, 0, &dhcp_discover(MA));
+        assert_eq!(ports(&s), [0]);
+        assert_eq!(sw.gateway_stats(0).unwrap().dhcp_offers, 1);
+        // Source IP that is not the port's lease: dropped, nothing learned.
+        let f = ip_frame(GW_MAC, MA, PROTO_UDP, IPB, [8, 8, 8, 8], &[0u8; 12]);
+        assert!(run(&mut sw, 0, &f).is_empty());
+        assert_eq!(sw.nat_lookup(IPB), None);
+        // Domain-to-domain routing through GW_MAC is unchanged.
+        let f = ip_frame(GW_MAC, MA, PROTO_UDP, IPA, IPB, &[0u8; 12]);
+        assert_eq!(ports(&run(&mut sw, 0, &f)), [1]);
+        assert_eq!(sw.stats().uplink_tx, 0);
+    }
+
+    #[test]
+    fn uplink_without_gateway_mac_drops_and_disable_restores_local_mode() {
+        let mut sw = three();
+        assert!(sw.enable_uplink(UP, None));
+        let f = ip_frame(GW_MAC, MA, PROTO_ICMP, IPA, GW_IP, &echo_req());
+        assert!(run(&mut sw, 0, &f).is_empty());
+        sw.uplink_gw_mac = Some(SLIRP);
+        assert_eq!(ports(&run(&mut sw, 0, &f)), [PORT_UPLINK]);
+        assert!(!sw.enable_uplink([0x01, 0, 0, 0, 0, 0], None));
+        sw.disable_uplink();
+        assert_eq!(sw.nat_lookup(IPA), None);
+        assert_eq!(ports(&run(&mut sw, 0, &f)), [0]);
+        let echo_back = ip_frame(UP, SLIRP, PROTO_ICMP, GW_IP, IPA, &[0u8; 16]);
+        assert!(run(&mut sw, PORT_UPLINK, &echo_back).is_empty());
     }
 }

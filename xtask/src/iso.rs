@@ -1217,6 +1217,24 @@ case " $(cat /proc/cmdline) " in
     ;;
 esac
 case " $(cat /proc/cmdline) " in
+  *" hvos_uplink_ping=1 "*)
+    # Card 21.1: DHCP lease from the NetSwitch gateway, then ping QEMU SLIRP's host through the uplink.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || echo HVOS_NET_GUEST_FAIL
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script \
+        && ping -c 2 -W 5 10.0.2.2 >/tmp/ping.out 2>&1; then
+      cat /tmp/ping.out
+      if grep -q '0% packet loss' /tmp/ping.out; then
+        echo HVOS_UPLINK_GUEST_PING_OK
+        sync
+        exec poweroff -f
+      fi
+    fi
+    echo HVOS_UPLINK_GUEST_FAIL
+    exec sleep 3600
+    ;;
   *" hvos_netping=1 "*)
     # Card 20.1: DHCP lease from dom0's gateway, then ping the gateway.
     ifconfig lo 127.0.0.1 up

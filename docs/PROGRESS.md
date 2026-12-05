@@ -169,7 +169,7 @@
 | ID | Task | Status | Notes |
 |---|---|---|---|
 | 21.0 | Host-facing virtio-net PCI uplink driver & Hc::HostNetIo = 37 | done | gate-21.0 exit 0; host-net-probe ARP reply from SLIRP, mem free=114643 before/after; kernel wiring in main.rs (no lib.rs) |
-| 21.1 | NetSwitch uplink port + L2 MAC-NAT & vm-uplink-ping | todo | card: docs/cards/21.1.md |
+| 21.1 | NetSwitch uplink port + L2 MAC-NAT & vm-uplink-ping | done | gate-21.1 exit 0; vm-uplink-ping 2/2 echoes via proxy ARP + MAC-NAT, mem free=114625 before/after; 7 new NetSwitch tests; iso.rs init arm added (DECISIONS) |
 | 21.2 | Outbound guest TCP/HTTP fetch via uplink (vm-uplink-http) | todo | card: docs/cards/21.2.md |
 | 21.3 | Concurrent inter-VM + outbound uplink desktop (vm-net-desktop --uplink-test) | todo | card: docs/cards/21.3.md |
 | 21.4 | Docs + fast parallel Batch 20-21 regression | todo | card: docs/cards/21.4.md |
