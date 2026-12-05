@@ -1,0 +1,409 @@
+//! Host-facing legacy `virtio-net` PCI driver (card 21.0): the uplink NIC QEMU attaches with
+//! `-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on`.
+//!
+//! The hypervisor itself talks to the real (host-side) PCI bus 0 with config mechanism #1,
+//! finds `1af4:1000`, negotiates only `VIRTIO_NET_F_MAC`, sets up RX queue 0 (pre-populated
+//! with device-writable buffers) and TX queue 1 and polls both (no interrupts). Every frame the
+//! device has pages for is allocated once in [`init`] and kept for the life of the hypervisor,
+//! so using the NIC never changes the free-frame count. `dom0` reaches it through
+//! `Hc::HostNetIo = 37` (`hypercall.rs`). Register map: docs/UPLINK.md, docs/VIRTIO.md.
+
+use core::arch::asm;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{Ordering, fence};
+
+use hv_abi::Errno;
+use spin::Mutex;
+
+const VIRTIO_VENDOR: u32 = 0x1AF4;
+/// Legacy (transitional) `virtio-net` PCI device ID.
+const VIRTIO_NET_DEVICE: u32 = 0x1000;
+/// `VIRTIO_NET_F_MAC`: the device config space holds the MAC address.
+const VIRTIO_NET_F_MAC: u32 = 1 << 5;
+
+// Legacy I/O register offsets from BAR0.
+const REG_DEVICE_FEATURES: u16 = 0x00;
+const REG_GUEST_FEATURES: u16 = 0x04;
+const REG_QUEUE_PFN: u16 = 0x08;
+const REG_QUEUE_SIZE: u16 = 0x0C;
+const REG_QUEUE_SELECT: u16 = 0x0E;
+const REG_QUEUE_NOTIFY: u16 = 0x10;
+const REG_STATUS: u16 = 0x12;
+const REG_ISR: u16 = 0x13;
+const REG_CONFIG_MAC: u16 = 0x14;
+
+const STATUS_ACKNOWLEDGE: u8 = 1;
+const STATUS_DRIVER: u8 = 2;
+const STATUS_DRIVER_OK: u8 = 4;
+const STATUS_FAILED: u8 = 0x80;
+
+const RXQ: u16 = 0;
+const TXQ: u16 = 1;
+
+const DESC_F_WRITE: u16 = 2;
+/// `avail.flags` bit 0: the driver does not want interrupts.
+const AVAIL_F_NO_INTERRUPT: u16 = 1;
+
+/// Legacy `virtio_net_hdr` without `MRG_RXBUF`: flags, gso_type, hdr_len, gso_size, csum_start,
+/// csum_offset.
+const NET_HDR_LEN: usize = 10;
+/// One packet buffer: header + largest frame, rounded to 2 KiB (two per frame).
+const BUF_SIZE: usize = 2048;
+/// RX buffers handed to the device (also the largest RX queue depth we use).
+const RX_BUFS: usize = 16;
+const PAGE: u64 = 4096;
+/// Spin budget for the device to finish a transmit before `tx` reports `Busy`.
+const TX_SPIN: u32 = 1_000_000;
+
+/// One split virtqueue in physical memory reached through the HHDM.
+struct Queue {
+    size: u16,
+    desc: *mut u8,
+    avail: *mut u8,
+    used: *mut u8,
+    /// Free-running count of used entries already consumed.
+    last_used: u16,
+    /// Free-running avail index.
+    avail_idx: u16,
+}
+
+impl Queue {
+    fn desc_set(&self, i: u16, addr: u64, len: u32, flags: u16) {
+        // SAFETY: `desc` points at a table of `size` 16-byte descriptors inside the frames
+        // allocated for this queue, and `i < size` for every caller.
+        unsafe {
+            let d = self.desc.add(usize::from(i) * 16);
+            write_volatile(d.cast::<u64>(), addr);
+            write_volatile(d.add(8).cast::<u32>(), len);
+            write_volatile(d.add(12).cast::<u16>(), flags);
+            write_volatile(d.add(14).cast::<u16>(), 0);
+        }
+    }
+
+    /// Make descriptor `head` available to the device.
+    fn push_avail(&mut self, head: u16) {
+        // SAFETY: the avail ring is `4 + 2 * size` bytes inside the queue frames; the slot
+        // index is reduced modulo `size`.
+        unsafe {
+            let slot = usize::from(self.avail_idx % self.size);
+            write_volatile(self.avail.add(4 + slot * 2).cast::<u16>(), head);
+            fence(Ordering::SeqCst);
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            write_volatile(self.avail.add(2).cast::<u16>(), self.avail_idx);
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    /// Pop one used element `(descriptor id, bytes written)` if the device completed any.
+    fn pop_used(&mut self) -> Option<(u16, u32)> {
+        // SAFETY: the used ring is `4 + 8 * size` bytes inside the queue frames; the slot
+        // index is reduced modulo `size`.
+        unsafe {
+            let idx = read_volatile(self.used.add(2).cast::<u16>());
+            if idx == self.last_used {
+                return None;
+            }
+            fence(Ordering::SeqCst);
+            let slot = usize::from(self.last_used % self.size);
+            let e = self.used.add(4 + slot * 8);
+            let id = read_volatile(e.cast::<u32>());
+            let len = read_volatile(e.add(4).cast::<u32>());
+            self.last_used = self.last_used.wrapping_add(1);
+            Some((id as u16, len))
+        }
+    }
+}
+
+struct HostNet {
+    io: u16,
+    mac: [u8; 6],
+    rxq: Queue,
+    txq: Queue,
+    /// Virtual address of `RX_BUFS` contiguous `BUF_SIZE` receive buffers.
+    rx_bufs: *mut u8,
+    /// Physical address of `rx_bufs`.
+    rx_bufs_pa: u64,
+    /// Virtual / physical address of the single transmit buffer.
+    tx_buf: *mut u8,
+    tx_buf_pa: u64,
+    /// A transmit was submitted and its completion has not been reaped yet.
+    tx_inflight: bool,
+}
+
+// SAFETY: the raw pointers address frames owned by this driver for the life of the hypervisor
+// and are only dereferenced while holding the `NIC` mutex.
+unsafe impl Send for HostNet {}
+
+static NIC: Mutex<Option<HostNet>> = Mutex::new(None);
+
+/// Whether an uplink NIC was found and initialised.
+pub fn present() -> bool {
+    NIC.lock().is_some()
+}
+
+/// The NIC's hardware MAC, read from the device config space at init.
+pub fn mac() -> Option<[u8; 6]> {
+    NIC.lock().as_ref().map(|n| n.mac)
+}
+
+/// Transmit one Ethernet frame (`14..=NET_FRAME_MAX` bytes).
+pub fn tx(frame: &[u8]) -> Result<u64, Errno> {
+    let mut g = NIC.lock();
+    let n = g.as_mut().ok_or(Errno::NoSys)?;
+    if !(14..=hv_abi::NET_FRAME_MAX).contains(&frame.len()) {
+        return Err(Errno::Inval);
+    }
+    n.reap_tx(TX_SPIN);
+    if n.tx_inflight {
+        return Err(Errno::Busy);
+    }
+    // SAFETY: `tx_buf` is a `BUF_SIZE` buffer owned by the driver and `NET_HDR_LEN +
+    // frame.len() <= BUF_SIZE`; the device is not using it (`tx_inflight` is false).
+    unsafe {
+        core::ptr::write_bytes(n.tx_buf, 0, NET_HDR_LEN);
+        core::ptr::copy_nonoverlapping(frame.as_ptr(), n.tx_buf.add(NET_HDR_LEN), frame.len());
+    }
+    n.txq
+        .desc_set(0, n.tx_buf_pa, (NET_HDR_LEN + frame.len()) as u32, 0);
+    n.txq.push_avail(0);
+    n.tx_inflight = true;
+    outw(n.io + REG_QUEUE_NOTIFY, TXQ);
+    // Wait for completion so the next call (or dom0 exit) never races the device on `tx_buf`.
+    n.reap_tx(TX_SPIN);
+    Ok(0)
+}
+
+/// Pop the oldest received frame into `out`; `NoEnt` when none is pending.
+pub fn rx(out: &mut [u8]) -> Result<usize, Errno> {
+    let mut g = NIC.lock();
+    let n = g.as_mut().ok_or(Errno::NoSys)?;
+    let Some((id, len)) = n.rxq.pop_used() else {
+        return Err(Errno::NoEnt);
+    };
+    let id = usize::from(id);
+    let frame_len = (len as usize)
+        .saturating_sub(NET_HDR_LEN)
+        .min(BUF_SIZE - NET_HDR_LEN);
+    let res = if id < RX_BUFS && frame_len <= out.len() {
+        // SAFETY: buffer `id` lies inside the `RX_BUFS * BUF_SIZE` receive area and the device
+        // reported `len` bytes written into it; `frame_len + NET_HDR_LEN <= BUF_SIZE`.
+        unsafe {
+            let src = n.rx_bufs.add(id * BUF_SIZE + NET_HDR_LEN);
+            core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), frame_len);
+        }
+        Ok(frame_len)
+    } else {
+        Err(Errno::Inval)
+    };
+    // Give the buffer back to the device whatever happened.
+    if id < RX_BUFS {
+        n.rxq.push_avail(id as u16);
+        outw(n.io + REG_QUEUE_NOTIFY, RXQ);
+    }
+    // Reading ISR acknowledges any legacy INTx the device raised (interrupts are never used).
+    let _ = inb(n.io + REG_ISR);
+    res
+}
+
+impl HostNet {
+    fn reap_tx(&mut self, spins: u32) {
+        let mut left = spins;
+        while self.tx_inflight {
+            if self.txq.pop_used().is_some() {
+                self.tx_inflight = false;
+                break;
+            }
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Find, initialise and stash the uplink NIC. Prints one `[host-net]` line either way.
+pub fn init(hhdm: u64) {
+    match probe(hhdm) {
+        Some(nic) => {
+            let m = nic.mac;
+            arch_x86_64::serial_println!(
+                "[host-net] virtio-net io=0x{:x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} rxq={} txq={}",
+                nic.io,
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5],
+                nic.rxq.size,
+                nic.txq.size
+            );
+            *NIC.lock() = Some(nic);
+        }
+        None => arch_x86_64::serial_println!("[host-net] no uplink virtio-net"),
+    }
+}
+
+fn probe(hhdm: u64) -> Option<HostNet> {
+    let dev = (0u32..32).find(|&d| {
+        let id = pci_read(d, 0);
+        id & 0xFFFF == VIRTIO_VENDOR && id >> 16 == VIRTIO_NET_DEVICE
+    })?;
+    // Enable I/O space + bus mastering.
+    let cmd = pci_read(dev, 0x04);
+    pci_write(dev, 0x04, (cmd & 0xFFFF) | 0x5);
+    let bar0 = pci_read(dev, 0x10);
+    if bar0 & 1 == 0 || bar0 & 0xFFFC == 0 {
+        return None;
+    }
+    let io = (bar0 & 0xFFFC) as u16;
+
+    outb(io + REG_STATUS, 0);
+    outb(io + REG_STATUS, STATUS_ACKNOWLEDGE);
+    outb(io + REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+    let features = inl(io + REG_DEVICE_FEATURES);
+    if features & VIRTIO_NET_F_MAC == 0 {
+        outb(io + REG_STATUS, STATUS_FAILED);
+        return None;
+    }
+    outl(io + REG_GUEST_FEATURES, VIRTIO_NET_F_MAC);
+
+    let mut mac = [0u8; 6];
+    for (i, b) in mac.iter_mut().enumerate() {
+        *b = inb(io + REG_CONFIG_MAC + i as u16);
+    }
+
+    let setup = |q: u16| -> Option<Queue> {
+        outw(io + REG_QUEUE_SELECT, q);
+        let size = inw(io + REG_QUEUE_SIZE);
+        if size == 0 || !size.is_power_of_two() {
+            return None;
+        }
+        let n = u64::from(size);
+        let avail_end = 16 * n + 6 + 2 * n;
+        let used_off = avail_end.div_ceil(PAGE) * PAGE;
+        let total = used_off + 6 + 8 * n;
+        let frames = total.div_ceil(PAGE);
+        let pa = alloc_dma(frames)?;
+        let base = (hhdm + pa) as *mut u8;
+        // SAFETY: `base..base + frames * PAGE` was just allocated and zeroed; every offset
+        // below is inside it by construction of `used_off` / `total`.
+        let queue = unsafe {
+            Queue {
+                size,
+                desc: base,
+                avail: base.add((16 * n) as usize),
+                used: base.add(used_off as usize),
+                last_used: 0,
+                avail_idx: 0,
+            }
+        };
+        // SAFETY: the avail ring header lies inside the queue frames.
+        unsafe { write_volatile(queue.avail.cast::<u16>(), AVAIL_F_NO_INTERRUPT) };
+        outl(io + REG_QUEUE_PFN, (pa / PAGE) as u32);
+        Some(queue)
+    };
+    let mut rxq = setup(RXQ)?;
+    let txq = setup(TXQ)?;
+
+    let rx_frames = (RX_BUFS * BUF_SIZE) as u64 / PAGE;
+    let rx_bufs_pa = alloc_dma(rx_frames)?;
+    let tx_buf_pa = alloc_dma(1)?;
+    let rx_bufs = (hhdm + rx_bufs_pa) as *mut u8;
+    let tx_buf = (hhdm + tx_buf_pa) as *mut u8;
+    for i in 0..RX_BUFS {
+        rxq.desc_set(
+            i as u16,
+            rx_bufs_pa + (i * BUF_SIZE) as u64,
+            BUF_SIZE as u32,
+            DESC_F_WRITE,
+        );
+        rxq.push_avail(i as u16);
+    }
+    outb(
+        io + REG_STATUS,
+        STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK,
+    );
+    outw(io + REG_QUEUE_NOTIFY, RXQ);
+    Some(HostNet {
+        io,
+        mac,
+        rxq,
+        txq,
+        rx_bufs,
+        rx_bufs_pa,
+        tx_buf,
+        tx_buf_pa,
+        tx_inflight: false,
+    })
+}
+
+/// Contiguous zeroed frames; the physical address doubles as the bus address (no IOMMU).
+fn alloc_dma(frames: u64) -> Option<u64> {
+    use arch_x86_64::svm::FrameSource;
+    crate::hv::KernelFrames.alloc_zeroed_contiguous(frames, 1)
+}
+
+fn pci_addr(dev: u32, reg: u32) -> u32 {
+    0x8000_0000 | (dev << 11) | (reg & 0xFC)
+}
+
+fn pci_read(dev: u32, reg: u32) -> u32 {
+    outl(0xCF8, pci_addr(dev, reg));
+    inl(0xCFC)
+}
+
+fn pci_write(dev: u32, reg: u32, val: u32) {
+    outl(0xCF8, pci_addr(dev, reg));
+    outl(0xCFC, val);
+}
+
+fn outb(port: u16, v: u8) {
+    // SAFETY: port I/O to the PCI configuration ports or to the BAR0 range of the virtio-net
+    // device this driver owns; `out` touches no memory.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags))
+    }
+}
+
+fn outw(port: u16, v: u16) {
+    // SAFETY: as for `outb`.
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags))
+    }
+}
+
+fn outl(port: u16, v: u32) {
+    // SAFETY: as for `outb`.
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags))
+    }
+}
+
+fn inb(port: u16) -> u8 {
+    let v: u8;
+    // SAFETY: as for `outb`; `in` only writes the output register.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags))
+    }
+    v
+}
+
+fn inw(port: u16) -> u16 {
+    let v: u16;
+    // SAFETY: as for `inb`.
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") v, options(nomem, nostack, preserves_flags))
+    }
+    v
+}
+
+fn inl(port: u16) -> u32 {
+    let v: u32;
+    // SAFETY: as for `inb`.
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags))
+    }
+    v
+}

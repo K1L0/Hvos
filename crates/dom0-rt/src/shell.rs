@@ -20,6 +20,7 @@ use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 #[path = "../../virtio-modern/src/net_gw.rs"]
 #[allow(dead_code)]
 mod net_gw;
+use hv_abi::{HOST_NET_INFO, HOST_NET_RX, HOST_NET_TX};
 use hv_abi::{NET_FRAME_MAX, NET_RX_PUSH, NET_STATS, NET_TX_POP, NetStats};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, LineEditor, Outcome};
 
@@ -65,6 +66,12 @@ const VIEWPORT_GPA: u64 = 0x0100_6000;
 /// Staging buffers for `Hc::DomNetIo`: one Ethernet frame (`NET_FRAME_MAX` bytes) and a `NetStats`.
 const NETFRAME_GPA: u64 = 0x0100_7000;
 const NETSTATS_GPA: u64 = 0x0100_8000;
+/// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
+/// and RX polls per try (each poll is one hypercall).
+const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
+const UPLINK_OWN_IP: [u8; 4] = [10, 0, 2, 15];
+const UPLINK_ARP_TRIES: u32 = 5;
+const UPLINK_POLLS: u32 = 20_000;
 /// `win-layout tile`: viewport (x, y, w, h) and trust border colour of the next graphical guest.
 const TILE_VIEWPORT: (u32, u32, u32, u32) = (40, 60, 580, 680);
 const TILE_BORDER_ARGB: u32 = 0x0022_AAFF;
@@ -856,6 +863,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot term-rootfs.img with the interactive /bin/hvos-fbterm, type `echo HVOS_SHELL_EXEC_OK` + Enter and `exit` + Enter via HidBridge, check the PTY shell ran it and the terminal blitted new pixels, then destroy it",
     },
     CmdSpec {
+        name: "host-net-probe",
+        usage: "host-net-probe",
+        help: "read the host uplink virtio-net NIC's MAC through Hc::HostNetIo, send an ARP who-has for the SLIRP gateway out of it and wait for the reply",
+    },
+    CmdSpec {
         name: "vm-net-probe",
         usage: "vm-net-probe",
         help: "boot the real guest with a virtio-net eth0, drain its raw TX frame and inject an RX frame through Hc::DomNetIo, check clean poweroff, then destroy it",
@@ -1635,6 +1647,92 @@ impl Dom0Backend {
             LINUX_CMDLINE_BLK,
             "HVOS_BLK_ROOTFS_OK",
         )
+    }
+
+    /// `host-net-probe` (card 21.0): reads the uplink NIC's MAC (`HOST_NET_INFO`), transmits an
+    /// ARP who-has for the QEMU SLIRP gateway (`UPLINK_GW_IP`) with `HOST_NET_TX` and polls
+    /// `HOST_NET_RX` until the matching ARP reply arrives (re-sending a few times). No frames
+    /// are allocated: the hypervisor owns every NIC buffer from boot.
+    fn host_net_probe(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let r = hc4(Hc::HostNetIo, HOST_NET_INFO, NETSTATS_GPA, 0, 0);
+        if r == -38 {
+            return Err(CmdError::Msg("no host uplink NIC"));
+        }
+        if r != 6 {
+            return Err(errmsg(r));
+        }
+        let mut mac = [0u8; 6];
+        // SAFETY: NETSTATS_GPA is identity-mapped dom0 RAM reserved for staging; the hypervisor
+        // just wrote the 6 MAC bytes there.
+        unsafe { core::ptr::copy_nonoverlapping(NETSTATS_GPA as *const u8, mac.as_mut_ptr(), 6) };
+        let _ = writeln!(
+            out,
+            "host-net: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+        // ARP request, padded to the 60-byte Ethernet minimum.
+        let mut req = [0u8; 60];
+        req[0..6].copy_from_slice(&[0xFF; 6]);
+        req[6..12].copy_from_slice(&mac);
+        req[12..14].copy_from_slice(&[0x08, 0x06]);
+        req[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+        req[22..28].copy_from_slice(&mac);
+        req[28..32].copy_from_slice(&UPLINK_OWN_IP);
+        req[38..42].copy_from_slice(&UPLINK_GW_IP);
+        let mut buf = [0u8; NET_FRAME_MAX];
+        for _attempt in 0..UPLINK_ARP_TRIES {
+            // SAFETY: NETFRAME_GPA is identity-mapped dom0 RAM reserved for one frame.
+            unsafe {
+                core::ptr::copy_nonoverlapping(req.as_ptr(), NETFRAME_GPA as *mut u8, req.len())
+            };
+            let r = hc4(
+                Hc::HostNetIo,
+                HOST_NET_TX,
+                NETFRAME_GPA,
+                req.len() as u64,
+                0,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            for _ in 0..UPLINK_POLLS {
+                let r = hc4(Hc::HostNetIo, HOST_NET_RX, NETFRAME_GPA, 0, 0);
+                if r == -2 {
+                    hc(Hc::SchedYield, 0, 0);
+                    continue;
+                }
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let n = (r as usize).min(buf.len());
+                // SAFETY: NETFRAME_GPA is identity-mapped dom0 RAM; the hypervisor wrote `n`
+                // (<= NET_FRAME_MAX) bytes there.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(NETFRAME_GPA as *const u8, buf.as_mut_ptr(), n)
+                };
+                let f = &buf[..n];
+                // ARP reply (op 2) from the gateway, addressed to our MAC.
+                if n >= 42
+                    && f[12..14] == [0x08, 0x06]
+                    && f[20..22] == [0, 2]
+                    && f[28..32] == UPLINK_GW_IP
+                    && f[32..38] == mac
+                {
+                    let g = &f[22..28];
+                    let _ = writeln!(
+                        out,
+                        "host-net: arp reply 10.0.2.2 is-at {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                        g[0], g[1], g[2], g[3], g[4], g[5]
+                    );
+                    let _ = writeln!(out, "HVOS_UPLINK_NIC_OK");
+                    return Ok(());
+                }
+            }
+        }
+        Err(CmdError::Msg("host-net: no ARP reply from the gateway"))
     }
 
     /// `vm-net-probe` (card 20.0): boots the real guest with `hvos_net=1`. The guest's
@@ -4348,6 +4446,7 @@ impl Backend for Dom0Backend {
             "vm-blk-rootfs-test" => self.vm_blk_rootfs_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
+            "host-net-probe" => self.host_net_probe(args, out),
             "vm-net-probe" => self.vm_net_probe(args, out),
             "vm-net-ping" => self.vm_net_ping(args, out),
             "vm-net-http" => self.vm_net_http(args, out),

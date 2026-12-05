@@ -84,6 +84,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
+        Some(Hc::HostNetIo) => host_net_io(hhdm, dom),
         Some(Hc::GrantOffer) => {
             let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
             crate::grant::offer(hhdm, dom, gpa, flags)
@@ -253,6 +254,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSetFocus
             | Hc::DomSendInput
             | Hc::DomNetIo
+            | Hc::HostNetIo
     )
 }
 
@@ -508,6 +510,42 @@ fn dom_send_input(hhdm: u64, dom: &mut Domain) -> HvResult {
         got += route(d);
     }
     Ok(got)
+}
+
+/// `HostNetIo`: rdi = op (`HOST_NET_INFO`/`TX`/`RX`), rsi = GPA of a dom0 buffer, rdx = frame length
+/// (`TX`). Dom0-only. Drives the host uplink `virtio-net` NIC (`host_net.rs`); `NoSys` when no
+/// such NIC was found at boot.
+fn host_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let (op, buf_gpa, len) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi, dom.vcpu.regs.rdx);
+    if !crate::host_net::present() {
+        return Err(Errno::NoSys);
+    }
+    let mut frame = [0u8; hv_abi::NET_FRAME_MAX];
+    match op {
+        hv_abi::HOST_NET_INFO => {
+            let mac = crate::host_net::mac().ok_or(Errno::NoSys)?;
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, &mac)
+                .map_err(|_| Errno::Fault)?;
+            Ok(mac.len() as u64)
+        }
+        hv_abi::HOST_NET_TX => {
+            if !(14..=hv_abi::NET_FRAME_MAX as u64).contains(&len) {
+                return Err(Errno::Inval);
+            }
+            let n = len as usize;
+            gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, buf_gpa, &mut frame[..n])
+                .map_err(|_| Errno::Fault)?;
+            crate::host_net::tx(&frame[..n])?;
+            Ok(0)
+        }
+        hv_abi::HOST_NET_RX => {
+            let n = crate::host_net::rx(&mut frame)?;
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, &frame[..n])
+                .map_err(|_| Errno::Fault)?;
+            Ok(n as u64)
+        }
+        _ => Err(Errno::Inval),
+    }
 }
 
 /// `DomNetIo`: rdi = dom_id, rsi = op, rdx = GPA of a dom0 buffer, r10 = frame length. Dom0-only.

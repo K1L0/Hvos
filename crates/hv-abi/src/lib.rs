@@ -39,6 +39,7 @@ pub enum Hc {
     DomSetFocus = 34,
     DomSendInput = 35,
     DomNetIo = 36,
+    HostNetIo = 37,
 }
 
 impl Hc {
@@ -69,6 +70,7 @@ impl Hc {
             34 => Self::DomSetFocus,
             35 => Self::DomSendInput,
             36 => Self::DomNetIo,
+            37 => Self::HostNetIo,
             _ => return None,
         })
     }
@@ -260,6 +262,17 @@ pub const NET_TX_POP: u64 = 1;
 pub const NET_RX_PUSH: u64 = 2;
 /// `Hc::DomNetIo` op: write a `NetStats` to `rdx`; returns 0.
 pub const NET_STATS: u64 = 3;
+/// `Hc::HostNetIo` op (dom0-only; rdi = op, rsi = GPA of a dom0 buffer, rdx = frame length for
+/// `HOST_NET_TX`): write the host uplink NIC's 6-byte hardware MAC to the buffer and return 6.
+/// Every op returns `NoSys` when no uplink `virtio-net` NIC was found at boot.
+pub const HOST_NET_INFO: u64 = 0;
+/// `Hc::HostNetIo` op: transmit the Ethernet frame of `rdx` bytes (14..=`NET_FRAME_MAX`) at `rsi`
+/// out of the host uplink NIC. Returns 0; `Busy` while the single TX buffer is still in flight,
+/// `Inval` for a bad length, `Fault` for a bad buffer.
+pub const HOST_NET_TX: u64 = 1;
+/// `Hc::HostNetIo` op: pop the oldest received Ethernet frame into the buffer at `rsi`, which must
+/// hold `NET_FRAME_MAX` bytes. Returns the frame length, or `NoEnt` when none is pending.
+pub const HOST_NET_RX: u64 = 2;
 /// Largest Ethernet frame `Hc::DomNetIo` moves.
 pub const NET_FRAME_MAX: usize = 1518;
 
@@ -401,7 +414,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomSendInput as u64, 35);
         assert_eq!(Hc::from_u64(36), Some(Hc::DomNetIo));
         assert_eq!(Hc::DomNetIo as u64, 36);
-        assert_eq!(Hc::from_u64(37), None);
+        assert_eq!(Hc::from_u64(37), Some(Hc::HostNetIo));
+        assert_eq!(Hc::HostNetIo as u64, 37);
+        assert_eq!(Hc::from_u64(38), None);
     }
 
     #[test]

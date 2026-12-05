@@ -168,7 +168,7 @@
 ## Batch 21 - Host Uplink NIC, NetSwitch L2 MAC-NAT & Outbound Internet
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 21.0 | Host-facing virtio-net PCI uplink driver & Hc::HostNetIo = 37 | todo | card: docs/cards/21.0.md |
+| 21.0 | Host-facing virtio-net PCI uplink driver & Hc::HostNetIo = 37 | done | gate-21.0 exit 0; host-net-probe ARP reply from SLIRP, mem free=114643 before/after; kernel wiring in main.rs (no lib.rs) |
 | 21.1 | NetSwitch uplink port + L2 MAC-NAT & vm-uplink-ping | todo | card: docs/cards/21.1.md |
 | 21.2 | Outbound guest TCP/HTTP fetch via uplink (vm-uplink-http) | todo | card: docs/cards/21.2.md |
 | 21.3 | Concurrent inter-VM + outbound uplink desktop (vm-net-desktop --uplink-test) | todo | card: docs/cards/21.3.md |

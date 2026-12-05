@@ -82,6 +82,18 @@ fn build_args(opts: &Opts, log_path: &str, in_path: Option<&str>) -> Vec<String>
         args.push(format!("format=raw,file={}", opts.image));
     }
 
+    // Host uplink NIC (card 21.0): legacy virtio-net on QEMU user networking (SLIRP). No
+    // `hostfwd`/`guestfwd`, so nothing binds a host port and parallel runs cannot collide; each
+    // QEMU process gets its own private 10.0.2.0/24 network.
+    for a in [
+        "-netdev",
+        "user,id=net0",
+        "-device",
+        "virtio-net-pci,netdev=net0,disable-modern=on",
+    ] {
+        args.push(a.into());
+    }
+
     if opts.kvm {
         args.push("-accel".into());
         args.push("kvm".into());
@@ -188,6 +200,27 @@ mod tests {
         assert_eq!(decode_input("\\r\\r\\rhi\\n").unwrap(), b"\r\r\rhi\n");
         assert_eq!(decode_input("a\\\\b").unwrap(), b"a\\b");
         assert_eq!(decode_input("plain").unwrap(), b"plain");
+    }
+
+    #[test]
+    fn uplink_nic_args_present_without_host_ports() {
+        let opts = super::Opts {
+            image: "x.iso".into(),
+            expects: Vec::new(),
+            nots: Vec::new(),
+            timeout_secs: 1,
+            kvm: false,
+            extra: Vec::new(),
+            name: "t".into(),
+            input: None,
+        };
+        let args = super::build_args(&opts, "t.log", None).join(" ");
+        assert!(
+            args.contains(
+                "-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on"
+            )
+        );
+        assert!(!args.contains("hostfwd"));
     }
 
     #[test]

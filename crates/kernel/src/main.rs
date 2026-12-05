@@ -23,6 +23,8 @@ mod guest;
 #[cfg(not(test))]
 mod heap;
 #[cfg(not(test))]
+mod host_net;
+#[cfg(not(test))]
 mod hv;
 #[cfg(not(test))]
 mod hypercall;
@@ -239,6 +241,7 @@ pub extern "C" fn _start() -> ! {
     // or disabled by firmware (prints a skip message and returns).
     cpuid::host_init();
     hv::phase2(hhdm.offset);
+    host_net::init(hhdm.offset);
     hv::phase3(hhdm.offset);
     #[cfg(feature = "dom0")]
     hv::boot_dom0(hhdm.offset);
