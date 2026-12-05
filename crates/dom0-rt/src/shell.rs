@@ -151,6 +151,10 @@ static LINUX_CMDLINE_NET_PING: &[u8] = b"console=ttyS0,115200 earlyprintk=serial
 /// `LINUX_CMDLINE_BLK` plus `hvos_uplink_ping=1` (card 21.1): like `hvos_netping=1`, but the guest
 /// pings QEMU SLIRP's host (10.0.2.2) through the `NetSwitch` uplink port and the host NIC.
 static LINUX_CMDLINE_UPLINK_PING: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_ping=1";
+/// `LINUX_CMDLINE_BLK` plus `hvos_uplink_http=1` (card 21.2): like `hvos_uplink_ping=1`, but the
+/// guest fetches `http://10.0.2.100/` (QEMU `guestfwd` to the host responder) with BusyBox `wget`
+/// through the `NetSwitch` uplink and powers off only if the body was `HVOS_HOST_HTTP_OK\n`.
+static LINUX_CMDLINE_UPLINK_HTTP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_http=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_nethttp=1` (card 20.2): like `hvos_netping=1`, but the guest
 /// fetches `http://10.0.2.2:8080/` with BusyBox `wget` and powers off only if the body was
 /// `HVOS_GW_HTTP_OK` and `wget` exited 0.
@@ -891,6 +895,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-uplink-ping",
         usage: "vm-uplink-ping",
         help: "boot the term-rootfs guest on the NetSwitch with the host virtio-net uplink enabled: DHCP from the switch, then ping 10.0.2.2 (QEMU SLIRP) via proxy ARP + L2 MAC-NAT over Hc::HostNetIo; check 0% loss and clean poweroff, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-uplink-http",
+        usage: "vm-uplink-http",
+        help: "boot the term-rootfs guest on the NetSwitch with the host virtio-net uplink enabled: DHCP from the switch, then BusyBox wget http://10.0.2.100/ (QEMU guestfwd to the xtask host responder) over MAC-NAT + Hc::HostNetIo; check the body, clean poweroff and TCP traffic on the uplink, then destroy it",
     },
     CmdSpec {
         name: "vm-net-desktop",
@@ -2073,6 +2082,12 @@ impl Dom0Backend {
 
     /// Runs the `vm-uplink-ping` guest to power-off through `fab` (port 0) and checks counters.
     fn run_uplink_guest(id: i64, fab: &mut NetFabric) -> Result<(), CmdError> {
+        Self::run_uplink_guest_min(id, fab, 2)
+    }
+
+    /// Shared body of `vm-uplink-ping` / `vm-uplink-http`: runs the guest to power-off and requires
+    /// at least `min_frames` frames in each direction over the uplink.
+    fn run_uplink_guest_min(id: i64, fab: &mut NetFabric, min_frames: u32) -> Result<(), CmdError> {
         fab.bind(0, id)?;
         let mut slices = 0u32;
         loop {
@@ -2094,7 +2109,7 @@ impl Dom0Backend {
         if g.dhcp_offers == 0 || g.dhcp_acks == 0 {
             return Err(CmdError::Msg("uplink ping: no DHCP lease was served"));
         }
-        if s.uplink_tx < 2 || s.uplink_rx < 2 {
+        if s.uplink_tx < min_frames || s.uplink_rx < min_frames {
             return Err(CmdError::Msg(
                 "uplink ping: fewer than two echoes crossed the uplink",
             ));
@@ -2114,6 +2129,43 @@ impl Dom0Backend {
         if st.rx_dropped != 0 {
             return Err(CmdError::Msg("uplink ping: device dropped switch frames"));
         }
+        Ok(())
+    }
+
+    /// `vm-uplink-http` (card 21.2): boots `term-rootfs.img` with `hvos_uplink_http=1`. The guest
+    /// leases its address from the `NetSwitch` port's gateway and fetches `http://10.0.2.100/` with
+    /// BusyBox `wget`; the switch proxy-ARPs the off-switch address, MAC-NATs the TCP segments onto
+    /// the host NIC (`Hc::HostNetIo`) and QEMU's `guestfwd` hands them to the `xtask test-qemu`
+    /// responder (`HVOS_HOST_HTTP_OK`). The guest powers off only if the body arrived whole; dom0
+    /// then checks the DHCP and uplink counters and destroys the domain.
+    fn vm_uplink_http(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut fab = NetFabric::new();
+        fab.enable_uplink()?;
+        let id = Self::spawn_linux_guest(
+            b"uplink",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_UPLINK_HTTP,
+            None,
+        )?;
+        // A TCP exchange needs SYN, request and FIN/ACKs in both directions (>= 4 frames each way).
+        let res = Self::run_uplink_guest_min(id, &mut fab, 4);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let s = fab.sw.stats();
+        let g = fab.sw.gateway_stats(0).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "uplink: offers={} acks={} proxy_arp={} uplink_tx={} uplink_rx={} dropped={}",
+            g.dhcp_offers, g.dhcp_acks, s.proxy_arp, s.uplink_tx, s.uplink_rx, s.dropped
+        );
+        let _ = writeln!(out, "HVOS_UPLINK_HTTP_OK");
         Ok(())
     }
 
@@ -4657,6 +4709,7 @@ impl Backend for Dom0Backend {
             "vm-net-ping" => self.vm_net_ping(args, out),
             "vm-net-http" => self.vm_net_http(args, out),
             "vm-uplink-ping" => self.vm_uplink_ping(args, out),
+            "vm-uplink-http" => self.vm_uplink_http(args, out),
             "vm-net-desktop" => self.vm_net_desktop(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),

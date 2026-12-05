@@ -2,8 +2,12 @@
 //! `crate::verdict`. Always kills and reaps the child before returning.
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::result::Result as Result2;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::verdict;
@@ -18,6 +22,78 @@ pub struct Opts {
     pub name: String,
     /// Decoded scripted serial input (only with `--input`).
     pub input: Option<Vec<u8>>,
+}
+
+/// Exact bytes the host HTTP responder (card 21.2) sends for every connection.
+pub const HOST_HTTP_RESPONSE: &[u8] =
+    b"HTTP/1.0 200 OK\r\nContent-Length: 18\r\n\r\nHVOS_HOST_HTTP_OK\n";
+
+/// Address inside QEMU's SLIRP network that the guest connects to (port 80) to reach the host
+/// responder through `guestfwd`.
+pub const GUESTFWD_ADDR: &str = "10.0.2.100";
+
+/// Deterministic local HTTP responder bound on `127.0.0.1:0` (an ephemeral port, so parallel
+/// `test-qemu` runs never collide). Every accepted connection is served on its own thread, so any
+/// number of sequential or concurrent connections get the same fixed response.
+struct HttpResponder {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn serve_conn(mut s: TcpStream) {
+    let _ = s.set_nonblocking(false);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    // Read the request head first so closing never resets a connection with unread data.
+    let mut req = Vec::new();
+    let mut buf = [0u8; 512];
+    while req.len() < 8192 && !req.windows(4).any(|w| w == b"\r\n\r\n") {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => req.extend_from_slice(&buf[..n]),
+        }
+    }
+    if s.write_all(HOST_HTTP_RESPONSE).is_ok() {
+        let _ = s.flush();
+        let _ = s.shutdown(Shutdown::Write);
+        // Drain until the peer closes (bounded by the read timeout) for a clean FIN exchange.
+        while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+    }
+}
+
+impl HttpResponder {
+    fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        std::thread::spawn(move || serve_conn(s));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for HttpResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 pub struct Result {
@@ -49,7 +125,7 @@ pub fn decode_input(text: &str) -> Result2<Vec<u8>, String> {
     Ok(out)
 }
 
-fn build_args(opts: &Opts, log_path: &str, in_path: Option<&str>) -> Vec<String> {
+fn build_args(opts: &Opts, log_path: &str, in_path: Option<&str>, http_port: u16) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-display".into(),
         "none".into(),
@@ -82,17 +158,16 @@ fn build_args(opts: &Opts, log_path: &str, in_path: Option<&str>) -> Vec<String>
         args.push(format!("format=raw,file={}", opts.image));
     }
 
-    // Host uplink NIC (card 21.0): legacy virtio-net on QEMU user networking (SLIRP). No
-    // `hostfwd`/`guestfwd`, so nothing binds a host port and parallel runs cannot collide; each
-    // QEMU process gets its own private 10.0.2.0/24 network.
-    for a in [
-        "-netdev",
-        "user,id=net0",
-        "-device",
-        "virtio-net-pci,netdev=net0,disable-modern=on",
-    ] {
-        args.push(a.into());
-    }
+    // Host uplink NIC (card 21.0): legacy virtio-net on QEMU user networking (SLIRP); each QEMU
+    // process gets its own private 10.0.2.0/24 network. Card 21.2 adds a `guestfwd` so the guest
+    // reaches the host HTTP responder at 10.0.2.100:80; the only host port involved is the
+    // responder's ephemeral 127.0.0.1 listener, so `-P 3` runs cannot collide (no `hostfwd`).
+    args.push("-netdev".into());
+    args.push(format!(
+        "user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:127.0.0.1:{http_port}"
+    ));
+    args.push("-device".into());
+    args.push("virtio-net-pci,netdev=net0,disable-modern=on".into());
 
     if opts.kvm {
         args.push("-accel".into());
@@ -130,7 +205,8 @@ pub fn run(opts: &Opts) -> Result {
         fs::write(&p, bytes).expect("failed to write scripted input file");
         p
     });
-    let args = build_args(opts, &log_path, in_path.as_deref());
+    let responder = HttpResponder::start().expect("failed to bind host HTTP responder");
+    let args = build_args(opts, &log_path, in_path.as_deref(), responder.port);
 
     let mut child: Child = Command::new("qemu-system-x86_64")
         .args(&args)
@@ -214,13 +290,32 @@ mod tests {
             name: "t".into(),
             input: None,
         };
-        let args = super::build_args(&opts, "t.log", None).join(" ");
-        assert!(
-            args.contains(
-                "-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on"
-            )
-        );
+        let args = super::build_args(&opts, "t.log", None, 4242).join(" ");
+        assert!(args.contains(
+            "-netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:4242 -device virtio-net-pci,netdev=net0,disable-modern=on"
+        ));
         assert!(!args.contains("hostfwd"));
+    }
+
+    #[test]
+    fn responder_serves_sequential_and_concurrent_connections() {
+        use std::io::{Read, Write};
+        let r = super::HttpResponder::start().unwrap();
+        let port = r.port;
+        let fetch = move || {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            got
+        };
+        for _ in 0..3 {
+            assert_eq!(fetch(), super::HOST_HTTP_RESPONSE);
+        }
+        let hs: Vec<_> = (0..4).map(|_| std::thread::spawn(fetch)).collect();
+        for h in hs {
+            assert_eq!(h.join().unwrap(), super::HOST_HTTP_RESPONSE);
+        }
     }
 
     #[test]

@@ -1235,6 +1235,25 @@ case " $(cat /proc/cmdline) " in
     echo HVOS_UPLINK_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_uplink_http=1 "*)
+    # Card 21.2: DHCP lease from the NetSwitch gateway, then fetch the host responder (QEMU guestfwd
+    # 10.0.2.100:80) through the uplink with BusyBox wget; the body must arrive whole.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || echo HVOS_NET_GUEST_FAIL
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script \
+        && wget -q -T 10 -O /tmp/http.out http://10.0.2.100/; then
+      cat /tmp/http.out
+      if [ "$(cat /tmp/http.out)" = HVOS_HOST_HTTP_OK ] && [ "$(wc -c </tmp/http.out)" -eq 18 ]; then
+        echo HVOS_UPLINK_GUEST_HTTP_OK
+        sync
+        exec poweroff -f
+      fi
+    fi
+    echo HVOS_UPLINK_GUEST_FAIL
+    exec sleep 3600
+    ;;
   *" hvos_netping=1 "*)
     # Card 20.1: DHCP lease from dom0's gateway, then ping the gateway.
     ifconfig lo 127.0.0.1 up
