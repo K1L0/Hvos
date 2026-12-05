@@ -1225,6 +1225,24 @@ case " $(cat /proc/cmdline) " in
     echo HVOS_NET_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_nethttp=1 "*)
+    # Card 20.2: DHCP lease from dom0's gateway, then fetch the gateway's TCP/HTTP page.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || echo HVOS_NET_GUEST_FAIL
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script \
+        && wget -q -T 10 -O /tmp/http.out http://10.0.2.2:8080/; then
+      cat /tmp/http.out
+      if [ "$(cat /tmp/http.out)" = HVOS_GW_HTTP_OK ]; then
+        echo HVOS_NET_GUEST_HTTP_OK
+        sync
+        exec poweroff -f
+      fi
+    fi
+    echo HVOS_NET_GUEST_FAIL
+    exec sleep 3600
+    ;;
 esac
 ok=1
 grep -q '^/dev/vda / ext4 ' /proc/mounts && echo HVOS_BLK_ROOT_VDA || ok=0

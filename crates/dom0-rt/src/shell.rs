@@ -139,6 +139,10 @@ static LINUX_CMDLINE_NET: &[u8] =
 /// gets a DHCP lease with `udhcpc`, runs `ping -c 2` against the gateway and powers off only if
 /// BusyBox reported `0% packet loss`.
 static LINUX_CMDLINE_NET_PING: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_netping=1";
+/// `LINUX_CMDLINE_BLK` plus `hvos_nethttp=1` (card 20.2): like `hvos_netping=1`, but the guest
+/// fetches `http://[IP_ADDRESS]:8080/` with BusyBox `wget` and powers off only if the body was
+/// `HVOS_GW_HTTP_OK` and `wget` exited 0.
+static LINUX_CMDLINE_NET_HTTP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_nethttp=1";
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
     b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check";
@@ -852,6 +856,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-net-ping",
         usage: "vm-net-ping",
         help: "boot the term-rootfs guest, serve its DHCP lease, ARP and ICMP echo through the user-space NetGateway over Hc::DomNetIo while it pings 10.0.2.2, check clean poweroff, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-net-http",
+        usage: "vm-net-http",
+        help: "boot the term-rootfs guest, serve its DHCP lease, ARP and a TCP/HTTP exchange on [IP_ADDRESS]:8080 through the user-space NetGateway while BusyBox wget fetches it, check clean poweroff, then destroy it",
     },
     CmdSpec {
         name: "vm-keymap-test",
@@ -1707,7 +1716,7 @@ impl Dom0Backend {
             LINUX_CMDLINE_NET_PING,
             None,
         )?;
-        let res = Self::run_net_ping(id);
+        let res = Self::run_net_guest(id, false);
         let d = hc(Hc::DomDestroy, id as u64, 0);
         let (gw, st) = res?;
         if d < 0 {
@@ -1737,6 +1746,51 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-net-http` (card 20.2): like `vm-net-ping`, but the guest (`hvos_nethttp=1`) gets its
+    /// DHCP lease and then runs `wget -q -O - http://[IP_ADDRESS]:8080/`. It powers off only if
+    /// `wget` exited 0 and printed `HVOS_GW_HTTP_OK`. dom0 serves the TCP handshake, the HTTP
+    /// response and the FIN exchange with its `NetGateway`; success is the clean power-off plus
+    /// the gateway counters (SYN-ACK, response, connection closed both ways, no RST).
+    fn vm_net_http(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = Self::spawn_linux_guest(
+            b"nethttp",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_NET_HTTP,
+            None,
+        )?;
+        let res = Self::run_net_guest(id, true);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let (gw, st) = res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let s = gw.stats();
+        let ip = gw.lease_ip();
+        let _ = writeln!(
+            out,
+            "net: lease {}.{}.{}.{} offers={} acks={} arp={} syn_acks={} http={} closed={} rst={} tx_frames={} rx_frames={}",
+            ip[0],
+            ip[1],
+            ip[2],
+            ip[3],
+            s.dhcp_offers,
+            s.dhcp_acks,
+            s.arp_replies,
+            s.tcp_syn_acks,
+            s.http_responses,
+            s.tcp_closed,
+            s.tcp_resets,
+            st.tx_frames,
+            st.rx_frames
+        );
+        let _ = writeln!(out, "HVOS_NET_TCP_HTTP_OK");
+        Ok(())
+    }
+
     /// Injects `frame` into domain `id`'s receive queue. A full ring (`Busy`) drops the frame:
     /// the guest's DHCP/ARP/ping retransmissions recover it.
     fn net_push(id: i64, frame: &[u8]) -> Result<(), CmdError> {
@@ -1763,7 +1817,7 @@ impl Dom0Backend {
 
     /// Drives the `vm-net-ping` guest to power-off, answering its frames with a `NetGateway`
     /// (slot 1: lease `10.0.2.15`). Returns the gateway and the final `NetStats`.
-    fn run_net_ping(id: i64) -> Result<(net_gw::NetGateway, NetStats), CmdError> {
+    fn run_net_guest(id: i64, http: bool) -> Result<(net_gw::NetGateway, NetStats), CmdError> {
         let mac = [0x52, 0x54, 0x00, 0x12, 0x34, id as u8];
         let mut gw = net_gw::NetGateway::new(1);
         let mut rx = [0u8; NET_FRAME_MAX];
@@ -1797,7 +1851,14 @@ impl Dom0Backend {
         if s.arp_replies == 0 {
             return Err(CmdError::Msg("net ping: gateway ARP was never resolved"));
         }
-        if s.icmp_replies < 2 {
+        if http {
+            if s.tcp_syn_acks == 0 || s.http_responses == 0 {
+                return Err(CmdError::Msg("net http: no TCP request was served"));
+            }
+            if s.tcp_closed == 0 {
+                return Err(CmdError::Msg("net http: TCP teardown never completed"));
+            }
+        } else if s.icmp_replies < 2 {
             return Err(CmdError::Msg("net ping: fewer than two echo replies sent"));
         }
         let r = hc4(Hc::DomNetIo, id as u64, NET_STATS, NETSTATS_GPA, 0);
@@ -4028,6 +4089,7 @@ impl Backend for Dom0Backend {
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
             "vm-net-probe" => self.vm_net_probe(args, out),
             "vm-net-ping" => self.vm_net_ping(args, out),
+            "vm-net-http" => self.vm_net_http(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),

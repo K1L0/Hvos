@@ -29,6 +29,22 @@ const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_ARP: u16 = 0x0806;
 const PROTO_ICMP: u8 = 1;
 const PROTO_UDP: u8 = 17;
+const PROTO_TCP: u8 = 6;
+const TCP_HLEN: usize = 20;
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_PSH: u8 = 0x08;
+const TCP_ACK: u8 = 0x10;
+const TCP_WINDOW: u16 = 8192;
+const TCP_MSS: u16 = 1460;
+/// Initial send sequence number of the first connection (later ones add `ISS_STEP` each).
+const ISS_BASE: u32 = 0x4856_4F53;
+const ISS_STEP: u32 = 0x0001_0000;
+/// TCP port the gateway listens on.
+pub const HTTP_PORT: u16 = 8080;
+/// The one response the HTTP listener serves (to `GET / `).
+pub const HTTP_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 16\r\n\r\nHVOS_GW_HTTP_OK\n";
 const IP_HLEN: usize = 20;
 const UDP_HLEN: usize = 8;
 const BOOTP_FIXED: usize = 236;
@@ -50,6 +66,14 @@ pub struct GwStats {
     pub dhcp_acks: u32,
     pub dhcp_naks: u32,
     pub icmp_replies: u32,
+    /// SYN-ACKs sent (connections accepted).
+    pub tcp_syn_acks: u32,
+    /// HTTP responses sent (first transmissions, not retransmissions).
+    pub http_responses: u32,
+    /// Connections that completed the FIN exchange in both directions.
+    pub tcp_closed: u32,
+    /// RST segments sent.
+    pub tcp_resets: u32,
     /// Frames that produced no reply.
     pub ignored: u32,
 }
@@ -59,6 +83,45 @@ pub struct GwStats {
 pub struct NetGateway {
     lease: [u8; 4],
     stats: GwStats,
+    conn: TcpConn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpState {
+    Closed,
+    /// SYN-ACK sent, waiting for the client's ACK.
+    SynRcvd,
+    /// Handshake done, waiting for the request.
+    Established,
+    /// Response + FIN sent, our FIN not yet acknowledged.
+    FinSent,
+    /// Our FIN was acknowledged, waiting for the client's FIN.
+    FinAcked,
+}
+
+/// The single bounded TCP connection (no queues: the response is rebuilt on retransmission).
+#[derive(Clone, Copy, Debug)]
+struct TcpConn {
+    state: TcpState,
+    mac: [u8; 6],
+    port: u16,
+    iss: u32,
+    /// Next sequence number expected from the client.
+    rcv_nxt: u32,
+    /// Sequence number of the first request byte (to recognise a retransmitted request).
+    req_seq: u32,
+    /// Next sequence number we will send (`iss + 1` until the response goes out).
+    snd_nxt: u32,
+    peer_fin: bool,
+    /// Connections accepted so far (varies the ISS).
+    count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Peer {
+    mac: [u8; 6],
+    ip: [u8; 4],
+    port: u16,
 }
 
 impl NetGateway {
@@ -73,7 +136,22 @@ impl NetGateway {
                 dhcp_acks: 0,
                 dhcp_naks: 0,
                 icmp_replies: 0,
+                tcp_syn_acks: 0,
+                http_responses: 0,
+                tcp_closed: 0,
+                tcp_resets: 0,
                 ignored: 0,
+            },
+            conn: TcpConn {
+                state: TcpState::Closed,
+                mac: [0; 6],
+                port: 0,
+                iss: 0,
+                rcv_nxt: 0,
+                req_seq: 0,
+                snd_nxt: 0,
+                peer_fin: false,
+                count: 0,
             },
         }
     }
@@ -158,6 +236,7 @@ impl NetGateway {
         let payload = &p[ihl..total];
         match p[9] {
             PROTO_ICMP if dst == GW_IP => self.icmp(src_mac, src, payload, out),
+            PROTO_TCP if dst == GW_IP => self.tcp(src_mac, src, payload, out),
             PROTO_UDP if dst == GW_IP || dst == [255; 4] => self.udp(src_mac, payload, out),
             _ => None,
         }
@@ -191,6 +270,179 @@ impl NetGateway {
         r[2..4].copy_from_slice(&c.to_be_bytes());
         self.stats.icmp_replies += 1;
         Some(len)
+    }
+
+    fn tcp(
+        &mut self,
+        src_mac: [u8; 6],
+        src_ip: [u8; 4],
+        t: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        if t.len() < TCP_HLEN {
+            return None;
+        }
+        let doff = usize::from(t[12] >> 4) * 4;
+        if doff < TCP_HLEN || doff > t.len() {
+            return None;
+        }
+        let mut pseudo = [0u8; 12];
+        pseudo[0..4].copy_from_slice(&src_ip);
+        pseudo[4..8].copy_from_slice(&GW_IP);
+        pseudo[9] = PROTO_TCP;
+        pseudo[10..12].copy_from_slice(&(t.len() as u16).to_be_bytes());
+        if checksum(t, checksum_sum(&pseudo, 0)) != 0 {
+            return None;
+        }
+        let sport = u16::from_be_bytes([t[0], t[1]]);
+        let dport = u16::from_be_bytes([t[2], t[3]]);
+        if dport != HTTP_PORT || src_ip != self.lease {
+            return None;
+        }
+        let seq = u32::from_be_bytes([t[4], t[5], t[6], t[7]]);
+        let ack = u32::from_be_bytes([t[8], t[9], t[10], t[11]]);
+        let flags = t[13];
+        let data = &t[doff..];
+        let peer = Peer {
+            mac: src_mac,
+            ip: src_ip,
+            port: sport,
+        };
+        let c = self.conn;
+        let known = c.state != TcpState::Closed && c.port == sport && c.mac == src_mac;
+
+        if flags & TCP_RST != 0 {
+            if known {
+                self.conn.state = TcpState::Closed;
+            }
+            return None;
+        }
+        if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
+            let retransmit =
+                known && c.state == TcpState::SynRcvd && seq.wrapping_add(1) == c.rcv_nxt;
+            if !retransmit {
+                let iss = ISS_BASE.wrapping_add(c.count.wrapping_mul(ISS_STEP));
+                self.conn = TcpConn {
+                    state: TcpState::SynRcvd,
+                    mac: src_mac,
+                    port: sport,
+                    iss,
+                    rcv_nxt: seq.wrapping_add(1),
+                    req_seq: 0,
+                    snd_nxt: iss.wrapping_add(1),
+                    peer_fin: false,
+                    count: c.count.wrapping_add(1),
+                };
+                self.stats.tcp_syn_acks += 1;
+            }
+            let c = self.conn;
+            return tcp_out(out, peer, TCP_SYN | TCP_ACK, c.iss, c.rcv_nxt, true, &[]);
+        }
+        if !known {
+            self.stats.tcp_resets += 1;
+            return if flags & TCP_ACK != 0 {
+                tcp_out(out, peer, TCP_RST, ack, 0, false, &[])
+            } else {
+                let n = data.len() as u32 + u32::from(flags & TCP_FIN != 0);
+                tcp_out(
+                    out,
+                    peer,
+                    TCP_RST | TCP_ACK,
+                    0,
+                    seq.wrapping_add(n),
+                    false,
+                    &[],
+                )
+            };
+        }
+        if flags & TCP_ACK == 0 {
+            return None;
+        }
+        if c.state == TcpState::SynRcvd {
+            if ack != c.snd_nxt {
+                return None;
+            }
+            self.conn.state = TcpState::Established;
+        }
+        // The client acknowledged our FIN.
+        if self.conn.state == TcpState::FinSent && ack == self.conn.snd_nxt {
+            self.conn.state = TcpState::FinAcked;
+        }
+        let fin = flags & TCP_FIN != 0;
+        let mut reply: Option<usize> = None;
+        if !data.is_empty() {
+            let c = self.conn;
+            if seq == c.rcv_nxt && c.state == TcpState::Established {
+                self.conn.rcv_nxt = c.rcv_nxt.wrapping_add(data.len() as u32);
+                self.conn.req_seq = seq;
+                if data.starts_with(b"GET / ") && find(data, b"\r\n\r\n") {
+                    if fin {
+                        self.conn.rcv_nxt = self.conn.rcv_nxt.wrapping_add(1);
+                        self.conn.peer_fin = true;
+                    }
+                    self.conn.state = TcpState::FinSent;
+                    self.conn.snd_nxt = c.iss.wrapping_add(1 + HTTP_RESPONSE.len() as u32 + 1);
+                    self.stats.http_responses += 1;
+                    return self.http_response(out, peer);
+                } else if data.starts_with(b"GET ") && !find(data, b"\r\n\r\n") {
+                    // Partial request: wait for the rest.
+                } else {
+                    // Anything but `GET /` is refused.
+                    self.conn.state = TcpState::Closed;
+                    self.stats.tcp_resets += 1;
+                    return tcp_out(
+                        out,
+                        peer,
+                        TCP_RST | TCP_ACK,
+                        ack,
+                        self.conn.rcv_nxt,
+                        false,
+                        &[],
+                    );
+                }
+            } else if seq == c.req_seq && matches!(c.state, TcpState::FinSent | TcpState::FinAcked)
+            {
+                // Retransmitted request: resend the response.
+                return self.http_response(out, peer);
+            }
+            let c = self.conn;
+            reply = tcp_out(out, peer, TCP_ACK, c.snd_nxt, c.rcv_nxt, false, &[]);
+        }
+        if fin && !self.conn.peer_fin {
+            let c = self.conn;
+            if seq.wrapping_add(data.len() as u32) == c.rcv_nxt {
+                self.conn.rcv_nxt = c.rcv_nxt.wrapping_add(1);
+                self.conn.peer_fin = true;
+                if c.state == TcpState::Established {
+                    // FIN before any request: just close.
+                    self.conn.state = TcpState::FinAcked;
+                }
+            }
+            let c = self.conn;
+            reply = tcp_out(out, peer, TCP_ACK, c.snd_nxt, c.rcv_nxt, false, &[]);
+        } else if fin && data.is_empty() {
+            // Retransmitted FIN: re-ACK it.
+            let c = self.conn;
+            reply = tcp_out(out, peer, TCP_ACK, c.snd_nxt, c.rcv_nxt, false, &[]);
+        }
+        if self.conn.state == TcpState::FinAcked && self.conn.peer_fin {
+            self.conn.state = TcpState::Closed;
+            self.stats.tcp_closed += 1;
+        }
+        reply
+    }
+
+    fn http_response(&self, out: &mut [u8], peer: Peer) -> Option<usize> {
+        let c = self.conn;
+        tcp_out(
+            out,
+            peer,
+            TCP_PSH | TCP_ACK | TCP_FIN,
+            c.iss.wrapping_add(1),
+            c.rcv_nxt,
+            false,
+            HTTP_RESPONSE,
+        )
     }
 
     fn udp(&mut self, src_mac: [u8; 6], u: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -330,6 +582,52 @@ impl NetGateway {
         }
         Some(len)
     }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Builds an Ethernet + IPv4 + TCP segment to `peer` (from `GW_IP:HTTP_PORT`) in `out`.
+fn tcp_out(
+    out: &mut [u8],
+    peer: Peer,
+    flags: u8,
+    seq: u32,
+    ack: u32,
+    mss: bool,
+    payload: &[u8],
+) -> Option<usize> {
+    let hl = if mss { TCP_HLEN + 4 } else { TCP_HLEN };
+    let seg = hl + payload.len();
+    let total = IP_HLEN + seg;
+    let len = (ETH_HLEN + total).max(ETH_MIN);
+    if len > out.len() {
+        return None;
+    }
+    out[..len].fill(0);
+    eth_header(out, peer.mac, ETHERTYPE_IPV4);
+    ip_header(&mut out[ETH_HLEN..], PROTO_TCP, total, GW_IP, peer.ip);
+    let t = &mut out[ETH_HLEN + IP_HLEN..ETH_HLEN + total];
+    t[0..2].copy_from_slice(&HTTP_PORT.to_be_bytes());
+    t[2..4].copy_from_slice(&peer.port.to_be_bytes());
+    t[4..8].copy_from_slice(&seq.to_be_bytes());
+    t[8..12].copy_from_slice(&ack.to_be_bytes());
+    t[12] = ((hl / 4) as u8) << 4;
+    t[13] = flags;
+    t[14..16].copy_from_slice(&TCP_WINDOW.to_be_bytes());
+    if mss {
+        t[20..24].copy_from_slice(&[2, 4, (TCP_MSS >> 8) as u8, TCP_MSS as u8]);
+    }
+    t[hl..].copy_from_slice(payload);
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&GW_IP);
+    pseudo[4..8].copy_from_slice(&peer.ip);
+    pseudo[9] = PROTO_TCP;
+    pseudo[10..12].copy_from_slice(&(seg as u16).to_be_bytes());
+    let c = checksum(t, checksum_sum(&pseudo, 0));
+    t[16..18].copy_from_slice(&c.to_be_bytes());
+    Some(len)
 }
 
 fn eth_header(out: &mut [u8], dst: [u8; 6], ethertype: u16) {
@@ -666,5 +964,218 @@ mod tests {
             let _ = gw.handle(&junk, &mut out);
         }
         assert!(gw.handle(&f[..n], &mut out[..10]).is_none());
+    }
+
+    // ---- TCP (card 20.2) ----
+
+    const CPORT: u16 = 40_000;
+
+    /// Client segment CIP:CPORT -> GW_IP:`dport` with a valid TCP checksum.
+    fn tcp_seg(dport: u16, flags: u8, seq: u32, ack: u32, data: &[u8]) -> ([u8; 700], usize) {
+        let mut t = [0u8; 200];
+        let n = TCP_HLEN + data.len();
+        t[0..2].copy_from_slice(&CPORT.to_be_bytes());
+        t[2..4].copy_from_slice(&dport.to_be_bytes());
+        t[4..8].copy_from_slice(&seq.to_be_bytes());
+        t[8..12].copy_from_slice(&ack.to_be_bytes());
+        t[12] = 5 << 4;
+        t[13] = flags;
+        t[14..16].copy_from_slice(&64240u16.to_be_bytes());
+        t[TCP_HLEN..n].copy_from_slice(data);
+        let mut pseudo = [0u8; 12];
+        pseudo[0..4].copy_from_slice(&CIP);
+        pseudo[4..8].copy_from_slice(&GW_IP);
+        pseudo[9] = PROTO_TCP;
+        pseudo[10..12].copy_from_slice(&(n as u16).to_be_bytes());
+        let c = checksum(&t[..n], checksum_sum(&pseudo, 0));
+        t[16..18].copy_from_slice(&c.to_be_bytes());
+        ipv4(PROTO_TCP, CIP, GW_IP, &t[..n])
+    }
+
+    struct Rep {
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        data: [u8; 128],
+        dlen: usize,
+    }
+
+    /// Parses a gateway TCP reply, checking Ethernet/IP/TCP checksums and addressing.
+    fn parse(out: &[u8], len: usize) -> Rep {
+        assert!(len >= ETH_MIN);
+        assert_eq!(out[0..6], CMAC);
+        assert_eq!(out[6..12], GW_MAC);
+        let ip = &out[ETH_HLEN..];
+        assert_eq!(checksum(&ip[..IP_HLEN], 0), 0);
+        assert_eq!(ip[9], PROTO_TCP);
+        assert_eq!(ip[12..16], GW_IP);
+        assert_eq!(ip[16..20], CIP);
+        let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        let t = &ip[IP_HLEN..total];
+        let mut pseudo = [0u8; 12];
+        pseudo[0..4].copy_from_slice(&GW_IP);
+        pseudo[4..8].copy_from_slice(&CIP);
+        pseudo[9] = PROTO_TCP;
+        pseudo[10..12].copy_from_slice(&(t.len() as u16).to_be_bytes());
+        assert_eq!(checksum(t, checksum_sum(&pseudo, 0)), 0);
+        assert_eq!(u16::from_be_bytes([t[0], t[1]]), HTTP_PORT);
+        assert_eq!(u16::from_be_bytes([t[2], t[3]]), CPORT);
+        let doff = usize::from(t[12] >> 4) * 4;
+        let mut data = [0u8; 128];
+        data[..t.len() - doff].copy_from_slice(&t[doff..]);
+        Rep {
+            flags: t[13],
+            seq: u32::from_be_bytes([t[4], t[5], t[6], t[7]]),
+            ack: u32::from_be_bytes([t[8], t[9], t[10], t[11]]),
+            data,
+            dlen: t.len() - doff,
+        }
+    }
+
+    const REQ: &[u8] = b"GET / HTTP/1.1\r\nHost: 10.0.2.2:8080\r\n\r\n";
+
+    fn send(
+        gw: &mut NetGateway,
+        dport: u16,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        d: &[u8],
+    ) -> Option<Rep> {
+        let mut out = [0u8; 1518];
+        let (f, n) = tcp_seg(dport, flags, seq, ack, d);
+        let len = gw.handle(&f[..n], &mut out)?;
+        Some(parse(&out, len))
+    }
+
+    fn handshake(gw: &mut NetGateway, isn: u32) -> u32 {
+        let r = send(gw, HTTP_PORT, TCP_SYN, isn, 0, &[]).unwrap();
+        assert_eq!(r.flags, TCP_SYN | TCP_ACK);
+        assert_eq!(r.ack, isn + 1);
+        assert!(send(gw, HTTP_PORT, TCP_ACK, isn + 1, r.seq + 1, &[]).is_none());
+        r.seq
+    }
+
+    #[test]
+    fn tcp_full_http_exchange() {
+        let mut gw = NetGateway::new(1);
+        let iss = handshake(&mut gw, 1000);
+        let r = send(&mut gw, HTTP_PORT, TCP_PSH | TCP_ACK, 1001, iss + 1, REQ).unwrap();
+        assert_eq!(r.flags, TCP_PSH | TCP_ACK | TCP_FIN);
+        assert_eq!(r.seq, iss + 1);
+        assert_eq!(r.ack, 1001 + REQ.len() as u32);
+        assert_eq!(&r.data[..r.dlen], HTTP_RESPONSE);
+        assert_eq!(HTTP_RESPONSE.len(), 55);
+        // Client ACKs data + FIN, then sends its own FIN.
+        let fin_ack = iss + 2 + HTTP_RESPONSE.len() as u32;
+        let seq = 1001 + REQ.len() as u32;
+        assert!(send(&mut gw, HTTP_PORT, TCP_ACK, seq, fin_ack, &[]).is_none());
+        let r = send(&mut gw, HTTP_PORT, TCP_FIN | TCP_ACK, seq, fin_ack, &[]).unwrap();
+        assert_eq!(r.flags, TCP_ACK);
+        assert_eq!((r.seq, r.ack), (fin_ack, seq + 1));
+        let s = gw.stats();
+        assert_eq!(
+            (s.tcp_syn_acks, s.http_responses, s.tcp_closed, s.tcp_resets),
+            (1, 1, 1, 0)
+        );
+        // The connection is gone: a stray segment gets a RST.
+        let r = send(&mut gw, HTTP_PORT, TCP_ACK, seq + 1, fin_ack, &[]).unwrap();
+        assert_eq!(r.flags, TCP_RST);
+    }
+
+    #[test]
+    fn tcp_client_fin_in_one_segment_with_ack_of_fin() {
+        // Client FIN and the ACK of our FIN arrive together (what Linux does).
+        let mut gw = NetGateway::new(1);
+        let iss = handshake(&mut gw, 7);
+        send(&mut gw, HTTP_PORT, TCP_ACK, 8, iss + 1, REQ).unwrap();
+        let fin_ack = iss + 2 + HTTP_RESPONSE.len() as u32;
+        let seq = 8 + REQ.len() as u32;
+        let r = send(&mut gw, HTTP_PORT, TCP_FIN | TCP_ACK, seq, fin_ack, &[]).unwrap();
+        assert_eq!((r.flags, r.ack), (TCP_ACK, seq + 1));
+        assert_eq!(gw.stats().tcp_closed, 1);
+    }
+
+    #[test]
+    fn tcp_retransmissions_are_idempotent() {
+        let mut gw = NetGateway::new(1);
+        let r1 = send(&mut gw, HTTP_PORT, TCP_SYN, 50, 0, &[]).unwrap();
+        let r2 = send(&mut gw, HTTP_PORT, TCP_SYN, 50, 0, &[]).unwrap();
+        assert_eq!((r1.seq, r1.ack), (r2.seq, r2.ack));
+        assert_eq!(gw.stats().tcp_syn_acks, 1);
+        send(&mut gw, HTTP_PORT, TCP_ACK, 51, r1.seq + 1, &[]);
+        let a = send(&mut gw, HTTP_PORT, TCP_ACK, 51, r1.seq + 1, REQ).unwrap();
+        let b = send(&mut gw, HTTP_PORT, TCP_ACK, 51, r1.seq + 1, REQ).unwrap();
+        assert_eq!(a.data[..a.dlen], b.data[..b.dlen]);
+        assert_eq!((a.seq, a.ack), (b.seq, b.ack));
+        assert_eq!(gw.stats().http_responses, 1);
+    }
+
+    #[test]
+    fn tcp_request_with_fin_and_split_request() {
+        let mut gw = NetGateway::new(1);
+        let iss = handshake(&mut gw, 100);
+        let r = send(&mut gw, HTTP_PORT, TCP_ACK | TCP_FIN, 101, iss + 1, REQ).unwrap();
+        assert_eq!(r.flags & TCP_FIN, TCP_FIN);
+        assert_eq!(r.ack, 101 + REQ.len() as u32 + 1);
+        let fin_ack = iss + 2 + HTTP_RESPONSE.len() as u32;
+        assert!(send(&mut gw, HTTP_PORT, TCP_ACK, r.ack, fin_ack, &[]).is_none());
+        assert_eq!(gw.stats().tcp_closed, 1);
+
+        let mut gw = NetGateway::new(1);
+        let iss = handshake(&mut gw, 100);
+        let r = send(&mut gw, HTTP_PORT, TCP_ACK, 101, iss + 1, &REQ[..10]).unwrap();
+        assert_eq!((r.flags, r.ack, r.dlen), (TCP_ACK, 111, 0));
+        let r = send(&mut gw, HTTP_PORT, TCP_ACK, 111, iss + 1, &REQ[10..]);
+        // The tail alone is not a `GET / ` request, so it is refused.
+        assert_eq!(r.unwrap().flags & TCP_RST, TCP_RST);
+    }
+
+    #[test]
+    fn tcp_rejects_bad_traffic() {
+        let mut gw = NetGateway::new(1);
+        // Closed port: RST|ACK to a SYN.
+        let r = send(&mut gw, 81, TCP_SYN, 5, 0, &[]);
+        assert!(r.is_none()); // other ports are not ours
+        // Unknown connection gets a RST.
+        let r = send(&mut gw, HTTP_PORT, TCP_ACK, 5, 9, &[]).unwrap();
+        assert_eq!((r.flags, r.seq), (TCP_RST, 9));
+        let r = send(&mut gw, HTTP_PORT, TCP_PSH, 5, 0, b"x").unwrap();
+        assert_eq!((r.flags, r.ack), (TCP_RST | TCP_ACK, 6));
+        // Bad checksum is dropped.
+        let mut out = [0u8; 1518];
+        let (mut f, n) = tcp_seg(HTTP_PORT, TCP_SYN, 1, 0, &[]);
+        f[ETH_HLEN + IP_HLEN + 16] ^= 0xFF;
+        assert!(gw.handle(&f[..n], &mut out).is_none());
+        // A client that is not the lessee is ignored.
+        let mut gw2 = NetGateway::new(2);
+        assert!(send(&mut gw2, HTTP_PORT, TCP_SYN, 1, 0, &[]).is_none());
+        // RST from the client closes the connection.
+        let iss = handshake(&mut gw, 1);
+        assert!(send(&mut gw, HTTP_PORT, TCP_RST, 2, iss + 1, &[]).is_none());
+        let r = send(&mut gw, HTTP_PORT, TCP_ACK, 2, iss + 1, &[]).unwrap();
+        assert_eq!(r.flags, TCP_RST);
+        // Non-GET request is refused with RST.
+        let iss = handshake(&mut gw, 1);
+        let r = send(
+            &mut gw,
+            HTTP_PORT,
+            TCP_ACK,
+            2,
+            iss + 1,
+            b"POST / HTTP/1.0\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.flags & TCP_RST, TCP_RST);
+    }
+
+    #[test]
+    fn tcp_new_connection_after_close_uses_new_iss() {
+        let mut gw = NetGateway::new(1);
+        let a = send(&mut gw, HTTP_PORT, TCP_SYN, 1, 0, &[]).unwrap();
+        let b = send(&mut gw, HTTP_PORT, TCP_RST, 2, 0, &[]);
+        assert!(b.is_none());
+        let b = send(&mut gw, HTTP_PORT, TCP_SYN, 1, 0, &[]).unwrap();
+        assert_ne!(a.seq, b.seq);
     }
 }
