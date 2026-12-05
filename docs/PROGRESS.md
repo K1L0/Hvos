@@ -155,3 +155,12 @@
 | 19.2 | PTY shell execution & virtio-input keystroke loop in hvos-fbterm | done | gate-19.2 PASS (KVM, mem free equal); PTY `/bin/sh -i` in hvos-fbterm, KEY_* -> VT100, `vm-fbterm-shell-test` (hvos_fbterm=2); see DECISIONS |
 | 19.3 | Side-by-side interactive framebuffer terminal desktop (vm-term-desktop) | done | gate-19.3 PASS (KVM, mem free equal 114869); two hvos_fbterm=2 panes, live loop respawns exited shells, `--self-test` prints HVOS_TERM_DESKTOP_OK; see DECISIONS |
 | 19.4 | Docs + fast parallel Batch 18-19 regression | done | gate-19.4 PASS (KVM); 6 docs have Batch 19; p180,p183,p190-p193 parallel pass |
+
+## Batch 20 - VirtIO-Net, User-Space Gateway & Inter-VM Networking
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 20.0 | Modern PCI virtio-net device (1af4:1041) & Hc::DomNetIo = 36 | todo | card: docs/cards/20.0.md |
+| 20.1 | User-space gateway (ARP + DHCP + ICMP ping) & vm-net-ping | todo | card: docs/cards/20.1.md |
+| 20.2 | User-space TCP/IP endpoint (10.0.2.2:8080) & vm-net-http | todo | card: docs/cards/20.2.md |
+| 20.3 | Virtual L2 switch & inter-VM networked desktop (vm-net-desktop) | todo | card: docs/cards/20.3.md |
+| 20.4 | Docs + fast parallel Batch 19-20 regression | todo | card: docs/cards/20.4.md |
