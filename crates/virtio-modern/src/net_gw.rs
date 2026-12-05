@@ -5,11 +5,12 @@
 //! no heap). The gateway is stateless apart from its counters: `NetGateway::handle` takes one
 //! received frame and builds at most one reply frame in the caller's buffer.
 //!
-//! Addresses follow QEMU's user-mode network: gateway `10.0.2.2` (MAC `52:54:00:12:34:02`),
+//! Addresses follow QEMU's user-mode network: gateway `10.0.2.2` (MAC `52:54:00:12:35:02`),
 //! DNS `10.0.2.3`, netmask `255.255.255.0`, lease `10.0.2.<14 + slot>`.
 
-/// Gateway MAC address.
-pub const GW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x02];
+/// Gateway MAC address. Deliberately outside `52:54:00:12:34:<dom_id>`: domain ids start at 2,
+/// so `...:34:02` would be domA's own MAC (20.3).
+pub const GW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x35, 0x02];
 /// Gateway (and DHCP server, and DHCP router) IPv4 address.
 pub const GW_IP: [u8; 4] = [10, 0, 2, 2];
 /// DNS server advertised by DHCP.
@@ -584,7 +585,270 @@ impl NetGateway {
     }
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> bool {
+/// Number of virtual switch ports (one per attached domain).
+pub const SWITCH_PORTS: usize = 4;
+/// MAC learning table entries.
+const MAC_TABLE: usize = 8;
+const ETH_MAX: usize = 1518;
+
+/// What the virtual switch did with the frames it saw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwitchStats {
+    /// Frames forwarded to exactly one learned port.
+    pub unicast: u32,
+    /// Frames sent to every other port (broadcast, multicast or unknown destination).
+    pub flooded: u32,
+    /// Frames the gateway answered (the reply goes back to the ingress port only).
+    pub to_gateway: u32,
+    /// IPv4 frames sent to the gateway MAC for another port's address, forwarded there.
+    pub routed: u32,
+    /// Frames dropped (bad source MAC, unattached port, malformed, filtered).
+    pub dropped: u32,
+    /// MAC table entries created or moved.
+    pub learned: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SwitchPort {
+    mac: [u8; 6],
+    gw: NetGateway,
+}
+
+const NO_PORT: Option<SwitchPort> = None;
+
+/// Virtual L2 switch (card 20.3): `SWITCH_PORTS` ports, one per domain, plus the built-in
+/// gateway (`GW_IP`/`GW_MAC`). Port `n` leases `10.0.2.<15 + n>` (it owns a
+/// `NetGateway::new(n + 1)`, so every domain has its own DHCP/TCP state).
+///
+/// * The source MAC of every frame is learned (`mac -> port`); a frame whose source differs
+///   from the MAC the port was attached with is dropped (no spoofing).
+/// * Frames to `GW_MAC` for `GW_IP`, and the ARP/DHCP broadcasts the gateway answers, are
+///   handled by the ingress port's gateway; the reply goes back to that port only.
+/// * Other broadcast/multicast frames and unknown unicast are flooded to every other port.
+/// * Known unicast goes to its port only (never back to the ingress port).
+/// * IPv4 sent to `GW_MAC` with another port's lease as destination is routed there
+///   (Ethernet addresses rewritten, TTL untouched).
+///
+/// Heap-free: delivery is a callback, so the caller pushes each frame to the device.
+#[derive(Clone, Debug)]
+pub struct NetSwitch {
+    ports: [Option<SwitchPort>; SWITCH_PORTS],
+    table: [Option<([u8; 6], u8)>; MAC_TABLE],
+    next_evict: usize,
+    stats: SwitchStats,
+    scratch: [u8; ETH_MAX],
+}
+
+impl Default for NetSwitch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetSwitch {
+    pub const fn new() -> Self {
+        NetSwitch {
+            ports: [NO_PORT; SWITCH_PORTS],
+            table: [None; MAC_TABLE],
+            next_evict: 0,
+            stats: SwitchStats {
+                unicast: 0,
+                flooded: 0,
+                to_gateway: 0,
+                routed: 0,
+                dropped: 0,
+                learned: 0,
+            },
+            scratch: [0; ETH_MAX],
+        }
+    }
+
+    /// Attaches a domain with `mac` to `port` (replacing any previous attachment). Returns
+    /// false for an invalid port or a multicast MAC.
+    pub fn attach(&mut self, port: usize, mac: [u8; 6]) -> bool {
+        if port >= SWITCH_PORTS || mac[0] & 1 != 0 {
+            return false;
+        }
+        self.detach(port);
+        self.ports[port] = Some(SwitchPort {
+            mac,
+            gw: NetGateway::new(port as u8 + 1),
+        });
+        true
+    }
+
+    /// Detaches `port` and forgets the MACs learned on it.
+    pub fn detach(&mut self, port: usize) {
+        if port >= SWITCH_PORTS {
+            return;
+        }
+        self.ports[port] = None;
+        for e in self.table.iter_mut() {
+            if matches!(e, Some((_, p)) if usize::from(*p) == port) {
+                *e = None;
+            }
+        }
+    }
+
+    pub const fn stats(&self) -> SwitchStats {
+        self.stats
+    }
+
+    /// Gateway counters of `port`.
+    pub fn gateway_stats(&self, port: usize) -> Option<GwStats> {
+        self.ports.get(port)?.as_ref().map(|p| p.gw.stats())
+    }
+
+    /// IPv4 address `port` leases.
+    pub fn lease_ip(&self, port: usize) -> Option<[u8; 4]> {
+        self.ports.get(port)?.as_ref().map(|p| p.gw.lease_ip())
+    }
+
+    /// Port the MAC table currently maps `mac` to.
+    pub fn lookup(&self, mac: [u8; 6]) -> Option<usize> {
+        self.table
+            .iter()
+            .flatten()
+            .find(|(m, _)| *m == mac)
+            .map(|(_, p)| usize::from(*p))
+    }
+
+    fn learn(&mut self, mac: [u8; 6], port: usize) {
+        for e in self.table.iter_mut().flatten() {
+            if e.0 == mac {
+                if usize::from(e.1) != port {
+                    e.1 = port as u8;
+                    self.stats.learned += 1;
+                }
+                return;
+            }
+        }
+        let slot = match self.table.iter().position(Option::is_none) {
+            Some(s) => s,
+            None => {
+                let s = self.next_evict;
+                self.next_evict = (s + 1) % MAC_TABLE;
+                s
+            }
+        };
+        self.table[slot] = Some((mac, port as u8));
+        self.stats.learned += 1;
+    }
+
+    /// Port (and MAC) of the attached domain whose lease is the destination of the IPv4
+    /// packet `p`, other than `from`.
+    fn route_target(&self, from: usize, p: &[u8]) -> Option<(usize, [u8; 6])> {
+        if p.len() < IP_HLEN || p[0] >> 4 != 4 {
+            return None;
+        }
+        let dst = [p[16], p[17], p[18], p[19]];
+        if dst == GW_IP {
+            return None;
+        }
+        self.ports.iter().enumerate().find_map(|(i, e)| {
+            let e = e.as_ref()?;
+            (i != from && e.gw.lease_ip() == dst).then_some((i, e.mac))
+        })
+    }
+
+    /// Lets `port`'s gateway answer `frame`; the reply goes back to `port`. Returns whether
+    /// there was one.
+    fn try_gateway<E>(
+        &mut self,
+        port: usize,
+        frame: &[u8],
+        deliver: &mut dyn FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let Some(Some(p)) = self.ports.get_mut(port) else {
+            return Ok(false);
+        };
+        match p.gw.handle(frame, &mut self.scratch) {
+            Some(n) => {
+                self.stats.to_gateway += 1;
+                deliver(port, &self.scratch[..n])?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn flood<E>(
+        &mut self,
+        from: usize,
+        frame: &[u8],
+        deliver: &mut dyn FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.stats.flooded += 1;
+        for i in 0..SWITCH_PORTS {
+            if i != from && self.ports[i].is_some() {
+                deliver(i, frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Switches one frame received from `port`. `deliver(port, frame)` is called once per
+    /// frame to hand to a port's receive queue; its first error aborts and is returned.
+    pub fn ingress<E>(
+        &mut self,
+        port: usize,
+        frame: &[u8],
+        deliver: &mut dyn FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(Some(me)) = self.ports.get(port) else {
+            self.stats.dropped += 1;
+            return Ok(());
+        };
+        let mymac = me.mac;
+        if frame.len() < ETH_HLEN || frame.len() > ETH_MAX || frame[6..12] != mymac {
+            self.stats.dropped += 1;
+            return Ok(());
+        }
+        self.learn(mymac, port);
+        let mut dst = [0u8; 6];
+        dst.copy_from_slice(&frame[0..6]);
+        let ty = u16::from_be_bytes([frame[12], frame[13]]);
+
+        if dst == GW_MAC {
+            if ty == ETHERTYPE_IPV4
+                && let Some((target, mac)) = self.route_target(port, &frame[ETH_HLEN..])
+            {
+                let n = frame.len();
+                self.scratch[..n].copy_from_slice(frame);
+                self.scratch[0..6].copy_from_slice(&mac);
+                self.scratch[6..12].copy_from_slice(&GW_MAC);
+                self.stats.routed += 1;
+                return deliver(target, &self.scratch[..n]);
+            }
+            if !self.try_gateway(port, frame, deliver)? {
+                self.stats.dropped += 1;
+            }
+            return Ok(());
+        }
+        if dst[0] & 1 != 0 {
+            // Broadcast / multicast: the gateway answers ARP for GW_IP and DHCP; those frames
+            // are not flooded. Everything else (e.g. ARP for another domain) is.
+            if self.try_gateway(port, frame, deliver)? {
+                return Ok(());
+            }
+            return self.flood(port, frame, deliver);
+        }
+        match self.lookup(dst) {
+            Some(p) if p == port => {
+                self.stats.dropped += 1;
+                Ok(())
+            }
+            Some(p) => {
+                self.stats.unicast += 1;
+                deliver(p, frame)
+            }
+            None => self.flood(port, frame, deliver),
+        }
+    }
+}
+
+/// True when `needle` occurs in `hay`.
+pub fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
@@ -1177,5 +1441,298 @@ mod tests {
         assert!(b.is_none());
         let b = send(&mut gw, HTTP_PORT, TCP_SYN, 1, 0, &[]).unwrap();
         assert_ne!(a.seq, b.seq);
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    const MA: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x05];
+    const MB: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x06];
+    const MC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x07];
+    const IPA: [u8; 4] = [10, 0, 2, 15];
+    const IPB: [u8; 4] = [10, 0, 2, 16];
+
+    type Sent = Vec<(usize, Vec<u8>)>;
+
+    fn frame(dst: [u8; 6], src: [u8; 6], ty: u16, body: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&dst);
+        f.extend_from_slice(&src);
+        f.extend_from_slice(&ty.to_be_bytes());
+        f.extend_from_slice(body);
+        while f.len() < ETH_MIN {
+            f.push(0);
+        }
+        f
+    }
+
+    fn ip_frame(
+        dst_mac: [u8; 6],
+        src_mac: [u8; 6],
+        proto: u8,
+        src: [u8; 4],
+        dst: [u8; 4],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut b = vec![0u8; IP_HLEN + payload.len()];
+        let total = b.len();
+        ip_header(&mut b, proto, total, src, dst);
+        b[IP_HLEN..].copy_from_slice(payload);
+        frame(dst_mac, src_mac, ETHERTYPE_IPV4, &b)
+    }
+
+    fn arp_req(src_mac: [u8; 6], src: [u8; 4], target: [u8; 4]) -> Vec<u8> {
+        let mut a = [0u8; 28];
+        a[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+        a[8..14].copy_from_slice(&src_mac);
+        a[14..18].copy_from_slice(&src);
+        a[24..28].copy_from_slice(&target);
+        frame([0xFF; 6], src_mac, ETHERTYPE_ARP, &a)
+    }
+
+    fn run(sw: &mut NetSwitch, port: usize, f: &[u8]) -> Sent {
+        let mut sent = Sent::new();
+        sw.ingress::<()>(port, f, &mut |p, fr| {
+            sent.push((p, fr.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        sent
+    }
+
+    fn three() -> NetSwitch {
+        let mut sw = NetSwitch::new();
+        assert!(sw.attach(0, MA));
+        assert!(sw.attach(1, MB));
+        assert!(sw.attach(2, MC));
+        sw
+    }
+
+    fn ports(sent: &Sent) -> Vec<usize> {
+        sent.iter().map(|(p, _)| *p).collect()
+    }
+
+    #[test]
+    fn gateway_mac_never_equals_a_domain_mac() {
+        for id in 0..=255u8 {
+            assert_ne!(GW_MAC, [0x52, 0x54, 0x00, 0x12, 0x34, id]);
+        }
+    }
+
+    #[test]
+    fn leases_follow_the_port() {
+        let sw = three();
+        assert_eq!(sw.lease_ip(0), Some(IPA));
+        assert_eq!(sw.lease_ip(1), Some(IPB));
+        assert_eq!(sw.lease_ip(3), None);
+        assert!(!NetSwitch::new().attach(SWITCH_PORTS, MA));
+        assert!(!NetSwitch::new().attach(0, [0x01, 0, 0, 0, 0, 1]));
+    }
+
+    #[test]
+    fn unicast_is_learned_and_not_flooded() {
+        let mut sw = three();
+        // Nothing learned yet: unknown unicast is flooded to every other port.
+        let to_b = frame(MB, MA, 0x88B5, b"hello");
+        let s = run(&mut sw, 0, &to_b);
+        assert_eq!(ports(&s), [1, 2]);
+        assert_eq!(s[0].1, to_b);
+        assert_eq!(sw.lookup(MA), Some(0));
+        assert_eq!(sw.lookup(MB), None);
+        // B answers A: A is known, so only port 0 sees it; B is learned now.
+        let to_a = frame(MA, MB, 0x88B5, b"reply");
+        let s = run(&mut sw, 1, &to_a);
+        assert_eq!(ports(&s), [0]);
+        assert_eq!(s[0].1, to_a);
+        assert_eq!(sw.lookup(MB), Some(1));
+        // A to B again: exactly port 1, byte for byte.
+        let s = run(&mut sw, 0, &to_b);
+        assert_eq!(ports(&s), [1]);
+        assert_eq!(s[0].1, to_b);
+        let st = sw.stats();
+        assert_eq!((st.unicast, st.flooded, st.learned), (2, 1, 2));
+    }
+
+    #[test]
+    fn broadcast_floods_everyone_but_the_source() {
+        let mut sw = three();
+        let f = frame([0xFF; 6], MA, 0x88B5, b"all");
+        let s = run(&mut sw, 0, &f);
+        assert_eq!(ports(&s), [1, 2]);
+        let s = run(&mut sw, 2, &frame([0xFF; 6], MC, 0x88B5, b"x"));
+        assert_eq!(ports(&s), [0, 1]);
+        // Multicast too.
+        let s = run(
+            &mut sw,
+            1,
+            &frame([0x01, 0, 0x5E, 0, 0, 1], MB, 0x88B5, b"m"),
+        );
+        assert_eq!(ports(&s), [0, 2]);
+        assert_eq!(sw.stats().flooded, 3);
+        // A detached port gets nothing.
+        sw.detach(2);
+        let s = run(&mut sw, 0, &f);
+        assert_eq!(ports(&s), [1]);
+        assert_eq!(sw.lookup(MC), None);
+    }
+
+    #[test]
+    fn arp_between_domains_is_flooded_not_answered() {
+        let mut sw = three();
+        let req = arp_req(MA, IPA, IPB);
+        let s = run(&mut sw, 0, &req);
+        assert_eq!(ports(&s), [1, 2]);
+        assert_eq!(s[0].1, req);
+        assert_eq!(sw.stats().to_gateway, 0);
+        // domB's unicast ARP reply reaches only domA.
+        let mut a = [0u8; 28];
+        a[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+        a[8..14].copy_from_slice(&MB);
+        a[14..18].copy_from_slice(&IPB);
+        a[18..24].copy_from_slice(&MA);
+        a[24..28].copy_from_slice(&IPA);
+        let s = run(&mut sw, 1, &frame(MA, MB, ETHERTYPE_ARP, &a));
+        assert_eq!(ports(&s), [0]);
+    }
+
+    #[test]
+    fn gateway_ip_is_answered_on_the_ingress_port_only() {
+        let mut sw = three();
+        // ARP for 10.0.2.2: the gateway answers domB, nobody else sees the request.
+        let s = run(&mut sw, 1, &arp_req(MB, IPB, GW_IP));
+        assert_eq!(ports(&s), [1]);
+        assert_eq!(s[0].1[0..6], MB);
+        assert_eq!(s[0].1[6..12], GW_MAC);
+        assert_eq!(s[0].1[20..22], [0, 2]);
+        // ICMP echo to the gateway MAC / IP.
+        let mut m = [0u8; 16];
+        m[0] = 8;
+        let c = checksum(&m, 0);
+        m[2..4].copy_from_slice(&c.to_be_bytes());
+        let echo = ip_frame(GW_MAC, MA, PROTO_ICMP, IPA, GW_IP, &m);
+        let s = run(&mut sw, 0, &echo);
+        assert_eq!(ports(&s), [0]);
+        assert_eq!(s[0].1[ETH_HLEN + IP_HLEN], 0, "echo reply");
+        assert_eq!(s[0].1[ETH_HLEN + 12..ETH_HLEN + 16], GW_IP);
+        let (ga, gb) = (sw.gateway_stats(0).unwrap(), sw.gateway_stats(1).unwrap());
+        assert_eq!((ga.icmp_replies, ga.arp_replies), (1, 0));
+        assert_eq!((gb.icmp_replies, gb.arp_replies), (0, 1));
+        assert_eq!(sw.stats().to_gateway, 2);
+        assert_eq!(sw.stats().flooded, 0);
+    }
+
+    fn dhcp_discover(mac: [u8; 6]) -> Vec<u8> {
+        let mut d = vec![0u8; 240 + 4];
+        d[0] = 1;
+        d[1] = 1;
+        d[2] = 6;
+        d[10] = 0x80;
+        d[28..34].copy_from_slice(&mac);
+        d[236..240].copy_from_slice(&DHCP_MAGIC);
+        d[240..243].copy_from_slice(&[53, 1, DHCPDISCOVER]);
+        d[243] = 255;
+        let mut u = vec![0u8; UDP_HLEN];
+        u[0..2].copy_from_slice(&68u16.to_be_bytes());
+        u[2..4].copy_from_slice(&67u16.to_be_bytes());
+        u[4..6].copy_from_slice(&((UDP_HLEN + d.len()) as u16).to_be_bytes());
+        u.extend_from_slice(&d);
+        ip_frame([0xFF; 6], mac, PROTO_UDP, [0; 4], [255; 4], &u)
+    }
+
+    #[test]
+    fn dhcp_gives_each_port_its_own_lease() {
+        let mut sw = three();
+        for (port, mac, ip) in [(0, MA, IPA), (1, MB, IPB)] {
+            let s = run(&mut sw, port, &dhcp_discover(mac));
+            // Offered only to the asking port, and not flooded to the other domains.
+            assert_eq!(ports(&s), [port]);
+            let r = &s[0].1;
+            assert_eq!(r[ETH_HLEN + IP_HLEN + UDP_HLEN + 16..][..4], ip);
+        }
+        assert_eq!(sw.stats().flooded, 0);
+        assert_eq!(sw.gateway_stats(0).unwrap().dhcp_offers, 1);
+        assert_eq!(sw.gateway_stats(1).unwrap().dhcp_offers, 1);
+    }
+
+    #[test]
+    fn ip_for_another_lease_via_the_gateway_is_routed() {
+        let mut sw = three();
+        let f = ip_frame(GW_MAC, MA, PROTO_UDP, IPA, IPB, &[0u8; 12]);
+        let s = run(&mut sw, 0, &f);
+        assert_eq!(ports(&s), [1]);
+        let r = &s[0].1;
+        assert_eq!(r[0..6], MB);
+        assert_eq!(r[6..12], GW_MAC);
+        assert_eq!(r[12..], f[12..]);
+        assert_eq!(sw.stats().routed, 1);
+        // Unknown destination behind the gateway MAC is dropped, not flooded.
+        let f = ip_frame(GW_MAC, MA, PROTO_UDP, IPA, [10, 0, 2, 99], &[0u8; 12]);
+        assert!(run(&mut sw, 0, &f).is_empty());
+        assert_eq!(sw.stats().dropped, 1);
+    }
+
+    #[test]
+    fn tcp_segments_pass_between_domains_unchanged() {
+        let mut sw = three();
+        let _ = run(&mut sw, 0, &arp_req(MA, IPA, IPB));
+        let _ = run(&mut sw, 1, &frame(MA, MB, ETHERTYPE_ARP, &[0u8; 28]));
+        let mut t = [0u8; TCP_HLEN + 14];
+        t[0..2].copy_from_slice(&40000u16.to_be_bytes());
+        t[2..4].copy_from_slice(&9000u16.to_be_bytes());
+        t[12] = 5 << 4;
+        t[13] = TCP_PSH | TCP_ACK;
+        t[TCP_HLEN..].copy_from_slice(b"INTERVM_PONG\r\n");
+        let f = ip_frame(MB, MA, PROTO_TCP, IPA, IPB, &t);
+        let s = run(&mut sw, 0, &f);
+        assert_eq!(ports(&s), [1]);
+        assert_eq!(s[0].1, f);
+        assert!(find(&s[0].1, b"INTERVM_PONG"));
+        // The gateway never saw it.
+        assert_eq!(sw.gateway_stats(0).unwrap().tcp_syn_acks, 0);
+        assert_eq!(sw.stats().to_gateway, 0);
+    }
+
+    #[test]
+    fn spoofed_short_and_unattached_frames_are_dropped() {
+        let mut sw = three();
+        assert!(run(&mut sw, 0, &frame(MC, MB, 0x88B5, b"spoof")).is_empty());
+        assert!(run(&mut sw, 0, &[0u8; 10]).is_empty());
+        assert!(run(&mut sw, 3, &frame(MA, MB, 0x88B5, b"")).is_empty());
+        assert!(run(&mut sw, 9, &frame(MA, MB, 0x88B5, b"")).is_empty());
+        assert!(run(&mut sw, 0, &[0u8; ETH_MAX + 1]).is_empty());
+        // A frame to a MAC learned on the same port is filtered.
+        let _ = run(&mut sw, 0, &frame(MB, MA, 0x88B5, b"x"));
+        assert_eq!(sw.lookup(MA), Some(0));
+        sw.attach(0, MC);
+        assert!(run(&mut sw, 0, &frame(MC, MC, 0x88B5, b"self")).is_empty());
+        assert_eq!(sw.stats().dropped, 6);
+    }
+
+    #[test]
+    fn delivery_error_is_returned() {
+        let mut sw = three();
+        let f = frame([0xFF; 6], MA, 0x88B5, b"x");
+        let r = sw.ingress(0, &f, &mut |p, _| if p == 1 { Err(p) } else { Ok(()) });
+        assert_eq!(r, Err(1));
+    }
+
+    #[test]
+    fn mac_table_evicts_when_full() {
+        let mut sw = NetSwitch::new();
+        for i in 0..MAC_TABLE as u8 + 2 {
+            sw.learn([0x52, 0x54, 0, 0, 1, i], usize::from(i) % SWITCH_PORTS);
+        }
+        assert_eq!(sw.table.iter().flatten().count(), MAC_TABLE);
+        assert_eq!(
+            sw.lookup([0x52, 0x54, 0, 0, 1, MAC_TABLE as u8 + 1]),
+            Some(1)
+        );
+        // A MAC that moves ports follows its newest port.
+        sw.learn([0x52, 0x54, 0, 0, 1, 9], 3);
+        assert_eq!(sw.lookup([0x52, 0x54, 0, 0, 1, 9]), Some(3));
     }
 }

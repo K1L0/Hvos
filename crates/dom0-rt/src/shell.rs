@@ -143,6 +143,14 @@ static LINUX_CMDLINE_NET_PING: &[u8] = b"console=ttyS0,115200 earlyprintk=serial
 /// fetches `http://[IP_ADDRESS]:8080/` with BusyBox `wget` and powers off only if the body was
 /// `HVOS_GW_HTTP_OK` and `wget` exited 0.
 static LINUX_CMDLINE_NET_HTTP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_nethttp=1";
+/// `LINUX_CMDLINE_BLK` plus `hvos_netdesk=a` (card 20.3, `domA`): DHCP lease, then fetch
+/// `INTERVM_PONG` from `domB` (`10.0.2.16:9000`) with BusyBox `nc`; powers off only on success.
+static LINUX_CMDLINE_NET_DESK_A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_netdesk=a";
+/// `hvos_netdesk=b` (card 20.3, `domB`): DHCP lease, then `nc -l -p 9000` serving `INTERVM_PONG`.
+static LINUX_CMDLINE_NET_DESK_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_netdesk=b";
+/// `LINUX_CMDLINE_TERM_DESKTOP` plus `hvos_term_net=1` (card 20.3): `/sbin/init` runs `udhcpc`
+/// before `/bin/hvos-fbterm`, so the shell has a networked `eth0`.
+static LINUX_CMDLINE_TERM_NET: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1";
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
     b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check";
@@ -863,6 +871,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot the term-rootfs guest, serve its DHCP lease, ARP and a TCP/HTTP exchange on [IP_ADDRESS]:8080 through the user-space NetGateway while BusyBox wget fetches it, check clean poweroff, then destroy it",
     },
     CmdSpec {
+        name: "vm-net-desktop",
+        usage: "vm-net-desktop [--self-test]",
+        help: "two networked term-rootfs.img containers (domA left blue, domB right emerald) on a virtual L2 switch + NetGateway; --self-test: both lease via DHCP, domA fetches INTERVM_PONG from domB:9000 over TCP; without it, two live hvos-fbterm terminals until Ctrl+Alt+Q",
+    },
+    CmdSpec {
         name: "vm-keymap-test",
         usage: "vm-keymap-test",
         help: "boot a tiled graphical guest, inject Shift+H,V,O,S, Left and Enter as Set-1 scancodes through the HID bridge and check the guest receives the full QWERTY keymap",
@@ -971,6 +984,60 @@ fn parse_id(s: &str) -> Result<u64, CmdError> {
     s.parse::<u32>()
         .map(u64::from)
         .map_err(|_| CmdError::Msg("no such domain"))
+}
+
+/// dom0's side of the virtual L2 switch (card 20.3): maps desktop panes (switch ports) to domain
+/// ids and moves frames between each domain's virtio-net queues and a `NetSwitch` with
+/// `Hc::DomNetIo`.
+struct NetFabric {
+    sw: net_gw::NetSwitch,
+    ids: [i64; net_gw::SWITCH_PORTS],
+    /// Frames carrying `PONG_TEXT` delivered to each port.
+    pongs: [u32; net_gw::SWITCH_PORTS],
+}
+
+/// Payload `domB` serves on TCP 9000 (`vm-net-desktop --self-test`).
+const PONG_TEXT: &[u8] = b"INTERVM_PONG";
+
+impl NetFabric {
+    fn new() -> Self {
+        NetFabric {
+            sw: net_gw::NetSwitch::new(),
+            ids: [-1; net_gw::SWITCH_PORTS],
+            pongs: [0; net_gw::SWITCH_PORTS],
+        }
+    }
+
+    /// Connects domain `id` (MAC `52:54:00:12:34:<id>`) to `port`.
+    fn bind(&mut self, port: usize, id: i64) -> Result<(), CmdError> {
+        let mac = [0x52, 0x54, 0x00, 0x12, 0x34, id as u8];
+        if !self.sw.attach(port, mac) {
+            return Err(CmdError::Msg("net-desktop: cannot attach switch port"));
+        }
+        self.ids[port] = id;
+        Ok(())
+    }
+
+    /// Forwards every frame the live domains transmitted since the last call.
+    fn pump(&mut self) -> Result<(), CmdError> {
+        let mut rx = [0u8; NET_FRAME_MAX];
+        let NetFabric { sw, ids, pongs } = self;
+        for port in 0..net_gw::SWITCH_PORTS {
+            let id = ids[port];
+            if id < 0 || Dom0Backend::is_dying(id)? {
+                continue;
+            }
+            while let Some(n) = Dom0Backend::net_pop(id, &mut rx)? {
+                sw.ingress(port, &rx[..n], &mut |to, frame| {
+                    if net_gw::find(frame, PONG_TEXT) {
+                        pongs[to] += 1;
+                    }
+                    Dom0Backend::net_push(ids[to], frame)
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct Dom0Backend {
@@ -2690,7 +2757,7 @@ impl Dom0Backend {
             _ => return Err(CmdError::Usage),
         };
         let mut ids = [-1i64; 2];
-        let res = self.run_desktop_live(&mut ids, ticks, false, out);
+        let res = self.run_desktop_live(&mut ids, ticks, false, None, out);
         let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let mut destroy_err = None;
@@ -2880,7 +2947,7 @@ impl Dom0Backend {
 
     /// Spawns the `hvos-fbterm` shell container for window `slot` (0 = `domA` left, blue;
     /// 1 = `domB` right, emerald).
-    fn spawn_term_pane(&mut self, slot: usize) -> Result<i64, CmdError> {
+    fn spawn_term_pane(&mut self, slot: usize, net: bool) -> Result<i64, CmdError> {
         let (name, rect, border): (&[u8], _, _) = if slot == 0 {
             (b"domA", DESK_LEFT, GUI_LEFT_ARGB)
         } else {
@@ -2890,7 +2957,11 @@ impl Dom0Backend {
             name,
             LINUX_DISK_TERM,
             TERM_DISK_MIB,
-            LINUX_CMDLINE_TERM_DESKTOP,
+            if net {
+                LINUX_CMDLINE_TERM_NET
+            } else {
+                LINUX_CMDLINE_TERM_DESKTOP
+            },
             Some((rect, border)),
         )
     }
@@ -2932,6 +3003,184 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-net-desktop [--self-test]` (card 20.3): two networked `term-rootfs.img` containers,
+    /// `domA` left (blue) and `domB` right (emerald), on dom0's virtual L2 switch with the
+    /// `NetGateway` (`[IP_ADDRESS]`). Without `--self-test` they are interactive `hvos-fbterm` terminals
+    /// (each runs `udhcpc` first: `domA` `[IP_ADDRESS]`, `domB` `[IP_ADDRESS]`) under the status bar and
+    /// cursor sprite until `Ctrl+Alt+Q`, so `ping`/`wget`/`nc` work between the panes. With it,
+    /// both lease via DHCP, `domB` serves `INTERVM_PONG` on TCP 9000, `domA` fetches it, and both
+    /// guests power off. The cursor is hidden, the focus cleared and every domain destroyed on
+    /// every path.
+    fn vm_net_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let selftest = match args {
+            [] => false,
+            ["--self-test"] => true,
+            _ => return Err(CmdError::Usage),
+        };
+        let mut ids = [-1i64; 2];
+        let mut fab = NetFabric::new();
+        let res = self.run_net_desktop(&mut ids, &mut fab, selftest, out);
+        let hide = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let mut destroy_err = None;
+        for id in ids.into_iter().filter(|&id| id >= 0) {
+            let r = hc(Hc::DomDestroy, id as u64, 0);
+            if r < 0 {
+                destroy_err = Some(errmsg(r));
+            }
+        }
+        res?;
+        if hide < 0 {
+            return Err(errmsg(hide));
+        }
+        if let Some(e) = destroy_err {
+            return Err(e);
+        }
+        if selftest {
+            let _ = writeln!(out, "HVOS_NET_INTERVM_OK");
+        } else {
+            let _ = writeln!(out, "net-desktop: exited");
+        }
+        Ok(())
+    }
+
+    fn run_net_desktop(
+        &mut self,
+        ids: &mut [i64; 2],
+        fab: &mut NetFabric,
+        selftest: bool,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        if !selftest {
+            let n = self.run_desktop_live(ids, None, true, Some(fab), out)?;
+            let _ = writeln!(out, "net-desktop: {n} loop iterations");
+            Self::print_switch_stats(fab, out);
+            return Ok(());
+        }
+        ids[0] = Self::spawn_linux_guest(
+            b"domA",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_NET_DESK_A,
+            Some((DESK_LEFT, GUI_LEFT_ARGB)),
+        )?;
+        ids[1] = Self::spawn_linux_guest(
+            b"domB",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_NET_DESK_B,
+            Some((DESK_RIGHT, GUI_RIGHT_ARGB)),
+        )?;
+        fab.bind(0, ids[0])?;
+        fab.bind(1, ids[1])?;
+        Self::desk_paint(ids[0], ids[1], None)?;
+        let _ = writeln!(out, "net-desktop: bar drawn for d{} d{}", ids[0], ids[1]);
+        // Both guests run in interleaved slices; every frame they transmit goes through the
+        // switch. The guests power off only after the TCP exchange verified INTERVM_PONG.
+        let mut slices = 0u32;
+        loop {
+            fab.pump()?;
+            let mut live = false;
+            for id in *ids {
+                if Self::is_dying(id)? {
+                    continue;
+                }
+                live = true;
+                let r = hc(Hc::DomUnpause, id as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            if !live {
+                break;
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("net-desktop: guests never powered off"));
+            }
+        }
+        // Frames queued right before the last power-off.
+        let _ = writeln!(
+            out,
+            "net-desktop: both guests powered off after {slices} slices"
+        );
+        Self::print_switch_stats(fab, out);
+        let (ga, gb) = (fab.sw.gateway_stats(0), fab.sw.gateway_stats(1));
+        let (Some(ga), Some(gb)) = (ga, gb) else {
+            return Err(CmdError::Msg("net-desktop: switch ports vanished"));
+        };
+        if fab.sw.lease_ip(0) != Some([10, 0, 2, 15]) || fab.sw.lease_ip(1) != Some([10, 0, 2, 16])
+        {
+            return Err(CmdError::Msg("net-desktop: unexpected lease addresses"));
+        }
+        if ga.dhcp_acks == 0 || gb.dhcp_acks == 0 {
+            return Err(CmdError::Msg("net-desktop: a domain got no DHCP lease"));
+        }
+        let st = fab.sw.stats();
+        if st.unicast == 0 && st.flooded == 0 {
+            return Err(CmdError::Msg("net-desktop: no frame crossed the switch"));
+        }
+        if fab.pongs[0] == 0 {
+            return Err(CmdError::Msg(
+                "net-desktop: INTERVM_PONG never reached domA",
+            ));
+        }
+        if fab.pongs[1] != 0 {
+            return Err(CmdError::Msg(
+                "net-desktop: INTERVM_PONG leaked back to domB",
+            ));
+        }
+        for (port, id) in [(0usize, ids[0]), (1, ids[1])] {
+            let mac = [0x52, 0x54, 0x00, 0x12, 0x34, id as u8];
+            if fab.sw.lookup(mac) != Some(port) {
+                return Err(CmdError::Msg("net-desktop: MAC was never learned"));
+            }
+            let r = hc4(Hc::DomNetIo, id as u64, NET_STATS, NETSTATS_GPA, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            // SAFETY: NETSTATS_GPA is identity-mapped dom0 RAM reserved for a NetStats the
+            // hypervisor just wrote (repr(C), integers and byte arrays only).
+            let ns = unsafe { core::ptr::read_volatile(NETSTATS_GPA as *const NetStats) };
+            if ns.mac != mac || ns.status & 4 == 0 {
+                return Err(CmdError::Msg(
+                    "net-desktop: virtio-net never reached DRIVER_OK",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "net-desktop: port {port} d{id} tx_frames={} rx_frames={} rx_dropped={}",
+                ns.tx_frames, ns.rx_frames, ns.rx_dropped
+            );
+        }
+        Ok(())
+    }
+
+    fn print_switch_stats(fab: &NetFabric, out: &mut dyn Write) {
+        let st = fab.sw.stats();
+        let _ = writeln!(
+            out,
+            "net-desktop: switch unicast={} flooded={} to_gw={} routed={} dropped={} learned={} pong_rx={}",
+            st.unicast, st.flooded, st.to_gateway, st.routed, st.dropped, st.learned, fab.pongs[0]
+        );
+        for port in 0..2 {
+            if let (Some(ip), Some(g)) = (fab.sw.lease_ip(port), fab.sw.gateway_stats(port)) {
+                let _ = writeln!(
+                    out,
+                    "net-desktop: port {port} lease {}.{}.{}.{} offers={} acks={} arp={} echo={}",
+                    ip[0],
+                    ip[1],
+                    ip[2],
+                    ip[3],
+                    g.dhcp_offers,
+                    g.dhcp_acks,
+                    g.arp_replies,
+                    g.icmp_replies
+                );
+            }
+        }
+    }
+
     fn run_term_desktop(
         &mut self,
         ids: &mut [i64; 2],
@@ -2939,12 +3188,12 @@ impl Dom0Backend {
         out: &mut dyn Write,
     ) -> Result<(), CmdError> {
         if !selftest {
-            let n = self.run_desktop_live(ids, None, true, out)?;
+            let n = self.run_desktop_live(ids, None, true, None, out)?;
             let _ = writeln!(out, "term-desktop: {n} loop iterations");
             return Ok(());
         }
-        ids[0] = self.spawn_term_pane(0)?;
-        ids[1] = self.spawn_term_pane(1)?;
+        ids[0] = self.spawn_term_pane(0, false)?;
+        ids[1] = self.spawn_term_pane(1, false)?;
         Self::run_term_selftest(ids[0], ids[1], out)
     }
 
@@ -3141,9 +3390,9 @@ impl Dom0Backend {
     }
 
     /// Spawns the pane for window `slot` (0 = left, 1 = right).
-    fn spawn_pane(&mut self, slot: usize, term: bool) -> Result<i64, CmdError> {
+    fn spawn_pane(&mut self, slot: usize, term: bool, net: bool) -> Result<i64, CmdError> {
         if term {
-            return self.spawn_term_pane(slot);
+            return self.spawn_term_pane(slot, net);
         }
         if slot == 0 {
             self.spawn_linux_app(
@@ -3165,6 +3414,7 @@ impl Dom0Backend {
         ids: &mut [i64; 2],
         ticks: Option<u32>,
         term: bool,
+        mut fabric: Option<&mut NetFabric>,
         out: &mut dyn Write,
     ) -> Result<u32, CmdError> {
         let show = |x: i32, y: i32| {
@@ -3172,8 +3422,13 @@ impl Dom0Backend {
             let r = hc3(Hc::DomSetFocus, pos, FOCUS_DRAW_CURSOR, 1);
             if r < 0 { Err(errmsg(r)) } else { Ok(()) }
         };
-        ids[0] = self.spawn_pane(0, term)?;
-        ids[1] = self.spawn_pane(1, term)?;
+        let net = fabric.is_some();
+        ids[0] = self.spawn_pane(0, term, net)?;
+        ids[1] = self.spawn_pane(1, term, net)?;
+        if let Some(f) = fabric.as_deref_mut() {
+            f.bind(0, ids[0])?;
+            f.bind(1, ids[1])?;
+        }
         let mut br = HidBridge::new([(ids[0] as u64, DESK_LEFT), (ids[1] as u64, DESK_RIGHT)]);
         br.focus_slot(0)?;
         Self::desk_paint(ids[0], ids[1], br.focus)?;
@@ -3192,7 +3447,10 @@ impl Dom0Backend {
                     if r < 0 {
                         return Err(errmsg(r));
                     }
-                    ids[slot] = self.spawn_pane(slot, term)?;
+                    ids[slot] = self.spawn_pane(slot, term, net)?;
+                    if let Some(f) = fabric.as_deref_mut() {
+                        f.bind(slot, ids[slot])?;
+                    }
                     br.win[slot].0 = ids[slot] as u64;
                     if br.focus == Some(slot) {
                         br.focus_slot(slot)?;
@@ -3204,8 +3462,11 @@ impl Dom0Backend {
                 if r < 0 {
                     return Err(errmsg(r));
                 }
-                // Poll live host input on every slice.
+                // Poll live host input on every slice, and move the network frames.
                 br.pump_host()?;
+                if let Some(f) = fabric.as_deref_mut() {
+                    f.pump()?;
+                }
                 if br.exit {
                     break;
                 }
@@ -4090,6 +4351,7 @@ impl Backend for Dom0Backend {
             "vm-net-probe" => self.vm_net_probe(args, out),
             "vm-net-ping" => self.vm_net_ping(args, out),
             "vm-net-http" => self.vm_net_http(args, out),
+            "vm-net-desktop" => self.vm_net_desktop(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),

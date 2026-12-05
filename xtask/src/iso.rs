@@ -1184,6 +1184,16 @@ echo HVOS_BLK_SWITCH_OK
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 case " $(cat /proc/cmdline) " in
   *" hvos_fbterm=2 "*)
+    case " $(cat /proc/cmdline) " in
+      *" hvos_term_net=1 "*)
+        # Card 20.3: networked terminal; lease from dom0's virtual switch before the shell.
+        ifconfig lo 127.0.0.1 up
+        i=0
+        while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+        ifconfig eth0 up
+        udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || echo HVOS_NET_GUEST_FAIL
+        ;;
+    esac
     exp=--expect
     case " $(cat /proc/cmdline) " in
       *" hvos_term_free=1 "*) exp= ;;
@@ -1236,6 +1246,46 @@ case " $(cat /proc/cmdline) " in
       cat /tmp/http.out
       if [ "$(cat /tmp/http.out)" = HVOS_GW_HTTP_OK ]; then
         echo HVOS_NET_GUEST_HTTP_OK
+        sync
+        exec poweroff -f
+      fi
+    fi
+    echo HVOS_NET_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_netdesk=b "*)
+    # Card 20.3 domB: DHCP lease (10.0.2.16), then serve INTERVM_PONG on TCP 9000 to domA.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || echo HVOS_NET_GUEST_FAIL
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script; then
+      echo HVOS_NET_GUEST_LISTEN
+      echo INTERVM_PONG | nc -l -p 9000 >/tmp/req.out
+      if [ "$(cat /tmp/req.out)" = PING ]; then
+        echo HVOS_NET_GUEST_SERVED_OK
+        sync
+        exec poweroff -f
+      fi
+    fi
+    echo HVOS_NET_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_netdesk=a "*)
+    # Card 20.3 domA: DHCP lease (10.0.2.15), then fetch INTERVM_PONG from domB (10.0.2.16:9000).
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || echo HVOS_NET_GUEST_FAIL
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script; then
+      i=0
+      while [ $i -lt 90 ]; do
+        echo PING | nc -w 5 10.0.2.16 9000 >/tmp/pong.out 2>/dev/null && break
+        i=$((i+1))
+        sleep 1
+      done
+      if [ "$(cat /tmp/pong.out)" = INTERVM_PONG ]; then
+        echo HVOS_NET_GUEST_INTERVM_OK
         sync
         exec poweroff -f
       fi

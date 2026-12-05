@@ -9,8 +9,9 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 
 ## Architecture notes
 - **Modern PCI `virtio-net` (`1af4:1041`, 20.0):** Implemented in `crates/virtio-modern/src/net.rs` with 2 queues (`0 = rxq`, `1 = txq`), `VIRTIO_NET_F_MAC` (`bit 5`) + `VIRTIO_NET_F_STATUS` (`bit 16`), 12-byte `virtio_net_hdr_v1` header stripping/prepending, and deterministic per-domain MAC `52:54:00:12:34:<dom_id>`. Exposed to `dom0` via `Hc::DomNetIo = 36` (`NET_TX_POP` / `NET_RX_PUSH` / `NET_STATS`).
-- **User-Space Gateway Stack (`crates/virtio-modern/src/net_gw.rs`, 20.1–20.2):** Pure `no_std`, heap-free (`#[path]`-included in `dom0-rt`) Ethernet/ARP/IPv4/ICMP/UDP/DHCP + minimal single-connection TCP state machine answering `10.0.2.2` (`52:54:00:12:34:02`):
+- **User-Space Gateway Stack (`crates/virtio-modern/src/net_gw.rs`, 20.1–20.2):** Pure `no_std`, heap-free (`#[path]`-included in `dom0-rt`) Ethernet/ARP/IPv4/ICMP/UDP/DHCP + minimal single-connection TCP state machine answering `10.0.2.2` (`52:54:00:12:35:02` since 20.3; domain MACs are `52:54:00:12:34:<dom_id>` and dom ids start at 2):
   - **DHCP (`UDP 67/68`):** Assigns `10.0.2.<14 + slot>` (`/24`), router `10.0.2.2`, DNS `10.0.2.3`.
   - **ARP & ICMP:** Answers ARP `who-has 10.0.2.2` and ICMP Echo Request (`ping`).
   - **TCP (`10.0.2.2:8080`):** Completes 3-way handshake (`SYN`/`SYN-ACK`/`ACK`), responds to `GET /` with `HTTP/1.0 200 OK\r\nContent-Length: 16\r\n\r\nHVOS_GW_HTTP_OK\n`, and handles `FIN` cleanly.
 - **Virtual L2 Switch & `vm-net-desktop` (20.3):** `dom0` maintains a 4-port MAC learning/forwarding table across active domains + the `10.0.2.2` gateway so two microVMs (`10.0.2.15` and `10.0.2.16`) can communicate directly over standard IPv4/TCP sockets.
+  - Implementation: `NetSwitch` in `net_gw.rs` (per-port `NetGateway`, learned MAC table, flood/unicast/gateway/route rules, host unit tests); dom0's `NetFabric` pumps `Hc::DomNetIo` frames through it. `vm-net-desktop` (interactive: two networked `hvos-fbterm` panes until `Ctrl+Alt+Q`; `--self-test`: `domA` fetches `INTERVM_PONG` from `domB` `nc -l -p 9000`). See docs/DECISIONS.md (20.3).
