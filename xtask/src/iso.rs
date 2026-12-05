@@ -488,10 +488,31 @@ const TERM_STAMP: &str = "20010909014640";
 const TERM_EPOCH: &str = "1000000000";
 const TERM_UUID: &str = "6b8b4567-327b-43c6-943c-986966334873";
 const TERM_RELEASE: &str = "HVOS-TERM 19.0 block-rootfs\n";
-const TERM_APPLETS: [&str; 15] = [
+const TERM_APPLETS: [&str; 22] = [
     "sh", "ls", "cat", "echo", "uname", "ps", "free", "grep", "mount", "umount", "sync", "sleep",
-    "poweroff", "halt", "mkdir",
+    "poweroff", "halt", "mkdir", "udhcpc", "ip", "ifconfig", "route", "ping", "wget", "nc",
 ];
+/// `/usr/share/udhcpc/default.script` (card 20.1): BusyBox `udhcpc` runs it on every lease event.
+/// Plain `ifconfig`/`route` calls (ioctls) configure `eth0`; `$subnet`, `$router` and `$dns` come
+/// from the gateway's DHCPACK.
+const UDHCPC_SCRIPT: &str = r#"#!/bin/sh
+case "$1" in
+  deconfig)
+    ifconfig "$interface" 0.0.0.0 up
+    ;;
+  bound|renew)
+    ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+    for r in $router; do
+      route add default gw "$r" dev "$interface"
+      break
+    done
+    : > /etc/resolv.conf
+    for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+    echo "HVOS_NET_BOUND $interface $ip router=$router dns=$dns"
+    ;;
+esac
+exit 0
+"#;
 /// Framebuffer terminal emulator for the block rootfs (card 19.1), installed as `/bin/hvos-fbterm`.
 /// Self-contained static binary (raw syscalls, no libc: the host has no musl toolchain, and
 /// `gcc -nostdlib` keeps it ~17 KiB like the other guest helpers). Opens `/dev/dri/card0`
@@ -1185,6 +1206,26 @@ case " $(cat /proc/cmdline) " in
     exec sleep 3600
     ;;
 esac
+case " $(cat /proc/cmdline) " in
+  *" hvos_netping=1 "*)
+    # Card 20.1: DHCP lease from dom0's gateway, then ping the gateway.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || echo HVOS_NET_GUEST_FAIL
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script \
+        && ping -c 2 -W 5 10.0.2.2 >/tmp/ping.out 2>&1; then
+      cat /tmp/ping.out
+      if grep -q '0% packet loss' /tmp/ping.out; then
+        echo HVOS_NET_GUEST_PING_OK
+        sync
+        exec poweroff -f
+      fi
+    fi
+    echo HVOS_NET_GUEST_FAIL
+    exec sleep 3600
+    ;;
+esac
 ok=1
 grep -q '^/dev/vda / ext4 ' /proc/mounts && echo HVOS_BLK_ROOT_VDA || ok=0
 rel=$(cat /etc/hvos-term-release) && [ -n "$rel" ] && echo "HVOS_BLK_RELEASE $rel" || ok=0
@@ -1255,6 +1296,7 @@ CONFIG_NETDEVICES=y
 CONFIG_NET_CORE=y
 CONFIG_PACKET=y
 CONFIG_VIRTIO_NET=y
+CONFIG_INET=y
 ";
 
 fn nonempty(path: &str) -> bool {
@@ -2025,17 +2067,36 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     let release = format!("{stage}/hvos-term-release");
     let init = format!("{stage}/init");
     let fbterm = format!("{stage}/hvos-fbterm");
+    let udhcpc_script = format!("{stage}/udhcpc-default.script");
     fs::write(&fbterm, build_gfx_demo("hvos-fbterm", FBTERM_C)?)
         .map_err(|e| format!("failed to write {fbterm}: {e}"))?;
+    fs::write(&udhcpc_script, UDHCPC_SCRIPT)
+        .map_err(|e| format!("failed to write {udhcpc_script}: {e}"))?;
     fs::write(&release, TERM_RELEASE).map_err(|e| format!("failed to write {release}: {e}"))?;
     fs::write(&init, TERM_INIT).map_err(|e| format!("failed to write {init}: {e}"))?;
-    for (f, mode) in [(&release, 0o644), (&init, 0o755), (&fbterm, 0o755)] {
+    for (f, mode) in [
+        (&release, 0o644),
+        (&init, 0o755),
+        (&fbterm, 0o755),
+        (&udhcpc_script, 0o755),
+    ] {
         fs::set_permissions(f, fs::Permissions::from_mode(mode))
             .map_err(|e| format!("failed to chmod {f}: {e}"))?;
     }
     let mut cmds = format!("set_current_time {TERM_STAMP}\n");
     for d in [
-        "bin", "sbin", "etc", "dev", "proc", "sys", "mnt", "tmp", "root",
+        "bin",
+        "sbin",
+        "etc",
+        "dev",
+        "proc",
+        "sys",
+        "mnt",
+        "tmp",
+        "root",
+        "usr",
+        "usr/share",
+        "usr/share/udhcpc",
     ] {
         cmds.push_str(&format!("mkdir {d}\n"));
     }
@@ -2046,6 +2107,9 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     cmds.push_str(&format!("write {release} etc/hvos-term-release\n"));
     cmds.push_str(&format!("write {init} sbin/init\n"));
     cmds.push_str(&format!("write {fbterm} bin/hvos-fbterm\n"));
+    cmds.push_str(&format!(
+        "write {udhcpc_script} usr/share/udhcpc/default.script\n"
+    ));
     let script = format!("{path}.cmds");
     fs::write(&script, cmds).map_err(|e| format!("failed to write {script}: {e}"))?;
 

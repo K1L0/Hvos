@@ -15,6 +15,11 @@ use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, Viewpo
 mod virtio_input;
 
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
+/// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
+/// includes the file by path like `virtio_input`.
+#[path = "../../virtio-modern/src/net_gw.rs"]
+#[allow(dead_code)]
+mod net_gw;
 use hv_abi::{NET_FRAME_MAX, NET_RX_PUSH, NET_STATS, NET_TX_POP, NetStats};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, LineEditor, Outcome};
 
@@ -130,6 +135,10 @@ static LINUX_CMDLINE_TERM_DESKTOP: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 /// `eth0`) and powers off only if `dom0` answered.
 static LINUX_CMDLINE_NET: &[u8] =
     b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_net=1";
+/// `LINUX_CMDLINE_BLK` plus `hvos_netping=1` (card 20.1): the rootfs `/sbin/init` brings `eth0` up,
+/// gets a DHCP lease with `udhcpc`, runs `ping -c 2` against the gateway and powers off only if
+/// BusyBox reported `0% packet loss`.
+static LINUX_CMDLINE_NET_PING: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_netping=1";
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
     b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check";
@@ -838,6 +847,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-net-probe",
         usage: "vm-net-probe",
         help: "boot the real guest with a virtio-net eth0, drain its raw TX frame and inject an RX frame through Hc::DomNetIo, check clean poweroff, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-net-ping",
+        usage: "vm-net-ping",
+        help: "boot the term-rootfs guest, serve its DHCP lease, ARP and ICMP echo through the user-space NetGateway over Hc::DomNetIo while it pings 10.0.2.2, check clean poweroff, then destroy it",
     },
     CmdSpec {
         name: "vm-keymap-test",
@@ -1673,6 +1687,135 @@ impl Dom0Backend {
             return Err(CmdError::Msg("net probe: device counters disagree"));
         }
         Ok((st, drained))
+    }
+
+    /// `vm-net-ping` (card 20.1): boots the block-backed `term-rootfs.img` guest with
+    /// `hvos_netping=1`. Its `/sbin/init` runs BusyBox `udhcpc` on `eth0` (lease `10.0.2.15`,
+    /// router `10.0.2.2`, DNS `10.0.2.3`) and `ping -c 2 10.0.2.2`, and powers off only when
+    /// `ping` reported `0% packet loss`. dom0 plays the network: every frame the guest transmits
+    /// goes through a `NetGateway` (ARP, DHCP, ICMP echo) and the reply is injected with
+    /// `Hc::DomNetIo`. dom0 cannot read guest output, so success is the clean power-off plus
+    /// the gateway's own counters (DHCPOFFER, DHCPACK, ARP reply, two echo replies).
+    fn vm_net_ping(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = Self::spawn_linux_guest(
+            b"netping",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_NET_PING,
+            None,
+        )?;
+        let res = Self::run_net_ping(id);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let (gw, st) = res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let s = gw.stats();
+        let ip = gw.lease_ip();
+        let _ = writeln!(
+            out,
+            "net: lease {}.{}.{}.{} gw {}.{}.{}.{} offers={} acks={} arp={} echo={} tx_frames={} rx_frames={}",
+            ip[0],
+            ip[1],
+            ip[2],
+            ip[3],
+            net_gw::GW_IP[0],
+            net_gw::GW_IP[1],
+            net_gw::GW_IP[2],
+            net_gw::GW_IP[3],
+            s.dhcp_offers,
+            s.dhcp_acks,
+            s.arp_replies,
+            s.icmp_replies,
+            st.tx_frames,
+            st.rx_frames
+        );
+        let _ = writeln!(out, "HVOS_NET_DHCP_PING_OK");
+        Ok(())
+    }
+
+    /// Injects `frame` into domain `id`'s receive queue. A full ring (`Busy`) drops the frame:
+    /// the guest's DHCP/ARP/ping retransmissions recover it.
+    fn net_push(id: i64, frame: &[u8]) -> Result<(), CmdError> {
+        if frame.len() > NET_FRAME_MAX {
+            return Err(CmdError::Msg("net: oversized gateway frame"));
+        }
+        // SAFETY: NETFRAME_GPA is identity-mapped dom0 RAM reserved for one frame, and
+        // `frame` (at most NET_FRAME_MAX bytes) does not overlap it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), NETFRAME_GPA as *mut u8, frame.len())
+        };
+        let r = hc4(
+            Hc::DomNetIo,
+            id as u64,
+            NET_RX_PUSH,
+            NETFRAME_GPA,
+            frame.len() as u64,
+        );
+        if r < 0 && r != hv_abi::Errno::Busy as i64 {
+            return Err(errmsg(r));
+        }
+        Ok(())
+    }
+
+    /// Drives the `vm-net-ping` guest to power-off, answering its frames with a `NetGateway`
+    /// (slot 1: lease `10.0.2.15`). Returns the gateway and the final `NetStats`.
+    fn run_net_ping(id: i64) -> Result<(net_gw::NetGateway, NetStats), CmdError> {
+        let mac = [0x52, 0x54, 0x00, 0x12, 0x34, id as u8];
+        let mut gw = net_gw::NetGateway::new(1);
+        let mut rx = [0u8; NET_FRAME_MAX];
+        let mut reply = [0u8; NET_FRAME_MAX];
+        let mut slices = 0u32;
+        loop {
+            while let Some(n) = Self::net_pop(id, &mut rx)? {
+                if n >= 14
+                    && rx[6..12] == mac
+                    && let Some(len) = gw.handle(&rx[..n], &mut reply)
+                {
+                    Self::net_push(id, &reply[..len])?;
+                }
+            }
+            if Self::is_dying(id)? {
+                break;
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("net ping: guest never powered off"));
+            }
+        }
+        let s = gw.stats();
+        if s.dhcp_offers == 0 || s.dhcp_acks == 0 {
+            return Err(CmdError::Msg("net ping: no DHCP lease was served"));
+        }
+        if s.arp_replies == 0 {
+            return Err(CmdError::Msg("net ping: gateway ARP was never resolved"));
+        }
+        if s.icmp_replies < 2 {
+            return Err(CmdError::Msg("net ping: fewer than two echo replies sent"));
+        }
+        let r = hc4(Hc::DomNetIo, id as u64, NET_STATS, NETSTATS_GPA, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        // SAFETY: NETSTATS_GPA is identity-mapped dom0 RAM reserved for a NetStats the
+        // hypervisor just wrote (repr(C), integers and byte arrays only).
+        let st = unsafe { core::ptr::read_volatile(NETSTATS_GPA as *const NetStats) };
+        if st.mac != mac || st.status & 4 == 0 {
+            return Err(CmdError::Msg(
+                "net ping: virtio-net never reached DRIVER_OK",
+            ));
+        }
+        if st.rx_dropped != 0 {
+            return Err(CmdError::Msg("net ping: device dropped gateway frames"));
+        }
+        Ok((gw, st))
     }
 
     /// `vm-fbterm-render-test` (card 19.1): boots the block-backed `term-rootfs.img` with
@@ -3884,6 +4027,7 @@ impl Backend for Dom0Backend {
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
             "vm-net-probe" => self.vm_net_probe(args, out),
+            "vm-net-ping" => self.vm_net_ping(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),
