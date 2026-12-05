@@ -38,3 +38,6 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 - `/bin/hvos-fbterm` draws into a DRM dumb buffer on the per-domain virtio-gpu and calls `DIRTYFB`, so the existing viewport/`RESOURCE_FLUSH` path scales it into its tile with the trust border; nothing new in the compositor. dom0 uses the per-domain flushed-pixel count (`VIEWPORT_QUERY`) to know a terminal is listening and that typing changed the screen (`vm-fbterm-render-test`, `vm-fbterm-shell-test`).
 - `vm-term-desktop [--self-test]` places two such terminals at the `vm-desktop` tiles with focus-highlighted borders. See docs/GUI_TERM.md.
 - `scripts/gate-19.4.sh` runs the Batch 18-19 regressions (p180, p183, p190-p193) three at a time.
+
+## Batch 20: networked desktop (cards 20.0-20.3)
+- No compositor ABI change. `vm-net-desktop` places two `hvos-fbterm` panes at the `vm-desktop` tiles (left (20, 48, 600, 700), right (660, 48, 600, 700)) under the status bar and cursor sprite, exactly like `vm-term-desktop`; the networking runs in dom0 (`NetFabric` pumps `Hc::DomNetIo = 36` frames through the `NetSwitch` each slice). The interactive mode (no `--self-test`) is only smoke-tested. See docs/NET.md and docs/GUI_TERM.md.

@@ -140,7 +140,7 @@ static LINUX_CMDLINE_NET: &[u8] =
 /// BusyBox reported `0% packet loss`.
 static LINUX_CMDLINE_NET_PING: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_netping=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_nethttp=1` (card 20.2): like `hvos_netping=1`, but the guest
-/// fetches `http://[IP_ADDRESS]:8080/` with BusyBox `wget` and powers off only if the body was
+/// fetches `http://10.0.2.2:8080/` with BusyBox `wget` and powers off only if the body was
 /// `HVOS_GW_HTTP_OK` and `wget` exited 0.
 static LINUX_CMDLINE_NET_HTTP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_nethttp=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_netdesk=a` (card 20.3, `domA`): DHCP lease, then fetch
@@ -868,7 +868,7 @@ const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "vm-net-http",
         usage: "vm-net-http",
-        help: "boot the term-rootfs guest, serve its DHCP lease, ARP and a TCP/HTTP exchange on [IP_ADDRESS]:8080 through the user-space NetGateway while BusyBox wget fetches it, check clean poweroff, then destroy it",
+        help: "boot the term-rootfs guest, serve its DHCP lease, ARP and a TCP/HTTP exchange on 10.0.2.2:8080 through the user-space NetGateway while BusyBox wget fetches it, check clean poweroff, then destroy it",
     },
     CmdSpec {
         name: "vm-net-desktop",
@@ -1814,7 +1814,7 @@ impl Dom0Backend {
     }
 
     /// `vm-net-http` (card 20.2): like `vm-net-ping`, but the guest (`hvos_nethttp=1`) gets its
-    /// DHCP lease and then runs `wget -q -O - http://[IP_ADDRESS]:8080/`. It powers off only if
+    /// DHCP lease and then runs `wget -q -O - http://10.0.2.2:8080/`. It powers off only if
     /// `wget` exited 0 and printed `HVOS_GW_HTTP_OK`. dom0 serves the TCP handshake, the HTTP
     /// response and the FIN exchange with its `NetGateway`; success is the clean power-off plus
     /// the gateway counters (SYN-ACK, response, connection closed both ways, no RST).
@@ -3005,8 +3005,8 @@ impl Dom0Backend {
 
     /// `vm-net-desktop [--self-test]` (card 20.3): two networked `term-rootfs.img` containers,
     /// `domA` left (blue) and `domB` right (emerald), on dom0's virtual L2 switch with the
-    /// `NetGateway` (`[IP_ADDRESS]`). Without `--self-test` they are interactive `hvos-fbterm` terminals
-    /// (each runs `udhcpc` first: `domA` `[IP_ADDRESS]`, `domB` `[IP_ADDRESS]`) under the status bar and
+    /// `NetGateway` (`10.0.2.2`). Without `--self-test` they are interactive `hvos-fbterm` terminals
+    /// (each runs `udhcpc` first: `domA` `10.0.2.15`, `domB` `10.0.2.16`) under the status bar and
     /// cursor sprite until `Ctrl+Alt+Q`, so `ping`/`wget`/`nc` work between the panes. With it,
     /// both lease via DHCP, `domB` serves `INTERVM_PONG` on TCP 9000, `domA` fetches it, and both
     /// guests power off. The cursor is hidden, the focus cleared and every domain destroyed on

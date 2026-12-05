@@ -15,3 +15,12 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
   - **TCP (`10.0.2.2:8080`):** Completes 3-way handshake (`SYN`/`SYN-ACK`/`ACK`), responds to `GET /` with `HTTP/1.0 200 OK\r\nContent-Length: 16\r\n\r\nHVOS_GW_HTTP_OK\n`, and handles `FIN` cleanly.
 - **Virtual L2 Switch & `vm-net-desktop` (20.3):** `dom0` maintains a 4-port MAC learning/forwarding table across active domains + the `10.0.2.2` gateway so two microVMs (`10.0.2.15` and `10.0.2.16`) can communicate directly over standard IPv4/TCP sockets.
   - Implementation: `NetSwitch` in `net_gw.rs` (per-port `NetGateway`, learned MAC table, flood/unicast/gateway/route rules, host unit tests); dom0's `NetFabric` pumps `Hc::DomNetIo` frames through it. `vm-net-desktop` (interactive: two networked `hvos-fbterm` panes until `Ctrl+Alt+Q`; `--self-test`: `domA` fetches `INTERVM_PONG` from `domB` `nc -l -p 9000`). See docs/DECISIONS.md (20.3).
+
+## Commands (dom0> shell)
+- `vm-net-probe` (20.0): boots the Linux microVM, `/bin/net-probe` exchanges raw AF_PACKET frames over `Hc::DomNetIo = 36`; prints `HVOS_NET_PROBE_OK`.
+- `vm-net-ping` (20.1): guest `udhcpc` leases 10.0.2.15 from `NetGateway`, ARPs 10.0.2.2 and runs `ping -c 2 10.0.2.2`; dom0 needs a clean poweroff plus gateway counters (offer, ack, arp, 2 echo replies); prints `HVOS_NET_DHCP_PING_OK`.
+- `vm-net-http` (20.2): guest `wget -q -O - http://10.0.2.2:8080/` must return `HVOS_GW_HTTP_OK`; dom0 also checks the SYN-ACK/HTTP/close counters; prints `HVOS_NET_TCP_HTTP_OK`.
+- `vm-net-desktop [--self-test]` (20.3): two networked `term-rootfs.img` guests, `domA` (10.0.2.15, left) and `domB` (10.0.2.16, right), on the `NetSwitch` + `NetFabric`. `--self-test` runs `domB` `nc -l -p 9000` serving `INTERVM_PONG` and `domA` fetching it, then destroys both domains and prints `HVOS_NET_INTERVM_OK`.
+- Test status: interactive `vm-net-desktop` (without `--self-test`) is only smoke-tested (it boots and both panes lease via DHCP); it has not been verified by a human. All other Batch 20 commands are covered by gates 20.0-20.3 and the 20.4 parallel regression (p200-p203, plus p190/p193).
+- Host tests: `NetGateway` (10 tests) and `NetSwitch` (11 tests) live in `crates/virtio-modern/src/net_gw.rs`.
+- Regression (20.4): `scripts/gate-20.4.sh` checks that NET/GUI_TERM/COMPOSITOR/VIRTIO/ABI/DOM0 mention Batch 20 and runs p190, p193, p200-p203 three at a time against one ISO.

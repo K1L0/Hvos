@@ -129,3 +129,10 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - `vm-fbterm-shell-test` (19.2): `hvos_fbterm=2`; waits until `flushed_px > 0` (shell listening), types `echo HVOS_SHELL_EXEC_OK` + Enter through `DomSendInput` key ops (2 slices between keys), requires a clean guest power-off (the guest checks the output row) and more flushed pixels than before typing, destroys the domain, prints `HVOS_FBTERM_SHELL_OK`.
 - `vm-term-desktop [--self-test]` (19.3): two `hvos_fbterm=2 hvos_term_free=1` terminals side by side under the bar and cursor. No arguments: live loop (respawn on shell exit, `Ctrl+Alt+Q` exits, prints `term-desktop: exited`). `--self-test`: scripted session, prints `HVOS_TERM_DESKTOP_OK`. Cursor hidden, focus cleared and both domains destroyed on every path; `mem` free frames identical.
 - `scripts/gate-19.4.sh` (19.4) runs the Batch 18-19 regressions (p180, p183, p190-p193) three at a time. Details: docs/GUI_TERM.md.
+
+## Batch 20 commands (virtio-net and inter-VM networking)
+- `vm-net-probe` (20.0): raw-frame probe over `Hc::DomNetIo = 36`; prints `HVOS_NET_PROBE_OK`.
+- `vm-net-ping` (20.1): DHCP lease, ARP and `ping -c 2 10.0.2.2` served by dom0's `NetGateway`; prints `HVOS_NET_DHCP_PING_OK`.
+- `vm-net-http` (20.2): `wget` of `http://10.0.2.2:8080/` from the user-space TCP endpoint; prints `HVOS_NET_TCP_HTTP_OK`.
+- `vm-net-desktop [--self-test]` (20.3): two networked terminal guests on the `NetSwitch` (`NetFabric` pumps frames each slice); `--self-test` prints `HVOS_NET_INTERVM_OK`. The interactive mode (no `--self-test`) is smoke-tested only, not human-verified. Each command destroys its domains; `mem` free frames are identical before and after.
+- `scripts/gate-20.4.sh` runs the Batch 19-20 regressions (p190, p193, p200-p203) three at a time. Details: docs/NET.md.
