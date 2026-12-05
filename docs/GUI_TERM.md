@@ -20,3 +20,6 @@ Gates check these strings on ttyS0. dom0 cannot read guest output, so the dom0 s
 ## Batch 20: networked terminals (cards 20.0-20.3)
 - `vm-net-desktop [--self-test]` reuses the Batch 19 terminal desktop with networking: `domA` (left) and `domB` (right) run `/bin/hvos-fbterm` over `term-rootfs.img`, each runs `udhcpc` first (leases 10.0.2.15 and 10.0.2.16) and talks through dom0's `NetSwitch` + `NetGateway` (10.0.2.2), so `ping`, `wget` and `nc` work between the panes. Without `--self-test` it runs until `Ctrl+Alt+Q`; that interactive mode is only smoke-tested (boots and leases), not human-verified. `--self-test` is headless (`domB` serves `INTERVM_PONG` on TCP 9000, `domA` fetches it) and prints `HVOS_NET_INTERVM_OK`. See docs/NET.md.
 - `scripts/gate-20.4.sh` runs the Batch 19-20 regressions (p190, p193, p200-p203) three at a time.
+
+## Batch 21: uplink terminals (cards 21.0-21.3)
+- Batch 21 adds `vm-net-desktop --uplink-test`: the Batch 20 `domA`/`domB` terminal guests (init tokens `hvos_uplink_desk=a|b`) run inter-VM TCP 9000 and outbound ping / HTTP via the `NetSwitch` host uplink at the same time; prints `HVOS_UPLINK_DESKTOP_OK`. Plain interactive `vm-net-desktop` (no flags) enables the uplink automatically when a host NIC exists but is not verified by hand. See docs/UPLINK.md.

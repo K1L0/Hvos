@@ -25,3 +25,8 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 - Host tests: `NetGateway` (10 tests) and `NetSwitch` (11 tests) live in `crates/virtio-modern/src/net_gw.rs`.
 - Regression (20.4): `scripts/gate-20.4.sh` checks that NET/GUI_TERM/COMPOSITOR/VIRTIO/ABI/DOM0 mention Batch 20 and runs p190, p193, p200-p203 three at a time against one ISO.
 - Uplink (21.1): `NetSwitch::enable_uplink(mac, gw_mac)` adds `PORT_UPLINK`; guest IPv4 to `GW_MAC` leaves via the host NIC with source MAC rewritten and `guest_ip -> (port, mac)` recorded, ARP for off-switch IPs is proxied with `GW_MAC`, replies are translated back. `vm-uplink-ping` (guest `hvos_uplink_ping=1`) pings `10.0.2.2` through it. Uplink off = behaviour above unchanged. See docs/UPLINK.md, docs/DECISIONS.md (21.1).
+
+## Batch 21: host uplink (cards 21.0-21.3)
+- Batch 21 adds an optional host uplink to the `NetSwitch`: `PORT_UPLINK` in `crates/virtio-modern/src/net_gw.rs` does L2 MAC-NAT (guest source MAC rewritten to the uplink NIC MAC, `guest_ip -> (port, mac)` table of 8 entries) plus proxy ARP (`GW_MAC`) for off-switch IPs. The uplink is a legacy `virtio-net` PCI NIC (`1af4:1000`) driven by the hypervisor (`crates/kernel/src/host_net.rs`) and reached from dom0 with `Hc::HostNetIo = 37`; QEMU provides it with `-netdev user,id=net0` plus a `guestfwd=tcp:...:80` host responder (`xtask/src/qemu.rs`).
+- Commands: `host-net-probe`, `vm-uplink-ping`, `vm-uplink-http`, `vm-net-desktop [--self-test|--uplink-test]`. Interactive `vm-net-desktop` without flags is not verified by hand. Details: docs/UPLINK.md.
+- Regression (21.4): `scripts/gate-21.4.sh` runs p201, p203, p210-p213 three at a time.

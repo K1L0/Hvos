@@ -168,3 +168,6 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 - Gateway constants (`crates/virtio-modern/src/net_gw.rs`): `GW_IP` 10.0.2.2, `DNS_IP` 10.0.2.3, netmask /24, `GW_MAC = 52:54:00:12:35:02` (not `...:34:02`, which collides with the first guest, d2), lease `10.0.2.<14 + slot>`, TCP port 8080 answering `HTTP/1.0 200 OK` / `HVOS_GW_HTTP_OK`.
 - `NetSwitch`: 4 ports, 8-entry MAC table; port `n` leases `10.0.2.<15 + n>` (`domA` 10.0.2.15, `domB` 10.0.2.16). No guest-visible ABI beyond virtio-net itself.
 - dom0 commands: `vm-net-probe`, `vm-net-ping`, `vm-net-http`, `vm-net-desktop [--self-test]` (interactive mode is smoke-tested only). See docs/NET.md.
+
+## Batch 21 summary (cards 21.0-21.3)
+- Batch 21 adds one hypercall, `Hc::HostNetIo = 37` (dom0-only; `NoSys` if no `1af4:1000` uplink NIC was found): rdi = op (`HOST_NET_INFO` 0 writes the 6-byte MAC to the buffer and returns 6, `HOST_NET_TX` 1 sends rdx bytes from the buffer, `HOST_NET_RX` 2 receives one frame), rsi = dom0 buffer GPA, rdx = TX length. The highest hypercall number is now 37. No guest-visible ABI change. See docs/UPLINK.md.

@@ -136,3 +136,7 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - `vm-net-http` (20.2): `wget` of `http://10.0.2.2:8080/` from the user-space TCP endpoint; prints `HVOS_NET_TCP_HTTP_OK`.
 - `vm-net-desktop [--self-test]` (20.3): two networked terminal guests on the `NetSwitch` (`NetFabric` pumps frames each slice); `--self-test` prints `HVOS_NET_INTERVM_OK`. The interactive mode (no `--self-test`) is smoke-tested only, not human-verified. Each command destroys its domains; `mem` free frames are identical before and after.
 - `scripts/gate-20.4.sh` runs the Batch 19-20 regressions (p190, p193, p200-p203) three at a time. Details: docs/NET.md.
+
+## Batch 21 commands (host uplink)
+- Batch 21 commands: `host-net-probe` (21.0, `HVOS_UPLINK_NIC_OK`), `vm-uplink-ping` (21.1, `HVOS_UPLINK_PING_OK`), `vm-uplink-http` (21.2, `HVOS_UPLINK_HTTP_OK`), `vm-net-desktop --uplink-test` (21.3, `HVOS_UPLINK_DESKTOP_OK`). dom0's `NetFabric::enable_uplink` reads the NIC MAC through `Hc::HostNetIo = 37`, resolves the SLIRP gateway MAC by ARP, and pumps up to 16 host frames per call. Interactive `vm-net-desktop` without flags is not verified by hand.
+- `scripts/gate-21.4.sh` runs the Batch 20-21 regressions (p201, p203, p210-p213) three at a time. Details: docs/UPLINK.md.
