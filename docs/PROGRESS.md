@@ -173,3 +173,12 @@
 | 21.2 | Outbound guest TCP/HTTP fetch via uplink (vm-uplink-http) | done | gate-21.2 exit 0; vm-uplink-http wget via guestfwd responder, mem free=114623 before/after; xtask responder (per-conn threads, 4 xtask tests) |
 | 21.3 | Concurrent inter-VM + outbound uplink desktop (vm-net-desktop --uplink-test) | done | gate-21.3 exit 0; NetFabric uplink auto-enabled in vm-net-desktop, --uplink-test (hvos_uplink_desk=a/b), mem free=114623 before/after; gates 20.3/21.1/21.2 re-run PASS |
 | 21.4 | Docs + fast parallel Batch 20-21 regression | done | gate-21.4 PASS (KVM); 6 docs have Batch 21; p201,p203,p210-p213 parallel pass |
+
+## Batch 22 - Writable Persistent Disks & Host Block Sync
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 22.0 | Writable virtio-blk (VIRTIO_BLK_T_OUT / FLUSH) & dirty-sector bitset | todo | card: docs/cards/22.0.md |
+| 22.1 | Multi-boot domain disk persistence (vm-blk-persist-test) | todo | card: docs/cards/22.1.md |
+| 22.2 | Host-backed virtio-blk-pci persistence driver (Hc::HostBlkIo = 38) | todo | card: docs/cards/22.2.md |
+| 22.3 | Persistent multi-VM terminal desktop (vm-term-desktop --persist-test) | todo | card: docs/cards/22.3.md |
+| 22.4 | Docs + fast parallel Batch 19-22 regression | todo | card: docs/cards/22.4.md |
