@@ -15,3 +15,8 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 - **Cursor restore (18.1):** the cursor is a single static `CursorOverlay` in `crates/kernel/src/fb.rs`. `fb::with_host_fb` lifts it (restores the saved backing pixels) before the closure and re-composites it afterwards, so `RESOURCE_FLUSH` blits and `FOCUS_DRAW_BAR` never overwrite or capture sprite pixels. `with_host_fb_raw` is the unwrapped access used by the cursor op itself.
 - **Self-test (18.3):** boots `domA` (left) and `domB` (right), draws bar + cursor, types `hvos` into `domA`, `Alt+Tab` to `domB`, moves the cursor into `domA` and clicks (click-to-focus), types `ok`, checks per-guest event counts, hides the cursor, destroys both domains (`mem` free frames identical). Prints `HVOS_DESKTOP_E2E_OK`.
 - **Regression (18.4):** `scripts/gate-18.4.sh` checks that LIVE_DESKTOP/DESKTOP/COMPOSITOR/VIRTIO/ABI/DOM0 mention Batch 18 and runs p170, p173, p180-p183 three at a time against one ISO.
+
+## Batch 19: terminal panes (card 19.3)
+- `vm-term-desktop [--self-test]` reuses the live loop (`run_desktop_live` with a `term` flag) with two `term-rootfs.img` guests (`hvos_fbterm=2 hvos_term_free=1`) instead of the app-gfx guests. Same bar, cursor sprite, `F1`/`F2`/`Alt+Tab`/click-to-focus and `Ctrl+Alt+Q`; a pane whose shell exits (`exit`, Ctrl+D) powers off and is respawned. `vm-desktop-live` itself is unchanged.
+- `--self-test` prints `HVOS_TERM_DESKTOP_OK` after typing into both panes, checking per-pane flushed pixels and input isolation, and destroying both domains. The no-argument interactive mode is not human-verified yet.
+- `scripts/gate-19.4.sh` runs the Batch 18-19 regressions (p180, p183, p190-p193) three at a time. Details: docs/GUI_TERM.md.

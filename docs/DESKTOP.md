@@ -20,3 +20,7 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 - `Ctrl+Alt+Q` joins `F1`/`F2`/`Alt+Tab` in `Hotkeys` as the exit chord (consumed, never forwarded).
 - Host cursor sprite: `CursorOverlay` + `FOCUS_DRAW_CURSOR = 6` (`win-cursor-test`). `vm-desktop-live [--ticks N | --self-test]` is the persistent desktop; see docs/LIVE_DESKTOP.md.
 - `scripts/gate-18.4.sh` runs the Batch 17-18 regressions (p170, p173, p180-p183) three at a time.
+
+## Batch 19: terminal desktop (cards 19.0-19.3)
+- `vm-term-desktop [--self-test]` is the `vm-desktop` layout (bar, left (20, 48, 600, 700) blue, right (660, 48, 600, 700) emerald) with two framebuffer-terminal guests booted from the ext4 `virtio-blk` rootfs `term-rootfs.img` (`switch_root`, `/bin/hvos-fbterm` + PTY `/bin/sh -i`) rather than `app-gfx.img`. Keyboard goes through the Batch 18 full key matrix. Details: docs/GUI_TERM.md, docs/LIVE_DESKTOP.md.
+- `scripts/gate-19.4.sh` runs the Batch 18-19 regressions (p180, p183, p190-p193) three at a time.

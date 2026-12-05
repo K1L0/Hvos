@@ -154,4 +154,4 @@
 | 19.1 | Native static framebuffer terminal emulator (/bin/hvos-fbterm) | done | gate-19.1 PASS (KVM, mem free equal); freestanding static C (no musl on host) DRM dumb-buffer terminal, `vm-fbterm-render-test`; see DECISIONS |
 | 19.2 | PTY shell execution & virtio-input keystroke loop in hvos-fbterm | done | gate-19.2 PASS (KVM, mem free equal); PTY `/bin/sh -i` in hvos-fbterm, KEY_* -> VT100, `vm-fbterm-shell-test` (hvos_fbterm=2); see DECISIONS |
 | 19.3 | Side-by-side interactive framebuffer terminal desktop (vm-term-desktop) | done | gate-19.3 PASS (KVM, mem free equal 114869); two hvos_fbterm=2 panes, live loop respawns exited shells, `--self-test` prints HVOS_TERM_DESKTOP_OK; see DECISIONS |
-| 19.4 | Docs + fast parallel Batch 18-19 regression | todo | card: docs/cards/19.4.md |
+| 19.4 | Docs + fast parallel Batch 18-19 regression | done | gate-19.4 PASS (KVM); 6 docs have Batch 19; p180,p183,p190-p193 parallel pass |

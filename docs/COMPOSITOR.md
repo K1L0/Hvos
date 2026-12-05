@@ -33,3 +33,8 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 - `fb::with_host_fb` automatically lifts the cursor (restores backing pixels) before its closure and re-composites it after, so flushes and bar draws never overwrite or capture sprite pixels. `FOCUS_FB_SUM` reads via `with_host_fb_raw` (no lift) and so includes the sprite while shown; hide it first for a clean checksum.
 - `win-cursor-test` prints `HVOS_CURSOR_SPRITE_OK`; `vm-desktop-live [--ticks N | --self-test]` (docs/LIVE_DESKTOP.md) runs the persistent desktop; `Ctrl+Alt+Q` exits.
 - `scripts/gate-18.4.sh` runs the Batch 17-18 regressions (p170, p173, p180-p183) three at a time.
+
+## Batch 19: terminal windows (cards 19.1-19.3)
+- `/bin/hvos-fbterm` draws into a DRM dumb buffer on the per-domain virtio-gpu and calls `DIRTYFB`, so the existing viewport/`RESOURCE_FLUSH` path scales it into its tile with the trust border; nothing new in the compositor. dom0 uses the per-domain flushed-pixel count (`VIEWPORT_QUERY`) to know a terminal is listening and that typing changed the screen (`vm-fbterm-render-test`, `vm-fbterm-shell-test`).
+- `vm-term-desktop [--self-test]` places two such terminals at the `vm-desktop` tiles with focus-highlighted borders. See docs/GUI_TERM.md.
+- `scripts/gate-19.4.sh` runs the Batch 18-19 regressions (p180, p183, p190-p193) three at a time.
