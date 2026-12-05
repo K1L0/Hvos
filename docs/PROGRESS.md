@@ -164,3 +164,12 @@
 | 20.2 | User-space TCP/IP endpoint (10.0.2.2:8080) & vm-net-http | done | gate-20.2 PASS via 20.3 and 20.4 regressions (p202); NetGateway TCP on 10.0.2.2:8080, vm-net-http |
 | 20.3 | Virtual L2 switch & inter-VM networked desktop (vm-net-desktop) | done | gate-20.3 PASS (KVM, mem free equal 114681); NetSwitch (11 host tests) + NetFabric pump, domA .15 fetches INTERVM_PONG from domB:9000; GW_MAC moved to ...:35:02 (d2 collided); interactive mode boots/leases, not human-verified |
 | 20.4 | Docs + fast parallel Batch 19-20 regression | done | gate-20.4 PASS (KVM); 6 docs have Batch 20; p190,p193,p200-p203 parallel pass |
+
+## Batch 21 - Host Uplink NIC, NetSwitch L2 MAC-NAT & Outbound Internet
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 21.0 | Host-facing virtio-net PCI uplink driver & Hc::HostNetIo = 37 | todo | card: docs/cards/21.0.md |
+| 21.1 | NetSwitch uplink port + L2 MAC-NAT & vm-uplink-ping | todo | card: docs/cards/21.1.md |
+| 21.2 | Outbound guest TCP/HTTP fetch via uplink (vm-uplink-http) | todo | card: docs/cards/21.2.md |
+| 21.3 | Concurrent inter-VM + outbound uplink desktop (vm-net-desktop --uplink-test) | todo | card: docs/cards/21.3.md |
+| 21.4 | Docs + fast parallel Batch 20-21 regression | todo | card: docs/cards/21.4.md |
