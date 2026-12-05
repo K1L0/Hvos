@@ -159,6 +159,44 @@ impl SplitVirtqueue {
         None
     }
 
+    /// Like [`pop_chain`](Self::pop_chain) but stores the segments in `segs` (no heap
+    /// allocation) and returns `(head, segment count)`. A chain with more than `segs.len()`
+    /// segments is malformed: consumed and skipped, like a loop.
+    pub fn pop_chain_into(&mut self, ram: &GuestRam, segs: &mut [Segment]) -> Option<(u16, usize)> {
+        let size = self.size as usize;
+        let avail = self.avail_off();
+        let avail_idx = rd_u16(ram, avail + 2)?;
+        if avail_idx == self.last_avail_idx {
+            return None;
+        }
+        let slot = self.last_avail_idx as usize % size;
+        let head = rd_u16(ram, avail + 4 + slot * 2)?;
+        self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
+
+        let mut n = 0;
+        let mut idx = head;
+        for _ in 0..size {
+            if idx as usize >= size || n >= segs.len() {
+                return None;
+            }
+            let d = self.base() + idx as usize * 16;
+            let addr = rd_u64(ram, d)?;
+            let len = rd_u32(ram, d + 8)?;
+            let flags = rd_u16(ram, d + 12)?;
+            let next = rd_u16(ram, d + 14)?;
+            if !ram.contains(addr, len as u64) {
+                return None;
+            }
+            segs[n] = (addr, len, flags & VIRTQ_DESC_F_WRITE != 0);
+            n += 1;
+            if flags & VIRTQ_DESC_F_NEXT == 0 {
+                return Some((head, n));
+            }
+            idx = next;
+        }
+        None
+    }
+
     /// Publish a completed chain in the used ring.
     pub fn push_used(&mut self, ram: &GuestRam, head_idx: u16, written_len: u32) -> Option<()> {
         let used = self.used_off();

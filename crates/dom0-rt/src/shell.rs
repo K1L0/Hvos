@@ -15,6 +15,7 @@ use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, Viewpo
 mod virtio_input;
 
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
+use hv_abi::{NET_FRAME_MAX, NET_RX_PUSH, NET_STATS, NET_TX_POP, NetStats};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, LineEditor, Outcome};
 
 use super::{CHILD_LOAD_GPA, DOMBUILD_GPA, DOMCREATE_GPA, SYSINFO_GPA, hc, hello_end, hello_start};
@@ -38,6 +39,17 @@ fn hc3(n: Hc, a0: u64, a1: u64, a2: u64) -> i64 {
     rax as i64
 }
 
+/// Hypercall with a third and fourth argument (RDX, R10).
+fn hc4(n: Hc, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let mut rax = n as u64;
+    // SAFETY: VMMCALL is the hypervisor ABI (docs/ABI.md); it only changes RAX.
+    unsafe {
+        asm!("vmmcall", inout("rax") rax, in("rdi") a0, in("rsi") a1,
+             in("rdx") a2, in("r10") a3, in("r8") 0u64, options(nostack));
+    }
+    rax as i64
+}
+
 /// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
 const CHUNK: usize = 128;
 /// Request struct for `Hc::GrantMap`, in dom0 RAM after the other staging buffers.
@@ -45,6 +57,9 @@ const GRANTREQ_GPA: u64 = 0x0100_4000;
 /// Request struct for `Hc::DomLoadLinux`.
 /// Staging buffer for `Hc::DomSetViewport` requests.
 const VIEWPORT_GPA: u64 = 0x0100_6000;
+/// Staging buffers for `Hc::DomNetIo`: one Ethernet frame (`NET_FRAME_MAX` bytes) and a `NetStats`.
+const NETFRAME_GPA: u64 = 0x0100_7000;
+const NETSTATS_GPA: u64 = 0x0100_8000;
 /// `win-layout tile`: viewport (x, y, w, h) and trust border colour of the next graphical guest.
 const TILE_VIEWPORT: (u32, u32, u32, u32) = (40, 60, 580, 680);
 const TILE_BORDER_ARGB: u32 = 0x0022_AAFF;
@@ -111,6 +126,10 @@ static LINUX_CMDLINE_FBTERM_SHELL: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 /// guest off and the desktop can respawn the pane.
 static LINUX_CMDLINE_TERM_DESKTOP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1";
 /// Same as `LINUX_CMDLINE_REAL` plus `hvos.app=`: `/init` mounts `/dev/vda`, runs the app, powers off.
+/// `hvos_net=1` (card 20.0): `/init` runs `/bin/net-probe` (raw AF_PACKET frame exchange over
+/// `eth0`) and powers off only if `dom0` answered.
+static LINUX_CMDLINE_NET: &[u8] =
+    b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_net=1";
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
     b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check";
@@ -814,6 +833,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-fbterm-shell-test",
         usage: "vm-fbterm-shell-test",
         help: "boot term-rootfs.img with the interactive /bin/hvos-fbterm, type `echo HVOS_SHELL_EXEC_OK` + Enter and `exit` + Enter via HidBridge, check the PTY shell ran it and the terminal blitted new pixels, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-net-probe",
+        usage: "vm-net-probe",
+        help: "boot the real guest with a virtio-net eth0, drain its raw TX frame and inject an RX frame through Hc::DomNetIo, check clean poweroff, then destroy it",
     },
     CmdSpec {
         name: "vm-keymap-test",
@@ -1521,6 +1545,134 @@ impl Dom0Backend {
             LINUX_CMDLINE_BLK,
             "HVOS_BLK_ROOTFS_OK",
         )
+    }
+
+    /// `vm-net-probe` (card 20.0): boots the real guest with `hvos_net=1`. The guest's
+    /// `/bin/net-probe` finds `eth0` (virtio-net `1af4:1041`), checks its MAC prefix, brings it
+    /// UP and broadcasts a raw frame (EtherType `0x88B5`, payload `HVOS-NET-TX`) until it gets
+    /// a `HVOS-NET-RX` frame back, and `/init` powers off only then. dom0 drains the guest's TX
+    /// frames with `Hc::DomNetIo` `NET_TX_POP` (source MAC must be `52:54:00:12:34:<dom_id>`),
+    /// injects the reply with `NET_RX_PUSH`, and requires the device counters, the guest
+    /// driver's `DRIVER_OK` and a clean power-off before it destroys the domain.
+    fn vm_net_probe(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = Self::spawn_linux_guest(b"net", LINUX_DISK_APP, 0, LINUX_CMDLINE_NET, None)?;
+        let res = Self::run_net_probe(id);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let (st, drained) = res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let m = st.mac;
+        let _ = writeln!(
+            out,
+            "net: eth0 mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} tx_frames={} rx_frames={} drained={}",
+            m[0], m[1], m[2], m[3], m[4], m[5], st.tx_frames, st.rx_frames, drained
+        );
+        let _ = writeln!(out, "HVOS_NET_PROBE_OK");
+        Ok(())
+    }
+
+    /// Pops one frame of domain `id` into `buf`: `Ok(Some(len))`, `Ok(None)` when none is queued.
+    fn net_pop(id: i64, buf: &mut [u8; NET_FRAME_MAX]) -> Result<Option<usize>, CmdError> {
+        let r = hc4(Hc::DomNetIo, id as u64, NET_TX_POP, NETFRAME_GPA, 0);
+        if r == -2 {
+            return Ok(None);
+        }
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let n = r as usize;
+        if n > buf.len() {
+            return Err(CmdError::Msg("net: oversized frame from the device"));
+        }
+        // SAFETY: NETFRAME_GPA is identity-mapped dom0 RAM reserved for one frame; the
+        // hypervisor just wrote `n` (<= NET_FRAME_MAX) bytes there.
+        unsafe { core::ptr::copy_nonoverlapping(NETFRAME_GPA as *const u8, buf.as_mut_ptr(), n) };
+        Ok(Some(n))
+    }
+
+    /// Drives the `vm-net-probe` guest to power-off. Returns the final `NetStats` and the number
+    /// of TX frames drained.
+    fn run_net_probe(id: i64) -> Result<(NetStats, u32), CmdError> {
+        const BCAST: [u8; 6] = [0xFF; 6];
+        const ETHERTYPE: [u8; 2] = [0x88, 0xB5];
+        let mac = [0x52, 0x54, 0x00, 0x12, 0x34, id as u8];
+        let mut buf = [0u8; NET_FRAME_MAX];
+        let (mut drained, mut seen_tx, mut injected) = (0u32, false, false);
+        let mut slices = 0u32;
+        loop {
+            while let Some(n) = Self::net_pop(id, &mut buf)? {
+                drained += 1;
+                let f = &buf[..n];
+                if n >= 14 + 11
+                    && f[..6] == BCAST
+                    && f[6..12] == mac
+                    && f[12..14] == ETHERTYPE
+                    && f[14..].windows(11).any(|w| w == b"HVOS-NET-TX")
+                {
+                    seen_tx = true;
+                }
+            }
+            if seen_tx && !injected {
+                // Reply addressed to the guest from a fixed "dom0" MAC.
+                let mut rx = [0u8; 60];
+                rx[..6].copy_from_slice(&mac);
+                rx[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x01]);
+                rx[12..14].copy_from_slice(&ETHERTYPE);
+                rx[14..25].copy_from_slice(b"HVOS-NET-RX");
+                // SAFETY: NETFRAME_GPA is identity-mapped dom0 RAM reserved for one frame.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(rx.as_ptr(), NETFRAME_GPA as *mut u8, rx.len())
+                };
+                let r = hc4(
+                    Hc::DomNetIo,
+                    id as u64,
+                    NET_RX_PUSH,
+                    NETFRAME_GPA,
+                    rx.len() as u64,
+                );
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                injected = true;
+            }
+            if Self::is_dying(id)? {
+                break;
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("net probe: guest never powered off"));
+            }
+        }
+        if !seen_tx || !injected {
+            return Err(CmdError::Msg("net probe: no valid TX frame from eth0"));
+        }
+        let r = hc4(Hc::DomNetIo, id as u64, NET_STATS, NETSTATS_GPA, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        // SAFETY: NETSTATS_GPA is identity-mapped dom0 RAM reserved for a NetStats the
+        // hypervisor just wrote (repr(C), integers and byte arrays only).
+        let st = unsafe { core::ptr::read_volatile(NETSTATS_GPA as *const NetStats) };
+        if st.mac != mac {
+            return Err(CmdError::Msg("net probe: unexpected device MAC"));
+        }
+        if st.status & 4 == 0 {
+            return Err(CmdError::Msg(
+                "net probe: guest driver never reached DRIVER_OK",
+            ));
+        }
+        if st.tx_frames == 0 || st.rx_frames != 1 || st.rx_dropped != 0 {
+            return Err(CmdError::Msg("net probe: device counters disagree"));
+        }
+        Ok((st, drained))
     }
 
     /// `vm-fbterm-render-test` (card 19.1): boots the block-backed `term-rootfs.img` with
@@ -3731,6 +3883,7 @@ impl Backend for Dom0Backend {
             "vm-blk-rootfs-test" => self.vm_blk_rootfs_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
+            "vm-net-probe" => self.vm_net_probe(args, out),
             "vm-gfx" => self.vm_gfx(args, out),
             "vm-gfx-dual" => self.vm_gfx_dual(args, out),
             "vm-app-gui" => self.vm_app_gui(args, out),

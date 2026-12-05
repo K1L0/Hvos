@@ -38,6 +38,7 @@ pub enum Hc {
     DomSetViewport = 33,
     DomSetFocus = 34,
     DomSendInput = 35,
+    DomNetIo = 36,
 }
 
 impl Hc {
@@ -67,6 +68,7 @@ impl Hc {
             33 => Self::DomSetViewport,
             34 => Self::DomSetFocus,
             35 => Self::DomSendInput,
+            36 => Self::DomNetIo,
             _ => return None,
         })
     }
@@ -248,6 +250,40 @@ pub const FOCUS_FB_SUM: u64 = 5;
 /// are restored first), 0 hide (backing restored, `rdi` ignored). Returns 0, or `NoEnt`
 /// without a host framebuffer. Host flushes and bar redraws keep the cursor intact.
 pub const FOCUS_DRAW_CURSOR: u64 = 6;
+/// `Hc::DomNetIo` op (dom0-only; rdi = dom_id, rdx = GPA of a dom0 buffer): pop the oldest
+/// Ethernet frame the guest transmitted (virtio-net header already stripped) into the buffer,
+/// which must hold `NET_FRAME_MAX` bytes. Returns the frame length, or `NoEnt` when none is queued.
+pub const NET_TX_POP: u64 = 1;
+/// `Hc::DomNetIo` op: inject the Ethernet frame of `r10` bytes at `rdx` (14..=`NET_FRAME_MAX`)
+/// towards the guest's receive queue and raise its virtio-net IRQ. Returns 0; `Busy` when the
+/// RX ring is full, `Inval` for a bad length.
+pub const NET_RX_PUSH: u64 = 2;
+/// `Hc::DomNetIo` op: write a `NetStats` to `rdx`; returns 0.
+pub const NET_STATS: u64 = 3;
+/// Largest Ethernet frame `Hc::DomNetIo` moves.
+pub const NET_FRAME_MAX: usize = 1518;
+
+/// `Hc::DomNetIo` `NET_STATS` result (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetStats {
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub rx_dropped: u32,
+    pub tx_dropped: u32,
+    /// Frames waiting for `NET_TX_POP`.
+    pub tx_queued: u32,
+    /// Injected frames the guest has not received yet.
+    pub rx_queued: u32,
+    /// virtio `device_status` (bit 2 = DRIVER_OK: the guest driver is running).
+    pub status: u32,
+    /// The domain's MAC, `52:54:00:12:34:<dom_id>`.
+    pub mac: [u8; 6],
+    pub _pad: [u8; 6],
+}
+
 /// Domain id meaning "no focused domain" (input is not focus-gated).
 pub const FOCUS_NONE: u32 = u32::MAX;
 
@@ -363,11 +399,14 @@ mod linux_abi_tests {
     fn dom_send_input_number() {
         assert_eq!(Hc::from_u64(35), Some(Hc::DomSendInput));
         assert_eq!(Hc::DomSendInput as u64, 35);
-        assert_eq!(Hc::from_u64(36), None);
+        assert_eq!(Hc::from_u64(36), Some(Hc::DomNetIo));
+        assert_eq!(Hc::DomNetIo as u64, 36);
+        assert_eq!(Hc::from_u64(37), None);
     }
 
     #[test]
     fn linux_load_req_layout() {
         assert_eq!(core::mem::size_of::<LinuxLoadReq>(), 72);
+        assert_eq!(core::mem::size_of::<NetStats>(), 64);
     }
 }

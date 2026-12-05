@@ -11,7 +11,7 @@ pub const RSDP_LEN: usize = 36;
 pub const HEADER_LEN: usize = 36;
 pub const XSDT_LEN: usize = HEADER_LEN + 2 * 8;
 pub const FADT_LEN: usize = 244;
-pub const MADT_LEN: usize = 44 + 8 + 12 + 10 + 10 + 10 + 10 + 10 + 10;
+pub const MADT_LEN: usize = 44 + 8 + 12 + 10 + 10 + 10 + 10 + 10 + 10 + 10;
 
 pub const RSDP_OFF: usize = 0x000;
 pub const XSDT_OFF: usize = 0x040;
@@ -21,21 +21,21 @@ pub const DSDT_OFF: usize = 0x300;
 /// AML body of the DSDT: `Scope(\_SB) { Device(PCI0) { _HID = PNP0A03, _UID = 0, _BBN = 0,
 /// _PRT = {slot 1 INTA -> GSI 11 (virtio-console), slot 2 INTA -> GSI 10 (virtio-blk),
 /// slot 3 INTA -> GSI 12 (virtio-vsock), slot 4 INTA -> GSI 13 (virtio-gpu),
-/// slot 5 INTA -> GSI 14 (virtio-input)} } }`.
+/// slot 5 INTA -> GSI 14 (virtio-input), slot 6 INTA -> GSI 15 (virtio-net)} } }`.
 /// A DSDT is required (without one ACPICA indexes `tables[-1]` in `acpi_tb_load_namespace` once
 /// PCI is built in and oopses) and the PCI0 root device makes Linux scan bus 0 through the
 /// 0xCF8/0xCFC window and route INTx from the Interrupt Line register.
-const DSDT_AML: [u8; 106] = [
-    0x10, 0x49, 0x06, 0x5C, 0x5F, 0x53, 0x42, 0x5F, // Scope(\\_SB_), 2-byte PkgLength = 105
-    0x5B, 0x82, 0x40, 0x06, b'P', b'C', b'I', b'0', // Device(PCI0), 2-byte PkgLength = 96
+const DSDT_AML: [u8; 118] = [
+    0x10, 0x45, 0x07, 0x5C, 0x5F, 0x53, 0x42, 0x5F, // Scope(\\_SB_), 2-byte PkgLength = 117
+    0x5B, 0x82, 0x4C, 0x06, b'P', b'C', b'I', b'0', // Device(PCI0), 2-byte PkgLength = 108
     0x08, b'_', b'H', b'I', b'D', 0x0C, 0x41, 0xD0, 0x0A,
     0x03, // Name(_HID, EisaId("PNP0A03"))
     0x08, b'_', b'U', b'I', b'D', 0x00, // Name(_UID, 0)
     0x08, b'_', b'B', b'B', b'N', 0x00, // Name(_BBN, 0)
     // Name(_PRT, Package(4) { {0x0001FFFF, 0, 0, 11}, {0x0002FFFF, 0, 0, 10}, {0x0003FFFF, 0, 0, 12},
     //                        {0x0004FFFF, 0, 0, 13},
-    //                        {0x0005FFFF, 0, 0, 14} })
-    0x08, b'_', b'P', b'R', b'T', 0x12, 0x3E, 0x05, //
+    //                        {0x0005FFFF, 0, 0, 14}, {0x0006FFFF, 0, 0, 15} })
+    0x08, b'_', b'P', b'R', b'T', 0x12, 0x4A, 0x06, //
     0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x0A,
     0x0B, // slot 1 INTA -> GSI 11
     0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, 0x02, 0x00, 0x00, 0x00, 0x0A,
@@ -46,6 +46,8 @@ const DSDT_AML: [u8; 106] = [
     0x0D, // slot 4 INTA -> GSI 13
     0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, 0x05, 0x00, 0x00, 0x00, 0x0A,
     0x0E, // slot 5 INTA -> GSI 14
+    0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, 0x06, 0x00, 0x00, 0x00, 0x0A,
+    0x0F, // slot 6 INTA -> GSI 15
 ];
 pub const DSDT_LEN: usize = HEADER_LEN + DSDT_AML.len();
 
@@ -151,10 +153,10 @@ pub fn build_tables(out: &mut [u8; ACPI_BLOB_BYTES]) {
         p[3] = 0; // source IRQ
         put_u32(p, 4, 2); // GSI
         put_u16(p, 8, 0); // flags
-                          // PCI INTx: virtio-blk (IRQ 10), virtio-console (IRQ 11) and virtio-vsock (IRQ 12), virtio-gpu (IRQ 13) and virtio-input (IRQ 14) wired 1:1 to GSI 10..14,
+                          // PCI INTx: virtio-blk (IRQ 10), virtio-console (IRQ 11) and virtio-vsock (IRQ 12), virtio-gpu (IRQ 13), virtio-input (IRQ 14) and virtio-net (IRQ 15) wired 1:1 to GSI 10..15,
                           // active-low level-triggered.
         let mut p = &mut p[10..];
-        for gsi in [10u8, 11, 12, 13, 14] {
+        for gsi in [10u8, 11, 12, 13, 14, 15] {
             p[0] = 2;
             p[1] = 10;
             p[2] = 0; // bus
@@ -245,7 +247,7 @@ mod tests {
         assert_eq!(sum(d), 0);
         // PkgLengths in the AML must match the real sizes.
         let aml = &d[HEADER_LEN..];
-        assert_eq!(aml.len(), 106);
+        assert_eq!(aml.len(), 118);
         assert_eq!(aml[0], 0x10);
         assert_eq!(
             ((aml[1] & 0xF) as usize) | (aml[2] as usize) << 4,
@@ -295,5 +297,7 @@ mod tests {
         assert_eq!(&t[110..114], &[0, 0, 0x0F, 0]);
         assert_eq!(&t[114..120], &[2, 10, 0, 14, 14, 0]);
         assert_eq!(&t[120..124], &[0, 0, 0x0F, 0]);
+        assert_eq!(&t[124..130], &[2, 10, 0, 15, 15, 0]);
+        assert_eq!(&t[130..134], &[0, 0, 0x0F, 0]);
     }
 }

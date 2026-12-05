@@ -28,6 +28,10 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 30 | DomLoadLinux |
 | 31 | Shutdown |
 | 32 | DomConsoleInput |
+| 33 | DomSetViewport |
+| 34 | DomSetFocus |
+| 35 | DomSendInput |
+| 36 | DomNetIo |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -153,3 +157,8 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 ## Batch 18: `Hc::DomSetFocus = 34` op `FOCUS_DRAW_CURSOR = 6`
 - dom0-only. rdi = `(cy << 16) | cx` (u16 each), rdx = 1 show/move, 0 hide; returns 0, `NoEnt` without a host framebuffer. Draws/moves the 12x19 `CursorOverlay`; `fb::with_host_fb` restores and re-composites it around every other host-fb access (flush, bar), so no guest or bar draw corrupts it. `FOCUS_FB_SUM` includes the sprite while shown.
 - virtio-input `EV_KEY` now advertises `KEY_*` `1..=127` + `BTN_LEFT`/`BTN_RIGHT`; `DomSendInput` key ops 3/4 therefore reach guest Linux for any of those codes. No new hypercall numbers (still 35 max); `Ctrl+Alt+Q` is a dom0-side hotkey, not an ABI element.
+
+## Batch 20 (card 20.0): `Hc::DomNetIo = 36`
+- Modern PCI `virtio-net` `00:06.0` (`1af4:1041`, class `0x020000`, BAR4 `0xFE00_8004`, GSI 15, vector `0x46` for synthetic domains) in every domain; features `VERSION_1 | MAC | STATUS`, queues `rxq = 0` / `txq = 1`, MAC `52:54:00:12:34:<dom_id>`. The 12-byte `virtio_net_hdr_v1` is stripped on TX and prepended (zeroed, `num_buffers = 1`) on RX. Device details: crates/virtio-modern/src/net.rs.
+- `DomNetIo` (dom0-only): rdi = dom_id, rsi = op, rdx = GPA in dom0 RAM, r10 = frame length (`NET_RX_PUSH`). `NET_TX_POP = 1` copies the oldest guest-transmitted Ethernet frame (<= `NET_FRAME_MAX` 1518 bytes; buffer must hold that much) to rdx and returns its length (`NoEnt` if none). `NET_RX_PUSH = 2` queues the frame (14..=1518 bytes) for the guest and raises its virtio-net IRQ via `Domain::raise_virq` (`Inval` bad length, `Busy` ring of 16 frames full, `Fault` bad buffer). `NET_STATS = 3` writes `NetStats` (64 B: tx_frames/rx_frames/tx_bytes/rx_bytes u64, rx_dropped/tx_dropped/tx_queued/rx_queued/status u32, mac [u8;6], pad [u8;6]) to rdx. Other ops: `Inval`; unknown domain: `NoEnt`.
+- dom0 `vm-net-probe` prints `HVOS_NET_PROBE_OK`.

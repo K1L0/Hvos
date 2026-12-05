@@ -83,6 +83,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSetViewport) => dom_set_viewport(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
+        Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
         Some(Hc::GrantOffer) => {
             let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
             crate::grant::offer(hhdm, dom, gpa, flags)
@@ -251,6 +252,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSetViewport
             | Hc::DomSetFocus
             | Hc::DomSendInput
+            | Hc::DomNetIo
     )
 }
 
@@ -506,6 +508,104 @@ fn dom_send_input(hhdm: u64, dom: &mut Domain) -> HvResult {
         got += route(d);
     }
     Ok(got)
+}
+
+/// `DomNetIo`: rdi = dom_id, rsi = op, rdx = GPA of a dom0 buffer, r10 = frame length. Dom0-only.
+/// `NET_TX_POP` moves the oldest frame the target's virtio-net transmitted into the buffer (at
+/// least `NET_FRAME_MAX` bytes) and returns its length (`NoEnt`: none queued). `NET_RX_PUSH`
+/// injects the `r10`-byte frame into the target's receive queue and raises its virtio-net IRQ
+/// (`Inval`: bad length, `Busy`: ring full, `Fault`: bad buffer). `NET_STATS` writes a
+/// `hv_abi::NetStats` to the buffer.
+fn dom_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let target = domid_arg(dom.vcpu.regs.rdi)?;
+    let (op, buf_gpa, len) = (dom.vcpu.regs.rsi, dom.vcpu.regs.rdx, dom.vcpu.regs.r10);
+    if !matches!(
+        op,
+        hv_abi::NET_TX_POP | hv_abi::NET_RX_PUSH | hv_abi::NET_STATS
+    ) {
+        return Err(Errno::Inval);
+    }
+    // Frame bytes cross between dom0 memory (`dom.extents`) and the target's device state.
+    let mut frame = [0u8; hv_abi::NET_FRAME_MAX];
+    let mut n = 0usize;
+    if op == hv_abi::NET_RX_PUSH {
+        if !(14..=hv_abi::NET_FRAME_MAX as u64).contains(&len) {
+            return Err(Errno::Inval);
+        }
+        n = len as usize;
+        gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, buf_gpa, &mut frame[..n])
+            .map_err(|_| Errno::Fault)?;
+    }
+    let net_io = |d: &mut Domain, frame: &mut [u8; hv_abi::NET_FRAME_MAX]| -> HvResult {
+        let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+        let (res, raise) = match op {
+            hv_abi::NET_TX_POP => {
+                let (got, raise) = d.virtio.net.tx_pop(&mut frame[..], &ram);
+                (got.map(|n| n as u64).ok_or(Errno::NoEnt), raise)
+            }
+            hv_abi::NET_RX_PUSH => match d.virtio.net.rx_push(&frame[..n], &ram) {
+                Ok(raise) => (Ok(0), raise),
+                Err(virtio_modern::net::FrameError::Full) => (Err(Errno::Busy), false),
+                Err(virtio_modern::net::FrameError::BadLength) => (Err(Errno::Inval), false),
+            },
+            _ => (Ok(0), false),
+        };
+        if raise && let Some(vec) = d.ioapic.route_gsi(crate::pci::NET_GSI) {
+            d.raise_virq(vec);
+            d.halted = false;
+        }
+        res
+    };
+    let res = if target == dom.id {
+        net_io(dom, &mut frame)
+    } else {
+        let mut t = crate::domain::TABLE.lock();
+        let d = t
+            .doms
+            .iter_mut()
+            .find(|d| d.id == target)
+            .ok_or(Errno::NoEnt)?;
+        net_io(d, &mut frame)
+    };
+    let out = res?;
+    // Hand results back to dom0's buffer.
+    match op {
+        hv_abi::NET_TX_POP => {
+            gmem::copy_to_guest(
+                &dom.extents,
+                &mut HhdmMem { hhdm },
+                buf_gpa,
+                &frame[..out as usize],
+            )
+            .map_err(|_| Errno::Fault)?;
+        }
+        hv_abi::NET_STATS => {
+            let stats = if target == dom.id {
+                dom.virtio.net.stats()
+            } else {
+                let t = crate::domain::TABLE.lock();
+                t.doms
+                    .iter()
+                    .find(|d| d.id == target)
+                    .ok_or(Errno::NoEnt)?
+                    .virtio
+                    .net
+                    .stats()
+            };
+            // SAFETY: `NetStats` is `repr(C)` plain data (integers and byte arrays, no padding
+            // bytes: its `_pad` field is explicit and zeroed by `stats()`).
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&stats as *const hv_abi::NetStats).cast::<u8>(),
+                    size_of::<hv_abi::NetStats>(),
+                )
+            };
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, bytes)
+                .map_err(|_| Errno::Fault)?;
+        }
+        _ => {}
+    }
+    Ok(out)
 }
 
 /// `DomConsoleInput`: rdi = dom_id, rsi = byte. Feeds the target's COM1 RX ring and raises

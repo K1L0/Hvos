@@ -522,6 +522,11 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 {
                     continue;
                 }
+                if let Some(off) = d.pci.net_bar4_offset(n.gpa)
+                    && handle_modern_mmio(hhdm, d, ModernDev::Net, off)
+                {
+                    continue;
+                }
                 if (ioapic::IOAPIC_BASE_GPA..ioapic::IOAPIC_BASE_GPA + ioapic::IOAPIC_PAGE_SIZE)
                     .contains(&n.gpa)
                     && handle_ioapic_mmio(hhdm, d, n.gpa)
@@ -771,10 +776,11 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
 enum ModernDev {
     Gpu,
     Input,
+    Net,
 }
 
 /// Emulate the guest instruction at RIP that faulted on a modern virtio device's BAR4 window
-/// (virtio-gpu or virtio-input registers). Handles 8/16/32-bit loads and stores; returns false when the
+/// (virtio-gpu, virtio-input or virtio-net registers). Handles 8/16/32-bit loads and stores; returns false when the
 /// instruction cannot be decoded (caller treats the NPF as fatal).
 fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bool {
     let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
@@ -789,6 +795,7 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
             let v = match dev {
                 ModernDev::Gpu => d.virtio.gpu.mmio_read(off, insn.size),
                 ModernDev::Input => d.virtio.input.mmio_read(off, insn.size),
+                ModernDev::Net => d.virtio.net.mmio_read(off, insn.size),
             };
             let new = insn.apply_load(gpr_get(d, reg), v);
             gpr_set(d, reg, new);
@@ -812,9 +819,13 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
                     },
                     crate::pci::INPUT_GSI,
                 ),
+                ModernDev::Net => (
+                    d.virtio.net.mmio_write(off, insn.size, val, &ram),
+                    crate::pci::NET_GSI,
+                ),
             };
             if raised.is_some() {
-                // PCI INTx on GSI 13/14; a masked pin is not delivered (the guest sees ISR/used ring).
+                // PCI INTx on GSI 13/14/15; a masked pin is not delivered (the guest sees ISR/used ring).
                 if let Some(vec) = d.ioapic.route_gsi(gsi) {
                     d.raise_virq(vec);
                 }

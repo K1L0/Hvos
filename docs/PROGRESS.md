@@ -159,7 +159,7 @@
 ## Batch 20 - VirtIO-Net, User-Space Gateway & Inter-VM Networking
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 20.0 | Modern PCI virtio-net device (1af4:1041) & Hc::DomNetIo = 36 | todo | card: docs/cards/20.0.md |
+| 20.0 | Modern PCI virtio-net device (1af4:1041) & Hc::DomNetIo = 36 | done | gate-20.0 PASS (KVM, mem free equal 114813); virtio-net 00:06.0 + Hc::DomNetIo=36, guest kernel +VIRTIO_NET/PACKET, /bin/net-probe, vm-net-probe |
 | 20.1 | User-space gateway (ARP + DHCP + ICMP ping) & vm-net-ping | todo | card: docs/cards/20.1.md |
 | 20.2 | User-space TCP/IP endpoint (10.0.2.2:8080) & vm-net-http | todo | card: docs/cards/20.2.md |
 | 20.3 | Virtual L2 switch & inter-VM networked desktop (vm-net-desktop) | todo | card: docs/cards/20.3.md |

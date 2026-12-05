@@ -1251,6 +1251,10 @@ CONFIG_DRM_VIRTIO_GPU_KMS=y
 CONFIG_INPUT=y
 CONFIG_INPUT_EVDEV=y
 CONFIG_VIRTIO_INPUT=y
+CONFIG_NETDEVICES=y
+CONFIG_NET_CORE=y
+CONFIG_PACKET=y
+CONFIG_VIRTIO_NET=y
 ";
 
 fn nonempty(path: &str) -> bool {
@@ -1296,7 +1300,13 @@ const REAL_INIT: &str = "#!/bin/busybox sh
 echo HVOS_REAL_LINUX_READY
 app=
 bro=0
-for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; esac; done
+hn=0
+for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; hvos_net=1) hn=1 ;; esac; done
+if [ $hn = 1 ]; then
+  /bin/net-probe || exec /bin/busybox sleep 3600
+  /bin/busybox sync
+  exec /bin/busybox poweroff -f
+fi
 if [ $bro = 1 ]; then
   i=0
   while [ $i -lt 60 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
@@ -1394,6 +1404,122 @@ int main(void) {
     puts("vsock echo ok");
     return 0;
 }
+"#;
+
+/// Guest-side `virtio-net` probe for `/init` (`hvos_net=1`, card 20.0). Freestanding (raw
+/// syscalls, no libc) AF_PACKET client: waits for `eth0`, reads its MAC (which must carry the
+/// hypervisor's `52:54:00:12:34` prefix), brings it UP, broadcasts a raw frame (EtherType
+/// `0x88B5`, payload `HVOS-NET-TX`) until `dom0` answers with a frame of the same type
+/// carrying `HVOS-NET-RX`, then exits 0. `dom0` drains the frames through `Hc::DomNetIo`.
+const NET_PROBE_C: &str = r#"#include <stdint.h>
+#include <stddef.h>
+#include <time.h>
+#define SYS_write 1
+#define SYS_ioctl 16
+#define SYS_nanosleep 35
+#define SYS_socket 41
+#define SYS_sendto 44
+#define SYS_recvfrom 45
+#define SYS_setsockopt 54
+#define SYS_alarm 37
+#define SYS_exit_group 231
+#define AF_PACKET 17
+#define SOCK_RAW 3
+#define ETH_P_PROBE 0x88B5
+#define SIOCGIFFLAGS 0x8913
+#define SIOCSIFFLAGS 0x8914
+#define SIOCGIFHWADDR 0x8927
+#define SIOCGIFINDEX 0x8933
+#define IFF_UP 1
+struct ifreq_b { char name[16]; union { int ifindex; short flags; struct { uint16_t fam; uint8_t addr[14]; } hw; uint8_t pad[24]; } u; };
+struct sockaddr_ll_b { uint16_t fam; uint16_t proto; int ifindex; uint16_t hatype; uint8_t pkttype; uint8_t halen; uint8_t addr[8]; };
+static long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    long r;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return r;
+}
+static void sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    sc6(SYS_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+}
+static void say(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    sc6(SYS_write, 1, (long)s, (long)n, 0, 0, 0);
+}
+static void say_mac(const uint8_t *m) {
+    static const char hex[] = "0123456789abcdef";
+    char b[18];
+    int i;
+    for (i = 0; i < 6; i++) { b[i * 3] = hex[m[i] >> 4]; b[i * 3 + 1] = hex[m[i] & 15]; b[i * 3 + 2] = ':'; }
+    b[17] = '\n';
+    sc6(SYS_write, 1, (long)b, 18, 0, 0, 0);
+}
+static void die(const char *msg) {
+    say(msg);
+    sc6(SYS_exit_group, 1, 0, 0, 0, 0, 0);
+}
+static int has(const uint8_t *buf, long len, const char *tag) {
+    long i, n = 0, j;
+    while (tag[n]) n++;
+    for (i = 14; i + n <= len; i++) {
+        for (j = 0; j < n && buf[i + j] == (uint8_t)tag[j]; j++) {}
+        if (j == n) return 1;
+    }
+    return 0;
+}
+static void probe_main(void) {
+    struct ifreq_b ifr;
+    struct sockaddr_ll_b to, from;
+    struct timespec tv = { 1, 0 };
+    uint8_t frame[64], rx[1600], mac[6];
+    long fd, i, attempt;
+    sc6(SYS_alarm, 100, 0, 0, 0, 0, 0);
+    fd = sc6(SYS_socket, AF_PACKET, SOCK_RAW, (ETH_P_PROBE >> 8) | ((ETH_P_PROBE & 255) << 8), 0, 0, 0);
+    if (fd < 0) die("net-probe: no AF_PACKET\n");
+    sc6(SYS_setsockopt, fd, 1, 20, (long)&tv, sizeof tv, 0); /* SOL_SOCKET, SO_RCVTIMEO */
+    for (i = 0; i < 80; i++) {
+        for (attempt = 0; attempt < 16; attempt++) ifr.name[attempt] = 0;
+        ifr.name[0] = 'e'; ifr.name[1] = 't'; ifr.name[2] = 'h'; ifr.name[3] = '0';
+        if (sc6(SYS_ioctl, fd, SIOCGIFINDEX, (long)&ifr, 0, 0, 0) >= 0) break;
+        sleep_ms(500);
+    }
+    if (i == 80) die("net-probe: eth0 missing\n");
+    to.fam = AF_PACKET; to.proto = (ETH_P_PROBE >> 8) | ((ETH_P_PROBE & 255) << 8); to.ifindex = ifr.u.ifindex; to.hatype = 0; to.pkttype = 0; to.halen = 6;
+    for (i = 0; i < 8; i++) to.addr[i] = 0xFF;
+    if (sc6(SYS_ioctl, fd, SIOCGIFHWADDR, (long)&ifr, 0, 0, 0) < 0) die("net-probe: no hwaddr\n");
+    for (i = 0; i < 6; i++) mac[i] = ifr.u.hw.addr[i];
+    if (mac[0] != 0x52 || mac[1] != 0x54 || mac[2] != 0 || mac[3] != 0x12 || mac[4] != 0x34) die("net-probe: unexpected MAC\n");
+    if (sc6(SYS_ioctl, fd, SIOCGIFFLAGS, (long)&ifr, 0, 0, 0) < 0) die("net-probe: no flags\n");
+    ifr.u.flags |= IFF_UP;
+    if (sc6(SYS_ioctl, fd, SIOCSIFFLAGS, (long)&ifr, 0, 0, 0) < 0) die("net-probe: cannot bring eth0 up\n");
+    say("HVOS_NET_ETH0_UP mac=");
+    say_mac(mac);
+    for (i = 0; i < 64; i++) frame[i] = 0;
+    for (i = 0; i < 6; i++) { frame[i] = 0xFF; frame[6 + i] = mac[i]; }
+    frame[12] = ETH_P_PROBE >> 8; frame[13] = ETH_P_PROBE & 255;
+    { static const char tag[] = "HVOS-NET-TX"; for (i = 0; tag[i]; i++) frame[14 + i] = (uint8_t)tag[i]; }
+    for (attempt = 0; attempt < 60; attempt++) {
+        /* A frame sent before the link is up is dropped by the stack: keep resending. */
+        sc6(SYS_sendto, fd, (long)frame, sizeof frame, 0, (long)&to, sizeof to);
+        for (;;) {
+            unsigned fl = sizeof from;
+            long n = sc6(SYS_recvfrom, fd, (long)rx, sizeof rx, 0, (long)&from, (long)&fl);
+            if (n < 0) break; /* receive timeout: send again */
+            if (from.pkttype == 4) continue; /* PACKET_OUTGOING */
+            if (has(rx, n, "HVOS-NET-RX")) {
+                say("HVOS_NET_RX_OK\n");
+                sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+            }
+        }
+    }
+    die("net-probe: no reply from dom0\n");
+}
+__asm__(".globl _start\n_start:\n xor %ebp,%ebp\n and $-16,%rsp\n call probe_main_entry\n");
+void probe_main_entry(void) { probe_main(); for (;;) {} }
 "#;
 
 /// Compile [`VSOCK_PING_C`] into `target/linux-guest/vsock-ping` and return the ELF bytes.
@@ -1776,6 +1902,7 @@ fn build_real_initramfs() -> Result<Vec<u8>, String> {
     let vsock_ping = build_vsock_ping()?;
     let fb_fill = build_fb_fill()?;
     let input_read = build_input_read()?;
+    let net_probe = build_gfx_demo("net-probe", NET_PROBE_C)?;
     let mut out = Vec::new();
     let mut ino = 1;
     let mut next = || {
@@ -1801,6 +1928,14 @@ fn build_real_initramfs() -> Result<Vec<u8>, String> {
         &mut out,
         "bin/input-read",
         &input_read,
+        0o100755,
+        (0, 0),
+        next(),
+    );
+    cpio_node(
+        &mut out,
+        "bin/net-probe",
+        &net_probe,
         0o100755,
         (0, 0),
         next(),

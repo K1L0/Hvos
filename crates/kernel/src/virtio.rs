@@ -21,6 +21,7 @@ use virtio_defs::{
 use virtio_modern::gpu;
 use virtio_modern::gpu2d::{self, Gpu2d, GuestMem};
 use virtio_modern::input::{self, InputEvent};
+use virtio_modern::net::{self, FrameError};
 use virtio_modern::{self as vm, CommonCfg, Event};
 
 /// I/O window of the console and of the blk device.
@@ -38,6 +39,8 @@ pub const VSOCK_IRQ: u8 = 0x43;
 pub const GPU_IRQ: u8 = 0x44;
 /// Legacy vector reported for the virtio-input interrupt (GSI 14) in synthetic domains.
 pub const INPUT_IRQ: u8 = 0x45;
+/// Legacy vector reported for the virtio-net interrupt (GSI 15) in synthetic domains.
+pub const NET_IRQ: u8 = 0x46;
 
 /// `VIRTIO_BLK_T_FLUSH` request type (virtio spec 5.2.6).
 const BLK_T_FLUSH: u32 = 4;
@@ -147,6 +150,24 @@ fn next_chain(vq: &mut SplitVirtqueue, ram: &GuestRam) -> Option<DescChain> {
     for _ in 0..=QUEUE_SIZE {
         let before = vq.last_avail_idx;
         if let Some(c) = vq.pop_chain(ram) {
+            return Some(c);
+        }
+        if vq.last_avail_idx == before {
+            return None; // empty ring
+        }
+    }
+    None
+}
+
+/// Like [`next_chain`] but without heap allocation: segments go into `segs`.
+fn next_chain_into(
+    vq: &mut SplitVirtqueue,
+    ram: &GuestRam,
+    segs: &mut [crate::virtqueue::Segment],
+) -> Option<(u16, usize)> {
+    for _ in 0..=QUEUE_SIZE {
+        let before = vq.last_avail_idx;
+        if let Some(c) = vq.pop_chain_into(ram, segs) {
             return Some(c);
         }
         if vq.last_avail_idx == before {
@@ -1007,6 +1028,235 @@ impl VirtioInput {
     }
 }
 
+/// Most descriptors one virtio-net buffer chain may use (header + frame, even as 1-byte pieces
+/// would need more; real drivers use 1-2 for small buffers and up to 19 for big-packet receive).
+const NET_MAX_SEGS: usize = 32;
+
+/// Modern `virtio-net` (`1af4:1041`): `rxq` = 0, `txq` = 1, features `VERSION_1 | MAC | STATUS`.
+///
+/// Frames the guest transmits are stripped of their 12-byte header and parked in a fixed ring
+/// for `dom0` (`Hc::DomNetIo` `NET_TX_POP`); frames `dom0` injects wait in a second ring until
+/// the guest has a receive buffer, get the header prepended and are copied into it. Neither
+/// path allocates: buffers live on the stack, the rings are allocated once on first use.
+pub struct VirtioNet {
+    cfg: CommonCfg<2>,
+    isr: u8,
+    queues: [Option<SplitVirtqueue>; 2],
+    mac: [u8; 6],
+    core: Option<net::NetCore>,
+}
+
+impl VirtioNet {
+    pub const fn new(dom_id: u32) -> Self {
+        Self {
+            cfg: CommonCfg::new(net::DEVICE_FEATURES),
+            isr: 0,
+            queues: [const { None }; 2],
+            mac: net::mac_for_domain(dom_id),
+            core: None,
+        }
+    }
+
+    /// The domain's MAC address.
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    fn core(&mut self) -> &mut net::NetCore {
+        self.core.get_or_insert_with(net::NetCore::new)
+    }
+
+    fn reset(&mut self) {
+        self.cfg.reset();
+        self.isr = 0;
+        self.queues = [const { None }; 2];
+        if let Some(c) = self.core.as_mut() {
+            c.reset();
+        }
+    }
+
+    /// Read `size` bytes at BAR offset `off`.
+    pub fn mmio_read(&mut self, off: u32, size: u8) -> u32 {
+        let mut out = 0u32;
+        match off {
+            vm::COMMON_OFF..=0x0FFF => out = self.cfg.read(off - vm::COMMON_OFF, size),
+            vm::ISR_OFF..=0x1FFF => {
+                if off == vm::ISR_OFF {
+                    out = self.isr as u32;
+                    self.isr = 0;
+                }
+            }
+            vm::DEVICE_OFF..=0x2FFF => {
+                for i in 0..size as u32 {
+                    let b = net::config_byte(&self.mac, off - vm::DEVICE_OFF + i);
+                    out |= (b as u32) << (8 * i);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Write `size` bytes at BAR offset `off`. Returns the vector to raise when a queue
+    /// completed work.
+    pub fn mmio_write(&mut self, off: u32, size: u8, val: u32, ram: &GuestRam) -> Option<u8> {
+        match off {
+            vm::COMMON_OFF..=0x0FFF => {
+                match self.cfg.write(off - vm::COMMON_OFF, size, val) {
+                    Event::None => {}
+                    Event::Reset => self.reset(),
+                    Event::QueueEnable(q) => {
+                        let c = self.cfg.queues[q as usize];
+                        match SplitVirtqueue::new_modern(c.size, c.desc, c.avail, c.used, ram) {
+                            Some(vq) => {
+                                self.queues[q as usize] = Some(vq);
+                                self.core(); // allocate the rings now, not on the first frame
+                            }
+                            None => self.cfg.clear_enable(q),
+                        }
+                    }
+                }
+                None
+            }
+            vm::NOTIFY_OFF..=0x3FFF => {
+                let done = match ((off - vm::NOTIFY_OFF) / vm::NOTIFY_MULT) as usize {
+                    net::RXQ => self.service_rx(ram),
+                    net::TXQ => self.service_tx(ram),
+                    _ => false,
+                };
+                self.completed(done)
+            }
+            _ => None,
+        }
+    }
+
+    /// Record a completion in the ISR and name the vector to raise.
+    fn completed(&mut self, done: bool) -> Option<u8> {
+        if done {
+            self.isr |= 1;
+            Some(NET_IRQ)
+        } else {
+            None
+        }
+    }
+
+    /// Move transmitted buffers into the TX ring while it has room. True when at least one
+    /// chain was completed.
+    fn service_tx(&mut self, ram: &GuestRam) -> bool {
+        let core = self.core.get_or_insert_with(net::NetCore::new);
+        let Some(vq) = self.queues[net::TXQ].as_mut() else {
+            return false;
+        };
+        let mut done = false;
+        while !core.tx.is_full() {
+            let mut segs = [(0u64, 0u32, false); NET_MAX_SEGS];
+            let Some((head, n)) = next_chain_into(vq, ram, &mut segs) else {
+                break;
+            };
+            let mut buf = [0u8; net::BUF_MAX];
+            let mut len = 0usize;
+            let mut ok = true;
+            for &(addr, l, writable) in &segs[..n] {
+                let l = l as usize;
+                if writable
+                    || len + l > buf.len()
+                    || ram.read(addr, &mut buf[len..len + l]).is_none()
+                {
+                    ok = false;
+                    break;
+                }
+                len += l;
+            }
+            if !ok {
+                core.stats.tx_dropped += 1;
+            } else {
+                // Malformed frames are counted inside; the ring has room (checked above).
+                let _ = core.guest_transmit(&buf[..len]);
+            }
+            if vq.push_used(ram, head, 0).is_some() {
+                done = true;
+            }
+        }
+        done
+    }
+
+    /// Copy pending injected frames into receive buffers the guest armed. True when at least
+    /// one buffer was completed.
+    fn service_rx(&mut self, ram: &GuestRam) -> bool {
+        let core = self.core.get_or_insert_with(net::NetCore::new);
+        let Some(vq) = self.queues[net::RXQ].as_mut() else {
+            return false;
+        };
+        let mut done = false;
+        loop {
+            let mut buf = [0u8; net::BUF_MAX];
+            let Some(total) = core.rx_buffer(&mut buf) else {
+                break;
+            };
+            let mut segs = [(0u64, 0u32, false); NET_MAX_SEGS];
+            let Some((head, n)) = next_chain_into(vq, ram, &mut segs) else {
+                break; // no buffer armed: the frame waits for the next rxq kick
+            };
+            // Scatter header + frame over the device-writable segments.
+            let mut off = 0usize;
+            for &(addr, l, writable) in &segs[..n] {
+                if !writable || off == total {
+                    break;
+                }
+                let k = (l as usize).min(total - off);
+                if ram.write(addr, &buf[off..off + k]).is_none() {
+                    break;
+                }
+                off += k;
+            }
+            let delivered = off == total;
+            if vq
+                .push_used(ram, head, if delivered { total as u32 } else { 0 })
+                .is_some()
+            {
+                done = true;
+            }
+            core.rx_complete(delivered);
+        }
+        done
+    }
+
+    /// `NET_TX_POP`: copy the oldest transmitted frame into `out` (at least `FRAME_MAX` bytes).
+    /// The flag is true when popping let blocked transmit buffers complete (raise the IRQ).
+    pub fn tx_pop(&mut self, out: &mut [u8], ram: &GuestRam) -> (Option<usize>, bool) {
+        let n = self.core().tx.pop_into(out);
+        let done = n.is_some() && self.service_tx(ram);
+        (n, self.completed(done).is_some())
+    }
+
+    /// `NET_RX_PUSH`: queue `frame` for the guest and deliver it if a receive buffer is armed.
+    /// `Ok(true)` when the guest got a buffer completed (raise the IRQ).
+    pub fn rx_push(&mut self, frame: &[u8], ram: &GuestRam) -> Result<bool, FrameError> {
+        self.core().host_inject(frame)?;
+        let done = self.service_rx(ram);
+        Ok(self.completed(done).is_some())
+    }
+
+    /// `NET_STATS` snapshot.
+    pub fn stats(&self) -> hv_abi::NetStats {
+        let c = self.core.as_ref();
+        let s = c.map(|c| c.stats).unwrap_or_default();
+        hv_abi::NetStats {
+            tx_frames: s.tx_frames,
+            rx_frames: s.rx_frames,
+            tx_bytes: s.tx_bytes,
+            rx_bytes: s.rx_bytes,
+            rx_dropped: s.rx_dropped,
+            tx_dropped: s.tx_dropped,
+            tx_queued: c.map_or(0, |c| c.tx.len() as u32),
+            rx_queued: c.map_or(0, |c| c.rx.len() as u32),
+            status: self.cfg.status() as u32,
+            mac: self.mac,
+            _pad: [0; 6],
+        }
+    }
+}
+
 /// All devices of one domain.
 pub struct VirtioDevices {
     pub console: VirtioConsole,
@@ -1014,16 +1264,18 @@ pub struct VirtioDevices {
     pub vsock: VirtioVsock,
     pub gpu: VirtioGpu,
     pub input: VirtioInput,
+    pub net: VirtioNet,
 }
 
 impl VirtioDevices {
-    pub const fn new() -> Self {
+    pub const fn new(dom_id: u32) -> Self {
         Self {
             console: VirtioConsole::new(),
             blk: VirtioBlk::new(),
             vsock: VirtioVsock::new(),
             gpu: VirtioGpu::new(),
             input: VirtioInput::new(),
+            net: VirtioNet::new(dom_id),
         }
     }
 

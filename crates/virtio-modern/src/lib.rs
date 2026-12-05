@@ -12,6 +12,7 @@ pub mod gpu;
 pub mod gpu2d;
 pub mod input;
 pub mod mmio;
+pub mod net;
 
 /// Feature bit 32: the device follows the VirtIO 1.0 specification.
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;

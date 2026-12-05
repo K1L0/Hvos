@@ -1,7 +1,8 @@
 //! Per-domain virtual PCI bus (config mechanism #1, ports 0xCF8..=0xCFF).
 //!
-//! Bus 0 hosts six devices (function 0 only): a host bridge, a virtio-console,
-//! a virtio-blk, a virtio-vsock, a modern virtio-gpu and a modern virtio-input. Everything else reads as all-ones.
+//! Bus 0 hosts seven devices (function 0 only): a host bridge, a virtio-console,
+//! a virtio-blk, a virtio-vsock, a modern virtio-gpu, a modern virtio-input and a modern
+//! virtio-net. Everything else reads as all-ones.
 
 use virtio_defs::{VIRTIO_DEV_BLK, VIRTIO_DEV_CONSOLE, VIRTIO_VENDOR_ID, decode_pci_addr};
 
@@ -23,6 +24,9 @@ pub const GPU_GSI: u8 = 13;
 /// IOAPIC GSI wired to virtio-input's INTA# line.
 pub const INPUT_GSI: u8 = 14;
 
+/// IOAPIC GSI wired to virtio-net's INTA# line.
+pub const NET_GSI: u8 = 15;
+
 /// PCI device ID of the modern (non-transitional) virtio-gpu: 0x1040 + virtio type 16.
 const VIRTIO_DEV_GPU: u16 = 0x1050;
 
@@ -33,6 +37,8 @@ const GPU_BAR4_MASK: u32 = !(virtio_modern::BAR_SIZE as u32 - 1);
 
 /// Reset value of the virtio-input BAR4 (64-bit memory BAR right behind the gpu's).
 const INPUT_BAR4_RESET: u32 = 0xFE00_4004;
+/// Reset value of the virtio-net BAR4 (right behind the input device's).
+const NET_BAR4_RESET: u32 = 0xFE00_8004;
 
 /// PCI device ID of the legacy virtio-vsock (virtio device type 19 = subsystem ID 0x0013).
 const VIRTIO_DEV_VSOCK: u16 = 0x1012;
@@ -124,6 +130,17 @@ const VIRTIO_INPUT: DevInfo = DevInfo {
     irq_line: 0x45,
 };
 
+const VIRTIO_NET: DevInfo = DevInfo {
+    vendor: VIRTIO_VENDOR_ID,
+    device: virtio_modern::net::PCI_DEVICE_ID,
+    subsys_vendor: VIRTIO_VENDOR_ID,
+    subsys_id: virtio_modern::net::PCI_SUBSYSTEM_ID,
+    class: virtio_modern::net::PCI_CLASS,
+    has_bar0: false,
+    modern: true,
+    irq_line: 0x46,
+};
+
 /// One domain's virtual PCI bus.
 pub struct PciBus {
     /// Last value written to `0x0CF8`.
@@ -140,8 +157,11 @@ pub struct PciBus {
     /// BAR4 of `00:05.0` (virtio-input).
     input_bar4: u32,
     input_bar5: u32,
-    /// Command register of each device (host bridge, console, blk, vsock, gpu, input).
-    command: [u16; 6],
+    /// BAR4 of `00:06.0` (virtio-net).
+    net_bar4: u32,
+    net_bar5: u32,
+    /// Command register of each device (host bridge, console, blk, vsock, gpu, input, net).
+    command: [u16; 7],
     /// Linux-loaded domain: Interrupt Line (0x3C) reports the IOAPIC GSI (10/11/12) instead of the
     /// legacy vectors 0x41/0x42 that `pci-ls` (gate-9.4) pins for synthetic domains.
     linux_irq_lines: bool,
@@ -158,7 +178,9 @@ impl PciBus {
             gpu_bar5: 0,
             input_bar4: INPUT_BAR4_RESET,
             input_bar5: 0,
-            command: [0; 6],
+            net_bar4: NET_BAR4_RESET,
+            net_bar5: 0,
+            command: [0; 7],
             linux_irq_lines: false,
         }
     }
@@ -178,6 +200,7 @@ impl PciBus {
             3 => VSOCK_GSI,
             4 => GPU_GSI,
             5 => INPUT_GSI,
+            6 => NET_GSI,
             _ => d.irq_line,
         }
     }
@@ -190,6 +213,7 @@ impl PciBus {
             3 => Some(VIRTIO_VSOCK),
             4 => Some(VIRTIO_GPU),
             5 => Some(VIRTIO_INPUT),
+            6 => Some(VIRTIO_NET),
             _ => None,
         }
     }
@@ -224,20 +248,16 @@ impl PciBus {
             0x08 => d.class << 8 | d.modern as u32, // revision 1 for VirtIO 1.0 devices
             0x0C => 0,                              // single-function, header type 0
             0x10 if d.has_bar0 => self.bar0(slot),
-            0x20 if d.modern => {
-                if slot == 5 {
-                    self.input_bar4
-                } else {
-                    self.gpu_bar4
-                }
-            }
-            0x24 if d.modern => {
-                if slot == 5 {
-                    self.input_bar5
-                } else {
-                    self.gpu_bar5
-                }
-            }
+            0x20 if d.modern => match slot {
+                5 => self.input_bar4,
+                6 => self.net_bar4,
+                _ => self.gpu_bar4,
+            },
+            0x24 if d.modern => match slot {
+                5 => self.input_bar5,
+                6 => self.net_bar5,
+                _ => self.gpu_bar5,
+            },
             0x2C => (d.subsys_id as u32) << 16 | d.subsys_vendor as u32,
             0x34 if d.modern => virtio_modern::CAP_START as u32,
             0x40..=0x80 if d.modern => virtio_modern::cap_dword(reg),
@@ -263,19 +283,17 @@ impl PciBus {
             }
             0x20 if d.modern => {
                 let new = (val & GPU_BAR4_MASK) | (GPU_BAR4_RESET & 0xF);
-                if slot == 5 {
-                    self.input_bar4 = new;
-                } else {
-                    self.gpu_bar4 = new;
+                match slot {
+                    5 => self.input_bar4 = new,
+                    6 => self.net_bar4 = new,
+                    _ => self.gpu_bar4 = new,
                 }
             }
-            0x24 if d.modern => {
-                if slot == 5 {
-                    self.input_bar5 = val;
-                } else {
-                    self.gpu_bar5 = val;
-                }
-            }
+            0x24 if d.modern => match slot {
+                5 => self.input_bar5 = val,
+                6 => self.net_bar5 = val,
+                _ => self.gpu_bar5 = val,
+            },
             _ => {}
         }
     }
@@ -294,6 +312,12 @@ impl PciBus {
     /// Offset inside the virtio-input BAR4 window when `gpa` falls into it.
     pub fn input_bar4_offset(&self, gpa: u64) -> Option<u32> {
         let base = ((self.input_bar5 as u64) << 32) | (self.input_bar4 & GPU_BAR4_MASK) as u64;
+        (gpa >= base && gpa - base < virtio_modern::BAR_SIZE).then(|| (gpa - base) as u32)
+    }
+
+    /// Offset inside the virtio-net BAR4 window when `gpa` falls into it.
+    pub fn net_bar4_offset(&self, gpa: u64) -> Option<u32> {
+        let base = ((self.net_bar5 as u64) << 32) | (self.net_bar4 & GPU_BAR4_MASK) as u64;
         (gpa >= base && gpa - base < virtio_modern::BAR_SIZE).then(|| (gpa - base) as u32)
     }
 
