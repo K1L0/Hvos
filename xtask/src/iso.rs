@@ -1163,7 +1163,11 @@ echo HVOS_BLK_SWITCH_OK
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 case " $(cat /proc/cmdline) " in
   *" hvos_fbterm=2 "*)
-    if /bin/hvos-fbterm --expect HVOS_SHELL_EXEC_OK; then
+    exp=--expect
+    case " $(cat /proc/cmdline) " in
+      *" hvos_term_free=1 "*) exp= ;;
+    esac
+    if /bin/hvos-fbterm $exp ${exp:+HVOS_SHELL_EXEC_OK}; then
       echo HVOS_FBTERM_GUEST_SHELL_OK
       sync
       exec poweroff -f

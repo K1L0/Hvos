@@ -106,6 +106,10 @@ static LINUX_CMDLINE_FBTERM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,t
 /// interactive `/bin/hvos-fbterm --expect HVOS_SHELL_EXEC_OK` and powers off only if the shell
 /// printed that output and exited.
 static LINUX_CMDLINE_FBTERM_SHELL: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2";
+/// `LINUX_CMDLINE_FBTERM_SHELL` plus `hvos_term_free=1` (card 19.3): the interactive terminal
+/// runs without the `--expect` check, so any clean shell exit (`exit` / Ctrl+D) powers the
+/// guest off and the desktop can respawn the pane.
+static LINUX_CMDLINE_TERM_DESKTOP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1";
 /// Same as `LINUX_CMDLINE_REAL` plus `hvos.app=`: `/init` mounts `/dev/vda`, runs the app, powers off.
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
@@ -765,6 +769,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-desktop-live",
         usage: "vm-desktop-live [--ticks N | --self-test]",
         help: "persistent live desktop: status bar, cursor sprite and both panes re-spawned if they exit, live keyboard/mouse until Ctrl+Alt+Q; --ticks N runs N loop iterations and exits",
+    },
+    CmdSpec {
+        name: "vm-term-desktop",
+        usage: "vm-term-desktop [--self-test]",
+        help: "two interactive term-rootfs.img hvos-fbterm shells side by side (blue left, emerald right) under the status bar and cursor; live keyboard/mouse, F1/F2/Alt+Tab/click focus, exited shells respawn, until Ctrl+Alt+Q; --self-test runs a scripted session",
     },
     CmdSpec {
         name: "win-focus",
@@ -1597,6 +1606,9 @@ impl Dom0Backend {
         }
         match c {
             b' ' => Some((0x39, false)),
+            b'1'..=b'9' => Some((0x02 + (c - b'1'), false)),
+            b'0' => Some((0x0B, false)),
+            b'-' => Some((0x0C, false)),
             b'_' => Some((0x0C, true)),
             _ => None,
         }
@@ -2322,7 +2334,7 @@ impl Dom0Backend {
             _ => return Err(CmdError::Usage),
         };
         let mut ids = [-1i64; 2];
-        let res = self.run_desktop_live(&mut ids, ticks, out);
+        let res = self.run_desktop_live(&mut ids, ticks, false, out);
         let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let mut destroy_err = None;
@@ -2510,12 +2522,273 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Spawns the `hvos-fbterm` shell container for window `slot` (0 = `domA` left, blue;
+    /// 1 = `domB` right, emerald).
+    fn spawn_term_pane(&mut self, slot: usize) -> Result<i64, CmdError> {
+        let (name, rect, border): (&[u8], _, _) = if slot == 0 {
+            (b"domA", DESK_LEFT, GUI_LEFT_ARGB)
+        } else {
+            (b"domB", DESK_RIGHT, GUI_RIGHT_ARGB)
+        };
+        Self::spawn_linux_guest(
+            name,
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_TERM_DESKTOP,
+            Some((rect, border)),
+        )
+    }
+
+    /// `vm-term-desktop [--self-test]` (card 19.3): two interactive framebuffer terminals
+    /// (`term-rootfs.img`, `hvos_fbterm=2`) side by side under the status bar and cursor
+    /// sprite. Without `--self-test` it runs the live desktop loop (a pane whose shell exited
+    /// is respawned) until `Ctrl+Alt+Q`; with it, a scripted session. The cursor is hidden,
+    /// the focus cleared and every domain destroyed on every path.
+    fn vm_term_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let selftest = match args {
+            [] => false,
+            ["--self-test"] => true,
+            _ => return Err(CmdError::Usage),
+        };
+        let mut ids = [-1i64; 2];
+        let res = self.run_term_desktop(&mut ids, selftest, out);
+        let hide = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let mut destroy_err = None;
+        for id in ids.into_iter().filter(|&id| id >= 0) {
+            let r = hc(Hc::DomDestroy, id as u64, 0);
+            if r < 0 {
+                destroy_err = Some(errmsg(r));
+            }
+        }
+        res?;
+        if hide < 0 {
+            return Err(errmsg(hide));
+        }
+        if let Some(e) = destroy_err {
+            return Err(e);
+        }
+        if selftest {
+            let _ = writeln!(out, "HVOS_TERM_DESKTOP_OK");
+        } else {
+            let _ = writeln!(out, "term-desktop: exited");
+        }
+        Ok(())
+    }
+
+    fn run_term_desktop(
+        &mut self,
+        ids: &mut [i64; 2],
+        selftest: bool,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        if !selftest {
+            let n = self.run_desktop_live(ids, None, true, out)?;
+            let _ = writeln!(out, "term-desktop: {n} loop iterations");
+            return Ok(());
+        }
+        ids[0] = self.spawn_term_pane(0)?;
+        ids[1] = self.spawn_term_pane(1)?;
+        Self::run_term_selftest(ids[0], ids[1], out)
+    }
+
+    /// Runs `n` scheduler slices of each domain in `ids`.
+    fn run_slices_all(ids: [i64; 2], n: u32) -> Result<(), CmdError> {
+        for id in ids {
+            Self::run_slices(id, n)?;
+        }
+        Ok(())
+    }
+
+    /// Types `text` (+ Enter when `enter`) into the focused terminal through the bridge, letting
+    /// both guests run between keys.
+    fn type_term(
+        br: &mut HidBridge,
+        ids: [i64; 2],
+        text: &[u8],
+        enter: bool,
+    ) -> Result<(), CmdError> {
+        for &c in text {
+            let (code, shift) =
+                Self::set1_for(c).ok_or(CmdError::Msg("term-desktop: untypable character"))?;
+            if shift {
+                br.feed(0x2A, false)?;
+            }
+            br.feed(code, false)?;
+            br.feed(code | 0x80, false)?;
+            if shift {
+                br.feed(0xAA, false)?;
+            }
+            Self::run_slices_all(ids, 2)?;
+        }
+        if enter {
+            br.feed(0x1C, false)?;
+            br.feed(0x9C, false)?;
+            Self::run_slices_all(ids, 2)?;
+        }
+        Ok(())
+    }
+
+    /// Lets both terminals run until domain `id`'s flushed pixel count exceeds `above`.
+    fn wait_px_above(
+        ids: [i64; 2],
+        id: i64,
+        above: u64,
+        what: &'static str,
+    ) -> Result<u64, CmdError> {
+        for _ in 0..REAL_MAX_SLICES {
+            let px = Self::flushed_px(id)?;
+            if px > above {
+                return Ok(px);
+            }
+            Self::run_slices_all(ids, 1)?;
+        }
+        Err(CmdError::Msg(what))
+    }
+
+    fn run_term_selftest(a: i64, b: i64, out: &mut dyn Write) -> Result<(), CmdError> {
+        let ids = [a, b];
+        let mut br = HidBridge::new([(a as u64, DESK_LEFT), (b as u64, DESK_RIGHT)]);
+        br.focus_slot(0)?;
+        Self::desk_paint(a, b, br.focus)?;
+        let mut drawn = br.focus;
+        Self::show_cursor(br.cursor.x, br.cursor.y)?;
+        let _ = writeln!(out, "term-desktop: bar + cursor drawn for d{a} d{b}");
+        // A terminal flushes nothing until its shell printed the first prompt, so a non-zero
+        // flushed count means that shell (and its virtio-input reader) is listening.
+        let mut slices = 0u32;
+        while Self::flushed_px(a)? == 0 || Self::flushed_px(b)? == 0 {
+            for id in ids {
+                if Self::is_dying(id)? {
+                    return Err(CmdError::Msg("term-desktop: terminal exited during boot"));
+                }
+            }
+            Self::run_slices_all(ids, 1)?;
+            br.pump_host()?;
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("term-desktop: terminals did not start"));
+            }
+        }
+        // Settle the first prompt, then restart from a known focus.
+        Self::run_slices_all(ids, 200)?;
+        if br.focus != Some(0) {
+            br.focus_slot(0)?;
+        }
+        Self::desk_resync(&br, &mut drawn, a, b)?;
+        let (pa0, pb0) = (Self::flushed_px(a)?, Self::flushed_px(b)?);
+        let _ = writeln!(out, "term-desktop: shells up, px d{a}={pa0} d{b}={pb0}");
+        let (h0, f0) = (br.hotkeys, br.auto_focus);
+
+        // domA: uname -s
+        Self::type_term(&mut br, ids, b"uname -s", true)?;
+        let pa1 = Self::wait_px_above(ids, a, pa0, "term-desktop: domA rendered nothing")?;
+        Self::run_slices_all(ids, 200)?;
+        let pa1 = pa1.max(Self::flushed_px(a)?);
+        let ea1 = Self::input_events(a)?;
+        let _ = writeln!(out, "term-desktop: domA ran `uname -s`, px {pa0} -> {pa1}");
+
+        // Alt+Tab to domB: Alt make reaches domA, Tab is consumed, Alt break reaches domB.
+        for x in [0x38, 0x0F, 0x8F, 0xB8] {
+            br.feed(x, false)?;
+        }
+        Self::desk_resync(&br, &mut drawn, a, b)?;
+        Self::show_cursor(br.cursor.x, br.cursor.y)?;
+        if br.focus != Some(1) {
+            return Err(CmdError::Msg("term-desktop: Alt+Tab did not focus domB"));
+        }
+        let ea2 = Self::input_events(a)?;
+
+        // domB: echo PANE2_OK
+        Self::type_term(&mut br, ids, b"echo PANE2_OK", true)?;
+        let pb1 = Self::wait_px_above(ids, b, pb0, "term-desktop: domB rendered nothing")?;
+        Self::run_slices_all(ids, 200)?;
+        let pb1 = pb1.max(Self::flushed_px(b)?);
+        let _ = writeln!(
+            out,
+            "term-desktop: domB ran `echo PANE2_OK`, px {pb0} -> {pb1}"
+        );
+        if Self::input_events(a)? != ea2 {
+            return Err(CmdError::Msg("term-desktop: domB typing leaked into domA"));
+        }
+        if ea2 <= ea1 - 1 || Self::input_events(b)? == 0 {
+            return Err(CmdError::Msg("term-desktop: input counts are off"));
+        }
+
+        // Click back into domA: the cursor enters its pane (domB has focus, nothing is
+        // forwarded), then the press auto-focuses domA.
+        let mut moves = [0u8; 6];
+        moves[..3].copy_from_slice(&virtio_input::mouse_bytes(-160, 0, false));
+        moves[3..].copy_from_slice(&virtio_input::mouse_bytes(-160, 0, false));
+        for x in moves {
+            br.feed(x, true)?;
+        }
+        if Self::window_slot_at(&br) != Some(0) {
+            return Err(CmdError::Msg(
+                "term-desktop: cursor did not enter domA's pane",
+            ));
+        }
+        let mut click = [0u8; 6];
+        click[..3].copy_from_slice(&virtio_input::mouse_bytes(0, 0, true));
+        click[3..].copy_from_slice(&virtio_input::mouse_bytes(0, 0, false));
+        for x in click {
+            br.feed(x, true)?;
+        }
+        Self::desk_resync(&br, &mut drawn, a, b)?;
+        Self::show_cursor(br.cursor.x, br.cursor.y)?;
+        Self::run_slices_all(ids, 20)?;
+        if br.focus != Some(0) || br.auto_focus - f0 != 1 || br.hotkeys - h0 != 1 {
+            return Err(CmdError::Msg("term-desktop: click did not focus domA"));
+        }
+        let _ = writeln!(
+            out,
+            "term-desktop: click focused domA, cursor=({},{})",
+            br.cursor.x, br.cursor.y
+        );
+
+        // Exit both shells: `exit` in domA (focused), F2 to domB, `exit` there.
+        Self::type_term(&mut br, ids, b"exit", true)?;
+        for x in [0x3C, 0xBC] {
+            br.feed(x, false)?;
+        }
+        Self::desk_resync(&br, &mut drawn, a, b)?;
+        if br.focus != Some(1) {
+            return Err(CmdError::Msg("term-desktop: F2 did not focus domB"));
+        }
+        Self::type_term(&mut br, ids, b"exit", true)?;
+        let mut slices = 0u32;
+        while !(Self::is_dying(a)? && Self::is_dying(b)?) {
+            for id in ids {
+                if !Self::is_dying(id)? {
+                    let r = hc(Hc::DomUnpause, id as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("term-desktop: shells did not exit"));
+            }
+        }
+        let _ = writeln!(out, "term-desktop: both shells exited cleanly");
+        let r = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let _ = writeln!(out, "term-desktop: cursor hidden");
+        Ok(())
+    }
+
     fn window_slot_at(br: &HidBridge) -> Option<usize> {
         br.window_at(br.cursor.x, br.cursor.y).map(|(i, _)| i)
     }
 
     /// Spawns the pane for window `slot` (0 = left, 1 = right).
-    fn spawn_pane(&mut self, slot: usize) -> Result<i64, CmdError> {
+    fn spawn_pane(&mut self, slot: usize, term: bool) -> Result<i64, CmdError> {
+        if term {
+            return self.spawn_term_pane(slot);
+        }
         if slot == 0 {
             self.spawn_linux_app(
                 b"desk-left",
@@ -2535,6 +2808,7 @@ impl Dom0Backend {
         &mut self,
         ids: &mut [i64; 2],
         ticks: Option<u32>,
+        term: bool,
         out: &mut dyn Write,
     ) -> Result<u32, CmdError> {
         let show = |x: i32, y: i32| {
@@ -2542,8 +2816,8 @@ impl Dom0Backend {
             let r = hc3(Hc::DomSetFocus, pos, FOCUS_DRAW_CURSOR, 1);
             if r < 0 { Err(errmsg(r)) } else { Ok(()) }
         };
-        ids[0] = self.spawn_pane(0)?;
-        ids[1] = self.spawn_pane(1)?;
+        ids[0] = self.spawn_pane(0, term)?;
+        ids[1] = self.spawn_pane(1, term)?;
         let mut br = HidBridge::new([(ids[0] as u64, DESK_LEFT), (ids[1] as u64, DESK_RIGHT)]);
         br.focus_slot(0)?;
         Self::desk_paint(ids[0], ids[1], br.focus)?;
@@ -2562,7 +2836,7 @@ impl Dom0Backend {
                     if r < 0 {
                         return Err(errmsg(r));
                     }
-                    ids[slot] = self.spawn_pane(slot)?;
+                    ids[slot] = self.spawn_pane(slot, term)?;
                     br.win[slot].0 = ids[slot] as u64;
                     if br.focus == Some(slot) {
                         br.focus_slot(slot)?;
@@ -3462,6 +3736,7 @@ impl Backend for Dom0Backend {
             "vm-app-gui" => self.vm_app_gui(args, out),
             "vm-desktop" => self.vm_desktop(args, out),
             "vm-desktop-live" => self.vm_desktop_live(args, out),
+            "vm-term-desktop" => self.vm_term_desktop(args, out),
             "win-layout" => self.win_layout(args, out),
             "win-focus" => self.win_focus(args, out),
             "win-bar" => self.win_bar(args, out),

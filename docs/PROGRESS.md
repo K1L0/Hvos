@@ -153,5 +153,5 @@
 | 19.0 | Block-backed container rootfs (virtio-blk ext4 term-rootfs.img) | done | gate-19.0 PASS (KVM, mem free equal); 16 MiB deterministic ext4 via disk_cap_mib; fixed lost virtio IRQ (virq_backlog); see DECISIONS |
 | 19.1 | Native static framebuffer terminal emulator (/bin/hvos-fbterm) | done | gate-19.1 PASS (KVM, mem free equal); freestanding static C (no musl on host) DRM dumb-buffer terminal, `vm-fbterm-render-test`; see DECISIONS |
 | 19.2 | PTY shell execution & virtio-input keystroke loop in hvos-fbterm | done | gate-19.2 PASS (KVM, mem free equal); PTY `/bin/sh -i` in hvos-fbterm, KEY_* -> VT100, `vm-fbterm-shell-test` (hvos_fbterm=2); see DECISIONS |
-| 19.3 | Side-by-side interactive framebuffer terminal desktop (vm-term-desktop) | todo | card: docs/cards/19.3.md |
+| 19.3 | Side-by-side interactive framebuffer terminal desktop (vm-term-desktop) | done | gate-19.3 PASS (KVM, mem free equal 114869); two hvos_fbterm=2 panes, live loop respawns exited shells, `--self-test` prints HVOS_TERM_DESKTOP_OK; see DECISIONS |
 | 19.4 | Docs + fast parallel Batch 18-19 regression | todo | card: docs/cards/19.4.md |
