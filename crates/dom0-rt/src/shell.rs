@@ -230,6 +230,12 @@ static LINUX_CMDLINE_BLK_PERSIST_2: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
 /// `/bin/hvos-fbterm --render-only` and powers off only if it rendered and flushed.
+/// `LINUX_CMDLINE_FBTERM` plus `hvos_fb_check=600x700` (card 23.0): `/sbin/init` first requires
+/// `/sys/class/graphics/fb0/virtual_size` to read `600,700`.
+static LINUX_CMDLINE_FBCHECK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=1 hvos_fb_check=600x700";
+/// Scanout size and viewport of `vm-scanout-resize-test`: the pane is shown 1:1.
+const RESIZE_MODE: (u32, u32) = (600, 700);
+const RESIZE_VIEWPORT: (u32, u32, u32, u32) = (20, 48, 600, 700);
 static LINUX_CMDLINE_FBTERM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=2` (card 19.2): the rootfs `/sbin/init` runs the
 /// interactive `/bin/hvos-fbterm --expect HVOS_SHELL_EXEC_OK` and powers off only if the shell
@@ -996,6 +1002,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-fbterm-render-test",
         usage: "vm-fbterm-render-test",
         help: "boot term-rootfs.img in a tiled viewport, let /bin/hvos-fbterm render its banner and prompt through virtio-gpu DRM dumb buffers, check the flushed pixels, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-scanout-resize-test",
+        usage: "vm-scanout-resize-test",
+        help: "set a guest's virtio-gpu scanout to 600x700 (Hc::DomGpuMode) before boot, check Linux fb0 reports 600,700, let hvos-fbterm flush into a 1:1 (20, 48, 600, 700) viewport, then destroy it",
     },
     CmdSpec {
         name: "vm-fbterm-shell-test",
@@ -2843,6 +2854,47 @@ impl Dom0Backend {
             "fbterm: guest exited cleanly, {px} non-zero pixels blitted"
         );
         let _ = writeln!(out, "HVOS_FBTERM_RENDER_OK");
+        Ok(())
+    }
+
+    /// `vm-scanout-resize-test` (card 23.0): `Hc::DomGpuMode` makes the guest's virtio-gpu
+    /// advertise 600x700 before boot. With `hvos_fb_check=600x700` the rootfs `/sbin/init`
+    /// requires Linux's `fb0` `virtual_size` to be `600,700` before `hvos-fbterm --render-only`
+    /// draws and flushes; the guest powers off only if both worked. The viewport is the same
+    /// size as the scanout, so the blit is 1:1. dom0 checks the flushed pixels and destroys it.
+    fn vm_scanout_resize_test(
+        &mut self,
+        args: &[&str],
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = Self::spawn_linux_guest_mode(
+            b"scanout",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_FBCHECK,
+            Some((RESIZE_VIEWPORT, TILE_BORDER_ARGB)),
+            Some(RESIZE_MODE),
+        )?;
+        let res = Self::run_fbterm(id);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let px = res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(
+            out,
+            "scanout: guest fb0 is {},{} and flushed {px} non-zero pixels 1:1 into ({}, {}, {}, {})",
+            RESIZE_MODE.0,
+            RESIZE_MODE.1,
+            RESIZE_VIEWPORT.0,
+            RESIZE_VIEWPORT.1,
+            RESIZE_VIEWPORT.2,
+            RESIZE_VIEWPORT.3
+        );
+        let _ = writeln!(out, "HVOS_SCANOUT_RESIZE_OK");
         Ok(())
     }
 
@@ -4884,6 +4936,19 @@ impl Dom0Backend {
         cmdline: &'static [u8],
         viewport: Option<((u32, u32, u32, u32), u32)>,
     ) -> Result<i64, CmdError> {
+        Self::spawn_linux_guest_mode(dom_name, disk, disk_cap_mib, cmdline, viewport, None)
+    }
+
+    /// `spawn_linux_guest` plus an optional virtio-gpu scanout size `(w, h)` (`Hc::DomGpuMode`),
+    /// applied after `DomCreate` and before the guest is loaded.
+    fn spawn_linux_guest_mode(
+        dom_name: &[u8],
+        disk: &'static [u8],
+        disk_cap_mib: u32,
+        cmdline: &'static [u8],
+        viewport: Option<((u32, u32, u32, u32), u32)>,
+        mode: Option<(u32, u32)>,
+    ) -> Result<i64, CmdError> {
         if LINUX_BZIMAGE_REAL.is_empty() || LINUX_INITRAMFS_REAL.is_empty() || disk.is_empty() {
             return Err(CmdError::Msg(
                 "app guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
@@ -4910,6 +4975,13 @@ impl Dom0Backend {
         {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(e);
+        }
+        if let Some((w, h)) = mode {
+            let r = hc3(Hc::DomGpuMode, id as u64, u64::from(w), u64::from(h));
+            if r < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
         }
         let load = LinuxLoadReq {
             dom_id: id as u32,
@@ -5330,6 +5402,7 @@ impl Backend for Dom0Backend {
             "vm-blk-persist-test" => self.vm_blk_persist_test(args, out),
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
+            "vm-scanout-resize-test" => self.vm_scanout_resize_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
             "host-net-probe" => self.host_net_probe(args, out),
             "vm-net-probe" => self.vm_net_probe(args, out),

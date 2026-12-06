@@ -20,6 +20,20 @@ pub const DISPLAY_WIDTH: u32 = 1280;
 pub const DISPLAY_HEIGHT: u32 = 800;
 pub const NUM_SCANOUTS: u32 = 1;
 
+/// Bounds for a configured scanout size (card 23.0); both dimensions must be multiples of 4.
+pub const MODE_W_MIN: u32 = 320;
+pub const MODE_W_MAX: u32 = 1920;
+pub const MODE_H_MIN: u32 = 240;
+pub const MODE_H_MAX: u32 = 1200;
+
+/// True when `(w, h)` is an acceptable advertised scanout size.
+pub fn mode_is_valid(w: u32, h: u32) -> bool {
+    (MODE_W_MIN..=MODE_W_MAX).contains(&w)
+        && (MODE_H_MIN..=MODE_H_MAX).contains(&h)
+        && w % 4 == 0
+        && h % 4 == 0
+}
+
 /// Device-specific config (`struct virtio_gpu_config`, 16 bytes): events_read, events_clear,
 /// num_scanouts, num_capsets. Byte `i` of it.
 pub fn config_byte(i: u32) -> u8 {
@@ -45,6 +59,16 @@ pub(crate) fn put_hdr(out: &mut [u8], ty: u32, req: &[u8]) {
 /// (at least the header). Returns the number of bytes of `out` that make up the reply.
 /// Everything except `GET_DISPLAY_INFO` answers `ERR_UNSPEC` for now.
 pub fn handle_ctrl(req: &[u8], out: &mut [u8; DISPLAY_INFO_LEN]) -> usize {
+    handle_ctrl_sized(req, out, DISPLAY_WIDTH, DISPLAY_HEIGHT)
+}
+
+/// Like [`handle_ctrl`], but `GET_DISPLAY_INFO` reports a `width` x `height` scanout.
+pub fn handle_ctrl_sized(
+    req: &[u8],
+    out: &mut [u8; DISPLAY_INFO_LEN],
+    width: u32,
+    height: u32,
+) -> usize {
     let mut hdr = [0u8; HDR_LEN];
     let n = req.len().min(HDR_LEN);
     hdr[..n].copy_from_slice(&req[..n]);
@@ -54,8 +78,8 @@ pub fn handle_ctrl(req: &[u8], out: &mut [u8; DISPLAY_INFO_LEN]) -> usize {
         put_hdr(out, RESP_OK_DISPLAY_INFO, &hdr);
         let one = &mut out[HDR_LEN..HDR_LEN + DISPLAY_ONE_LEN];
         // rect x, y = 0; width, height; enabled = 1; flags = 0.
-        one[8..12].copy_from_slice(&DISPLAY_WIDTH.to_le_bytes());
-        one[12..16].copy_from_slice(&DISPLAY_HEIGHT.to_le_bytes());
+        one[8..12].copy_from_slice(&width.to_le_bytes());
+        one[12..16].copy_from_slice(&height.to_le_bytes());
         one[16..20].copy_from_slice(&1u32.to_le_bytes());
         DISPLAY_INFO_LEN
     } else {
@@ -92,6 +116,49 @@ mod tests {
         assert_eq!(u32_at(&out, 24 + 16), 1);
         // Scanout 1 is disabled.
         assert!(out[48..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn configured_mode_is_reported() {
+        let mut out = [0xAAu8; DISPLAY_INFO_LEN];
+        let n = handle_ctrl_sized(&hdr(CMD_GET_DISPLAY_INFO, 0, 0), &mut out, 600, 700);
+        assert_eq!(n, DISPLAY_INFO_LEN);
+        assert_eq!(u32_at(&out, 0), RESP_OK_DISPLAY_INFO);
+        assert_eq!(u32_at(&out, 24 + 8), 600);
+        assert_eq!(u32_at(&out, 24 + 12), 700);
+        assert_eq!(u32_at(&out, 24 + 16), 1);
+        assert!(out[48..].iter().all(|&b| b == 0));
+        // The default entry point is the 1280x800 mode.
+        let mut dflt = [0u8; DISPLAY_INFO_LEN];
+        handle_ctrl(&hdr(CMD_GET_DISPLAY_INFO, 0, 0), &mut dflt);
+        let mut same = [0u8; DISPLAY_INFO_LEN];
+        handle_ctrl_sized(&hdr(CMD_GET_DISPLAY_INFO, 0, 0), &mut same, 1280, 800);
+        assert_eq!(dflt, same);
+    }
+
+    #[test]
+    fn mode_bounds() {
+        assert!(mode_is_valid(1280, 800));
+        assert!(mode_is_valid(600, 700));
+        assert!(mode_is_valid(320, 240));
+        assert!(mode_is_valid(1920, 1200));
+        assert!(!mode_is_valid(316, 700));
+        assert!(!mode_is_valid(1924, 700));
+        assert!(!mode_is_valid(600, 236));
+        assert!(!mode_is_valid(600, 1204));
+        assert!(!mode_is_valid(0, 0));
+        assert!(!mode_is_valid(602, 700));
+        assert!(!mode_is_valid(600, 702));
+    }
+
+    #[test]
+    fn sized_errors_are_unchanged() {
+        let mut out = [0u8; DISPLAY_INFO_LEN];
+        assert_eq!(
+            handle_ctrl_sized(&hdr(0x0101, 0, 0), &mut out, 600, 700),
+            HDR_LEN
+        );
+        assert_eq!(u32_at(&out, 0), RESP_ERR_UNSPEC);
     }
 
     #[test]

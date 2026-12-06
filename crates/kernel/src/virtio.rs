@@ -657,6 +657,8 @@ pub struct VirtioGpu {
     queues: [Option<SplitVirtqueue>; 2],
     /// 2D resources, scanout and flush statistics (15.1).
     pub g2d: Gpu2d,
+    /// Scanout size advertised by `GET_DISPLAY_INFO` (card 23.0; default 1280x800).
+    display: (u32, u32),
 }
 
 impl VirtioGpu {
@@ -666,7 +668,17 @@ impl VirtioGpu {
             isr: 0,
             queues: [const { None }; 2],
             g2d: Gpu2d::new(),
+            display: (gpu::DISPLAY_WIDTH, gpu::DISPLAY_HEIGHT),
         }
+    }
+
+    /// Configure the advertised scanout size; false (unchanged) when out of bounds.
+    pub fn set_display(&mut self, w: u32, h: u32) -> bool {
+        if !gpu::mode_is_valid(w, h) {
+            return false;
+        }
+        self.display = (w, h);
+        true
     }
 
     fn reset(&mut self) {
@@ -763,7 +775,15 @@ impl VirtioGpu {
             let before = self.g2d.stats.nonzero_px;
             let tiled_before = self.g2d.stats.tiled_px;
             let g2d = &mut self.g2d;
-            let rlen = crate::fb::with_host_fb(|fb| g2d.handle_ctrl(&req, ram, fb, &mut resp));
+            let is_info = req.len() >= gpu::HDR_LEN
+                && u32::from_le_bytes([req[0], req[1], req[2], req[3]])
+                    == gpu::CMD_GET_DISPLAY_INFO;
+            let (dw, dh) = self.display;
+            let rlen = if is_info {
+                gpu::handle_ctrl_sized(&req, &mut resp, dw, dh)
+            } else {
+                crate::fb::with_host_fb(|fb| g2d.handle_ctrl(&req, ram, fb, &mut resp))
+            };
             if before == 0 && self.g2d.stats.nonzero_px != 0 {
                 let s = &self.g2d.stats;
                 arch_x86_64::serial_println!(

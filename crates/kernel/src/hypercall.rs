@@ -81,6 +81,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         }
         Some(Hc::DomConsoleInput) => dom_console_input(dom),
         Some(Hc::DomSetViewport) => dom_set_viewport(hhdm, dom),
+        Some(Hc::DomGpuMode) => dom_gpu_mode(dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
@@ -259,6 +260,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::HostNetIo
             | Hc::HostBlkIo
             | Hc::DomSetDisk
+            | Hc::DomGpuMode
     )
 }
 
@@ -437,6 +439,31 @@ fn dom_set_viewport(hhdm: u64, dom: &mut Domain) -> HvResult {
         .ok_or(Errno::NoEnt)?;
     d.virtio.gpu.g2d.viewport = vp;
     Ok(0)
+}
+
+/// `DomGpuMode` (card 23.0): rdi = dom_id, rsi = width, rdx = height. Sets the scanout size the
+/// target's virtio-gpu advertises in `GET_DISPLAY_INFO` (call before booting its guest).
+fn dom_gpu_mode(dom: &mut Domain) -> HvResult {
+    let target = domid_arg(dom.vcpu.regs.rdi)?;
+    let w = u32::try_from(dom.vcpu.regs.rsi).map_err(|_| Errno::Inval)?;
+    let h = u32::try_from(dom.vcpu.regs.rdx).map_err(|_| Errno::Inval)?;
+    let set = |d: &mut Domain| {
+        if d.virtio.gpu.set_display(w, h) {
+            Ok(0)
+        } else {
+            Err(Errno::Inval)
+        }
+    };
+    if target == dom.id {
+        return set(dom);
+    }
+    let mut t = crate::domain::TABLE.lock();
+    let d = t
+        .doms
+        .iter_mut()
+        .find(|d| d.id == target)
+        .ok_or(Errno::NoEnt)?;
+    set(d)
 }
 
 /// `DomSetFocus`: rdi = dom_id, rsi = op (`FOCUS_SET` / `FOCUS_INJECT` / `FOCUS_QUERY`).

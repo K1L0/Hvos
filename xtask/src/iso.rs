@@ -1213,6 +1213,27 @@ case " $(cat /proc/cmdline) " in
     exec sleep 3600
     ;;
   *" hvos_fbterm=1 "*)
+    fbchk=
+    for t in $(cat /proc/cmdline); do
+      case "$t" in hvos_fb_check=*) fbchk=${t#hvos_fb_check=} ;; esac
+    done
+    if [ -n "$fbchk" ]; then
+      # Card 23.0: Linux fb0 must report the scanout size dom0 configured (WxH -> W,H).
+      want="${fbchk%x*},${fbchk#*x}"
+      got=
+      i=0
+      while [ $i -lt 90 ]; do
+        got=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+        [ -n "$got" ] && break
+        i=$((i+1)); sleep 1
+      done
+      echo "HVOS_FB_VIRTUAL_SIZE got=$got want=$want"
+      if [ "$got" != "$want" ]; then
+        echo HVOS_FB_CHECK_FAIL
+        exec sleep 3600
+      fi
+      echo HVOS_FB_CHECK_GUEST_OK
+    fi
     if /bin/hvos-fbterm --render-only; then
       echo HVOS_FBTERM_GUEST_OK
       sync

@@ -186,7 +186,7 @@
 ## Batch 23 - HiDPI Display & Native-Aspect Framebuffer Terminals
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 23.0 | Per-domain custom virtio-gpu scanout resolution (600x700 native pane mode) | todo | card: docs/cards/23.0.md |
+| 23.0 | Per-domain custom virtio-gpu scanout resolution (600x700 native pane mode) | done | gate-23.0 PASS (KVM), gate-19.1 PASS; Hc::DomGpuMode=40, fb0 virtual_size 600,700, 21880 px 1:1; mem free=114544 before/after | card: docs/cards/23.0.md |
 | 23.1 | Dynamic grid & crisp 2x scaled font in /bin/hvos-fbterm | todo | card: docs/cards/23.1.md |
 | 23.2 | Responsive 1280x800 & 1920x1080 desktop pane geometry | todo | card: docs/cards/23.2.md |
 | 23.3 | 1:1 native-aspect HiDPI terminal desktop (vm-term-desktop & vm-net-desktop) | todo | card: docs/cards/23.3.md |

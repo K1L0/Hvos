@@ -42,6 +42,7 @@ pub enum Hc {
     HostNetIo = 37,
     HostBlkIo = 38,
     DomSetDisk = 39,
+    DomGpuMode = 40,
 }
 
 impl Hc {
@@ -75,6 +76,7 @@ impl Hc {
             37 => Self::HostNetIo,
             38 => Self::HostBlkIo,
             39 => Self::DomSetDisk,
+            40 => Self::DomGpuMode,
             _ => return None,
         })
     }
@@ -453,7 +455,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomSetDisk as u64, 39);
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
-        assert_eq!(Hc::from_u64(40), None);
+        assert_eq!(Hc::from_u64(40), Some(Hc::DomGpuMode));
+        assert_eq!(Hc::DomGpuMode as u64, 40);
+        assert_eq!(Hc::from_u64(41), None);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
 
@@ -473,7 +477,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostNetIo as u64, 37);
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
-        assert_eq!(Hc::from_u64(40), None);
+        assert_eq!(Hc::from_u64(41), None);
     }
 
     #[test]
