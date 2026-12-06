@@ -273,6 +273,16 @@ static LINUX_CMDLINE_UPLINK_DESK_B: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 /// `LINUX_CMDLINE_TERM_DESKTOP` plus `hvos_term_net=1` (card 20.3): `/sbin/init` runs `udhcpc`
 /// before `/bin/hvos-fbterm`, so the shell has a networked `eth0`.
 static LINUX_CMDLINE_TERM_NET: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1";
+/// `LINUX_CMDLINE_TERM_DESKTOP` / `LINUX_CMDLINE_TERM_NET` plus `hvos_term_persist=1` (card 22.3):
+/// `/sbin/init` remounts `/` read-write before the shell, so files survive on the pane's slot.
+static LINUX_CMDLINE_TERM_PERSIST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_persist=1";
+static LINUX_CMDLINE_TERM_NET_PERSIST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1 hvos_term_persist=1";
+/// `hvos_pane_persist=1a|1b|2a|2b` (card 22.3): phase 1 writes `PANE_A_STATE_OK` / `PANE_B_STATE_OK`
+/// to `/pane-id.txt`, syncs and powers off; phase 2 (fresh domain, same slot) must read it back.
+static LINUX_CMDLINE_PANE_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_pane_persist=1a";
+static LINUX_CMDLINE_PANE_1B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_pane_persist=1b";
+static LINUX_CMDLINE_PANE_2A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_pane_persist=2a";
+static LINUX_CMDLINE_PANE_2B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_pane_persist=2b";
 static LINUX_CMDLINE_APP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos.app=/app/run";
 static LINUX_CMDLINE_REAL: &[u8] =
     b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check";
@@ -934,8 +944,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-term-desktop",
-        usage: "vm-term-desktop [--self-test]",
-        help: "two interactive term-rootfs.img hvos-fbterm shells side by side (blue left, emerald right) under the status bar and cursor; live keyboard/mouse, F1/F2/Alt+Tab/click focus, exited shells respawn, until Ctrl+Alt+Q; --self-test runs a scripted session",
+        usage: "vm-term-desktop [--self-test | --persist | --persist-test]",
+        help: "two interactive term-rootfs.img hvos-fbterm shells side by side (blue left, emerald right) under the status bar and cursor; live keyboard/mouse, F1/F2/Alt+Tab/click focus, exited shells respawn, until Ctrl+Alt+Q; --self-test runs a scripted session; --persist gives domA/domB their own writable persistent disk slots 0/1 that survive pane respawns; --persist-test boots both panes, writes a distinct /pane-id.txt in each, reboots both on the same slots and checks each reads back only its own",
     },
     CmdSpec {
         name: "win-focus",
@@ -2129,8 +2139,7 @@ impl Dom0Backend {
         cmdline: &'static [u8],
     ) -> Result<i64, CmdError> {
         let id = Self::spawn_linux_guest(name, LINUX_DISK_TERM, TERM_DISK_MIB, cmdline, None)?;
-        let r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
-        let r = if r < 0 { r } else { slot.attach(id) };
+        let r = Self::attach_persist(slot, id);
         if r < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(r));
@@ -2148,6 +2157,139 @@ impl Dom0Backend {
             return Err(errmsg(dirty));
         }
         Ok(dirty)
+    }
+
+    /// `vm-term-desktop --persist-test` (card 22.3). Phase 1 boots `domA` (persistent slot 0,
+    /// left, blue border) and `domB` (slot 1, right, emerald border) side by side; `domA` writes
+    /// `PANE_A_STATE_OK` and `domB` `PANE_B_STATE_OK` to `/pane-id.txt` on their own disk,
+    /// sync and power off, and both domains are destroyed while the slots keep the disks.
+    /// Phase 2 boots fresh `domA2` / `domB2` on slots 0 / 1; each must read back its own token
+    /// (persistence across the reboot, and no sharing between the two disks). Both slots are
+    /// closed (frames freed; `Drop` covers error paths) before `HVOS_PERSIST_DESKTOP_OK`.
+    fn vm_term_persist_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let mut slot_a = PersistDisk::open(0)?;
+        let mut slot_b = PersistDisk::open(1)?;
+        let r = Self::persist_desktop_boots(&mut slot_a, &mut slot_b, out);
+        let ca = slot_a.close();
+        let cb = slot_b.close();
+        r?;
+        ca?;
+        cb?;
+        let _ = writeln!(out, "HVOS_PERSIST_DESKTOP_OK");
+        Ok(())
+    }
+
+    fn persist_desktop_boots(
+        slot_a: &mut PersistDisk,
+        slot_b: &mut PersistDisk,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        let (da, db) = Self::persist_pair(
+            slot_a,
+            slot_b,
+            [
+                (b"domA", LINUX_CMDLINE_PANE_1A),
+                (b"domB", LINUX_CMDLINE_PANE_1B),
+            ],
+        )?;
+        let _ = writeln!(
+            out,
+            "persist-desktop: phase 1 wrote, dirty sectors a={da} b={db}"
+        );
+        if da == 0 || db == 0 {
+            return Err(CmdError::Msg(
+                "a pane wrote no sectors to its persistent disk",
+            ));
+        }
+        // domA / domB are gone; each slot still owns its modified frames.
+        Self::persist_pair(
+            slot_a,
+            slot_b,
+            [
+                (b"domA2", LINUX_CMDLINE_PANE_2A),
+                (b"domB2", LINUX_CMDLINE_PANE_2B),
+            ],
+        )?;
+        let _ = writeln!(out, "persist-desktop: phase 2 verified both panes");
+        Ok(())
+    }
+
+    /// Boots the two panes (`domA` left / `domB` right) on slots 0 / 1, runs both to power-off
+    /// and destroys both on every path. Returns each pane's dirty sector count.
+    fn persist_pair(
+        slot_a: &mut PersistDisk,
+        slot_b: &mut PersistDisk,
+        panes: [(&'static [u8], &'static [u8]); 2],
+    ) -> Result<(i64, i64), CmdError> {
+        let mut ids = [-1i64; 2];
+        let res = Self::persist_pair_run(slot_a, slot_b, panes, &mut ids);
+        let mut destroy_err = None;
+        for id in ids.into_iter().filter(|&id| id >= 0) {
+            let r = hc(Hc::DomDestroy, id as u64, 0);
+            if r < 0 {
+                destroy_err = Some(errmsg(r));
+            }
+        }
+        let dirty = res?;
+        match destroy_err {
+            Some(e) => Err(e),
+            None => Ok(dirty),
+        }
+    }
+
+    fn persist_pair_run(
+        slot_a: &mut PersistDisk,
+        slot_b: &mut PersistDisk,
+        panes: [(&'static [u8], &'static [u8]); 2],
+        ids: &mut [i64; 2],
+    ) -> Result<(i64, i64), CmdError> {
+        for (i, (name, cmdline)) in panes.into_iter().enumerate() {
+            let (rect, border) = if i == 0 {
+                (DESK_LEFT, GUI_LEFT_ARGB)
+            } else {
+                (DESK_RIGHT, GUI_RIGHT_ARGB)
+            };
+            let id = Self::spawn_linux_guest(
+                name,
+                LINUX_DISK_TERM,
+                TERM_DISK_MIB,
+                cmdline,
+                Some((rect, border)),
+            )?;
+            ids[i] = id;
+            let r = Self::attach_persist(if i == 0 { &mut *slot_a } else { &mut *slot_b }, id);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        // Side by side: both panes get a slice in turn until each powered off.
+        let mut done = [false; 2];
+        let mut slices = 0u32;
+        while !(done[0] && done[1]) {
+            for (i, d) in done.iter_mut().enumerate() {
+                if *d {
+                    continue;
+                }
+                let r = hc(Hc::DomUnpause, ids[i] as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                *d = Self::is_dying(ids[i])?;
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(errmsg(-16));
+            }
+        }
+        let da = hc4(Hc::DomSetDisk, ids[0] as u64, DISK_DIRTY_COUNT, 0, 0);
+        let db = hc4(Hc::DomSetDisk, ids[1] as u64, DISK_DIRTY_COUNT, 0, 0);
+        if da < 0 {
+            return Err(errmsg(da));
+        }
+        if db < 0 {
+            return Err(errmsg(db));
+        }
+        Ok((da, db))
     }
 
     /// `host-net-probe` (card 21.0): reads the uplink NIC's MAC (`HOST_NET_INFO`), transmits an
@@ -3480,7 +3622,7 @@ impl Dom0Backend {
             _ => return Err(CmdError::Usage),
         };
         let mut ids = [-1i64; 2];
-        let res = self.run_desktop_live(&mut ids, ticks, false, None, out);
+        let res = self.run_desktop_live(&mut ids, ticks, false, None, None, out);
         let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let mut destroy_err = None;
@@ -3670,23 +3812,44 @@ impl Dom0Backend {
 
     /// Spawns the `hvos-fbterm` shell container for window `slot` (0 = `domA` left, blue;
     /// 1 = `domB` right, emerald).
-    fn spawn_term_pane(&mut self, slot: usize, net: bool) -> Result<i64, CmdError> {
+    fn spawn_term_pane(
+        &mut self,
+        slot: usize,
+        net: bool,
+        persist: Option<&mut PersistDisk>,
+    ) -> Result<i64, CmdError> {
         let (name, rect, border): (&[u8], _, _) = if slot == 0 {
             (b"domA", DESK_LEFT, GUI_LEFT_ARGB)
         } else {
             (b"domB", DESK_RIGHT, GUI_RIGHT_ARGB)
         };
-        Self::spawn_linux_guest(
+        let cmdline = match (net, persist.is_some()) {
+            (false, false) => LINUX_CMDLINE_TERM_DESKTOP,
+            (true, false) => LINUX_CMDLINE_TERM_NET,
+            (false, true) => LINUX_CMDLINE_TERM_PERSIST,
+            (true, true) => LINUX_CMDLINE_TERM_NET_PERSIST,
+        };
+        let id = Self::spawn_linux_guest(
             name,
             LINUX_DISK_TERM,
             TERM_DISK_MIB,
-            if net {
-                LINUX_CMDLINE_TERM_NET
-            } else {
-                LINUX_CMDLINE_TERM_DESKTOP
-            },
+            cmdline,
             Some((rect, border)),
-        )
+        )?;
+        if let Some(disk) = persist {
+            let r = Self::attach_persist(disk, id);
+            if r < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+        }
+        Ok(id)
+    }
+
+    /// Makes domain `id`'s virtio-blk writable and serves it from persistent slot `disk`.
+    fn attach_persist(disk: &mut PersistDisk, id: i64) -> i64 {
+        let r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r < 0 { r } else { disk.attach(id) }
     }
 
     /// `vm-term-desktop [--self-test]` (card 19.3): two interactive framebuffer terminals
@@ -3695,13 +3858,21 @@ impl Dom0Backend {
     /// is respawned) until `Ctrl+Alt+Q`; with it, a scripted session. The cursor is hidden,
     /// the focus cleared and every domain destroyed on every path.
     fn vm_term_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
-        let selftest = match args {
-            [] => false,
-            ["--self-test"] => true,
+        let (selftest, persist) = match args {
+            [] => (false, false),
+            ["--self-test"] => (true, false),
+            ["--persist"] => (false, true),
+            ["--persist-test"] => return self.vm_term_persist_test(out),
             _ => return Err(CmdError::Usage),
         };
         let mut ids = [-1i64; 2];
-        let res = self.run_term_desktop(&mut ids, selftest, out);
+        // Card 22.3: one persistent ext4 slot per pane (slot 0 = domA, slot 1 = domB).
+        let mut slots = if persist {
+            Some([PersistDisk::open(0)?, PersistDisk::open(1)?])
+        } else {
+            None
+        };
+        let res = self.run_term_desktop(&mut ids, selftest, slots.as_mut(), out);
         let hide = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let mut destroy_err = None;
@@ -3711,11 +3882,18 @@ impl Dom0Backend {
                 destroy_err = Some(errmsg(r));
             }
         }
+        // The domains are gone; free the persistent slots (Drop would too, on error paths).
+        let mut close_err = None;
+        for d in slots.into_iter().flatten() {
+            if let Err(e) = d.close() {
+                close_err = Some(e);
+            }
+        }
         res?;
         if hide < 0 {
             return Err(errmsg(hide));
         }
-        if let Some(e) = destroy_err {
+        if let Some(e) = destroy_err.or(close_err) {
             return Err(e);
         }
         if selftest {
@@ -3738,13 +3916,19 @@ impl Dom0Backend {
     /// and `domA` ping `10.0.2.2` over the uplink while they exchange `INTERVM_PONG`; it prints
     /// `HVOS_UPLINK_DESKTOP_OK`.
     fn vm_net_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
-        let (selftest, uplink_test) = match args {
-            [] => (false, false),
-            ["--self-test"] => (true, false),
-            ["--uplink-test"] => (true, true),
+        let (selftest, uplink_test, persist) = match args {
+            [] => (false, false, false),
+            ["--self-test"] => (true, false, false),
+            ["--uplink-test"] => (true, true, false),
+            ["--persist"] => (false, false, true),
             _ => return Err(CmdError::Usage),
         };
         let mut ids = [-1i64; 2];
+        let mut slots = if persist {
+            Some([PersistDisk::open(0)?, PersistDisk::open(1)?])
+        } else {
+            None
+        };
         let mut fab = NetFabric::new();
         // Card 21.3: with a host uplink NIC the switch also reaches the outside world; without
         // one (or if the SLIRP gateway does not answer) the desktop is inter-VM only.
@@ -3759,7 +3943,14 @@ impl Dom0Backend {
                 return Err(e);
             }
         }
-        let res = self.run_net_desktop(&mut ids, &mut fab, selftest, uplink_test, out);
+        let res = self.run_net_desktop(
+            &mut ids,
+            &mut fab,
+            selftest,
+            uplink_test,
+            slots.as_mut(),
+            out,
+        );
         let hide = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let mut destroy_err = None;
@@ -3769,11 +3960,17 @@ impl Dom0Backend {
                 destroy_err = Some(errmsg(r));
             }
         }
+        let mut close_err = None;
+        for d in slots.into_iter().flatten() {
+            if let Err(e) = d.close() {
+                close_err = Some(e);
+            }
+        }
         res?;
         if hide < 0 {
             return Err(errmsg(hide));
         }
-        if let Some(e) = destroy_err {
+        if let Some(e) = destroy_err.or(close_err) {
             return Err(e);
         }
         if uplink_test {
@@ -3792,10 +3989,11 @@ impl Dom0Backend {
         fab: &mut NetFabric,
         selftest: bool,
         uplink_test: bool,
+        persist: Option<&mut [PersistDisk; 2]>,
         out: &mut dyn Write,
     ) -> Result<(), CmdError> {
         if !selftest {
-            let n = self.run_desktop_live(ids, None, true, Some(fab), out)?;
+            let n = self.run_desktop_live(ids, None, true, Some(fab), persist, out)?;
             let _ = writeln!(out, "net-desktop: {n} loop iterations");
             Self::print_switch_stats(fab, out);
             return Ok(());
@@ -3950,15 +4148,16 @@ impl Dom0Backend {
         &mut self,
         ids: &mut [i64; 2],
         selftest: bool,
+        persist: Option<&mut [PersistDisk; 2]>,
         out: &mut dyn Write,
     ) -> Result<(), CmdError> {
         if !selftest {
-            let n = self.run_desktop_live(ids, None, true, None, out)?;
+            let n = self.run_desktop_live(ids, None, true, None, persist, out)?;
             let _ = writeln!(out, "term-desktop: {n} loop iterations");
             return Ok(());
         }
-        ids[0] = self.spawn_term_pane(0, false)?;
-        ids[1] = self.spawn_term_pane(1, false)?;
+        ids[0] = self.spawn_term_pane(0, false, None)?;
+        ids[1] = self.spawn_term_pane(1, false, None)?;
         Self::run_term_selftest(ids[0], ids[1], out)
     }
 
@@ -4155,9 +4354,15 @@ impl Dom0Backend {
     }
 
     /// Spawns the pane for window `slot` (0 = left, 1 = right).
-    fn spawn_pane(&mut self, slot: usize, term: bool, net: bool) -> Result<i64, CmdError> {
+    fn spawn_pane(
+        &mut self,
+        slot: usize,
+        term: bool,
+        net: bool,
+        persist: Option<&mut PersistDisk>,
+    ) -> Result<i64, CmdError> {
         if term {
-            return self.spawn_term_pane(slot, net);
+            return self.spawn_term_pane(slot, net, persist);
         }
         if slot == 0 {
             self.spawn_linux_app(
@@ -4180,6 +4385,7 @@ impl Dom0Backend {
         ticks: Option<u32>,
         term: bool,
         mut fabric: Option<&mut NetFabric>,
+        mut persist: Option<&mut [PersistDisk; 2]>,
         out: &mut dyn Write,
     ) -> Result<u32, CmdError> {
         let show = |x: i32, y: i32| {
@@ -4188,8 +4394,8 @@ impl Dom0Backend {
             if r < 0 { Err(errmsg(r)) } else { Ok(()) }
         };
         let net = fabric.is_some();
-        ids[0] = self.spawn_pane(0, term, net)?;
-        ids[1] = self.spawn_pane(1, term, net)?;
+        ids[0] = self.spawn_pane(0, term, net, persist.as_deref_mut().map(|p| &mut p[0]))?;
+        ids[1] = self.spawn_pane(1, term, net, persist.as_deref_mut().map(|p| &mut p[1]))?;
         if let Some(f) = fabric.as_deref_mut() {
             f.bind(0, ids[0])?;
             f.bind(1, ids[1])?;
@@ -4212,7 +4418,12 @@ impl Dom0Backend {
                     if r < 0 {
                         return Err(errmsg(r));
                     }
-                    ids[slot] = self.spawn_pane(slot, term, net)?;
+                    ids[slot] = self.spawn_pane(
+                        slot,
+                        term,
+                        net,
+                        persist.as_deref_mut().map(|p| &mut p[slot]),
+                    )?;
                     if let Some(f) = fabric.as_deref_mut() {
                         f.bind(slot, ids[slot])?;
                     }

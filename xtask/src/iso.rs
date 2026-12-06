@@ -1194,6 +1194,12 @@ case " $(cat /proc/cmdline) " in
         udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || echo HVOS_NET_GUEST_FAIL
         ;;
     esac
+    case " $(cat /proc/cmdline) " in
+      *" hvos_term_persist=1 "*)
+        # Card 22.3: the pane's own persistent slot; make it writable so files survive respawns.
+        mount -o remount,rw / || echo HVOS_TERM_PERSIST_FAIL
+        ;;
+    esac
     exp=--expect
     case " $(cat /proc/cmdline) " in
       *" hvos_term_free=1 "*) exp= ;;
@@ -1256,6 +1262,33 @@ case " $(cat /proc/cmdline) " in
     exec sleep 3600
     ;;
 esac
+case " $(cat /proc/cmdline) " in
+  *" hvos_pane_persist=1a "*) pp=1; tok=PANE_A_STATE_OK ;;
+  *" hvos_pane_persist=1b "*) pp=1; tok=PANE_B_STATE_OK ;;
+  *" hvos_pane_persist=2a "*) pp=2; tok=PANE_A_STATE_OK ;;
+  *" hvos_pane_persist=2b "*) pp=2; tok=PANE_B_STATE_OK ;;
+  *) pp=0 ;;
+esac
+if [ $pp = 1 ]; then
+  # Card 22.3, phase 1 (domA / domB on their own slots): write this pane's token and flush it.
+  if mount -o remount,rw / && echo $tok >/pane-id.txt && sync \
+      && echo 3 >/proc/sys/vm/drop_caches && [ "$(cat /pane-id.txt)" = $tok ]; then
+    echo HVOS_PANE_PERSIST_GUEST1_OK
+    sync
+    exec poweroff -f
+  fi
+  echo HVOS_PANE_PERSIST_GUEST_FAIL
+  exec sleep 3600
+elif [ $pp = 2 ]; then
+  # Phase 2 (fresh domain on the same slot): `/` is already /dev/vda; the token must be this
+  # pane's own (the other pane's token would mean the disks were shared).
+  if grep -q '^/dev/vda / ext4 ' /proc/mounts && [ "$(cat /pane-id.txt)" = $tok ]; then
+    echo HVOS_PANE_PERSIST_GUEST2_OK
+    exec poweroff -f
+  fi
+  echo HVOS_PANE_PERSIST_GUEST_FAIL
+  exec sleep 3600
+fi
 case " $(cat /proc/cmdline) " in
   *" hvos_uplink_ping=1 "*)
     # Card 21.1: DHCP lease from the NetSwitch gateway, then ping QEMU SLIRP's host through the uplink.
