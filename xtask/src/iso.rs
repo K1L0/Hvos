@@ -544,10 +544,13 @@ const FBTERM_C: &str = r#"#include <stdint.h>
 #define HV_O_RDWR 2
 #define HV_O_NONBLOCK 04000
 #define HV_POLLIN 1
-#define MAXC 200
-#define MAXR 64
-#define FW 8
-#define FH 16
+#define MAXC 240
+#define MAXR 80
+#define GW 8
+#define GH 16
+static int fscale = 1; /* integer font scale: 1 = 8x16, 2 = 16x32 */
+#define FW (GW * fscale)
+#define FH (GH * fscale)
 static long sc6(long n, long a, long b, long c, long d, long e, long f) {
     long r;
     register long r10 __asm__("r10") = d;
@@ -819,8 +822,8 @@ static void draw_cell(int r, int c, int invert) {
     g = font8x16[(ch >= 0x20 && ch <= 0x7E ? ch : '?') - 0x20];
     for (y = 0; y < FH; y++) {
         uint32_t *p = fb + (size_t)(r * FH + y) * fb_stride + (size_t)c * FW;
-        uint8_t bits = g[y];
-        for (x = 0; x < FW; x++) p[x] = (bits & (0x80 >> x)) ? fgc : bgc;
+        uint8_t bits = g[y / fscale];
+        for (x = 0; x < FW; x++) p[x] = (bits & (0x80 >> (x / fscale))) ? fgc : bgc;
     }
 }
 static void render_all(void) {
@@ -983,6 +986,8 @@ static int key_bytes(unsigned code, char *o) {
     o[0] = ch;
     return 1;
 }
+static int apply_grid(void);
+static void font_rescale(int s);
 static void input_drain(int fd) {
     struct input_event ev[16];
     for (;;) {
@@ -995,6 +1000,8 @@ static void input_drain(int fd) {
             if (ev[i].type != EV_KEY) continue;
             if (code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT) { shift = ev[i].value != 0; continue; }
             if (code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL) { ctrl = ev[i].value != 0; continue; }
+            if (ctrl && ev[i].value == 1 && (code == KEY_EQUAL || code == KEY_KPPLUS)) { font_rescale(2); continue; }
+            if (ctrl && ev[i].value == 1 && (code == KEY_MINUS || code == KEY_KPMINUS)) { font_rescale(1); continue; }
             if (code == KEY_CAPSLOCK) { if (ev[i].value == 1) caps = !caps; continue; }
             if (ev[i].value == 0) continue;
             k = key_bytes(code, b);
@@ -1049,6 +1056,22 @@ static int pty_spawn(void) {
     child_pid = (int)pid;
     sc(SYS_close, slave, 0, 0);
     return 0;
+}
+/* Runtime Ctrl+Plus / Ctrl+Minus: switch 1x/2x, re-fit the grid to the scanout, redraw. */
+static void font_rescale(int s) {
+    int old = fscale;
+    struct hv_winsize ws;
+    if (s == fscale) return;
+    fscale = s;
+    if (apply_grid() < 0) { fscale = old; apply_grid(); return; }
+    { uint32_t i; for (i = 0; i < fb_stride * fb_h; i++) fb[i] = 0; }
+    grid_clear();
+    if (master >= 0) {
+        ws.row = (unsigned short)rows; ws.col = (unsigned short)cols;
+        ws.xpix = (unsigned short)(cols * FW); ws.ypix = (unsigned short)(rows * FH);
+        sc(SYS_ioctl, master, TIOCSWINSZ_, (long)&ws);
+        pty_put("\r", 1);
+    }
 }
 static const char *want_text;
 static int want_seen;
@@ -1108,6 +1131,16 @@ static int shell_loop(void) {
     return 0;
 }
 
+/* cols = xres / glyph_w, rows = yres / glyph_h, clamped to the static cell buffer. */
+static int apply_grid(void) {
+    int c = (int)(fb_w / FW), r = (int)(fb_h / FH);
+    if (c > MAXC) c = MAXC;
+    if (r > MAXR) r = MAXR;
+    if (c < 20 || r < 8) return -1;
+    cols = c; rows = r;
+    return 0;
+}
+
 static void banner(int prompt) {
     int i;
     term_write("\033[2J\033[H");
@@ -1126,6 +1159,11 @@ static int fbterm_main(int argc, char **argv) {
     for (i = 1; i < argc; i++) {
         if (seq(argv[i], "--render-only")) render_only = 1;
         else if (seq(argv[i], "--expect") && i + 1 < argc) want_text = argv[++i];
+        else if ((seq(argv[i], "--scale") || seq(argv[i], "--font-scale")) && i + 1 < argc) {
+            i++;
+            if (seq(argv[i], "2")) fscale = 2;
+            else if (!seq(argv[i], "1")) { say("hvos-fbterm: --scale must be 1 or 2\n"); return 1; }
+        }
     }
     for (tries = 0; tries < 90; tries++) {
         if (drm_setup() == 0) break;
@@ -1133,10 +1171,10 @@ static int fbterm_main(int argc, char **argv) {
         sleep_ms(1000);
     }
     if (!fb) { say("hvos-fbterm: no DRM scanout\n"); return 1; }
-    cols = (int)(fb_w / FW); rows = (int)(fb_h / FH);
-    if (cols > MAXC) cols = MAXC;
-    if (rows > MAXR) rows = MAXR;
-    if (cols < 40 || rows < 8) { say("hvos-fbterm: scanout too small\n"); return 1; }
+    if (apply_grid() < 0) { say("hvos-fbterm: scanout too small\n"); return 1; }
+    say("hvos-fbterm: font ");
+    say_u((unsigned)FW); say("x"); say_u((unsigned)FH);
+    say(" scale "); say_u((unsigned)fscale); say("\n");
     say("hvos-fbterm: scanout "); say_u(fb_w); say("x"); say_u(fb_h);
     say(" cells "); say_u((unsigned)cols); say("x"); say_u((unsigned)rows); say("\n");
     for (i = 0; i < (int)(fb_stride * fb_h); i++) fb[i] = 0;
@@ -1182,6 +1220,12 @@ const TERM_INIT: &str = r#"#!/bin/sh
 export PATH=/bin:/sbin
 echo HVOS_BLK_SWITCH_OK
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+# Card 23.1: hvos_font_scale=2 on the kernel command line selects the 16x32 font.
+fscale=
+for t in $(cat /proc/cmdline); do
+  case "$t" in hvos_font_scale=*) fscale=${t#hvos_font_scale=} ;; esac
+done
+case "$fscale" in 2) fscale="--scale 2" ;; *) fscale= ;; esac
 case " $(cat /proc/cmdline) " in
   *" hvos_fbterm=2 "*)
     case " $(cat /proc/cmdline) " in
@@ -1204,7 +1248,7 @@ case " $(cat /proc/cmdline) " in
     case " $(cat /proc/cmdline) " in
       *" hvos_term_free=1 "*) exp= ;;
     esac
-    if /bin/hvos-fbterm $exp ${exp:+HVOS_SHELL_EXEC_OK}; then
+    if /bin/hvos-fbterm $fscale $exp ${exp:+HVOS_SHELL_EXEC_OK}; then
       echo HVOS_FBTERM_GUEST_SHELL_OK
       sync
       exec poweroff -f
@@ -1234,7 +1278,7 @@ case " $(cat /proc/cmdline) " in
       fi
       echo HVOS_FB_CHECK_GUEST_OK
     fi
-    if /bin/hvos-fbterm --render-only; then
+    if /bin/hvos-fbterm $fscale --render-only; then
       echo HVOS_FBTERM_GUEST_OK
       sync
       exec poweroff -f

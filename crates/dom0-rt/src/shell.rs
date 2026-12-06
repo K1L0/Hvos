@@ -236,6 +236,11 @@ static LINUX_CMDLINE_FBCHECK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,
 /// Scanout size and viewport of `vm-scanout-resize-test`: the pane is shown 1:1.
 const RESIZE_MODE: (u32, u32) = (600, 700);
 const RESIZE_VIEWPORT: (u32, u32, u32, u32) = (20, 48, 600, 700);
+/// `LINUX_CMDLINE_FBTERM_SHELL` plus `hvos_font_scale=2` (card 23.1): `/sbin/init` starts
+/// `/bin/hvos-fbterm --scale 2 --expect HVOS_SHELL_EXEC_OK` (16x32 glyphs; 600x700 -> 37x21 cells).
+static LINUX_CMDLINE_FBTERM_HIDPI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_font_scale=2";
+/// Terminal grid `vm-fbterm-hidpi-test` expects at 600x700 with the 16x32 font.
+const HIDPI_GRID: (u32, u32) = (RESIZE_MODE.0 / 16, RESIZE_MODE.1 / 32);
 static LINUX_CMDLINE_FBTERM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=2` (card 19.2): the rootfs `/sbin/init` runs the
 /// interactive `/bin/hvos-fbterm --expect HVOS_SHELL_EXEC_OK` and powers off only if the shell
@@ -1007,6 +1012,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-scanout-resize-test",
         usage: "vm-scanout-resize-test",
         help: "set a guest's virtio-gpu scanout to 600x700 (Hc::DomGpuMode) before boot, check Linux fb0 reports 600,700, let hvos-fbterm flush into a 1:1 (20, 48, 600, 700) viewport, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-fbterm-hidpi-test",
+        usage: "vm-fbterm-hidpi-test",
+        help: "boot a 600x700 scanout guest with hvos_font_scale=2 (16x32 glyphs, 37x21 cells), type `echo HVOS_SHELL_EXEC_OK` + Enter and `exit` + Enter via HidBridge, check the PTY shell ran and exited, then destroy it (HVOS_FBTERM_HIDPI_OK)",
     },
     CmdSpec {
         name: "vm-fbterm-shell-test",
@@ -2916,7 +2926,7 @@ impl Dom0Backend {
             LINUX_CMDLINE_FBTERM_SHELL,
             Some((TILE_VIEWPORT, TILE_BORDER_ARGB)),
         )?;
-        let res = Self::run_fbterm_shell(id, out);
+        let res = Self::run_fbterm_shell(id, TILE_VIEWPORT, out);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let d = hc(Hc::DomDestroy, id as u64, 0);
         let (before, after) = res?;
@@ -2928,6 +2938,38 @@ impl Dom0Backend {
             "fbterm: shell ran the command and exited cleanly, pixels {before} -> {after}"
         );
         let _ = writeln!(out, "HVOS_FBTERM_SHELL_OK");
+        Ok(())
+    }
+
+    /// `vm-fbterm-hidpi-test` (card 23.1): like `vm-fbterm-shell-test`, but the guest scanout is
+    /// 600x700 (`Hc::DomGpuMode`, shown 1:1) and `hvos_font_scale=2` makes `/bin/hvos-fbterm`
+    /// draw 16x32 glyphs on a 37x21 cell grid (the guest prints `cells 37x21`). The guest powers
+    /// off only if the command's output line was rendered and the shell exited.
+    fn vm_fbterm_hidpi_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = Self::spawn_linux_guest_mode(
+            b"fbhidpi",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_FBTERM_HIDPI,
+            Some((RESIZE_VIEWPORT, TILE_BORDER_ARGB)),
+            Some(RESIZE_MODE),
+        )?;
+        let res = Self::run_fbterm_shell(id, RESIZE_VIEWPORT, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let (before, after) = res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(
+            out,
+            "fbterm-hidpi: 16x32 font, {}x{} cells on {}x{}, pixels {before} -> {after}",
+            HIDPI_GRID.0, HIDPI_GRID.1, RESIZE_MODE.0, RESIZE_MODE.1
+        );
+        let _ = writeln!(out, "HVOS_FBTERM_HIDPI_OK");
         Ok(())
     }
 
@@ -2991,7 +3033,11 @@ impl Dom0Backend {
     }
 
     /// Returns the flushed pixel counts before typing and after the guest exited.
-    fn run_fbterm_shell(id: i64, out: &mut dyn Write) -> Result<(u64, u64), CmdError> {
+    fn run_fbterm_shell(
+        id: i64,
+        viewport: (u32, u32, u32, u32),
+        out: &mut dyn Write,
+    ) -> Result<(u64, u64), CmdError> {
         let mut slices = 0u32;
         while Self::flushed_px(id)? == 0 {
             if Self::is_dying(id)? {
@@ -3012,7 +3058,7 @@ impl Dom0Backend {
         }
         let before = Self::flushed_px(id)?;
         let _ = writeln!(out, "fbterm: shell is up, {before} pixels flushed so far");
-        let mut br = HidBridge::new([(id as u64, TILE_VIEWPORT), (id as u64, TILE_VIEWPORT)]);
+        let mut br = HidBridge::new([(id as u64, viewport), (id as u64, viewport)]);
         br.focus_slot(0)?;
         Self::type_line(&mut br, id, b"echo HVOS_SHELL_EXEC_OK")?;
         Self::type_line(&mut br, id, b"exit")?;
@@ -5403,6 +5449,7 @@ impl Backend for Dom0Backend {
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "vm-scanout-resize-test" => self.vm_scanout_resize_test(args, out),
+            "vm-fbterm-hidpi-test" => self.vm_fbterm_hidpi_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
             "host-net-probe" => self.host_net_probe(args, out),
             "vm-net-probe" => self.vm_net_probe(args, out),
