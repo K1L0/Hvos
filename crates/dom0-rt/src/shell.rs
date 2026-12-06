@@ -14,7 +14,9 @@ use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, Viewpo
 #[allow(dead_code)]
 mod virtio_input;
 
-use hv_abi::{DISK_DIRTY_COUNT, DISK_SET_WRITABLE};
+use hv_abi::{
+    DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
+};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 /// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
 /// includes the file by path like `virtio_input`.
@@ -127,8 +129,96 @@ static LINUX_DISK_GFX_ALT: &[u8] = include_bytes!("../../../target/linux-guest/a
 /// restores the capacity from `LinuxLoadReq.disk_cap_mib` = `TERM_DISK_MIB`.
 static LINUX_DISK_TERM: &[u8] = include_bytes!("../../../target/linux-guest/term-rootfs.head");
 const TERM_DISK_MIB: u32 = 16;
+/// Persistent disk slot manager (card 22.1). A slot is a 16 MiB ext4 backing (the clone of
+/// `term-rootfs.img` that the first attached domain's `DomLoadLinux` makes) whose frames are held by
+/// the hypervisor across `DomDestroy` of the domain that wrote them. The first `attach` hands the
+/// domain's own disk to the slot (`DISK_PERSIST`); later attaches re-point a new domain's
+/// virtio-blk at the slot's frames (`DISK_ATTACH`). `close` frees the frames (`DISK_RELEASE`),
+/// and `Drop` does the same so no path leaks them.
+struct PersistDisk {
+    slot: u64,
+    /// The slot holds frames (after the first `attach`).
+    filled: bool,
+}
+
+/// Slots opened by dom0 (bit per slot): a slot can be opened once at a time.
+static PERSIST_OPEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+impl PersistDisk {
+    fn open(slot: u64) -> Result<Self, CmdError> {
+        use core::sync::atomic::Ordering;
+        if slot >= DISK_SLOTS {
+            return Err(CmdError::Msg("no such persistent disk slot"));
+        }
+        let bit = 1u8 << slot;
+        if PERSIST_OPEN.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+            return Err(CmdError::Msg("persistent disk slot already open"));
+        }
+        Ok(Self {
+            slot,
+            filled: false,
+        })
+    }
+
+    /// Serves domain `id`'s virtio-blk from this slot. Returns 0 or a negative errno.
+    fn attach(&mut self, id: i64) -> i64 {
+        let op = if self.filled {
+            DISK_ATTACH
+        } else {
+            DISK_PERSIST
+        };
+        let r = hc4(Hc::DomSetDisk, id as u64, op, self.slot, 0);
+        if r >= 0 {
+            self.filled = true;
+        }
+        r
+    }
+
+    /// Frees the slot's backing frames (no-op if nothing was ever persisted).
+    fn release(&mut self) -> i64 {
+        use core::sync::atomic::Ordering;
+        let mut r = 0;
+        if self.filled {
+            // `DISK_RELEASE` ignores its target, so name an id that is not a domain.
+            r = hc4(
+                Hc::DomSetDisk,
+                PERSIST_ANCHOR_DOM,
+                DISK_RELEASE,
+                self.slot,
+                0,
+            );
+            if r >= 0 {
+                self.filled = false;
+            }
+        }
+        if !self.filled {
+            PERSIST_OPEN.fetch_and(!(1u8 << self.slot), Ordering::AcqRel);
+        }
+        r
+    }
+
+    fn close(mut self) -> Result<(), CmdError> {
+        let r = self.release();
+        if r < 0 { Err(errmsg(r)) } else { Ok(()) }
+    }
+}
+
+impl Drop for PersistDisk {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+/// `DISK_RELEASE` ignores its domain argument, but `dom_set_disk` still rejects the caller as the
+/// target, so dom0 names an id that is never a live domain.
+const PERSIST_ANCHOR_DOM: u64 = u32::MAX as u64;
+
 /// `hvos_blk_write=1` (card 22.0): the block rootfs remounts `/` read-write and writes a marker.
 static LINUX_CMDLINE_BLK_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_blk_write=1";
+/// `hvos_blk_persist_check=1` (card 22.1) with `hvos_blk_persist_phase=1|2`: phase 1 writes the
+/// persistence token, phase 2 (a brand-new domain on the same disk) must find it.
+static LINUX_CMDLINE_BLK_PERSIST_1: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_blk_persist_check=1 hvos_blk_persist_phase=1";
+static LINUX_CMDLINE_BLK_PERSIST_2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_blk_persist_check=1 hvos_blk_persist_phase=2";
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
@@ -874,6 +964,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-blk-write-test",
         usage: "vm-blk-write-test",
         help: "boot the real guest on a writable term-rootfs.img, remount / rw, write /persist-marker.txt, sync, read it back, check dirty sectors, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-blk-persist-test",
+        usage: "vm-blk-persist-test",
+        help: "boot dom1 on persistent disk slot 0 (16 MiB ext4 clone), write a token and power off, destroy it, boot a new dom2 on the same slot, verify the token, destroy it and free the slot",
     },
     CmdSpec {
         name: "vm-fbterm-render-test",
@@ -1836,6 +1931,69 @@ impl Dom0Backend {
         }
         let _ = writeln!(out, "HVOS_BLK_WRITE_OK");
         Ok(())
+    }
+
+    /// `vm-blk-persist-test` (card 22.1): boots `dom1` on persistent disk slot 0 (a 16 MiB ext4
+    /// clone of `term-rootfs.img`), whose guest writes `HVOS_REBOOT_PERSIST_42` to
+    /// `/persist-marker.txt`, syncs and powers off. `dom1` is destroyed while slot 0 keeps the
+    /// modified disk; a brand-new `dom2` is then booted on the same slot, its guest checks the
+    /// token and powers off, and `dom2` is destroyed. The slot is always closed (frames freed)
+    /// before returning, so `mem: free=` is unchanged; the marker is printed after that.
+    fn vm_blk_persist_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut slot = PersistDisk::open(0)?;
+        let r = Self::persist_boots(&mut slot, out);
+        let c = slot.close();
+        r?;
+        c?;
+        let _ = writeln!(out, "HVOS_BLK_PERSIST_OK");
+        Ok(())
+    }
+
+    /// The two boots of `vm-blk-persist-test` against `slot`.
+    fn persist_boots(slot: &mut PersistDisk, out: &mut dyn Write) -> Result<(), CmdError> {
+        let dirty = Self::persist_boot(slot, b"dom1", LINUX_CMDLINE_BLK_PERSIST_1)?;
+        let _ = writeln!(out, "blk-persist: dom1 wrote, dirty sectors={dirty}");
+        if dirty == 0 {
+            return Err(CmdError::Msg(
+                "dom1 wrote no sectors to the persistent disk",
+            ));
+        }
+        // `dom1` is gone; the slot still owns its modified frames.
+        Self::persist_boot(slot, b"dom2", LINUX_CMDLINE_BLK_PERSIST_2)?;
+        let _ = writeln!(out, "blk-persist: dom2 verified the token");
+        Ok(())
+    }
+
+    /// Boots one guest on `slot`, runs it to power-off and destroys it. Returns the number of
+    /// sectors it dirtied. The domain is destroyed on every path.
+    fn persist_boot(
+        slot: &mut PersistDisk,
+        name: &[u8],
+        cmdline: &'static [u8],
+    ) -> Result<i64, CmdError> {
+        let id = Self::spawn_linux_guest(name, LINUX_DISK_TERM, TERM_DISK_MIB, cmdline, None)?;
+        let r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        let r = if r < 0 { r } else { slot.attach(id) };
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        let ended = Self::run_to_dying(id);
+        let dirty = hc4(Hc::DomSetDisk, id as u64, DISK_DIRTY_COUNT, 0, 0);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        if ended < 0 {
+            return Err(errmsg(ended));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        if dirty < 0 {
+            return Err(errmsg(dirty));
+        }
+        Ok(dirty)
     }
 
     /// `host-net-probe` (card 21.0): reads the uplink NIC's MAC (`HOST_NET_INFO`), transmits an
@@ -4804,6 +4962,7 @@ impl Backend for Dom0Backend {
             "vm-app" => self.vm_app(args, out),
             "vm-blk-rootfs-test" => self.vm_blk_rootfs_test(args, out),
             "vm-blk-write-test" => self.vm_blk_write_test(args, out),
+            "vm-blk-persist-test" => self.vm_blk_persist_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
             "host-net-probe" => self.host_net_probe(args, out),

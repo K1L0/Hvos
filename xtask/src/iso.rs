@@ -1232,6 +1232,31 @@ case " $(cat /proc/cmdline) " in
     ;;
 esac
 case " $(cat /proc/cmdline) " in
+  *" hvos_blk_persist_check=1 hvos_blk_persist_phase=1 "*)
+    # Card 22.1, first boot: write the token through virtio-blk and flush it before poweroff.
+    if mount -o remount,rw / && echo HVOS_REBOOT_PERSIST_42 >/persist-marker.txt && sync \
+        && echo 3 >/proc/sys/vm/drop_caches \
+        && [ "$(cat /persist-marker.txt)" = HVOS_REBOOT_PERSIST_42 ]; then
+      echo HVOS_BLK_PERSIST_GUEST1_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_BLK_PERSIST_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_blk_persist_check=1 hvos_blk_persist_phase=2 "*)
+    # Card 22.1, second boot (a new domain on the same disk): `/` is the mounted /dev/vda (a
+    # second mount of the same device is refused with EBUSY); require the token of the first boot.
+    if grep -q '^/dev/vda / ext4 ' /proc/mounts \
+        && [ "$(cat /persist-marker.txt)" = HVOS_REBOOT_PERSIST_42 ]; then
+      echo HVOS_BLK_PERSIST_GUEST2_OK
+      exec poweroff -f
+    fi
+    echo HVOS_BLK_PERSIST_GUEST_FAIL
+    exec sleep 3600
+    ;;
+esac
+case " $(cat /proc/cmdline) " in
   *" hvos_uplink_ping=1 "*)
     # Card 21.1: DHCP lease from the NetSwitch gateway, then ping QEMU SLIRP's host through the uplink.
     ifconfig lo 127.0.0.1 up

@@ -354,6 +354,11 @@ impl VirtioBlk {
         self.engine.dirty_mut().clear();
     }
 
+    /// The frame-backed image `(ptr, len)`, if any (card 22.1).
+    pub fn image(&self) -> Option<(*mut u8, usize)> {
+        self.image
+    }
+
     /// Serve `len` bytes at `ptr` read/write instead of the ramdisk.
     ///
     /// # Safety

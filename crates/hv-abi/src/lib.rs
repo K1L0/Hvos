@@ -232,6 +232,18 @@ pub const DISK_DIRTY_COUNT: u64 = 1;
 pub const DISK_DIRTY_BITMAP: u64 = 2;
 /// `Hc::DomSetDisk` op: clear the dirty bitset. Returns the count that was cleared.
 pub const DISK_CLEAR_DIRTY: u64 = 3;
+/// `Hc::DomSetDisk` op (card 22.1): move the target's frame-backed disk out of its frame log into
+/// persistent slot `rdx` (0..`DISK_SLOTS`), so `DomDestroy` no longer frees it. The target keeps
+/// using it until destroyed. `Exist` if the slot is taken, `Inval` if the target has no owned disk.
+pub const DISK_PERSIST: u64 = 4;
+/// `Hc::DomSetDisk` op: serve the target's virtio-blk from slot `rdx` instead of its own disk
+/// (which stays owned by the target and is freed with it). `NoEnt` for an empty slot, `Busy` while
+/// the slot's previous owner is still alive. Clears the dirty bitset; the target becomes the owner.
+pub const DISK_ATTACH: u64 = 5;
+/// `Hc::DomSetDisk` op: free slot `rdx`'s frames. `NoEnt` if empty, `Busy` while its owner lives.
+pub const DISK_RELEASE: u64 = 6;
+/// Number of persistent disk slots.
+pub const DISK_SLOTS: u64 = 4;
 /// Size of the dirty bitset: 65536 sectors (32 MiB, the largest disk) / 8.
 pub const DISK_DIRTY_BITMAP_BYTES: usize = 8192;
 

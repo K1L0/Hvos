@@ -269,6 +269,9 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
         return Err(Errno::Inval);
     }
     let mut t = crate::domain::TABLE.lock();
+    if (hv_abi::DISK_PERSIST..=hv_abi::DISK_RELEASE).contains(&op) {
+        return disk_slot_op(&mut t, target, op, arg);
+    }
     let d = t
         .doms
         .iter_mut()
@@ -296,6 +299,86 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             Ok(n)
         }
         _ => Err(Errno::Inval),
+    }
+}
+
+/// A persistent disk (card 22.1): contiguous frames that outlive the domain which wrote them.
+struct DiskSlot {
+    alloc: crate::mem3::Alloc,
+    len: usize,
+    /// Domain that last held the slot; it cannot be re-attached or released while that lives.
+    owner: u32,
+}
+
+static DISK_SLOT_TABLE: spin::Mutex<[Option<DiskSlot>; hv_abi::DISK_SLOTS as usize]> =
+    spin::Mutex::new([const { None }; hv_abi::DISK_SLOTS as usize]);
+
+/// `DISK_PERSIST` / `DISK_ATTACH` / `DISK_RELEASE` (card 22.1) with the domain table locked.
+fn disk_slot_op(t: &mut crate::domain::DomTable, target: u32, op: u64, arg: u64) -> HvResult {
+    let idx = usize::try_from(arg)
+        .ok()
+        .filter(|&i| i < hv_abi::DISK_SLOTS as usize)
+        .ok_or(Errno::Inval)?;
+    let mut slots = DISK_SLOT_TABLE.lock();
+    let slot = &mut slots[idx];
+    let alive = |t: &crate::domain::DomTable, id: u32| t.doms.iter().any(|d| d.id == id);
+    use arch_x86_64::svm::FrameSource;
+    let hhdm = crate::hv::KernelFrames.phys_to_virt(0) as u64;
+    match op {
+        hv_abi::DISK_PERSIST => {
+            if slot.is_some() {
+                return Err(Errno::Exist);
+            }
+            let d = t
+                .doms
+                .iter_mut()
+                .find(|d| d.id == target)
+                .ok_or(Errno::NoEnt)?;
+            let (ptr, len) = d.virtio.blk.image().ok_or(Errno::Inval)?;
+            let hpa = (ptr as u64).wrapping_sub(hhdm);
+            let pos = d
+                .allocs
+                .iter()
+                .position(|a| a.contiguous && a.addr == hpa && a.frames * 4096 >= len as u64)
+                .ok_or(Errno::Inval)?;
+            let alloc = d.allocs.remove(pos);
+            *slot = Some(DiskSlot {
+                alloc,
+                len,
+                owner: target,
+            });
+            Ok(0)
+        }
+        hv_abi::DISK_ATTACH => {
+            let s = slot.as_mut().ok_or(Errno::NoEnt)?;
+            if s.owner != target && alive(t, s.owner) {
+                return Err(Errno::Busy);
+            }
+            let d = t
+                .doms
+                .iter_mut()
+                .find(|d| d.id == target)
+                .ok_or(Errno::NoEnt)?;
+            // SAFETY: the slot's frames stay allocated until `DISK_RELEASE`, which refuses while
+            // `owner` (this domain, which holds the virtio-blk using the pointer) is alive.
+            unsafe {
+                d.virtio
+                    .blk
+                    .set_readonly_disk((hhdm + s.alloc.addr) as *mut u8, s.len)
+            };
+            d.virtio.blk.clear_dirty();
+            s.owner = target;
+            Ok(0)
+        }
+        _ => {
+            let s = slot.as_ref().ok_or(Errno::NoEnt)?;
+            if alive(t, s.owner) {
+                return Err(Errno::Busy);
+            }
+            crate::mem3::free_all(&[s.alloc]);
+            *slot = None;
+            Ok(0)
+        }
     }
 }
 
