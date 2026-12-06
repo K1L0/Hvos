@@ -171,3 +171,6 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 
 ## Batch 21 summary (cards 21.0-21.3)
 - Batch 21 adds one hypercall, `Hc::HostNetIo = 37` (dom0-only; `NoSys` if no `1af4:1000` uplink NIC was found): rdi = op (`HOST_NET_INFO` 0 writes the 6-byte MAC to the buffer and returns 6, `HOST_NET_TX` 1 sends rdx bytes from the buffer, `HOST_NET_RX` 2 receives one frame), rsi = dom0 buffer GPA, rdx = TX length. The highest hypercall number is now 37. No guest-visible ABI change. See docs/UPLINK.md.
+
+## Batch 22 (22.0)
+- `Hc::DomSetDisk = 39` (dom0-only): rdi = dom_id (not the caller), rsi = op, rdx = arg. `DISK_SET_WRITABLE` (0; rdx 1 = writable, the default; 0 = read-only, offers `VIRTIO_BLK_F_RO` and refuses OUT/FLUSH), `DISK_DIRTY_COUNT` (1; returns dirty 512-byte sectors), `DISK_DIRTY_BITMAP` (2; copies 8192 bytes to dom0 GPA rdx, returns the count), `DISK_CLEAR_DIRTY` (3; returns the cleared count). Unknown op/arg `Inval`, unknown domain `NoEnt`, unmapped buffer `Fault`. 38 is reserved for `HostBlkIo`.

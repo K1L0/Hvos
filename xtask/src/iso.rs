@@ -1217,6 +1217,21 @@ case " $(cat /proc/cmdline) " in
     ;;
 esac
 case " $(cat /proc/cmdline) " in
+  *" hvos_blk_write=1 "*)
+    # Card 22.0: remount the root rw, write a marker through virtio-blk T_OUT, sync (T_FLUSH),
+    # drop the page cache and read the marker back from the device before powering off.
+    if mount -o remount,rw / && echo HVOS_PERSIST_MARKER_22_0 >/persist-marker.txt && sync \
+        && echo 3 >/proc/sys/vm/drop_caches \
+        && [ "$(cat /persist-marker.txt)" = HVOS_PERSIST_MARKER_22_0 ]; then
+      echo HVOS_BLK_WRITE_GUEST_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_BLK_WRITE_GUEST_FAIL
+    exec sleep 3600
+    ;;
+esac
+case " $(cat /proc/cmdline) " in
   *" hvos_uplink_ping=1 "*)
     # Card 21.1: DHCP lease from the NetSwitch gateway, then ping QEMU SLIRP's host through the uplink.
     ifconfig lo 127.0.0.1 up

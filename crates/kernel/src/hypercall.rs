@@ -85,6 +85,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
         Some(Hc::HostNetIo) => host_net_io(hhdm, dom),
+        Some(Hc::DomSetDisk) => dom_set_disk(hhdm, dom),
         Some(Hc::GrantOffer) => {
             let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
             crate::grant::offer(hhdm, dom, gpa, flags)
@@ -255,7 +256,47 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSendInput
             | Hc::DomNetIo
             | Hc::HostNetIo
+            | Hc::DomSetDisk
     )
+}
+
+/// `DomSetDisk` (card 22.0): rdi = dom_id, rsi = op (`DISK_*`), rdx = argument. Sets the target
+/// virtio-blk's writable/read-only mode and queries or clears its dirty-sector bitset.
+fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let target = domid_arg(dom.vcpu.regs.rdi)?;
+    let (op, arg) = (dom.vcpu.regs.rsi, dom.vcpu.regs.rdx);
+    if target == dom.id {
+        return Err(Errno::Inval);
+    }
+    let mut t = crate::domain::TABLE.lock();
+    let d = t
+        .doms
+        .iter_mut()
+        .find(|d| d.id == target)
+        .ok_or(Errno::NoEnt)?;
+    let count = |d: &Domain| d.virtio.blk.dirty().count().min(i64::MAX as u64);
+    match op {
+        hv_abi::DISK_SET_WRITABLE if arg <= 1 => {
+            d.virtio.blk.set_writable(arg == 1);
+            Ok(0)
+        }
+        hv_abi::DISK_DIRTY_COUNT => Ok(count(d)),
+        hv_abi::DISK_DIRTY_BITMAP => {
+            let mut bytes = [0u8; hv_abi::DISK_DIRTY_BITMAP_BYTES];
+            for (i, w) in d.virtio.blk.dirty().words().iter().enumerate() {
+                bytes[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            }
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, &bytes)
+                .map_err(|_| Errno::Fault)?;
+            Ok(count(d))
+        }
+        hv_abi::DISK_CLEAR_DIRTY => {
+            let n = count(d);
+            d.virtio.blk.clear_dirty();
+            Ok(n)
+        }
+        _ => Err(Errno::Inval),
+    }
 }
 
 /// `DomSetViewport`: rdi = dom_id, rsi = GPA of `hv_abi::ViewportReq`. Sets where the target's

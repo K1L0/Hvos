@@ -14,6 +14,7 @@ use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, Viewpo
 #[allow(dead_code)]
 mod virtio_input;
 
+use hv_abi::{DISK_DIRTY_COUNT, DISK_SET_WRITABLE};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 /// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
 /// includes the file by path like `virtio_input`.
@@ -126,6 +127,8 @@ static LINUX_DISK_GFX_ALT: &[u8] = include_bytes!("../../../target/linux-guest/a
 /// restores the capacity from `LinuxLoadReq.disk_cap_mib` = `TERM_DISK_MIB`.
 static LINUX_DISK_TERM: &[u8] = include_bytes!("../../../target/linux-guest/term-rootfs.head");
 const TERM_DISK_MIB: u32 = 16;
+/// `hvos_blk_write=1` (card 22.0): the block rootfs remounts `/` read-write and writes a marker.
+static LINUX_CMDLINE_BLK_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_blk_write=1";
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
@@ -866,6 +869,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-blk-rootfs-test",
         usage: "vm-blk-rootfs-test",
         help: "boot the real guest on the 16 MiB ext4 term-rootfs.img (virtio-blk), switch_root into it, run /sbin/init, then destroy it",
+    },
+    CmdSpec {
+        name: "vm-blk-write-test",
+        usage: "vm-blk-write-test",
+        help: "boot the real guest on a writable term-rootfs.img, remount / rw, write /persist-marker.txt, sync, read it back, check dirty sectors, then destroy it",
     },
     CmdSpec {
         name: "vm-fbterm-render-test",
@@ -1787,6 +1795,47 @@ impl Dom0Backend {
             LINUX_CMDLINE_BLK,
             "HVOS_BLK_ROOTFS_OK",
         )
+    }
+
+    /// `vm-blk-write-test` (card 22.0): like `vm-blk-rootfs-test` but with `DomSetDisk` marking
+    /// the disk writable and `hvos_blk_write=1`: the guest remounts `/` rw, writes
+    /// `/persist-marker.txt`, syncs, drops its page cache, reads the file back and powers off
+    /// only if it matched. Before `DomDestroy`, dom0 asks the hypervisor how many sectors the
+    /// guest dirtied and requires a non-zero count. The domain is always destroyed.
+    fn vm_blk_write_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let id = Self::spawn_linux_guest(
+            b"blkwrite",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_BLK_WRITE,
+            None,
+        )?;
+        let r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        let ended = Self::run_to_dying(id);
+        let dirty = hc4(Hc::DomSetDisk, id as u64, DISK_DIRTY_COUNT, 0, 0);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        if ended < 0 {
+            return Err(errmsg(ended));
+        }
+        if dirty < 0 {
+            return Err(errmsg(dirty));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "blk-write: dirty sectors={dirty}");
+        if dirty == 0 {
+            return Err(CmdError::Msg("guest wrote no sectors to the disk"));
+        }
+        let _ = writeln!(out, "HVOS_BLK_WRITE_OK");
+        Ok(())
     }
 
     /// `host-net-probe` (card 21.0): reads the uplink NIC's MAC (`HOST_NET_INFO`), transmits an
@@ -4396,6 +4445,21 @@ impl Dom0Backend {
     /// Runs guest `id` until it powers off (or the slice limit hits), always destroys it, and
     /// prints `done_msg` only if it ended and the destroy succeeded.
     fn run_to_exit(out: &mut dyn Write, id: i64, done_msg: &str) -> Result<(), CmdError> {
+        let r = Self::run_to_dying(id);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "{done_msg}");
+        Ok(())
+    }
+
+    /// Runs guest `id` until it is Dying (power-off). Returns 0, or a negative errno
+    /// (`-16` when the slice limit hits). Does not destroy the domain.
+    fn run_to_dying(id: i64) -> i64 {
         let mut r = 0;
         let mut slices = 0u32;
         while r >= 0 {
@@ -4407,10 +4471,7 @@ impl Dom0Backend {
             let mut list = [None; MAX_DOMS];
             let n = match dom_list(&mut list) {
                 Ok(n) => n,
-                Err(e) => {
-                    let _ = hc(Hc::DomDestroy, id as u64, 0);
-                    return Err(e);
-                }
+                Err(_) => return -22,
             };
             let dying = list[..n]
                 .iter()
@@ -4424,15 +4485,7 @@ impl Dom0Backend {
                 r = -16;
             }
         }
-        let d = hc(Hc::DomDestroy, id as u64, 0);
-        if r < 0 {
-            return Err(errmsg(r));
-        }
-        if d < 0 {
-            return Err(errmsg(d));
-        }
-        let _ = writeln!(out, "{done_msg}");
-        Ok(())
+        r.min(0)
     }
 
     fn vm_run(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
@@ -4750,6 +4803,7 @@ impl Backend for Dom0Backend {
             "vm-linux-live" => self.vm_linux_live(args, out),
             "vm-app" => self.vm_app(args, out),
             "vm-blk-rootfs-test" => self.vm_blk_rootfs_test(args, out),
+            "vm-blk-write-test" => self.vm_blk_write_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
             "host-net-probe" => self.host_net_probe(args, out),

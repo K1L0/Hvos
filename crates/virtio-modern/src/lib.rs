@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod blk;
 pub mod gpu;
 pub mod gpu2d;
 pub mod input;

@@ -40,6 +40,8 @@ pub enum Hc {
     DomSendInput = 35,
     DomNetIo = 36,
     HostNetIo = 37,
+    /// 38 is reserved for `HostBlkIo` (card 22.2).
+    DomSetDisk = 39,
 }
 
 impl Hc {
@@ -71,6 +73,7 @@ impl Hc {
             35 => Self::DomSendInput,
             36 => Self::DomNetIo,
             37 => Self::HostNetIo,
+            39 => Self::DomSetDisk,
             _ => return None,
         })
     }
@@ -217,6 +220,21 @@ pub const VIEWPORT_VISIBLE: u32 = 1 << 0;
 
 /// `ViewportReq.flags` bit: do not change the viewport; return the target's non-zero flushed pixel count.
 pub const VIEWPORT_QUERY: u32 = 1 << 1;
+/// `Hc::DomSetDisk` op (rsi), card 22.0: `rdi` = dom_id, `rdx` = argument. Set the target's
+/// virtio-blk mode: `rdx` 1 = writable (default; no `VIRTIO_BLK_F_RO`), 0 = read-only
+/// (`VIRTIO_BLK_F_RO` offered, `T_OUT` / `T_FLUSH` refused). Returns 0.
+pub const DISK_SET_WRITABLE: u64 = 0;
+/// `Hc::DomSetDisk` op: returns the number of dirty 512-byte sectors (guest writes since attach
+/// or the last `DISK_CLEAR_DIRTY`).
+pub const DISK_DIRTY_COUNT: u64 = 1;
+/// `Hc::DomSetDisk` op: copy the dirty bitset (`DISK_DIRTY_BITMAP_BYTES` bytes, bit `s % 8` of
+/// byte `s / 8` is sector `s`) to the caller's GPA in `rdx`. Returns the dirty sector count.
+pub const DISK_DIRTY_BITMAP: u64 = 2;
+/// `Hc::DomSetDisk` op: clear the dirty bitset. Returns the count that was cleared.
+pub const DISK_CLEAR_DIRTY: u64 = 3;
+/// Size of the dirty bitset: 65536 sectors (32 MiB, the largest disk) / 8.
+pub const DISK_DIRTY_BITMAP_BYTES: usize = 8192;
+
 /// `Hc::DomSetFocus` op (rsi): make `rdi` the focused domain (`FOCUS_NONE` clears focus).
 pub const FOCUS_SET: u64 = 0;
 /// `Hc::DomSetFocus` op: inject the synthetic key sequence; only the focused domain gets it.
@@ -399,6 +417,9 @@ mod linux_abi_tests {
     fn dom_set_viewport_number() {
         assert_eq!(Hc::from_u64(33), Some(Hc::DomSetViewport));
         assert_eq!(Hc::DomSetViewport as u64, 33);
+        assert_eq!(Hc::from_u64(39), Some(Hc::DomSetDisk));
+        assert_eq!(Hc::DomSetDisk as u64, 39);
+        assert_eq!(Hc::from_u64(38), None);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
 

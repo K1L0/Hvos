@@ -13,11 +13,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use gmem::Extents;
 use virtio_defs::{
-    VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
     VIRTIO_REG_DEV_CFG, VIRTIO_REG_DEVICE_FEATURES, VIRTIO_REG_DEVICE_STATUS,
     VIRTIO_REG_GUEST_FEATURES, VIRTIO_REG_ISR_STATUS, VIRTIO_REG_QUEUE_NOTIFY,
-    VIRTIO_REG_QUEUE_PFN, VIRTIO_REG_QUEUE_SELECT, VIRTIO_REG_QUEUE_SIZE, VirtioBlkReqHdr,
+    VIRTIO_REG_QUEUE_PFN, VIRTIO_REG_QUEUE_SELECT, VIRTIO_REG_QUEUE_SIZE,
 };
+use virtio_modern::blk::{BlkMem, VirtioBlk as BlkEngine};
 use virtio_modern::gpu;
 use virtio_modern::gpu2d::{self, Gpu2d, GuestMem};
 use virtio_modern::input::{self, InputEvent};
@@ -41,9 +41,6 @@ pub const GPU_IRQ: u8 = 0x44;
 pub const INPUT_IRQ: u8 = 0x45;
 /// Legacy vector reported for the virtio-net interrupt (GSI 15) in synthetic domains.
 pub const NET_IRQ: u8 = 0x46;
-
-/// `VIRTIO_BLK_T_FLUSH` request type (virtio spec 5.2.6).
-const BLK_T_FLUSH: u32 = 4;
 
 /// Ramdisk geometry: 128 sectors of 512 bytes = 64 KiB.
 pub const SECTOR_SIZE: usize = 512;
@@ -325,6 +322,8 @@ pub struct VirtioBlk {
     disk: Option<Box<[u8]>>,
     /// Writable frame-backed image (cards 13.3/14.2): `(ptr, len)`; replaces the ramdisk.
     image: Option<(*mut u8, usize)>,
+    /// Request engine (card 22.0): read-only/writable mode and the dirty-sector bitset.
+    engine: BlkEngine,
 }
 
 impl VirtioBlk {
@@ -333,7 +332,26 @@ impl VirtioBlk {
             regs: Regs::new(),
             disk: None,
             image: None,
+            engine: BlkEngine::new(true),
         }
+    }
+
+    /// Switch between writable (default; no `VIRTIO_BLK_F_RO`) and read-only mode (card 22.0).
+    pub fn set_writable(&mut self, writable: bool) {
+        self.engine.set_writable(writable);
+    }
+
+    pub fn writable(&self) -> bool {
+        self.engine.writable()
+    }
+
+    /// Dirty-sector bitset of guest writes since attach / the last clear.
+    pub fn dirty(&self) -> &virtio_modern::blk::DirtyBitmap {
+        &self.engine.dirty()
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.engine.dirty_mut().clear();
     }
 
     /// Serve `len` bytes at `ptr` read/write instead of the ramdisk.
@@ -353,6 +371,17 @@ impl VirtioBlk {
         ram: &GuestRam,
     ) -> (u32, Option<u8>) {
         if is_in {
+            if (VIRTIO_REG_DEVICE_FEATURES..VIRTIO_REG_DEVICE_FEATURES + 4).contains(&off) {
+                // Only a read-only device offers a feature (`VIRTIO_BLK_F_RO`); writable stays 0.
+                let f = (self.engine.features() as u32)
+                    >> (8 * u32::from(off - VIRTIO_REG_DEVICE_FEATURES));
+                let mask = if size >= 4 {
+                    u32::MAX
+                } else {
+                    (1u32 << (8 * u32::from(size))) - 1
+                };
+                return (f & mask, None);
+            }
             let sectors = self
                 .image
                 .map_or(DISK_SECTORS, |(_, l)| (l / SECTOR_SIZE) as u64);
@@ -376,7 +405,7 @@ impl VirtioBlk {
         let vq = self.regs.queues[0].as_mut()?;
         let mut done = false;
         while let Some(chain) = next_chain(vq, ram) {
-            let (status, written) = Self::serve(disk, ram, &chain);
+            let (status, written) = self.engine.serve(disk, ram, &chain.segs);
             // The status byte is the last descriptor of the chain.
             let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
                 writable && len >= 1 && ram.write(addr, &[status]).is_some()
@@ -393,60 +422,14 @@ impl VirtioBlk {
             None
         }
     }
+}
 
-    /// Execute one request chain: `[header, data..., status]`. Returns (status, data bytes
-    /// written into guest memory).
-    fn serve(disk: &mut [u8], ram: &GuestRam, chain: &DescChain) -> (u8, u32) {
-        let segs = &chain.segs;
-        if segs.len() < 2 {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let (haddr, hlen, hwritable) = segs[0];
-        let mut h = [0u8; 16];
-        if hwritable || hlen < 16 || ram.read(haddr, &mut h).is_none() {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let hdr = VirtioBlkReqHdr {
-            req_type: u32::from_le_bytes([h[0], h[1], h[2], h[3]]),
-            reserved: u32::from_le_bytes([h[4], h[5], h[6], h[7]]),
-            sector: u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]),
-        };
-        let data = &segs[1..segs.len() - 1];
-        let is_read = match hdr.req_type {
-            VIRTIO_BLK_T_IN => true,
-            VIRTIO_BLK_T_OUT => false,
-            // Disk is plain memory: every write is already durable.
-            BLK_T_FLUSH => return (VIRTIO_BLK_S_OK, 0),
-            _ => return (VIRTIO_BLK_S_UNSUPP, 0),
-        };
-        let total: u64 = data.iter().map(|s| s.1 as u64).sum();
-        let Some(start) = hdr.sector.checked_mul(SECTOR_SIZE as u64) else {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        };
-        if start
-            .checked_add(total)
-            .is_none_or(|end| end > disk.len() as u64)
-        {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        // Reads fill device-writable buffers, writes consume device-readable ones.
-        if data.iter().any(|s| s.2 != is_read) {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let mut pos = start as usize;
-        for &(addr, len, _) in data {
-            let n = len as usize;
-            let ok = if is_read {
-                ram.write(addr, &disk[pos..pos + n]).is_some()
-            } else {
-                ram.read(addr, &mut disk[pos..pos + n]).is_some()
-            };
-            if !ok {
-                return (VIRTIO_BLK_S_IOERR, 0);
-            }
-            pos += n;
-        }
-        (VIRTIO_BLK_S_OK, if is_read { total as u32 } else { 0 })
+impl BlkMem for GuestRam<'_> {
+    fn read(&self, gpa: u64, out: &mut [u8]) -> Option<()> {
+        GuestRam::read(self, gpa, out)
+    }
+    fn write(&self, gpa: u64, data: &[u8]) -> Option<()> {
+        GuestRam::write(self, gpa, data)
     }
 }
 
