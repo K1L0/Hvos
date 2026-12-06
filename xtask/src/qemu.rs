@@ -125,7 +125,25 @@ pub fn decode_input(text: &str) -> Result2<Vec<u8>, String> {
     Ok(out)
 }
 
-fn build_args(opts: &Opts, log_path: &str, in_path: Option<&str>, http_port: u16) -> Vec<String> {
+/// Size of the per-run host persistence disk (card 22.2).
+pub const PERSIST_DISK_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Create (or truncate back to zeros) the per-run persistence disk image `path`: a sparse raw
+/// file of `PERSIST_DISK_BYTES` zero bytes. The name embeds `--name`, so parallel workers never
+/// share an image.
+fn create_persist_image(path: &str) -> std::io::Result<()> {
+    let _ = fs::remove_file(path);
+    let f = fs::File::create(path)?;
+    f.set_len(PERSIST_DISK_BYTES)
+}
+
+fn build_args(
+    opts: &Opts,
+    log_path: &str,
+    in_path: Option<&str>,
+    http_port: u16,
+    persist_path: &str,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-display".into(),
         "none".into(),
@@ -169,6 +187,15 @@ fn build_args(opts: &Opts, log_path: &str, in_path: Option<&str>, http_port: u16
     args.push("-device".into());
     args.push("virtio-net-pci,netdev=net0,disable-modern=on".into());
 
+    // Host persistence disk (card 22.2): legacy virtio-blk the hypervisor drives itself
+    // (`Hc::HostBlkIo`), backed by this run's private raw image.
+    args.push("-drive".into());
+    args.push(format!(
+        "file={persist_path},if=none,id=persist0,format=raw"
+    ));
+    args.push("-device".into());
+    args.push("virtio-blk-pci,drive=persist0,disable-modern=on".into());
+
     if opts.kvm {
         args.push("-accel".into());
         args.push("kvm".into());
@@ -205,8 +232,16 @@ pub fn run(opts: &Opts) -> Result {
         fs::write(&p, bytes).expect("failed to write scripted input file");
         p
     });
+    let persist_path = format!("{log_dir}/{}-persist.img", opts.name);
+    create_persist_image(&persist_path).expect("failed to create persistence disk image");
     let responder = HttpResponder::start().expect("failed to bind host HTTP responder");
-    let args = build_args(opts, &log_path, in_path.as_deref(), responder.port);
+    let args = build_args(
+        opts,
+        &log_path,
+        in_path.as_deref(),
+        responder.port,
+        &persist_path,
+    );
 
     let mut child: Child = Command::new("qemu-system-x86_64")
         .args(&args)
@@ -272,6 +307,19 @@ mod tests {
     use super::decode_input;
 
     #[test]
+    fn persist_image_is_zeroed_32_mib_and_retruncated() {
+        let p = std::env::temp_dir().join(format!("hvos-persist-{}.img", std::process::id()));
+        let path = p.to_str().unwrap();
+        super::create_persist_image(path).unwrap();
+        std::fs::write(&p, b"dirty").unwrap();
+        super::create_persist_image(path).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(bytes.len() as u64, super::PERSIST_DISK_BYTES);
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
     fn decodes_known_escapes() {
         assert_eq!(decode_input("\\r\\r\\rhi\\n").unwrap(), b"\r\r\rhi\n");
         assert_eq!(decode_input("a\\\\b").unwrap(), b"a\\b");
@@ -290,11 +338,14 @@ mod tests {
             name: "t".into(),
             input: None,
         };
-        let args = super::build_args(&opts, "t.log", None, 4242).join(" ");
+        let args = super::build_args(&opts, "t.log", None, 4242, "t-persist.img").join(" ");
         assert!(args.contains(
             "-netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:4242 -device virtio-net-pci,netdev=net0,disable-modern=on"
         ));
         assert!(!args.contains("hostfwd"));
+        assert!(args.contains(
+            "-drive file=t-persist.img,if=none,id=persist0,format=raw -device virtio-blk-pci,drive=persist0,disable-modern=on"
+        ));
     }
 
     #[test]

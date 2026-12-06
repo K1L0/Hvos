@@ -40,7 +40,7 @@ pub enum Hc {
     DomSendInput = 35,
     DomNetIo = 36,
     HostNetIo = 37,
-    /// 38 is reserved for `HostBlkIo` (card 22.2).
+    HostBlkIo = 38,
     DomSetDisk = 39,
 }
 
@@ -73,6 +73,7 @@ impl Hc {
             35 => Self::DomSendInput,
             36 => Self::DomNetIo,
             37 => Self::HostNetIo,
+            38 => Self::HostBlkIo,
             39 => Self::DomSetDisk,
             _ => return None,
         })
@@ -244,6 +245,9 @@ pub const DISK_ATTACH: u64 = 5;
 pub const DISK_RELEASE: u64 = 6;
 /// Number of persistent disk slots.
 pub const DISK_SLOTS: u64 = 4;
+/// `Hc::DomSetDisk` op (card 22.2): copy 512-byte sector `r10` of the target's frame-backed disk
+/// to the caller's GPA in `rdx`. Returns 512. `Inval` for no owned disk or a sector past its end.
+pub const DISK_READ_SECTOR: u64 = 7;
 /// Size of the dirty bitset: 65536 sectors (32 MiB, the largest disk) / 8.
 pub const DISK_DIRTY_BITMAP_BYTES: usize = 8192;
 
@@ -303,6 +307,22 @@ pub const HOST_NET_TX: u64 = 1;
 /// `Hc::HostNetIo` op: pop the oldest received Ethernet frame into the buffer at `rsi`, which must
 /// hold `NET_FRAME_MAX` bytes. Returns the frame length, or `NoEnt` when none is pending.
 pub const HOST_NET_RX: u64 = 2;
+/// `Hc::HostBlkIo` op (card 22.2, dom0-only; rdi = op, rsi = GPA of a dom0 buffer, rdx = first
+/// sector, r10 = sector count): write the host disk's capacity in 512-byte sectors as a
+/// little-endian u64 to the buffer and return it. Every op returns `NoSys` when no host
+/// `virtio-blk` disk (`1af4:1001`) was found at boot.
+pub const HOST_BLK_INFO: u64 = 0;
+/// `Hc::HostBlkIo` op: read `r10` sectors (1..=`HOST_BLK_MAX_SECTORS`) starting at sector `rdx`
+/// into the buffer. Returns the sector count; `Inval` for a bad range, `Busy` if the device
+/// timed out, `Fault` for a bad buffer or a device I/O error.
+pub const HOST_BLK_READ: u64 = 1;
+/// `Hc::HostBlkIo` op: write `r10` sectors from the buffer to the host disk at sector `rdx`.
+/// Same returns as `HOST_BLK_READ`.
+pub const HOST_BLK_WRITE: u64 = 2;
+/// `Hc::HostBlkIo` op: flush the host disk's write cache (rsi/rdx/r10 ignored). Returns 0.
+pub const HOST_BLK_FLUSH: u64 = 3;
+/// Most sectors one `HOST_BLK_READ` / `HOST_BLK_WRITE` moves.
+pub const HOST_BLK_MAX_SECTORS: u64 = 8;
 /// Largest Ethernet frame `Hc::DomNetIo` moves.
 pub const NET_FRAME_MAX: usize = 1518;
 
@@ -431,7 +451,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomSetViewport as u64, 33);
         assert_eq!(Hc::from_u64(39), Some(Hc::DomSetDisk));
         assert_eq!(Hc::DomSetDisk as u64, 39);
-        assert_eq!(Hc::from_u64(38), None);
+        assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
+        assert_eq!(Hc::HostBlkIo as u64, 38);
+        assert_eq!(Hc::from_u64(40), None);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
 
@@ -449,7 +471,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomNetIo as u64, 36);
         assert_eq!(Hc::from_u64(37), Some(Hc::HostNetIo));
         assert_eq!(Hc::HostNetIo as u64, 37);
-        assert_eq!(Hc::from_u64(38), None);
+        assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
+        assert_eq!(Hc::HostBlkIo as u64, 38);
+        assert_eq!(Hc::from_u64(40), None);
     }
 
     #[test]

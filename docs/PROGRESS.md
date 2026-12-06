@@ -179,6 +179,6 @@
 |---|---|---|---|
 | 22.0 | Writable virtio-blk (VIRTIO_BLK_T_OUT / FLUSH) & dirty-sector bitset | done | gate-22.0 PASS (KVM), gate-19.0 PASS; Hc::DomSetDisk=39, vm-blk-write-test dirty=80, mem free=114617 before/after |
 | 22.1 | Multi-boot domain disk persistence (vm-blk-persist-test) | done | gate-22.1 PASS (KVM), gate-22.0 PASS; DomSetDisk PERSIST/ATTACH/RELEASE slots; mem free=114609 before/after |
-| 22.2 | Host-backed virtio-blk-pci persistence driver (Hc::HostBlkIo = 38) | todo | card: docs/cards/22.2.md |
+| 22.2 | Host-backed virtio-blk-pci persistence driver (Hc::HostBlkIo = 38) | done | gate-22.2 PASS (KVM), gate-22.1 PASS; Hc::HostBlkIo=38, 80 dirty sectors synced+verified; mem free=114575 before/after |
 | 22.3 | Persistent multi-VM terminal desktop (vm-term-desktop --persist-test) | todo | card: docs/cards/22.3.md |
 | 22.4 | Docs + fast parallel Batch 19-22 regression | todo | card: docs/cards/22.4.md |

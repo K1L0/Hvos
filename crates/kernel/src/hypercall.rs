@@ -85,6 +85,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
         Some(Hc::HostNetIo) => host_net_io(hhdm, dom),
+        Some(Hc::HostBlkIo) => host_blk_io(hhdm, dom),
         Some(Hc::DomSetDisk) => dom_set_disk(hhdm, dom),
         Some(Hc::GrantOffer) => {
             let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
@@ -256,6 +257,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSendInput
             | Hc::DomNetIo
             | Hc::HostNetIo
+            | Hc::HostBlkIo
             | Hc::DomSetDisk
     )
 }
@@ -277,6 +279,22 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
         .iter_mut()
         .find(|d| d.id == target)
         .ok_or(Errno::NoEnt)?;
+    if op == hv_abi::DISK_READ_SECTOR {
+        // Card 22.2: dom0 cannot map a guest's disk frames, so it reads sectors one at a time.
+        let sector = dom.vcpu.regs.r10;
+        let (ptr, len) = d.virtio.blk.image().ok_or(Errno::Inval)?;
+        let off = sector.checked_mul(512).ok_or(Errno::Inval)?;
+        if off.saturating_add(512) > len as u64 {
+            return Err(Errno::Inval);
+        }
+        let mut bytes = [0u8; 512];
+        // SAFETY: `image()` is `len` valid bytes owned by the target's frame log or a slot, and
+        // `off + 512 <= len` was checked above.
+        unsafe { core::ptr::copy_nonoverlapping(ptr.add(off as usize), bytes.as_mut_ptr(), 512) };
+        gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, &bytes)
+            .map_err(|_| Errno::Fault)?;
+        return Ok(512);
+    }
     let count = |d: &Domain| d.virtio.blk.dirty().count().min(i64::MAX as u64);
     match op {
         hv_abi::DISK_SET_WRITABLE if arg <= 1 => {
@@ -667,6 +685,52 @@ fn host_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
             gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, &frame[..n])
                 .map_err(|_| Errno::Fault)?;
             Ok(n as u64)
+        }
+        _ => Err(Errno::Inval),
+    }
+}
+
+/// `HostBlkIo`: rdi = op, rsi = GPA of a dom0 buffer, rdx = first sector, r10 = sector count.
+/// Dom0-only. Drives the host persistence `virtio-blk` disk (`host_blk.rs`); `NoSys` when no such
+/// disk was found at boot.
+fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let r = &dom.vcpu.regs;
+    let (op, buf_gpa, sector, count) = (r.rdi, r.rsi, r.rdx, r.r10);
+    if !crate::host_blk::present() {
+        return Err(Errno::NoSys);
+    }
+    let mut buf = [0u8; 8 * 512];
+    match op {
+        hv_abi::HOST_BLK_INFO => {
+            let sectors = crate::host_blk::sectors().ok_or(Errno::NoSys)?;
+            gmem::copy_to_guest(
+                &dom.extents,
+                &mut HhdmMem { hhdm },
+                buf_gpa,
+                &sectors.to_le_bytes(),
+            )
+            .map_err(|_| Errno::Fault)?;
+            Ok(sectors)
+        }
+        hv_abi::HOST_BLK_READ | hv_abi::HOST_BLK_WRITE => {
+            if !(1..=hv_abi::HOST_BLK_MAX_SECTORS).contains(&count) {
+                return Err(Errno::Inval);
+            }
+            let n = count as usize * 512;
+            if op == hv_abi::HOST_BLK_READ {
+                crate::host_blk::read(sector, &mut buf[..n])?;
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, &buf[..n])
+                    .map_err(|_| Errno::Fault)?;
+            } else {
+                gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, buf_gpa, &mut buf[..n])
+                    .map_err(|_| Errno::Fault)?;
+                crate::host_blk::write(sector, &buf[..n])?;
+            }
+            Ok(count)
+        }
+        hv_abi::HOST_BLK_FLUSH => {
+            crate::host_blk::flush()?;
+            Ok(0)
         }
         _ => Err(Errno::Inval),
     }

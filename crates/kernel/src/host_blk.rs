@@ -1,0 +1,374 @@
+//! Host-facing legacy `virtio-blk` PCI driver (card 22.2): the persistence disk QEMU attaches with
+//! `-drive file=...,if=none,id=persist0,format=raw -device virtio-blk-pci,drive=persist0,disable-modern=on`.
+//!
+//! The hypervisor talks to the real (host-side) PCI bus 0 with config mechanism #1, finds
+//! `1af4:1001`, negotiates at most `VIRTIO_BLK_F_FLUSH`, sets up request queue 0 and polls it (no
+//! interrupts). The queue, the request header/status page and one 4 KiB bounce buffer are
+//! allocated once in [`init`] and kept for the life of the hypervisor, so using the disk never
+//! changes the free-frame count. `dom0` reaches it through `Hc::HostBlkIo = 38`
+//! (`hypercall.rs`). Register map: docs/STORAGE.md, docs/VIRTIO.md.
+
+use core::arch::asm;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{Ordering, fence};
+
+use hv_abi::Errno;
+use spin::Mutex;
+
+const VIRTIO_VENDOR: u32 = 0x1AF4;
+/// Legacy (transitional) `virtio-blk` PCI device ID.
+const VIRTIO_BLK_DEVICE: u32 = 0x1001;
+/// `VIRTIO_BLK_F_FLUSH`: the device supports `VIRTIO_BLK_T_FLUSH`.
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
+
+// Legacy I/O register offsets from BAR0.
+const REG_DEVICE_FEATURES: u16 = 0x00;
+const REG_GUEST_FEATURES: u16 = 0x04;
+const REG_QUEUE_PFN: u16 = 0x08;
+const REG_QUEUE_SIZE: u16 = 0x0C;
+const REG_QUEUE_SELECT: u16 = 0x0E;
+const REG_QUEUE_NOTIFY: u16 = 0x10;
+const REG_STATUS: u16 = 0x12;
+const REG_ISR: u16 = 0x13;
+/// Device config: 64-bit capacity in 512-byte sectors.
+const REG_CONFIG_CAPACITY: u16 = 0x14;
+
+const STATUS_ACKNOWLEDGE: u8 = 1;
+const STATUS_DRIVER: u8 = 2;
+const STATUS_DRIVER_OK: u8 = 4;
+const STATUS_FAILED: u8 = 0x80;
+
+const T_IN: u32 = 0;
+const T_OUT: u32 = 1;
+const T_FLUSH: u32 = 4;
+
+const DESC_F_NEXT: u16 = 1;
+const DESC_F_WRITE: u16 = 2;
+/// `avail.flags` bit 0: the driver does not want interrupts.
+const AVAIL_F_NO_INTERRUPT: u16 = 1;
+
+const SECTOR: usize = 512;
+const PAGE: u64 = 4096;
+/// Sectors one request moves (the bounce buffer is one page).
+const MAX_SECTORS: usize = PAGE as usize / SECTOR;
+/// Request header size (`type`, `reserved`, `sector`).
+const HDR_LEN: usize = 16;
+/// Offset of the one-byte status inside the header page.
+const STATUS_OFF: usize = 16;
+/// Spin budget for the device to complete a request before the call reports `Busy`.
+const IO_SPIN: u32 = 50_000_000;
+
+struct HostBlk {
+    io: u16,
+    flush: bool,
+    /// Capacity in 512-byte sectors.
+    sectors: u64,
+    queue_size: u16,
+    desc: *mut u8,
+    avail: *mut u8,
+    used: *mut u8,
+    last_used: u16,
+    avail_idx: u16,
+    /// Header + status page and the bounce page (virtual and physical).
+    hdr: *mut u8,
+    hdr_pa: u64,
+    data: *mut u8,
+    data_pa: u64,
+}
+
+// SAFETY: the raw pointers address frames owned by this driver for the life of the hypervisor
+// and are only dereferenced while holding the `DISK` mutex.
+unsafe impl Send for HostBlk {}
+
+static DISK: Mutex<Option<HostBlk>> = Mutex::new(None);
+
+/// Whether a host `virtio-blk` disk was found and initialised.
+pub fn present() -> bool {
+    DISK.lock().is_some()
+}
+
+/// The disk's capacity in 512-byte sectors.
+pub fn sectors() -> Option<u64> {
+    DISK.lock().as_ref().map(|d| d.sectors)
+}
+
+/// Read `buf.len() / 512` sectors starting at `sector` (`buf.len()` a non-zero multiple of 512,
+/// at most one page).
+pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
+    let mut g = DISK.lock();
+    let d = g.as_mut().ok_or(Errno::NoSys)?;
+    d.check(sector, buf.len())?;
+    d.request(T_IN, sector, buf.len())?;
+    // SAFETY: `data` is a one-page buffer owned by the driver, `buf.len() <= PAGE`, and the
+    // device finished writing it (`request` returned Ok).
+    unsafe { core::ptr::copy_nonoverlapping(d.data, buf.as_mut_ptr(), buf.len()) };
+    Ok(())
+}
+
+/// Write `buf.len() / 512` sectors starting at `sector` (same size rules as [`read`]).
+pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
+    let mut g = DISK.lock();
+    let d = g.as_mut().ok_or(Errno::NoSys)?;
+    d.check(sector, buf.len())?;
+    // SAFETY: as in `read`; the device is idle (every request is awaited before returning).
+    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), d.data, buf.len()) };
+    d.request(T_OUT, sector, buf.len())
+}
+
+/// Flush the device's write cache (a no-op when `VIRTIO_BLK_F_FLUSH` was not offered).
+pub fn flush() -> Result<(), Errno> {
+    let mut g = DISK.lock();
+    let d = g.as_mut().ok_or(Errno::NoSys)?;
+    if !d.flush {
+        return Ok(());
+    }
+    d.request(T_FLUSH, 0, 0)
+}
+
+impl HostBlk {
+    fn check(&self, sector: u64, len: usize) -> Result<(), Errno> {
+        let n = (len / SECTOR) as u64;
+        if len == 0 || len % SECTOR != 0 || len / SECTOR > MAX_SECTORS {
+            return Err(Errno::Inval);
+        }
+        match sector.checked_add(n) {
+            Some(end) if end <= self.sectors => Ok(()),
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    fn desc_set(&self, i: u16, addr: u64, len: u32, flags: u16, next: u16) {
+        // SAFETY: `desc` points at a table of `queue_size` 16-byte descriptors inside the frames
+        // allocated for the queue, and `i < 3 <= queue_size` for every caller.
+        unsafe {
+            let d = self.desc.add(usize::from(i) * 16);
+            write_volatile(d.cast::<u64>(), addr);
+            write_volatile(d.add(8).cast::<u32>(), len);
+            write_volatile(d.add(12).cast::<u16>(), flags);
+            write_volatile(d.add(14).cast::<u16>(), next);
+        }
+    }
+
+    /// Submit one request (`data_len` bytes of bounce buffer, 0 for a flush) and poll for it.
+    fn request(&mut self, kind: u32, sector: u64, data_len: usize) -> Result<(), Errno> {
+        // SAFETY: the header page is owned by the driver; the 16-byte header and the status byte
+        // at `STATUS_OFF` lie inside it, and the device is idle.
+        unsafe {
+            write_volatile(self.hdr.cast::<u32>(), kind);
+            write_volatile(self.hdr.add(4).cast::<u32>(), 0);
+            write_volatile(self.hdr.add(8).cast::<u64>(), sector);
+            write_volatile(self.hdr.add(STATUS_OFF), 0xFF);
+        }
+        self.desc_set(0, self.hdr_pa, HDR_LEN as u32, DESC_F_NEXT, 1);
+        let status_idx = if data_len == 0 {
+            1
+        } else {
+            let flags = if kind == T_IN {
+                DESC_F_NEXT | DESC_F_WRITE
+            } else {
+                DESC_F_NEXT
+            };
+            self.desc_set(1, self.data_pa, data_len as u32, flags, 2);
+            2
+        };
+        self.desc_set(
+            status_idx,
+            self.hdr_pa + STATUS_OFF as u64,
+            1,
+            DESC_F_WRITE,
+            0,
+        );
+        // SAFETY: the avail ring is `4 + 2 * queue_size` bytes inside the queue frames; the slot
+        // index is reduced modulo `queue_size`.
+        unsafe {
+            let slot = usize::from(self.avail_idx % self.queue_size);
+            write_volatile(self.avail.add(4 + slot * 2).cast::<u16>(), 0);
+            fence(Ordering::SeqCst);
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            write_volatile(self.avail.add(2).cast::<u16>(), self.avail_idx);
+        }
+        fence(Ordering::SeqCst);
+        outw(self.io + REG_QUEUE_NOTIFY, 0);
+
+        let mut left = IO_SPIN;
+        loop {
+            // SAFETY: the used ring header lies inside the queue frames.
+            let idx = unsafe { read_volatile(self.used.add(2).cast::<u16>()) };
+            if idx != self.last_used {
+                break;
+            }
+            if left == 0 {
+                // The device still owns the descriptors; resync so the next call starts clean.
+                self.last_used = idx;
+                return Err(Errno::Busy);
+            }
+            left -= 1;
+            core::hint::spin_loop();
+        }
+        fence(Ordering::SeqCst);
+        self.last_used = self.last_used.wrapping_add(1);
+        // Reading ISR acknowledges any legacy INTx the device raised (interrupts are never used).
+        let _ = inb(self.io + REG_ISR);
+        // SAFETY: the status byte is inside the header page, written by the device.
+        let status = unsafe { read_volatile(self.hdr.add(STATUS_OFF)) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Errno::Fault)
+        }
+    }
+}
+
+/// Find, initialise and stash the host disk. Prints one `[host-blk]` line either way.
+pub fn init(hhdm: u64) {
+    match probe(hhdm) {
+        Some(d) => {
+            arch_x86_64::serial_println!(
+                "[host-blk] virtio-blk io=0x{:x} sectors={} flush={} queue={}",
+                d.io,
+                d.sectors,
+                d.flush,
+                d.queue_size
+            );
+            *DISK.lock() = Some(d);
+        }
+        None => arch_x86_64::serial_println!("[host-blk] no host virtio-blk"),
+    }
+}
+
+fn probe(hhdm: u64) -> Option<HostBlk> {
+    let dev = (0u32..32).find(|&d| {
+        let id = pci_read(d, 0);
+        id & 0xFFFF == VIRTIO_VENDOR && id >> 16 == VIRTIO_BLK_DEVICE
+    })?;
+    // Enable I/O space + bus mastering.
+    let cmd = pci_read(dev, 0x04);
+    pci_write(dev, 0x04, (cmd & 0xFFFF) | 0x5);
+    let bar0 = pci_read(dev, 0x10);
+    if bar0 & 1 == 0 || bar0 & 0xFFFC == 0 {
+        return None;
+    }
+    let io = (bar0 & 0xFFFC) as u16;
+
+    outb(io + REG_STATUS, 0);
+    outb(io + REG_STATUS, STATUS_ACKNOWLEDGE);
+    outb(io + REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+    let features = inl(io + REG_DEVICE_FEATURES);
+    let flush = features & VIRTIO_BLK_F_FLUSH != 0;
+    outl(
+        io + REG_GUEST_FEATURES,
+        if flush { VIRTIO_BLK_F_FLUSH } else { 0 },
+    );
+    let lo = u64::from(inl(io + REG_CONFIG_CAPACITY));
+    let hi = u64::from(inl(io + REG_CONFIG_CAPACITY + 4));
+    let sectors = lo | (hi << 32);
+
+    outw(io + REG_QUEUE_SELECT, 0);
+    let size = inw(io + REG_QUEUE_SIZE);
+    if size < 4 || !size.is_power_of_two() || sectors == 0 {
+        outb(io + REG_STATUS, STATUS_FAILED);
+        return None;
+    }
+    let n = u64::from(size);
+    let avail_end = 16 * n + 6 + 2 * n;
+    let used_off = avail_end.div_ceil(PAGE) * PAGE;
+    let total = used_off + 6 + 8 * n;
+    let pa = alloc_dma(total.div_ceil(PAGE))?;
+    let hdr_pa = alloc_dma(1)?;
+    let data_pa = alloc_dma(1)?;
+    let base = (hhdm + pa) as *mut u8;
+    // SAFETY: `base..base + frames * PAGE` was just allocated and zeroed; every offset below is
+    // inside it by construction of `used_off` / `total`.
+    let (avail, used) = unsafe { (base.add((16 * n) as usize), base.add(used_off as usize)) };
+    // SAFETY: the avail ring header lies inside the queue frames.
+    unsafe { write_volatile(avail.cast::<u16>(), AVAIL_F_NO_INTERRUPT) };
+    outl(io + REG_QUEUE_PFN, (pa / PAGE) as u32);
+    outb(
+        io + REG_STATUS,
+        STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK,
+    );
+    Some(HostBlk {
+        io,
+        flush,
+        sectors,
+        queue_size: size,
+        desc: base,
+        avail,
+        used,
+        last_used: 0,
+        avail_idx: 0,
+        hdr: (hhdm + hdr_pa) as *mut u8,
+        hdr_pa,
+        data: (hhdm + data_pa) as *mut u8,
+        data_pa,
+    })
+}
+
+/// Contiguous zeroed frames; the physical address doubles as the bus address (no IOMMU).
+fn alloc_dma(frames: u64) -> Option<u64> {
+    use arch_x86_64::svm::FrameSource;
+    crate::hv::KernelFrames.alloc_zeroed_contiguous(frames, 1)
+}
+
+fn pci_addr(dev: u32, reg: u32) -> u32 {
+    0x8000_0000 | (dev << 11) | (reg & 0xFC)
+}
+
+fn pci_read(dev: u32, reg: u32) -> u32 {
+    outl(0xCF8, pci_addr(dev, reg));
+    inl(0xCFC)
+}
+
+fn pci_write(dev: u32, reg: u32, val: u32) {
+    outl(0xCF8, pci_addr(dev, reg));
+    outl(0xCFC, val);
+}
+
+fn outb(port: u16, v: u8) {
+    // SAFETY: port I/O to the PCI configuration ports or to the BAR0 range of the virtio-blk
+    // device this driver owns; `out` touches no memory.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags))
+    }
+}
+
+fn outw(port: u16, v: u16) {
+    // SAFETY: as for `outb`.
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags))
+    }
+}
+
+fn outl(port: u16, v: u32) {
+    // SAFETY: as for `outb`.
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags))
+    }
+}
+
+fn inb(port: u16) -> u8 {
+    let v: u8;
+    // SAFETY: as for `outb`; `in` only writes the output register.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags))
+    }
+    v
+}
+
+fn inw(port: u16) -> u16 {
+    let v: u16;
+    // SAFETY: as for `inb`.
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") v, options(nomem, nostack, preserves_flags))
+    }
+    v
+}
+
+fn inl(port: u16) -> u32 {
+    let v: u32;
+    // SAFETY: as for `inb`.
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags))
+    }
+    v
+}

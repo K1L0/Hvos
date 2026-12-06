@@ -17,6 +17,8 @@ mod virtio_input;
 use hv_abi::{
     DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
 };
+use hv_abi::{DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR};
+use hv_abi::{HOST_BLK_FLUSH, HOST_BLK_INFO, HOST_BLK_READ, HOST_BLK_WRITE};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 /// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
 /// includes the file by path like `virtio_input`.
@@ -69,6 +71,11 @@ const VIEWPORT_GPA: u64 = 0x0100_6000;
 /// Staging buffers for `Hc::DomNetIo`: one Ethernet frame (`NET_FRAME_MAX` bytes) and a `NetStats`.
 const NETFRAME_GPA: u64 = 0x0100_7000;
 const NETSTATS_GPA: u64 = 0x0100_8000;
+/// Staging buffers for `host-blk-sync-test` (card 22.2): the 8 KiB dirty bitset (two pages) and two
+/// 512-byte sector buffers (guest copy / host read-back).
+const DIRTYMAP_GPA: u64 = 0x0100_9000;
+const SECTOR_A_GPA: u64 = 0x0100_B000;
+const SECTOR_B_GPA: u64 = 0x0100_C000;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -964,6 +971,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-blk-write-test",
         usage: "vm-blk-write-test",
         help: "boot the real guest on a writable term-rootfs.img, remount / rw, write /persist-marker.txt, sync, read it back, check dirty sectors, then destroy it",
+    },
+    CmdSpec {
+        name: "host-blk-sync-test",
+        usage: "host-blk-sync-test",
+        help: "boot the writable real guest (vm-blk-write-test), flush its dirty 512-byte sectors to the host virtio-blk-pci disk with Hc::HostBlkIo, read them back from the host disk and compare byte for byte, then destroy the guest",
     },
     CmdSpec {
         name: "vm-blk-persist-test",
@@ -1931,6 +1943,148 @@ impl Dom0Backend {
         }
         let _ = writeln!(out, "HVOS_BLK_WRITE_OK");
         Ok(())
+    }
+
+    /// `host-blk-sync-test` (card 22.2): the `vm-blk-write-test` guest, then its dirty sectors
+    /// (`DISK_DIRTY_BITMAP`) are copied one by one (`DISK_READ_SECTOR`) to the same LBA of the
+    /// host `virtio-blk-pci` disk (`HOST_BLK_WRITE`), flushed, read back (`HOST_BLK_READ`) and
+    /// compared with the guest's disk. The domain is destroyed on every path; the host driver's
+    /// frames are allocated once at boot, so `mem: free=` is unchanged.
+    fn host_blk_sync_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if cap == -38 {
+            return Err(CmdError::Msg("no host virtio-blk disk attached"));
+        }
+        if cap < 0 {
+            return Err(errmsg(cap));
+        }
+        let id = Self::spawn_linux_guest(
+            b"hostblk",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            LINUX_CMDLINE_BLK_WRITE,
+            None,
+        )?;
+        let r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        let ended = Self::run_to_dying(id);
+        let synced = if ended < 0 {
+            Err(errmsg(ended))
+        } else {
+            Self::sync_dirty_sectors(id, cap as u64, out)
+        };
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let n = synced?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(out, "host-blk: {n} dirty sectors flushed and verified");
+        let _ = writeln!(out, "HVOS_HOST_BLK_SYNC_OK");
+        Ok(())
+    }
+
+    /// Copies every dirty sector of domain `id` to the host disk (capacity `cap` sectors), flushes
+    /// and verifies by reading back. Returns the number of sectors synced.
+    fn sync_dirty_sectors(id: i64, cap: u64, out: &mut dyn Write) -> Result<u64, CmdError> {
+        let dirty = hc4(
+            Hc::DomSetDisk,
+            id as u64,
+            DISK_DIRTY_BITMAP,
+            DIRTYMAP_GPA,
+            0,
+        );
+        if dirty < 0 {
+            return Err(errmsg(dirty));
+        }
+        if dirty == 0 {
+            return Err(CmdError::Msg("guest wrote no sectors to the disk"));
+        }
+        let _ = writeln!(
+            out,
+            "host-blk: guest dirty sectors={dirty}, host sectors={cap}"
+        );
+        let bit = |s: usize| -> bool {
+            // SAFETY: DIRTYMAP_GPA is identity-mapped dom0 RAM reserved for the 8 KiB bitset,
+            // which the hypervisor just filled; `s / 8 < DISK_DIRTY_BITMAP_BYTES`.
+            let b = unsafe { core::ptr::read_volatile((DIRTYMAP_GPA as *const u8).add(s / 8)) };
+            b & (1 << (s % 8)) != 0
+        };
+        let sector_a = || {
+            // SAFETY: SECTOR_A_GPA is identity-mapped dom0 RAM reserved for one 512-byte sector.
+            unsafe { core::slice::from_raw_parts(SECTOR_A_GPA as *const u8, 512) }
+        };
+        let sector_b = || {
+            // SAFETY: SECTOR_B_GPA is identity-mapped dom0 RAM reserved for one 512-byte sector.
+            unsafe { core::slice::from_raw_parts(SECTOR_B_GPA as *const u8, 512) }
+        };
+        let mut synced = 0u64;
+        let mut nonzero = 0u64;
+        for s in 0..DISK_DIRTY_BITMAP_BYTES * 8 {
+            if !bit(s) {
+                continue;
+            }
+            if s as u64 >= cap {
+                return Err(CmdError::Msg("dirty sector beyond the host disk"));
+            }
+            let r = hc4(
+                Hc::DomSetDisk,
+                id as u64,
+                DISK_READ_SECTOR,
+                SECTOR_A_GPA,
+                s as u64,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let r = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, s as u64, 1);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            synced += 1;
+        }
+        if synced != dirty as u64 {
+            return Err(CmdError::Msg("dirty bitmap and count disagree"));
+        }
+        let r = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        for s in 0..DISK_DIRTY_BITMAP_BYTES * 8 {
+            if !bit(s) {
+                continue;
+            }
+            let r = hc4(
+                Hc::DomSetDisk,
+                id as u64,
+                DISK_READ_SECTOR,
+                SECTOR_A_GPA,
+                s as u64,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, s as u64, 1);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            if sector_a() != sector_b() {
+                let _ = writeln!(out, "host-blk: sector {s} differs after read-back");
+                return Err(CmdError::Msg("host disk read-back mismatch"));
+            }
+            if sector_a().iter().any(|&b| b != 0) {
+                nonzero += 1;
+            }
+        }
+        if nonzero == 0 {
+            return Err(CmdError::Msg("all synced sectors were zero"));
+        }
+        Ok(synced)
     }
 
     /// `vm-blk-persist-test` (card 22.1): boots `dom1` on persistent disk slot 0 (a 16 MiB ext4
@@ -4963,6 +5117,7 @@ impl Backend for Dom0Backend {
             "vm-blk-rootfs-test" => self.vm_blk_rootfs_test(args, out),
             "vm-blk-write-test" => self.vm_blk_write_test(args, out),
             "vm-blk-persist-test" => self.vm_blk_persist_test(args, out),
+            "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),
             "host-net-probe" => self.host_net_probe(args, out),
