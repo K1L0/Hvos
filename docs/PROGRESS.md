@@ -181,4 +181,4 @@
 | 22.1 | Multi-boot domain disk persistence (vm-blk-persist-test) | done | gate-22.1 PASS (KVM), gate-22.0 PASS; DomSetDisk PERSIST/ATTACH/RELEASE slots; mem free=114609 before/after |
 | 22.2 | Host-backed virtio-blk-pci persistence driver (Hc::HostBlkIo = 38) | done | gate-22.2 PASS (KVM), gate-22.1 PASS; Hc::HostBlkIo=38, 80 dirty sectors synced+verified; mem free=114575 before/after |
 | 22.3 | Persistent multi-VM terminal desktop (vm-term-desktop --persist-test) | done | gate-22.3 PASS (KVM), gate-19.3 + gate-22.1 PASS; domA/domB on PersistDisk slots 0/1, dirty a=80 b=80, mem free=114552 before/after |
-| 22.4 | Docs + fast parallel Batch 19-22 regression | todo | card: docs/cards/22.4.md |
+| 22.4 | Docs + fast parallel Batch 19-22 regression | done | gate-22.4 PASS (KVM); 5 docs have Batch 22; p190,p213,p220-p223 parallel pass; interactive --persist unverified by hand |

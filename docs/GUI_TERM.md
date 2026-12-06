@@ -23,3 +23,9 @@ Gates check these strings on ttyS0. dom0 cannot read guest output, so the dom0 s
 
 ## Batch 21: uplink terminals (cards 21.0-21.3)
 - Batch 21 adds `vm-net-desktop --uplink-test`: the Batch 20 `domA`/`domB` terminal guests (init tokens `hvos_uplink_desk=a|b`) run inter-VM TCP 9000 and outbound ping / HTTP via the `NetSwitch` host uplink at the same time; prints `HVOS_UPLINK_DESKTOP_OK`. Plain interactive `vm-net-desktop` (no flags) enables the uplink automatically when a host NIC exists but is not verified by hand. See docs/UPLINK.md.
+
+## Batch 22: persistent terminals (cards 22.0-22.3)
+- Batch 22 makes the terminal disk writable and persistent. `vm-blk-write-test` (22.0, `HVOS_BLK_WRITE_OK`) remounts `/dev/vda` rw (`hvos_blk_write=1`) and checks dirty sectors; `vm-blk-persist-test` (22.1, `HVOS_BLK_PERSIST_OK`) reboots on a kernel-side persistent disk slot; `host-blk-sync-test` (22.2, `HVOS_HOST_BLK_SYNC_OK`) copies dirty sectors to the host disk. See docs/STORAGE.md.
+- `vm-term-desktop --persist` (22.3): the Batch 19 desktop with `domA` on `PersistDisk` slot 0 and `domB` on slot 1 (cmdline `hvos_term_persist=1` makes `/sbin/init` remount `/` rw before `hvos-fbterm`); a respawned pane re-attaches its slot, so files survive shell exit. `vm-net-desktop --persist` does the same for the networked panes. Slots exist only for the dom0 session and are released when the desktop exits.
+- `vm-term-desktop --persist-test` (22.3, `HVOS_PERSIST_DESKTOP_OK`): headless (`hvos_pane_persist=1a|1b|2a|2b`, no fbterm). `domA` writes `PANE_A_STATE_OK` and `domB` writes `PANE_B_STATE_OK` to `/pane-id.txt`; both are destroyed and rebooted on the same slots, and each must read back only its own token. Both slots are released, `mem` free frames are equal.
+- The interactive `--persist` respawn mode (both desktops) has not been verified by hand; only `--persist-test` is gated.
