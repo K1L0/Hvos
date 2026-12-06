@@ -182,3 +182,12 @@
 | 22.2 | Host-backed virtio-blk-pci persistence driver (Hc::HostBlkIo = 38) | done | gate-22.2 PASS (KVM), gate-22.1 PASS; Hc::HostBlkIo=38, 80 dirty sectors synced+verified; mem free=114575 before/after |
 | 22.3 | Persistent multi-VM terminal desktop (vm-term-desktop --persist-test) | done | gate-22.3 PASS (KVM), gate-19.3 + gate-22.1 PASS; domA/domB on PersistDisk slots 0/1, dirty a=80 b=80, mem free=114552 before/after |
 | 22.4 | Docs + fast parallel Batch 19-22 regression | done | gate-22.4 PASS (KVM); 5 docs have Batch 22; p190,p213,p220-p223 parallel pass; interactive --persist unverified by hand |
+
+## Batch 23 - HiDPI Display & Native-Aspect Framebuffer Terminals
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 23.0 | Per-domain custom virtio-gpu scanout resolution (600x700 native pane mode) | todo | card: docs/cards/23.0.md |
+| 23.1 | Dynamic grid & crisp 2x scaled font in /bin/hvos-fbterm | todo | card: docs/cards/23.1.md |
+| 23.2 | Responsive 1280x800 & 1920x1080 desktop pane geometry | todo | card: docs/cards/23.2.md |
+| 23.3 | 1:1 native-aspect HiDPI terminal desktop (vm-term-desktop & vm-net-desktop) | todo | card: docs/cards/23.3.md |
+| 23.4 | Docs + fast parallel Batch 19-23 regression | todo | card: docs/cards/23.4.md |
