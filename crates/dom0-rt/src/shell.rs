@@ -120,6 +120,57 @@ fn desktop_pane_rects(fb_w: u32, fb_h: u32) -> (Rect, Rect) {
     ((DESK_MARGIN, DESK_TOP, w, h), (right_x, DESK_TOP, w, h))
 }
 
+/// Pane geometry of a desktop session (card 23.3): the two viewports and, when set, the guest
+/// virtio-gpu scanout size that makes each pane show `1:1` (`Hc::DomGpuMode`).
+#[derive(Clone, Copy)]
+struct DeskLayout {
+    left: Rect,
+    right: Rect,
+    /// Scanout `(w, h)` for both panes; `None` keeps the guest default (1280x800, scaled).
+    mode: Option<(u32, u32)>,
+    /// `hvos_font_scale=2` (16x32 glyphs) instead of the 8x16 font.
+    font2: bool,
+}
+
+impl DeskLayout {
+    /// The fixed `vm-desktop` tiles with the default scanout (gfx demo panes).
+    const fn fixed() -> Self {
+        DeskLayout {
+            left: DESK_LEFT,
+            right: DESK_RIGHT,
+            mode: None,
+            font2: false,
+        }
+    }
+
+    /// Panes from `desktop_pane_rects` for the host framebuffer (`FOCUS_FB_INFO`); every pane's\
+    /// scanout equals its viewport size. Falls back to 1280x800 without a host framebuffer.
+    fn native(font2: bool) -> Result<Self, CmdError> {
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT {
+            DESK_BASE_FB
+        } else if info < 0 {
+            return Err(errmsg(info));
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let (left, right) = desktop_pane_rects(fw, fh);
+        if !desktop_rects_valid(fw, fh, left, right) || (left.2, left.3) != (right.2, right.3) {
+            return Err(CmdError::Msg("desktop: bad pane geometry"));
+        }
+        Ok(DeskLayout {
+            left,
+            right,
+            mode: Some((left.2, left.3)),
+            font2,
+        })
+    }
+
+    fn rect(&self, slot: usize) -> Rect {
+        if slot == 0 { self.left } else { self.right }
+    }
+}
+
 /// `true` when both panes are 4-aligned, non-empty, below the status bar, inside `fb_w` x `fb_h`
 /// and disjoint.
 fn desktop_rects_valid(fb_w: u32, fb_h: u32, l: Rect, r: Rect) -> bool {
@@ -322,6 +373,10 @@ static LINUX_CMDLINE_UPLINK_DESK_B: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 /// `LINUX_CMDLINE_TERM_DESKTOP` plus `hvos_term_net=1` (card 20.3): `/sbin/init` runs `udhcpc`
 /// before `/bin/hvos-fbterm`, so the shell has a networked `eth0`.
 static LINUX_CMDLINE_TERM_NET: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1";
+/// `LINUX_CMDLINE_TERM_DESKTOP` / `LINUX_CMDLINE_TERM_NET` plus `hvos_font_scale=2` (card 23.3):
+/// 16x32 glyphs (37x21 cells on a 600x700 scanout).
+static LINUX_CMDLINE_TERM_DESKTOP_FS2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_font_scale=2";
+static LINUX_CMDLINE_TERM_NET_FS2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1 hvos_font_scale=2";
 /// `LINUX_CMDLINE_TERM_DESKTOP` / `LINUX_CMDLINE_TERM_NET` plus `hvos_term_persist=1` (card 22.3):
 /// `/sbin/init` remounts `/` read-write before the shell, so files survive on the pane's slot.
 static LINUX_CMDLINE_TERM_PERSIST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_persist=1";
@@ -993,8 +1048,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-term-desktop",
-        usage: "vm-term-desktop [--self-test | --persist | --persist-test]",
-        help: "two interactive term-rootfs.img hvos-fbterm shells side by side (blue left, emerald right) under the status bar and cursor; live keyboard/mouse, F1/F2/Alt+Tab/click focus, exited shells respawn, until Ctrl+Alt+Q; --self-test runs a scripted session; --persist gives domA/domB their own writable persistent disk slots 0/1 that survive pane respawns; --persist-test boots both panes, writes a distinct /pane-id.txt in each, reboots both on the same slots and checks each reads back only its own",
+        usage: "vm-term-desktop [--self-test | --persist | --persist-test | --hidpi-test] [--font-scale 1|2]",
+        help: "two interactive term-rootfs.img hvos-fbterm shells side by side (blue left, emerald right) under the status bar and cursor; live keyboard/mouse, F1/F2/Alt+Tab/click focus, exited shells respawn, until Ctrl+Alt+Q; --self-test runs a scripted session; --persist gives domA/domB their own writable persistent disk slots 0/1 that survive pane respawns; --persist-test boots both panes, writes a distinct /pane-id.txt in each, reboots both on the same slots and checks each reads back only its own; each pane's guest scanout equals its desktop_pane_rects viewport (600x700 on 1280x800, shown 1:1); --font-scale 2 uses 16x32 glyphs; --hidpi-test boots both panes at that 1:1 scanout with the 16x32 font, runs a command in each and prints HVOS_HIDPI_DESKTOP_OK",
     },
     CmdSpec {
         name: "win-focus",
@@ -1098,7 +1153,7 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-net-desktop",
-        usage: "vm-net-desktop [--self-test | --uplink-test]",
+        usage: "vm-net-desktop [--self-test | --uplink-test | --persist] [--font-scale 1|2]",
         help: "two networked term-rootfs.img containers (domA left blue, domB right emerald) on a virtual L2 switch + NetGateway; --self-test: both lease via DHCP, domA fetches INTERVM_PONG from domB:9000 over TCP; without it, two live hvos-fbterm terminals until Ctrl+Alt+Q",
     },
     CmdSpec {
@@ -3799,7 +3854,8 @@ impl Dom0Backend {
             _ => return Err(CmdError::Usage),
         };
         let mut ids = [-1i64; 2];
-        let res = self.run_desktop_live(&mut ids, ticks, false, None, None, out);
+        let res =
+            self.run_desktop_live(&mut ids, ticks, false, None, None, DeskLayout::fixed(), out);
         let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let mut destroy_err = None;
@@ -3994,24 +4050,29 @@ impl Dom0Backend {
         slot: usize,
         net: bool,
         persist: Option<&mut PersistDisk>,
+        lay: DeskLayout,
     ) -> Result<i64, CmdError> {
         let (name, rect, border): (&[u8], _, _) = if slot == 0 {
-            (b"domA", DESK_LEFT, GUI_LEFT_ARGB)
+            (b"domA", lay.left, GUI_LEFT_ARGB)
         } else {
-            (b"domB", DESK_RIGHT, GUI_RIGHT_ARGB)
+            (b"domB", lay.right, GUI_RIGHT_ARGB)
         };
-        let cmdline = match (net, persist.is_some()) {
-            (false, false) => LINUX_CMDLINE_TERM_DESKTOP,
-            (true, false) => LINUX_CMDLINE_TERM_NET,
-            (false, true) => LINUX_CMDLINE_TERM_PERSIST,
-            (true, true) => LINUX_CMDLINE_TERM_NET_PERSIST,
+        let cmdline = match (net, persist.is_some(), lay.font2) {
+            (false, false, false) => LINUX_CMDLINE_TERM_DESKTOP,
+            (true, false, false) => LINUX_CMDLINE_TERM_NET,
+            (false, true, false) => LINUX_CMDLINE_TERM_PERSIST,
+            (true, true, false) => LINUX_CMDLINE_TERM_NET_PERSIST,
+            (false, false, true) => LINUX_CMDLINE_TERM_DESKTOP_FS2,
+            (true, false, true) => LINUX_CMDLINE_TERM_NET_FS2,
+            _ => return Err(CmdError::Usage),
         };
-        let id = Self::spawn_linux_guest(
+        let id = Self::spawn_linux_guest_mode(
             name,
             LINUX_DISK_TERM,
             TERM_DISK_MIB,
             cmdline,
             Some((rect, border)),
+            lay.mode,
         )?;
         if let Some(disk) = persist {
             let r = Self::attach_persist(disk, id);
@@ -4029,19 +4090,112 @@ impl Dom0Backend {
         if r < 0 { r } else { disk.attach(id) }
     }
 
+    /// Splits an optional `--font-scale 1|2` (card 23.3) off `args`; returns the rest and whether
+    /// the 16x32 font was requested. At most one such pair, at the end or the start.
+    fn split_font_scale<'a, 'b>(args: &'b [&'a str]) -> Result<(&'b [&'a str], bool), CmdError> {
+        match args {
+            ["--font-scale", n, rest @ ..] | [rest @ .., "--font-scale", n] => match *n {
+                "1" => Ok((rest, false)),
+                "2" => Ok((rest, true)),
+                _ => Err(CmdError::Usage),
+            },
+            _ => Ok((args, false)),
+        }
+    }
+
+    /// `vm-term-desktop --hidpi-test` (card 23.3): `domA` and `domB` boot with `1:1` native-aspect
+    /// scanouts (the `desktop_pane_rects` size, `600x700` on 1280x800) and `hvos_font_scale=2`
+    /// (16x32 glyphs, 37x21 cells at 600x700). In each pane dom0 types `echo HVOS_SHELL_EXEC_OK` and
+    /// `exit`; a guest powers off only if its command output was rendered and the shell exited.
+    /// Both domains are destroyed on every path.
+    fn vm_term_hidpi_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let lay = DeskLayout::native(true)?;
+        let mut ids = [-1i64; 2];
+        let res = Self::run_term_hidpi(&mut ids, lay, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let mut destroy_err = None;
+        for id in ids.into_iter().filter(|&id| id >= 0) {
+            let r = hc(Hc::DomDestroy, id as u64, 0);
+            if r < 0 {
+                destroy_err = Some(errmsg(r));
+            }
+        }
+        let px = res?;
+        if let Some(e) = destroy_err {
+            return Err(e);
+        }
+        let (w, h) = lay.mode.ok_or(CmdError::Msg("hidpi: no scanout mode"))?;
+        let _ = writeln!(
+            out,
+            "hidpi-desktop: {w}x{h} scanout 1:1 in both panes, 16x32 font ({}x{} cells), pixels {px:?}",
+            w / 16,
+            h / 32
+        );
+        let _ = writeln!(out, "HVOS_HIDPI_DESKTOP_OK");
+        Ok(())
+    }
+
+    fn run_term_hidpi(
+        ids: &mut [i64; 2],
+        lay: DeskLayout,
+        out: &mut dyn Write,
+    ) -> Result<[u64; 2], CmdError> {
+        let (w, h) = lay.mode.ok_or(CmdError::Msg("hidpi: no scanout mode"))?;
+        // 1:1 parity: the scanout equals each pane's viewport, so nothing is scaled.
+        for r in [lay.left, lay.right] {
+            if (r.2, r.3) != (w, h) {
+                return Err(CmdError::Msg("hidpi: scanout differs from viewport"));
+            }
+        }
+        for (slot, (name, border)) in [
+            (&b"domA"[..], GUI_LEFT_ARGB),
+            (&b"domB"[..], GUI_RIGHT_ARGB),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ids[slot] = Self::spawn_linux_guest_mode(
+                name,
+                LINUX_DISK_TERM,
+                TERM_DISK_MIB,
+                LINUX_CMDLINE_FBTERM_HIDPI,
+                Some((lay.rect(slot), border)),
+                lay.mode,
+            )?;
+        }
+        Self::desk_paint(ids[0], ids[1], None)?;
+        let _ = writeln!(
+            out,
+            "hidpi-desktop: d{} d{} booted at {w}x{h}",
+            ids[0], ids[1]
+        );
+        let mut px = [0u64; 2];
+        for slot in 0..2 {
+            let (_, after) = Self::run_fbterm_shell(ids[slot], lay.rect(slot), out)?;
+            if after == 0 {
+                return Err(CmdError::Msg("hidpi: pane never flushed pixels"));
+            }
+            px[slot] = after;
+        }
+        Ok(px)
+    }
+
     /// `vm-term-desktop [--self-test]` (card 19.3): two interactive framebuffer terminals
     /// (`term-rootfs.img`, `hvos_fbterm=2`) side by side under the status bar and cursor
     /// sprite. Without `--self-test` it runs the live desktop loop (a pane whose shell exited
     /// is respawned) until `Ctrl+Alt+Q`; with it, a scripted session. The cursor is hidden,
     /// the focus cleared and every domain destroyed on every path.
     fn vm_term_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let (args, font2) = Self::split_font_scale(args)?;
         let (selftest, persist) = match args {
             [] => (false, false),
             ["--self-test"] => (true, false),
             ["--persist"] => (false, true),
-            ["--persist-test"] => return self.vm_term_persist_test(out),
+            ["--persist-test"] if !font2 => return self.vm_term_persist_test(out),
+            ["--hidpi-test"] => return self.vm_term_hidpi_test(out),
             _ => return Err(CmdError::Usage),
         };
+        let lay = DeskLayout::native(font2)?;
         let mut ids = [-1i64; 2];
         // Card 22.3: one persistent ext4 slot per pane (slot 0 = domA, slot 1 = domB).
         let mut slots = if persist {
@@ -4049,7 +4203,7 @@ impl Dom0Backend {
         } else {
             None
         };
-        let res = self.run_term_desktop(&mut ids, selftest, slots.as_mut(), out);
+        let res = self.run_term_desktop(&mut ids, selftest, slots.as_mut(), lay, out);
         let hide = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         let mut destroy_err = None;
@@ -4093,6 +4247,7 @@ impl Dom0Backend {
     /// and `domA` ping `10.0.2.2` over the uplink while they exchange `INTERVM_PONG`; it prints
     /// `HVOS_UPLINK_DESKTOP_OK`.
     fn vm_net_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let (args, font2) = Self::split_font_scale(args)?;
         let (selftest, uplink_test, persist) = match args {
             [] => (false, false, false),
             ["--self-test"] => (true, false, false),
@@ -4100,6 +4255,7 @@ impl Dom0Backend {
             ["--persist"] => (false, false, true),
             _ => return Err(CmdError::Usage),
         };
+        let lay = DeskLayout::native(font2)?;
         let mut ids = [-1i64; 2];
         let mut slots = if persist {
             Some([PersistDisk::open(0)?, PersistDisk::open(1)?])
@@ -4126,6 +4282,7 @@ impl Dom0Backend {
             selftest,
             uplink_test,
             slots.as_mut(),
+            lay,
             out,
         );
         let hide = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
@@ -4167,10 +4324,11 @@ impl Dom0Backend {
         selftest: bool,
         uplink_test: bool,
         persist: Option<&mut [PersistDisk; 2]>,
+        lay: DeskLayout,
         out: &mut dyn Write,
     ) -> Result<(), CmdError> {
         if !selftest {
-            let n = self.run_desktop_live(ids, None, true, Some(fab), persist, out)?;
+            let n = self.run_desktop_live(ids, None, true, Some(fab), persist, lay, out)?;
             let _ = writeln!(out, "net-desktop: {n} loop iterations");
             Self::print_switch_stats(fab, out);
             return Ok(());
@@ -4326,16 +4484,17 @@ impl Dom0Backend {
         ids: &mut [i64; 2],
         selftest: bool,
         persist: Option<&mut [PersistDisk; 2]>,
+        lay: DeskLayout,
         out: &mut dyn Write,
     ) -> Result<(), CmdError> {
         if !selftest {
-            let n = self.run_desktop_live(ids, None, true, None, persist, out)?;
+            let n = self.run_desktop_live(ids, None, true, None, persist, lay, out)?;
             let _ = writeln!(out, "term-desktop: {n} loop iterations");
             return Ok(());
         }
-        ids[0] = self.spawn_term_pane(0, false, None)?;
-        ids[1] = self.spawn_term_pane(1, false, None)?;
-        Self::run_term_selftest(ids[0], ids[1], out)
+        ids[0] = self.spawn_term_pane(0, false, None, lay)?;
+        ids[1] = self.spawn_term_pane(1, false, None, lay)?;
+        Self::run_term_selftest(ids[0], ids[1], lay, out)
     }
 
     /// Runs `n` scheduler slices of each domain in `ids`.
@@ -4392,9 +4551,14 @@ impl Dom0Backend {
         Err(CmdError::Msg(what))
     }
 
-    fn run_term_selftest(a: i64, b: i64, out: &mut dyn Write) -> Result<(), CmdError> {
+    fn run_term_selftest(
+        a: i64,
+        b: i64,
+        lay: DeskLayout,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
         let ids = [a, b];
-        let mut br = HidBridge::new([(a as u64, DESK_LEFT), (b as u64, DESK_RIGHT)]);
+        let mut br = HidBridge::new([(a as u64, lay.left), (b as u64, lay.right)]);
         br.focus_slot(0)?;
         Self::desk_paint(a, b, br.focus)?;
         let mut drawn = br.focus;
@@ -4537,9 +4701,10 @@ impl Dom0Backend {
         term: bool,
         net: bool,
         persist: Option<&mut PersistDisk>,
+        lay: DeskLayout,
     ) -> Result<i64, CmdError> {
         if term {
-            return self.spawn_term_pane(slot, net, persist);
+            return self.spawn_term_pane(slot, net, persist, lay);
         }
         if slot == 0 {
             self.spawn_linux_app(
@@ -4563,6 +4728,7 @@ impl Dom0Backend {
         term: bool,
         mut fabric: Option<&mut NetFabric>,
         mut persist: Option<&mut [PersistDisk; 2]>,
+        lay: DeskLayout,
         out: &mut dyn Write,
     ) -> Result<u32, CmdError> {
         let show = |x: i32, y: i32| {
@@ -4571,13 +4737,13 @@ impl Dom0Backend {
             if r < 0 { Err(errmsg(r)) } else { Ok(()) }
         };
         let net = fabric.is_some();
-        ids[0] = self.spawn_pane(0, term, net, persist.as_deref_mut().map(|p| &mut p[0]))?;
-        ids[1] = self.spawn_pane(1, term, net, persist.as_deref_mut().map(|p| &mut p[1]))?;
+        ids[0] = self.spawn_pane(0, term, net, persist.as_deref_mut().map(|p| &mut p[0]), lay)?;
+        ids[1] = self.spawn_pane(1, term, net, persist.as_deref_mut().map(|p| &mut p[1]), lay)?;
         if let Some(f) = fabric.as_deref_mut() {
             f.bind(0, ids[0])?;
             f.bind(1, ids[1])?;
         }
-        let mut br = HidBridge::new([(ids[0] as u64, DESK_LEFT), (ids[1] as u64, DESK_RIGHT)]);
+        let mut br = HidBridge::new([(ids[0] as u64, lay.left), (ids[1] as u64, lay.right)]);
         br.focus_slot(0)?;
         Self::desk_paint(ids[0], ids[1], br.focus)?;
         let mut drawn = br.focus;
@@ -4600,6 +4766,7 @@ impl Dom0Backend {
                         term,
                         net,
                         persist.as_deref_mut().map(|p| &mut p[slot]),
+                        lay,
                     )?;
                     if let Some(f) = fabric.as_deref_mut() {
                         f.bind(slot, ids[slot])?;
