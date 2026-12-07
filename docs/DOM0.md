@@ -148,3 +148,7 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - `scripts/gate-22.4.sh` runs the Batch 19-22 regressions (p190, p213, p220-p223) three at a time. Details: docs/STORAGE.md.
 
 - `desktop-layout-test` (card 23.2): checks the pure `desktop_pane_rects(fb_w, fb_h)` for 1280x800 (fixed (20, 48, 600, 700) / (660, 48, 600, 700)), 1920x1080 ((20, 48, 928, 1012) / (972, 48, 928, 1012)) and the active framebuffer (`FOCUS_FB_INFO`); prints `HVOS_DESKTOP_1080P_OK`.
+
+## Batch 23 commands (native-aspect desktop)
+- Batch 23 commands: `vm-scanout-resize-test` (23.0, `HVOS_SCANOUT_RESIZE_OK`), `vm-fbterm-hidpi-test` (23.1, `HVOS_FBTERM_HIDPI_OK`), `desktop-layout-test` (23.2, `HVOS_DESKTOP_1080P_OK`), `vm-term-desktop --hidpi-test` (23.3, `HVOS_HIDPI_DESKTOP_OK`). `vm-term-desktop` and `vm-net-desktop` take `[--font-scale 1|2]`; their live panes use `DeskLayout::native` (pane rects from `desktop_pane_rects`, scanout = pane size via `Hc::DomGpuMode`). Interactive 1:1 mode is not verified by hand.
+- `scripts/gate-23.4.sh` runs the Batch 19-23 regressions (p193, p223, p230-p233) three at a time. Details: docs/DISPLAY_HIDPI.md.

@@ -190,4 +190,4 @@
 | 23.1 | Dynamic grid & crisp 2x scaled font in /bin/hvos-fbterm | done | gate-23.1 PASS (KVM), gates 19.1/19.2/23.0 PASS; --scale 2 / hvos_font_scale=2 -> 16x32, 600x700 -> 37x21 cells, Ctrl+Plus/Minus toggle; mem free=114544 before/after; term-rootfs.img sha unchanged across rebuilds |
 | 23.2 | Responsive 1280x800 & 1920x1080 desktop pane geometry | done | gate-23.2 PASS (KVM); desktop_pane_rects + desktop-layout-test, FOCUS_FB_INFO=7 hypercall; 1080p panes 928x1012 at x=20/972 |
 | 23.3 | 1:1 native-aspect HiDPI terminal desktop (vm-term-desktop & vm-net-desktop) | done | gate-23.3 PASS (KVM), gates 19.3/20.3/21.3/22.3 re-run PASS; panes use desktop_pane_rects + Hc::DomGpuMode (600x700), --font-scale 2, --hidpi-test; mem free=114532 before/after | card: docs/cards/23.3.md |
-| 23.4 | Docs + fast parallel Batch 19-23 regression | todo | card: docs/cards/23.4.md |
+| 23.4 | Docs + fast parallel Batch 19-23 regression | done | gate-23.4 passes (p193 p223 p230-p233); 6 docs updated for Batch 23; card: docs/cards/23.4.md |
