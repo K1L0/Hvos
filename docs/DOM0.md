@@ -146,3 +146,5 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 - `vm-term-desktop [--self-test | --persist | --persist-test]` and `vm-net-desktop [--self-test | --uplink-test | --persist]` (22.3): `--persist` puts `domA` / `domB` on `PersistDisk` slots 0 / 1 so files survive pane respawns. The interactive `--persist` mode is NOT verified by hand. `vm-term-desktop --persist-test` is headless and prints `HVOS_PERSIST_DESKTOP_OK`.
 - `PersistDisk` (`crates/dom0-rt/src/shell.rs`) is an RAII handle on a kernel-side disk slot (`DomSetDisk` `DISK_PERSIST` / `DISK_ATTACH` / `DISK_RELEASE`); `Drop` releases the slot. dom0 passes `u32::MAX` as the ignored target for `DISK_RELEASE`.
 - `scripts/gate-22.4.sh` runs the Batch 19-22 regressions (p190, p213, p220-p223) three at a time. Details: docs/STORAGE.md.
+
+- `desktop-layout-test` (card 23.2): checks the pure `desktop_pane_rects(fb_w, fb_h)` for 1280x800 (fixed (20, 48, 600, 700) / (660, 48, 600, 700)), 1920x1080 ((20, 48, 928, 1012) / (972, 48, 928, 1012)) and the active framebuffer (`FOCUS_FB_INFO`); prints `HVOS_DESKTOP_1080P_OK`.

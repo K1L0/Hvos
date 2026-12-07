@@ -288,6 +288,9 @@ pub const FOCUS_FB_SUM: u64 = 5;
 /// are restored first), 0 hide (backing restored, `rdi` ignored). Returns 0, or `NoEnt`
 /// without a host framebuffer. Host flushes and bar redraws keep the cursor intact.
 pub const FOCUS_DRAW_CURSOR: u64 = 6;
+/// `Hc::DomSetFocus` op (dom0-only): host framebuffer size, returned as `(width << 32) | height`
+/// (`NoEnt` without a host framebuffer).
+pub const FOCUS_FB_INFO: u64 = 7;
 /// `Hc::DomNetIo` op (dom0-only; rdi = dom_id, rdx = GPA of a dom0 buffer): pop the oldest
 /// Ethernet frame the guest transmitted (virtio-net header already stripped) into the buffer,
 /// which must hold `NET_FRAME_MAX` bytes. Returns the frame length, or `NoEnt` when none is queued.

@@ -4,8 +4,8 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_SUM, FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID,
-    FOCUS_QUERY, FOCUS_SET,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_INJECT, FOCUS_NONE,
+    FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
@@ -97,6 +97,44 @@ const BORDER_PX: u32 = 4;
 /// `vm-desktop` panes (card 17.3): below the status bar (rows 0..36); borders span rows 44..752.
 const DESK_LEFT: (u32, u32, u32, u32) = (20, 48, 600, 700);
 const DESK_RIGHT: (u32, u32, u32, u32) = (660, 48, 600, 700);
+/// A pane rectangle `(x, y, w, h)` in host framebuffer pixels.
+type Rect = (u32, u32, u32, u32);
+/// Outer margin, status-bar guard (rows 0..36 plus 12 px) and the framebuffer the fixed
+/// `DESK_LEFT` / `DESK_RIGHT` tiles were designed for.
+const DESK_MARGIN: u32 = 20;
+const DESK_TOP: u32 = 48;
+const DESK_BASE_FB: (u32, u32) = (1280, 800);
+
+/// Pure layout of the two `vm-desktop` panes for a `fb_w` x `fb_h` host framebuffer (card 23.2).
+/// 1280x800 returns the fixed `DESK_LEFT` / `DESK_RIGHT`; anything else gets two equal panes
+/// below the status bar with 20 px outer margins, width and height rounded down to a multiple
+/// of 4 so a guest scanout matches `1:1`, the right pane anchored to the right margin.
+fn desktop_pane_rects(fb_w: u32, fb_h: u32) -> (Rect, Rect) {
+    if (fb_w, fb_h) == DESK_BASE_FB {
+        return (DESK_LEFT, DESK_RIGHT);
+    }
+    let gap = DESK_MARGIN;
+    let w = (fb_w.saturating_sub(2 * DESK_MARGIN + gap) / 2) & !3;
+    let h = fb_h.saturating_sub(DESK_TOP + DESK_MARGIN) & !3;
+    let right_x = fb_w.saturating_sub(DESK_MARGIN + w);
+    ((DESK_MARGIN, DESK_TOP, w, h), (right_x, DESK_TOP, w, h))
+}
+
+/// `true` when both panes are 4-aligned, non-empty, below the status bar, inside `fb_w` x `fb_h`
+/// and disjoint.
+fn desktop_rects_valid(fb_w: u32, fb_h: u32, l: Rect, r: Rect) -> bool {
+    let ok = |q: Rect| {
+        q.2 > 0
+            && q.3 > 0
+            && q.2 % 4 == 0
+            && q.3 % 4 == 0
+            && q.1 >= DESK_TOP
+            && u64::from(q.0) + u64::from(q.2) <= u64::from(fb_w)
+            && u64::from(q.1) + u64::from(q.3) <= u64::from(fb_h)
+    };
+    ok(l) && ok(r) && l.0 + l.2 <= r.0
+}
+
 /// `vm-app-gui` trust borders: blue (left, `app-gfx.img`) and emerald (right, `app-gfx-alt.img`),
 /// each with a brighter variant drawn while that window has the input focus.
 const GUI_LEFT_ARGB: u32 = DUAL_LEFT_ARGB;
@@ -1007,6 +1045,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-fbterm-render-test",
         usage: "vm-fbterm-render-test",
         help: "boot term-rootfs.img in a tiled viewport, let /bin/hvos-fbterm render its banner and prompt through virtio-gpu DRM dumb buffers, check the flushed pixels, then destroy it",
+    },
+    CmdSpec {
+        name: "desktop-layout-test",
+        usage: "desktop-layout-test",
+        help: "check desktop_pane_rects for 1280x800 (fixed (20, 48, 600, 700) / (660, 48, 600, 700)), 1920x1080 ((20, 48, 928, 1012) / (972, 48, 928, 1012)) and the active host framebuffer: 4-aligned, disjoint, in bounds (HVOS_DESKTOP_1080P_OK)",
     },
     CmdSpec {
         name: "vm-scanout-resize-test",
@@ -3140,6 +3183,42 @@ impl Dom0Backend {
         } else {
             let _ = writeln!(out, "win-focus: d{id}");
         }
+        Ok(())
+    }
+
+    /// `desktop-layout-test` (card 23.2): pure geometry checks, no domains or frames involved.
+    fn desktop_layout_test(args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let fail = CmdError::Msg("desktop-layout-test: bad pane geometry");
+        let (l, r) = desktop_pane_rects(1280, 800);
+        if (l, r) != ((20, 48, 600, 700), (660, 48, 600, 700))
+            || !desktop_rects_valid(1280, 800, l, r)
+        {
+            return Err(fail);
+        }
+        let (l, r) = desktop_pane_rects(1920, 1080);
+        if (l, r) != ((20, 48, 928, 1012), (972, 48, 928, 1012))
+            || !desktop_rects_valid(1920, 1080, l, r)
+        {
+            return Err(fail);
+        }
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (aw, ah) = if info < 0 {
+            return Err(errmsg(info));
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let (l, r) = desktop_pane_rects(aw, ah);
+        if !desktop_rects_valid(aw, ah, l, r) {
+            return Err(fail);
+        }
+        let _ = writeln!(
+            out,
+            "desktop-layout: 1280x800 and 1920x1080 ok, active {aw}x{ah} -> {l:?} {r:?}"
+        );
+        let _ = writeln!(out, "HVOS_DESKTOP_1080P_OK");
         Ok(())
     }
 
@@ -5448,6 +5527,7 @@ impl Backend for Dom0Backend {
             "vm-blk-persist-test" => self.vm_blk_persist_test(args, out),
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
+            "desktop-layout-test" => Self::desktop_layout_test(args, out),
             "vm-scanout-resize-test" => self.vm_scanout_resize_test(args, out),
             "vm-fbterm-hidpi-test" => self.vm_fbterm_hidpi_test(args, out),
             "vm-fbterm-shell-test" => self.vm_fbterm_shell_test(args, out),

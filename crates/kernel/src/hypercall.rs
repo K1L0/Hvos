@@ -542,6 +542,10 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 .map(u64::from)
                 .ok_or(Errno::NoEnt)
         }
+        hv_abi::FOCUS_FB_INFO => crate::fb::with_host_fb_raw(|fb| {
+            fb.map(|fb| (u64::from(fb.width) << 32) | u64::from(fb.height))
+        })
+        .ok_or(Errno::NoEnt),
         hv_abi::FOCUS_DRAW_CURSOR => {
             let pos = if dom.vcpu.regs.rdx != 0 {
                 let p = dom.vcpu.regs.rdi;

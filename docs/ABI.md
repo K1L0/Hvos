@@ -154,6 +154,9 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 - Batch 17 key ops (card 17.1): `INPUT_KEY_PRESS` 3 / `INPUT_KEY_RELEASE` 4: rdi = Linux `KEY_*` code, rsi ignored; sends `EV_KEY` 1/0 + `SYN_REPORT` (2 events) to the focused domain. Pointer ops keep rdi/rsi = normalized x/y.
 - Batch 17 `Hc::DomSetFocus = 34` extra ops (dom0-only): `FOCUS_POLL_HID = 3` pops one host i8042 byte (`byte | 1<<8` for mouse/aux, `NoEnt` when empty; port init on first poll); `FOCUS_DRAW_BAR = 4` draws the status bar in rows 0..36 (rdi = left pane dom id, rdx = right pane dom id or `FOCUS_NONE`; returns non-zero pixels written, `NoEnt` without a host framebuffer); `FOCUS_FB_SUM = 5` returns a 32-bit checksum of host framebuffer rows `rdi..height`. No new hypercall numbers beyond 35.
 
+## Batch 23: `Hc::DomSetFocus = 34` op `FOCUS_FB_INFO = 7`
+- dom0-only. Returns `(width << 32) | height` of the host framebuffer; `NoEnt` without one.
+
 ## Batch 18: `Hc::DomSetFocus = 34` op `FOCUS_DRAW_CURSOR = 6`
 - dom0-only. rdi = `(cy << 16) | cx` (u16 each), rdx = 1 show/move, 0 hide; returns 0, `NoEnt` without a host framebuffer. Draws/moves the 12x19 `CursorOverlay`; `fb::with_host_fb` restores and re-composites it around every other host-fb access (flush, bar), so no guest or bar draw corrupts it. `FOCUS_FB_SUM` includes the sprite while shown.
 - virtio-input `EV_KEY` now advertises `KEY_*` `1..=127` + `BTN_LEFT`/`BTN_RIGHT`; `DomSendInput` key ops 3/4 therefore reach guest Linux for any of those codes. No new hypercall numbers (still 35 max); `Ctrl+Alt+Q` is a dom0-side hotkey, not an ABI element.

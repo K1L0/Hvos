@@ -41,3 +41,6 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 
 ## Batch 20: networked desktop (cards 20.0-20.3)
 - No compositor ABI change. `vm-net-desktop` places two `hvos-fbterm` panes at the `vm-desktop` tiles (left (20, 48, 600, 700), right (660, 48, 600, 700)) under the status bar and cursor sprite, exactly like `vm-term-desktop`; the networking runs in dom0 (`NetFabric` pumps `Hc::DomNetIo = 36` frames through the `NetSwitch` each slice). The interactive mode (no `--self-test`) is only smoke-tested. See docs/NET.md and docs/GUI_TERM.md.
+
+## Batch 23: responsive pane geometry (card 23.2)
+- `desktop_pane_rects(fb_w, fb_h)` in shell.rs: 1280x800 keeps the fixed desktop tiles; larger framebuffers get two equal panes below the status bar, 20 px outer margins, width/height rounded down to multiples of 4 (1920x1080: (20, 48, 928, 1012) and (972, 48, 928, 1012)). dom0 reads the framebuffer size with `Hc::DomSetFocus` op `FOCUS_FB_INFO = 7`.
