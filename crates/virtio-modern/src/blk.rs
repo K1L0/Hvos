@@ -16,8 +16,8 @@ pub const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 /// Bytes per sector.
 pub const SECTOR_SIZE: usize = 512;
-/// `u64` words of the dirty bitset: 1024 * 64 = 65536 sectors = 32 MiB, the largest disk.
-pub const DIRTY_WORDS: usize = 1024;
+/// `u64` words of the dirty bitset: 2048 * 64 = 131072 sectors = 64 MiB, the largest disk.
+pub const DIRTY_WORDS: usize = 2048;
 /// Sectors the dirty bitset can track.
 pub const DIRTY_SECTORS: u64 = DIRTY_WORDS as u64 * 64;
 
@@ -330,5 +330,26 @@ mod tests {
         assert_eq!(d.count(), 1);
         assert!(d.is_dirty(DIRTY_SECTORS - 1) && !d.is_dirty(DIRTY_SECTORS));
         assert_eq!(d.words()[DIRTY_WORDS - 1], 1 << 63);
+    }
+
+    #[test]
+    fn bitmap_covers_64_mib() {
+        // 64 MiB = 131072 sectors: the last sector of the largest disk is trackable.
+        assert_eq!(DIRTY_SECTORS, 131_072);
+        let mut d = DirtyBitmap::new();
+        d.mark(131_071, 1);
+        assert!(d.is_dirty(131_071) && !d.is_dirty(131_070));
+        assert_eq!(d.count(), 1);
+    }
+
+    #[test]
+    fn write_to_last_sector_of_64_mib_is_dirty() {
+        let mut b = VirtioBlk::new(true);
+        let mut disk = vec![0u8; 64 << 20];
+        let r = ram();
+        put_hdr(&r, VIRTIO_BLK_T_OUT, 131_071);
+        let c = chain(&[(1024, 512, false)]);
+        assert_eq!(b.serve(&mut disk, &r, &c).0, VIRTIO_BLK_S_OK);
+        assert!(b.dirty().is_dirty(131_071) && b.dirty().count() == 1);
     }
 }

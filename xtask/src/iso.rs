@@ -151,6 +151,12 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("error: {e}");
             return 1;
         }
+        // Card 24.0: the deterministic Alpine rootfs is packaged next to `term-rootfs.img` for
+        // dom0-rt's `include_bytes!`. Without the tarball (offline, nothing cached) the empty
+        // empty stub stays and `vm-alpine-boot-test` reports "not built".
+        if let Err(e) = build_alpine_guest_inner() {
+            eprintln!("warning: alpine rootfs not built: {e}");
+        }
     }
     // ---- Build and bundle the dom0 runtime as a Limine module ----
     eprintln!("building dom0-rt ...");
@@ -454,6 +460,8 @@ fn write_linux_guest(
         GFX_ALT_DISK,
         TERM_DISK,
         TERM_DISK_HEAD,
+        ALPINE_DISK,
+        ALPINE_DISK_HEAD,
     ] {
         if !Path::new(&format!("{LINUX_GUEST_DIR}/{name}")).exists() {
             write(name, Vec::new())?;
@@ -2503,6 +2511,370 @@ fn build_ext2(path: &str, stage: &str, blocks: u32) -> Result<(), String> {
         return Err(format!("{path}: unexpected image size {len}"));
     }
     Ok(())
+}
+
+// ---- Alpine Linux rootfs (card 24.0) ----
+
+/// Pinned `alpine-minirootfs` release (x86_64). The tarball is cached in `target/cache/` and its
+/// SHA-256 is checked on every build, so a changed or truncated download never reaches the image.
+const ALPINE_TARBALL: &str = "alpine-minirootfs-3.21.10-x86_64.tar.gz";
+const ALPINE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz";
+const ALPINE_SHA256: &str = "d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa";
+const ALPINE_CACHE_DIR: &str = "target/cache";
+/// Deterministic 64 MiB ext4 rootfs behind the Alpine guest's virtio-blk.
+const ALPINE_DISK: &str = "alpine-rootfs.img";
+/// `ALPINE_DISK` without its all-zero tail: what dom0-rt embeds (same scheme as `TERM_DISK_HEAD`).
+const ALPINE_DISK_HEAD: &str = "alpine-rootfs.head";
+const ALPINE_DISK_MIB: usize = 64;
+/// Largest used prefix of the image (`LinuxLoadReq` accepts up to 12 MiB, `MAX_LINUX_DISK`).
+const ALPINE_HEAD_MAX: usize = 12 * 1024 * 1024;
+const ALPINE_UUID: &str = "0b8d1f4e-6c5a-4a0e-9f3b-5d2a7c1e8b64";
+const ALPINE_RELEASE: &str = "HVOS-ALPINE 24.0 block-rootfs\n";
+/// QEMU SLIRP's DNS forwarder (the same address `NetGateway` hands out in its DHCP replies).
+const ALPINE_RESOLV_CONF: &str = "nameserver 10.0.2.3\n";
+/// The deterministic local repository (`guestfwd` address of `xtask test-qemu`), then upstream.
+const ALPINE_REPOSITORIES: &str =
+    "http://10.0.2.100/alpine/v3.21/main\nhttps://dl-cdn.alpinelinux.org/alpine/v3.21/main\n";
+
+/// Self-check run by the Alpine `/sbin/init` when the command line has `hvos_alpine_check=1`
+/// (card 24.0). Spliced into `TERM_INIT` right after the devpts mount, so every other `hvos_*`
+/// arm of that script keeps working on the Alpine rootfs.
+const ALPINE_CHECK: &str = r#"case " $(cat /proc/cmdline) " in
+  *" hvos_alpine_check=1 "*)
+    ok=1
+    grep -qx 'ID=alpine' /etc/os-release && echo HVOS_ALPINE_OS_RELEASE_OK || ok=0
+    ver=$(/sbin/apk --version) && echo "HVOS_ALPINE_APK $ver" || ok=0
+    grep -qx 'nameserver 10.0.2.3' /etc/resolv.conf && echo HVOS_ALPINE_RESOLV_OK || ok=0
+    [ -x /lib/ld-musl-x86_64.so.1 ] && [ -x /bin/hvos-fbterm ] || ok=0
+    grep -q '^/dev/vda / ext4 ' /proc/mounts || ok=0
+    if [ $ok = 1 ] && mount -o remount,rw / && echo HVOS_ALPINE_BOOT_MARK >/var/hvos-alpine-boot && sync \
+        && echo 3 >/proc/sys/vm/drop_caches && [ "$(cat /var/hvos-alpine-boot)" = HVOS_ALPINE_BOOT_MARK ]; then
+      echo HVOS_ALPINE_GUEST_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_ALPINE_GUEST_FAIL
+    exec sleep 3600
+    ;;
+esac
+"#;
+
+/// The Alpine `/sbin/init`: `TERM_INIT` (all `hvos_*` test arms and the interactive
+/// `/bin/hvos-fbterm`) with the Alpine self-check and `/usr/bin:/usr/sbin` on `PATH`.
+fn alpine_init() -> Result<String, String> {
+    let devpts = "mkdir -p /dev/pts && mount -t devpts devpts /dev/pts\n";
+    let path = "export PATH=/bin:/sbin\n";
+    if !TERM_INIT.contains(devpts) || !TERM_INIT.contains(path) {
+        return Err("TERM_INIT changed: cannot derive the Alpine /sbin/init".into());
+    }
+    Ok(TERM_INIT
+        .replacen(path, "export PATH=/bin:/sbin:/usr/bin:/usr/sbin\n", 1)
+        .replacen(devpts, &format!("{devpts}{ALPINE_CHECK}"), 1))
+}
+
+/// `sha256sum` of `path` (hex), via the host tool.
+fn sha256_file(path: &str) -> Result<String, String> {
+    let out = std::process::Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to spawn sha256sum: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("sha256sum {path} failed"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace()
+        .next()
+        .map(str::to_string)
+        .ok_or_else(|| format!("sha256sum {path}: empty output"))
+}
+
+/// Returns the path of the pinned, checksum-verified `alpine-minirootfs` tarball: `HVOS_ALPINE_TARBALL`
+/// (a local archive), else the cached copy, else a download into `target/cache/`.
+fn fetch_alpine_tarball() -> Result<String, String> {
+    if let Ok(local) = std::env::var("HVOS_ALPINE_TARBALL") {
+        let sum = sha256_file(&local)?;
+        if sum != ALPINE_SHA256 {
+            return Err(format!(
+                "{local}: sha256 {sum} does not match the pinned {ALPINE_TARBALL} ({ALPINE_SHA256})"
+            ));
+        }
+        return Ok(local);
+    }
+    fs::create_dir_all(ALPINE_CACHE_DIR)
+        .map_err(|e| format!("failed to create {ALPINE_CACHE_DIR}: {e}"))?;
+    let path = format!("{ALPINE_CACHE_DIR}/{ALPINE_TARBALL}");
+    if Path::new(&path).exists() && sha256_file(&path)? == ALPINE_SHA256 {
+        return Ok(path);
+    }
+    let part = format!("{path}.part");
+    let _ = fs::remove_file(&part);
+    eprintln!("build-alpine-guest: downloading {ALPINE_URL}");
+    run_cmd("curl", &["-fsSL", "--retry", "3", "-o", &part, ALPINE_URL]).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        format!(
+            "{e}\nno network? download it manually to {path} (sha256 {ALPINE_SHA256}) or set HVOS_ALPINE_TARBALL"
+        )
+    })?;
+    let sum = sha256_file(&part)?;
+    if sum != ALPINE_SHA256 {
+        let _ = fs::remove_file(&part);
+        return Err(format!(
+            "downloaded {ALPINE_TARBALL} has sha256 {sum}, expected {ALPINE_SHA256}"
+        ));
+    }
+    fs::rename(&part, &path).map_err(|e| format!("failed to move {part} to {path}: {e}"))?;
+    Ok(path)
+}
+
+/// Appends the `debugfs` commands that recreate `dir` (already staged on the host) under `at`
+/// in the image: directories (mode set when not 0755), regular files and symlinks, in sorted
+/// order. Ownership stays 0:0 and every timestamp is the `set_current_time` instant, so the result
+/// does not depend on who unpacked the tarball or when.
+fn alpine_debugfs_tree(dir: &Path, at: &str, cmds: &mut String) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+            return Err(format!("{}: unsupported file name", e.path().display()));
+        }
+        let dest = format!("{at}/{name}");
+        let dest = dest.trim_start_matches('/').to_string();
+        let ft = e.file_type().map_err(|e| format!("file type: {e}"))?;
+        let mode = e
+            .metadata()
+            .map_err(|err| format!("{}: {err}", e.path().display()))?
+            .permissions()
+            .mode()
+            & 0o7777;
+        if ft.is_dir() {
+            cmds.push_str(&format!("mkdir {dest}\n"));
+            if mode != 0o755 {
+                cmds.push_str(&format!(
+                    "set_inode_field {dest} mode 0{:o}\n",
+                    0o040000 | mode
+                ));
+            }
+            alpine_debugfs_tree(&e.path(), &dest, cmds)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(e.path()).map_err(|e| format!("readlink: {e}"))?;
+            let target = target.to_string_lossy().into_owned();
+            if target.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+                return Err(format!("{dest}: unsupported symlink target"));
+            }
+            cmds.push_str(&format!("symlink {dest} {target}\n"));
+        } else if ft.is_file() {
+            let abs = fs::canonicalize(e.path()).map_err(|e| format!("canonicalize: {e}"))?;
+            cmds.push_str(&format!("write {} {dest}\n", abs.display()));
+        } else {
+            return Err(format!("{dest}: unsupported file type"));
+        }
+    }
+    Ok(())
+}
+
+/// Builds the deterministic 64 MiB ext4 Alpine image at `path` and its zero-trimmed head at
+/// `head_path`. Same recipe as `build_term_rootfs`: `mke2fs` with a fixed UUID/hash seed and
+/// `E2FSPROGS_FAKE_TIME`, populated through `debugfs -w -f` (never `mke2fs -d`, which copies
+/// the host's ctime/inode numbers into the image).
+fn build_alpine_rootfs(tarball: &str, path: &str, head_path: &str) -> Result<(), String> {
+    let stage = format!("{path}.stage");
+    let _ = run_cmd("chmod", &["-R", "u+rwX", &stage]);
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("failed to create {stage}: {e}"))?;
+    let res = build_alpine_rootfs_in(tarball, &stage, path, head_path);
+    // Read-only directories from the tarball must not stop the clean-up.
+    let _ = run_cmd("chmod", &["-R", "u+rwX", &stage]);
+    let _ = fs::remove_dir_all(&stage);
+    let _ = fs::remove_file(format!("{path}.cmds"));
+    res
+}
+
+fn build_alpine_rootfs_in(
+    tarball: &str,
+    stage: &str,
+    path: &str,
+    head_path: &str,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    run_cmd(
+        "tar",
+        &[
+            "-xzf",
+            tarball,
+            "-C",
+            stage,
+            "--same-permissions",
+            "--no-same-owner",
+        ],
+    )?;
+    // Injected files replace whatever the tarball has at that path (`/sbin/init` and
+    // `/etc/os-release`-style symlinks into busybox included).
+    let inject = |rel: &str, bytes: &[u8], mode: u32| -> Result<(), String> {
+        let f = format!("{stage}/{rel}");
+        if let Some(parent) = Path::new(&f).parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create {parent:?}: {e}"))?;
+        }
+        let _ = fs::remove_file(&f);
+        fs::write(&f, bytes).map_err(|e| format!("failed to write {f}: {e}"))?;
+        fs::set_permissions(&f, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("failed to chmod {f}: {e}"))
+    };
+    let fbterm = build_gfx_demo("hvos-fbterm", FBTERM_C)?;
+    inject("bin/hvos-fbterm", &fbterm, 0o755)?;
+    inject("sbin/init", alpine_init()?.as_bytes(), 0o755)?;
+    inject("etc/resolv.conf", ALPINE_RESOLV_CONF.as_bytes(), 0o644)?;
+    inject(
+        "etc/apk/repositories",
+        ALPINE_REPOSITORIES.as_bytes(),
+        0o644,
+    )?;
+    inject("etc/hvos-term-release", ALPINE_RELEASE.as_bytes(), 0o644)?;
+    // The unpacked tree is root-owned in the image whoever extracted it; make sure the host can
+    // still read every directory.
+    run_cmd("chmod", &["-R", "u+rwX", stage])?;
+
+    let mut cmds = format!("set_current_time {TERM_STAMP}\n");
+    alpine_debugfs_tree(Path::new(stage), "", &mut cmds)?;
+    let script = format!("{path}.cmds");
+    fs::write(&script, &cmds).map_err(|e| format!("failed to write {script}: {e}"))?;
+
+    let _ = fs::remove_file(path);
+    let blocks = (ALPINE_DISK_MIB * 256).to_string();
+    let extra = format!("root_owner=0:0,hash_seed={ALPINE_UUID},lazy_itable_init=0");
+    let run = |program: &str, args: &[&str]| -> Result<(), String> {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .env("E2FSPROGS_FAKE_TIME", TERM_EPOCH)
+            .env("SOURCE_DATE_EPOCH", TERM_EPOCH)
+            .output()
+            .map_err(|e| format!("failed to spawn {program}: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "`{program} {}` exited with {}\n{}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    };
+    run(
+        "mke2fs",
+        &[
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-N",
+            "4096",
+            "-m",
+            "0",
+            "-L",
+            "hvos-alpine",
+            "-U",
+            ALPINE_UUID,
+            "-E",
+            &extra,
+            "-O",
+            "^has_journal,^resize_inode,^metadata_csum,^64bit",
+            path,
+            &blocks,
+        ],
+    )?;
+    // `debugfs -f` reports a failing command on stderr but still exits 0, so look at its output.
+    let out = std::process::Command::new("debugfs")
+        .args(["-w", "-f", &script, path])
+        .env("E2FSPROGS_FAKE_TIME", TERM_EPOCH)
+        .env("SOURCE_DATE_EPOCH", TERM_EPOCH)
+        .output()
+        .map_err(|e| format!("failed to spawn debugfs: {e}"))?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success()
+        || err
+            .lines()
+            .any(|l| !l.starts_with("debugfs ") && !l.is_empty())
+    {
+        let first: Vec<&str> = err
+            .lines()
+            .filter(|l| !l.starts_with("debugfs "))
+            .take(5)
+            .collect();
+        return Err(format!("debugfs failed on {path}: {}", first.join(" | ")));
+    }
+    let img = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if img.len() != ALPINE_DISK_MIB * 1024 * 1024 {
+        return Err(format!("{path}: unexpected image size {}", img.len()));
+    }
+    let used = img
+        .chunks(4096)
+        .rposition(|c| c.iter().any(|&b| b != 0))
+        .map_or(0, |i| (i + 1) * 4096);
+    if used == 0 || used > ALPINE_HEAD_MAX {
+        return Err(format!(
+            "{path}: {used} used bytes (limit {ALPINE_HEAD_MAX})"
+        ));
+    }
+    run("e2fsck", &["-fn", path]).map_err(|e| format!("e2fsck rejects {path}: {e}"))?;
+    fs::write(head_path, &img[..used]).map_err(|e| format!("failed to write {head_path}: {e}"))
+}
+
+/// Builds the Alpine image into `target/linux-guest/` and replaces the files only when their
+/// bytes changed (so cargo does not rebuild dom0-rt for nothing). Prints the image `sha256`.
+fn build_alpine_guest_inner() -> Result<(), String> {
+    fs::create_dir_all(LINUX_GUEST_DIR)
+        .map_err(|e| format!("failed to create {LINUX_GUEST_DIR}: {e}"))?;
+    let tarball = fetch_alpine_tarball()?;
+    let img = format!("{LINUX_GUEST_DIR}/{ALPINE_DISK}");
+    let head = format!("{LINUX_GUEST_DIR}/{ALPINE_DISK_HEAD}");
+    let (img_new, head_new) = (format!("{img}.new"), format!("{head}.new"));
+    let built = build_alpine_rootfs(&tarball, &img_new, &head_new);
+    let swap = |new: &str, dst: &str| -> Result<bool, String> {
+        let same =
+            fs::read(new).map_err(|e| format!("{new}: {e}"))? == fs::read(dst).unwrap_or_default();
+        if same {
+            let _ = fs::remove_file(new);
+        } else {
+            fs::rename(new, dst).map_err(|e| format!("failed to move {new} to {dst}: {e}"))?;
+        }
+        Ok(!same)
+    };
+    let swapped = built.and_then(|()| Ok((swap(&img_new, &img)?, swap(&head_new, &head)?)));
+    let _ = fs::remove_file(&img_new);
+    let _ = fs::remove_file(&head_new);
+    let (img_changed, head_changed) = swapped?;
+    println!(
+        "build-alpine-guest: {img} sha256 {} ({})",
+        sha256_file(&img)?,
+        if img_changed || head_changed {
+            "updated"
+        } else {
+            "unchanged"
+        }
+    );
+    Ok(())
+}
+
+/// `cargo xtask build-alpine-guest`: pinned `alpine-minirootfs` -> deterministic 64 MiB ext4
+/// `target/linux-guest/alpine-rootfs.img` (+ the zero-trimmed `alpine-rootfs.head` dom0-rt embeds).
+pub fn build_alpine_guest(args: &[String]) -> i32 {
+    if let Some(a) = args.first() {
+        eprintln!("error: unknown option: {a}");
+        return 2;
+    }
+    match build_alpine_guest_inner() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 fn make_linux(src: &str, kbuild: &str, jobs: &str, goals: &[&str]) -> Result<(), String> {

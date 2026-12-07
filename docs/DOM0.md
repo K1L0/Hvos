@@ -15,7 +15,7 @@ Goal: promote the control plane out of ring-0 hypervisor code into a privileged 
 
 ## `dom0-rt` memory map & Limine module
 - `xtask iso` builds `crates/dom0-rt` (`x86_64-unknown-none`, release) and copies the resulting ELF binary to `iso_root/boot/dom0.elf` alongside a `module_path: boot():/boot/dom0.elf` entry in `limine.conf`.
-- `dom0` is allocated 32 MiB (8192 contiguous host frames, GPA `0..0x0200_0000`, `crates/kernel/src/hv.rs`; 2 MiB before card 12.0) so it has room for its ELF segments (`0x0001_0000`+, including ~4 MiB of embedded guest images in `.rodata`), the stack (top `0x01FF_0000`), and the staging buffers at `0x0100_0000..` (above the embedded images, below the stack) for child guest images and hypercall request structs: `0x0100_0000` SysInfo, `0x0100_1000` DomCreate, `0x0100_1100` DomBuild, `0x0100_2000` DomList, `0x0100_3000` console read buffer, `0x0100_4000` GrantMap request, `0x0100_5000` LinuxLoadReq. Foreign grant pages are mapped just above dom0 RAM at `FOREIGN_GPA = 0x0200_0000` (was `0x0020_0000`, which now lies inside RAM).
+- `dom0` is allocated 32 MiB (8192 contiguous host frames, GPA `0..0x0200_0000`, `crates/kernel/src/hv.rs`; 2 MiB before card 12.0) so it has room for its ELF segments (`0x0001_0000`+, including ~4 MiB of embedded guest images in `.rodata`), the stack (top `0x01FF_0000`), and the staging buffers at `0x0180_0000..` (above the embedded images, below the stack) for child guest images and hypercall request structs: `0x0180_0000` SysInfo, `0x0180_1000` DomCreate, `0x0180_1100` DomBuild, `0x0180_2000` DomList, `0x0180_3000` console read buffer, `0x0180_4000` GrantMap request, `0x0180_5000` LinuxLoadReq. Foreign grant pages are mapped just above dom0 RAM at `FOREIGN_GPA = 0x0200_0000` (was `0x0020_0000`, which now lies inside RAM).
 - `dom0` sets up its own 4-level page tables identity-mapping `0..1 GiB` (2 MiB pages) before paging or runs with paging enabled using its mapped RAM.
 
 ## Exact log strings required by Batch 5 gates
@@ -97,7 +97,7 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 
 ## Batch 15: `vm-gfx` and embedded images
 - `vm-gfx` (card 15.3, `shell.rs::vm_gfx`, no arguments): `run_app_guest`, shared with `vm-app`. `DomCreate` 16384 pages (name `gfx`), `DomLoadLinux` with the real bzImage/initramfs, `hvos.app=/app/run` and `app-gfx.img` as disk, `DomUnpause` slices until Dying, `DomDestroy`, then `gfx guest exited cleanly`. Guest output (`HVOS_GFX_DEMO_OK`) appears as `[linux-ttyS0] (d<id>) ...`. Empty artifacts print a hint to run `cargo xtask build-linux-guest` and rebuild the ISO. `mem` free frames are identical before and after.
-- dom0-rt also embeds `target/linux-guest/app-gfx.img` (`LINUX_DISK_GFX`) next to `app-hello.img`; the staging buffers at `0x0100_0000..` still sit above the embedded images. The bigger initramfs (static `fb-fill` / `input-read`, ~4.35 MB) is why the `DomLoadLinux` initrd cap is 8 MiB (docs/LINUX_GUEST.md section 9).
+- dom0-rt also embeds `target/linux-guest/app-gfx.img` (`LINUX_DISK_GFX`) next to `app-hello.img`; the staging buffers at `0x0180_0000..` still sit above the embedded images. The bigger initramfs (static `fb-fill` / `input-read`, ~4.35 MB) is why the `DomLoadLinux` initrd cap is 8 MiB (docs/LINUX_GUEST.md section 9).
 - `vm-linux-real` and `vm-app` need no new commands for the GPU/input markers: the guest `/init` prints them (docs/GRAPHICS.md). dom0 has no framebuffer-read command; check the `[virtio-gpu] scanout flush:` log line.
 - `scripts/gate-15.4.sh` runs the Batch 14-15 regressions (14.2, 14.3, 14.4, 15.1, 15.2, 15.3) three at a time against one ISO.
 
@@ -152,3 +152,6 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 ## Batch 23 commands (native-aspect desktop)
 - Batch 23 commands: `vm-scanout-resize-test` (23.0, `HVOS_SCANOUT_RESIZE_OK`), `vm-fbterm-hidpi-test` (23.1, `HVOS_FBTERM_HIDPI_OK`), `desktop-layout-test` (23.2, `HVOS_DESKTOP_1080P_OK`), `vm-term-desktop --hidpi-test` (23.3, `HVOS_HIDPI_DESKTOP_OK`). `vm-term-desktop` and `vm-net-desktop` take `[--font-scale 1|2]`; their live panes use `DeskLayout::native` (pane rects from `desktop_pane_rects`, scanout = pane size via `Hc::DomGpuMode`). Interactive 1:1 mode is not verified by hand.
 - `scripts/gate-23.4.sh` runs the Batch 19-23 regressions (p193, p223, p230-p233) three at a time. Details: docs/DISPLAY_HIDPI.md.
+
+## Batch 24 (card 24.0): Alpine rootfs
+- `cargo xtask build-alpine-guest` writes `target/linux-guest/alpine-rootfs.img` (+ `alpine-rootfs.head`, embedded by dom0-rt); `cargo xtask iso --dom0-shell` runs it too and only warns if the tarball cannot be fetched. `vm-alpine-boot-test` boots a 192 MiB domain on the writable 64 MiB image (persistent slot 0) and prints `HVOS_ALPINE_ROOTFS_OK`. dom0's staging buffers now start at `0x0180_0000` (see docs/ABI.md).

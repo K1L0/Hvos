@@ -250,8 +250,8 @@ pub const DISK_SLOTS: u64 = 4;
 /// `Hc::DomSetDisk` op (card 22.2): copy 512-byte sector `r10` of the target's frame-backed disk
 /// to the caller's GPA in `rdx`. Returns 512. `Inval` for no owned disk or a sector past its end.
 pub const DISK_READ_SECTOR: u64 = 7;
-/// Size of the dirty bitset: 65536 sectors (32 MiB, the largest disk) / 8.
-pub const DISK_DIRTY_BITMAP_BYTES: usize = 8192;
+/// Size of the dirty bitset: 131072 sectors (64 MiB, the largest disk) / 8.
+pub const DISK_DIRTY_BITMAP_BYTES: usize = 16384;
 
 /// `Hc::DomSetFocus` op (rsi): make `rdi` the focused domain (`FOCUS_NONE` clears focus).
 pub const FOCUS_SET: u64 = 0;

@@ -19,11 +19,11 @@ const MAX_IMAGE: u64 = 512 * 1024;
 const MAX_LINUX_BZIMAGE: u64 = 8 * 1024 * 1024;
 const MAX_LINUX_INITRD: u64 = 8 * 1024 * 1024;
 const MAX_LINUX_CMDLINE: u64 = 1024;
-const MAX_LINUX_DISK: u64 = 4 * 1024 * 1024;
+const MAX_LINUX_DISK: u64 = 12 * 1024 * 1024;
 /// Largest virtio-blk capacity a `LinuxLoadReq` may ask for (`disk_cap_mib`).
-const MAX_LINUX_DISK_CAP_MIB: u32 = 32;
-/// Up to 64 MiB: a Linux guest needs one contiguous extent so its virtio devices can see all RAM.
-const MAX_MEM_PAGES: u64 = 16384;
+const MAX_LINUX_DISK_CAP_MIB: u32 = 64;
+/// Up to 256 MiB: a Linux guest needs one contiguous extent so its virtio devices can see all RAM.
+const MAX_MEM_PAGES: u64 = 65536;
 /// Free frames that must remain beyond the requested RAM (tables, VMCB, IOPM, MSRPM, margin).
 const CREATE_MARGIN_FRAMES: u64 = 64;
 

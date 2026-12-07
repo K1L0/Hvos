@@ -11,6 +11,13 @@ use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 #[unsafe(link_section = ".requests")]
 pub static BASE_REVISION: BaseRevision = BaseRevision::new();
 
+/// Request a 256 KiB boot stack (Limine's default is 64 KiB): since card 24.0 the 64 MiB-disk
+/// dirty bitset makes `Domain` 8 KiB larger, and the Phase 3 stages hold several on the stack.
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static STACK_SIZE: limine::request::StackSizeRequest =
+    limine::request::StackSizeRequest::new(256 * 1024);
+
 /// Request the Higher-Half Direct Map offset.
 #[used]
 #[unsafe(link_section = ".requests")]

@@ -9,9 +9,9 @@ use hv_abi::{ABI_VERSION, HV_VERSION, Hc, ImageKind, SysInfo, split_version};
 mod shell;
 
 /// Staging buffers inside dom0's 32 MiB of RAM (see docs/DOM0.md).
-const SYSINFO_GPA: u64 = 0x0100_0000;
-const DOMCREATE_GPA: u64 = 0x0100_1000;
-const DOMBUILD_GPA: u64 = 0x0100_1100;
+const SYSINFO_GPA: u64 = 0x0180_0000;
+const DOMCREATE_GPA: u64 = 0x0180_1000;
+const DOMBUILD_GPA: u64 = 0x0180_1100;
 /// Where a flat child image is loaded inside the child.
 const CHILD_LOAD_GPA: u64 = 0x1000;
 
