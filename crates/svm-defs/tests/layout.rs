@@ -115,7 +115,13 @@ fn segment_record_layout() {
     let mut p = page();
     {
         let mut v = VmcbView::new(&mut p);
-        v.set_seg(OFF_CS, 0x08, ATTR_CODE64, 0xFFFF_FFFF, 0x1234_5678_9ABC_DEF0);
+        v.set_seg(
+            OFF_CS,
+            0x08,
+            ATTR_CODE64,
+            0xFFFF_FFFF,
+            0x1234_5678_9ABC_DEF0,
+        );
         assert_eq!(
             v.seg(OFF_CS),
             (0x08, ATTR_CODE64, 0xFFFF_FFFF, 0x1234_5678_9ABC_DEF0)
@@ -268,16 +274,29 @@ const CR4_OK: u64 = 1 << 5;
 
 #[test]
 fn precheck_ok() {
-    assert_eq!(vmrun_precheck(EFER_OK, CR0_OK, CR4_OK, ATTR_CODE64, W4_VMRUN, 1), Ok(()));
+    assert_eq!(
+        vmrun_precheck(EFER_OK, CR0_OK, CR4_OK, ATTR_CODE64, W4_VMRUN, 1),
+        Ok(())
+    );
     // CD=1 NW=1 is legal
     let cr0 = CR0_OK | (1 << 30) | (1 << 29);
-    assert_eq!(vmrun_precheck(EFER_OK, cr0, CR4_OK, ATTR_CODE64, W4_VMRUN | W4_VMMCALL, 7), Ok(()));
+    assert_eq!(
+        vmrun_precheck(EFER_OK, cr0, CR4_OK, ATTR_CODE64, W4_VMRUN | W4_VMMCALL, 7),
+        Ok(())
+    );
 }
 
 #[test]
 fn precheck_errors() {
     assert_eq!(
-        vmrun_precheck(EFER_OK & !(1 << 12), CR0_OK, CR4_OK, ATTR_CODE64, W4_VMRUN, 1),
+        vmrun_precheck(
+            EFER_OK & !(1 << 12),
+            CR0_OK,
+            CR4_OK,
+            ATTR_CODE64,
+            W4_VMRUN,
+            1
+        ),
         Err("efer.svme clear")
     );
     assert_eq!(
@@ -289,11 +308,25 @@ fn precheck_errors() {
         Err("asid zero")
     );
     assert_eq!(
-        vmrun_precheck(EFER_OK, CR0_OK | (1 << 29), CR4_OK, ATTR_CODE64, W4_VMRUN, 1),
+        vmrun_precheck(
+            EFER_OK,
+            CR0_OK | (1 << 29),
+            CR4_OK,
+            ATTR_CODE64,
+            W4_VMRUN,
+            1
+        ),
         Err("cr0 cd=0 nw=1")
     );
     assert_eq!(
-        vmrun_precheck(EFER_OK, CR0_OK | (1 << 32), CR4_OK, ATTR_CODE64, W4_VMRUN, 1),
+        vmrun_precheck(
+            EFER_OK,
+            CR0_OK | (1 << 32),
+            CR4_OK,
+            ATTR_CODE64,
+            W4_VMRUN,
+            1
+        ),
         Err("cr0 high bits")
     );
     assert_eq!(
