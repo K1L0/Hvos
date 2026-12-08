@@ -2098,6 +2098,42 @@ mod switch_tests {
     }
 
     #[test]
+    fn uplink_forwards_udp_dns_query_and_reply() {
+        let mut sw = with_uplink();
+        // The guest (IPA) sends a DNS query, UDP 41000 -> DNS_IP port 53, to the gateway
+        // MAC: it must leave out of the uplink with the MAC-NAT rewrite, payload untouched.
+        let mut q = [0u8; 8 + 9];
+        q[0..2].copy_from_slice(&41000u16.to_be_bytes());
+        q[2..4].copy_from_slice(&53u16.to_be_bytes());
+        q[4..6].copy_from_slice(&16u16.to_be_bytes());
+        let query = ip_frame(GW_MAC, MA, PROTO_UDP, IPA, DNS_IP, &q);
+        let s = run(&mut sw, 0, &query);
+        assert_eq!(ports(&s), [PORT_UPLINK]);
+        let o = &s[0].1;
+        assert_eq!(o[0..6], SLIRP, "dst MAC rewritten to the SLIRP gateway");
+        assert_eq!(o[6..12], UP, "src MAC rewritten to the uplink NIC");
+        assert_eq!(&o[12..], &query[12..], "UDP DNS payload untouched");
+        assert_eq!(sw.nat_lookup(IPA), Some((0, MA)));
+        assert_eq!(sw.stats().uplink_tx, 1);
+        // The SLIRP reply (DNS_IP port 53 -> guest port 41000) arrives addressed to the
+        // uplink MAC and is translated back to domA only, presented from the gateway MAC.
+        let mut r = [0u8; 8 + 9];
+        r[0..2].copy_from_slice(&53u16.to_be_bytes());
+        r[2..4].copy_from_slice(&41000u16.to_be_bytes());
+        r[4..6].copy_from_slice(&17u16.to_be_bytes());
+        let reply = ip_frame(UP, SLIRP, PROTO_UDP, DNS_IP, IPA, &r);
+        let s = run(&mut sw, PORT_UPLINK, &reply);
+        assert_eq!(ports(&s), [0]);
+        assert_eq!(s[0].1[0..6], MA, "dst MAC restored to the guest");
+        assert_eq!(s[0].1[6..12], GW_MAC, "src MAC presented as the gateway");
+        assert_eq!(&s[0].1[12..], &reply[12..], "UDP DNS reply untouched");
+        assert_eq!((sw.stats().uplink_tx, sw.stats().uplink_rx), (1, 1));
+        // The local gateway never answered or saw the DNS traffic.
+        assert_eq!(sw.stats().to_gateway, 0);
+        assert_eq!(sw.gateway_stats(0).unwrap().dhcp_offers, 0);
+    }
+
+    #[test]
     fn uplink_without_gateway_mac_drops_and_disable_restores_local_mode() {
         let mut sw = three();
         assert!(sw.enable_uplink(UP, None));

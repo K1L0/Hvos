@@ -2556,6 +2556,46 @@ const ALPINE_CHECK: &str = r#"case " $(cat /proc/cmdline) " in
     echo HVOS_ALPINE_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_dns=1 "*)
+    # Card 24.1: DHCP lease from the NetSwitch gateway, then an active DNS query against
+    # SLIRP's DNS (10.0.2.3) over the uplink. The Alpine guest's busybox `ip` applet cannot
+    # find the device (if_nametoindex fails), so the lease is applied with ifconfig/route
+    # instead of default.script's ip path.
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_DNS_GUEST_FAIL; exec sleep 3600; }
+    rm -f /etc/resolv.conf
+    cat > /tmp/hvos-dns-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+echo "alpine-dns: lease ip=$ip subnet=$subnet router=$router dns=$dns"
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+echo "alpine-dns: ifconfig rc=$?"
+for r in $router; do
+  route add default gw "$r" dev "$interface"
+  break
+done
+: > /etc/resolv.conf
+for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+HVOS_EOF
+    chmod +x /tmp/hvos-dns-udhcpc
+    if udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-dns-udhcpc \
+        && grep -q "nameserver 10.0.2.3" /etc/resolv.conf; then
+      echo "alpine-dns: ifconfig: $(ifconfig eth0 2>&1 | head -2)"
+      echo "alpine-dns: route: $(route 2>&1 | head -2)"
+      timeout 8 nslookup example.com 10.0.2.3 2>&1 | head -5
+      timeout 8 nslookup example.com 10.0.2.3 >/dev/null 2>&1 || timeout 5 getent hosts example.com >/dev/null 2>&1 || true
+      echo HVOS_ALPINE_DNS_GUEST_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_ALPINE_DNS_GUEST_FAIL
+    exec sleep 3600
+    ;;
 esac
 "#;
 

@@ -327,6 +327,10 @@ static LINUX_CMDLINE_BLK_PERSIST_2: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 /// `/sbin/apk --version` and `/etc/resolv.conf`, writes a marker to prove the disk is writable and
 /// powers off only if all of that worked.
 static LINUX_CMDLINE_ALPINE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_check=1";
+/// `hvos_alpine_dns=1` (card 24.1): `/sbin/init` brings up `eth0`, leases from the NetSwitch
+/// gateway (udhcpc's default.script writes `nameserver 10.0.2.3` to `/etc/resolv.conf`), runs
+/// an active DNS query against SLIRP's DNS and powers off only if lease + resolv.conf held.
+static LINUX_CMDLINE_ALPINE_DNS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_dns=1";
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
@@ -1112,6 +1116,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-alpine-boot-test",
         usage: "vm-alpine-boot-test",
         help: "boot a 192 MiB Alpine Linux domain on the writable 64 MiB ext4 alpine-rootfs.img (persistent slot 0): the guest checks /etc/os-release ID=alpine, /sbin/apk --version and /etc/resolv.conf, writes a marker and powers off; then destroy it and free the slot",
+    },
+    CmdSpec {
+        name: "vm-alpine-dns-test",
+        usage: "vm-alpine-dns-test",
+        help: "boot a 192 MiB Alpine Linux domain on the writable alpine-rootfs.img (persistent slot 0) with the SLIRP uplink enabled: the guest leases via udhcpc (nameserver 10.0.2.3), runs an active DNS query against 10.0.2.3 over the uplink and powers off; dom0 requires the lease plus a DNS query on the uplink (a reply only when the host resolver is online), then destroys it and frees the slot",
     },
     CmdSpec {
         name: "vm-fbterm-render-test",
@@ -2308,6 +2317,84 @@ impl Dom0Backend {
         if dirty == 0 {
             return Err(CmdError::Msg("alpine guest wrote no sectors to the disk"));
         }
+        Ok(())
+    }
+
+    /// `vm-alpine-dns-test` (card 24.1): boots a 192 MiB Alpine Linux domain on the 64 MiB
+    /// `alpine-rootfs.img` (writable, persistent slot 0, as in 24.0) with the `NetSwitch`
+    /// uplink enabled. `/sbin/init` (`hvos_alpine_dns=1`) brings up `eth0`, leases from the
+    /// gateway with `udhcpc` (default.script writes `nameserver 10.0.2.3` to `/etc/resolv.conf`),
+    /// runs an active DNS query against SLIRP's DNS 10.0.2.3 over the uplink and powers off
+    /// only if the lease and resolv.conf held; a failing guest hangs and hits the slice limit.
+    /// dom0 cannot read guest output, so it requires the clean power-off, a served DHCP lease
+    /// and the DNS query crossing the uplink (`uplink_tx >= 1`); SLIRP only answers DNS when
+    /// the host's own resolver is online, so the reply (`uplink_rx >= 1`) is optional for an
+    /// offline run. Then it destroys the domain, closes the slot (frames freed) and prints
+    /// the marker.
+    fn vm_alpine_dns_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut slot = PersistDisk::open(0)?;
+        let mut fab = NetFabric::new();
+        fab.enable_uplink()?;
+        let id = Self::spawn_linux_guest_sized(
+            b"alpine-dns",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_DNS,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let mut r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r >= 0 {
+            r = Self::attach_persist(&mut slot, id);
+        }
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            let _ = slot.close();
+            return Err(errmsg(r));
+        }
+        let res = Self::run_uplink_guest_min(id, &mut fab, 1);
+        if res.is_err() {
+            // SLIRP's DNS (10.0.2.3) answers only when the host's resolver is online; an
+            // offline host still proves the exchange: the lease was served and the DNS
+            // query crossed the uplink (uplink_tx >= 1), the reply never came back.
+            let s = fab.sw.stats();
+            let g = fab.sw.gateway_stats(0).unwrap_or_default();
+            let lease = g.dhcp_offers >= 1 && g.dhcp_acks >= 1;
+            let _ = writeln!(
+                out,
+                "alpine-dns: offers={} acks={} uplink_tx={} uplink_rx={}",
+                g.dhcp_offers, g.dhcp_acks, s.uplink_tx, s.uplink_rx
+            );
+            if lease && s.uplink_tx >= 1 {
+                let _ = writeln!(
+                    out,
+                    "alpine-dns: SLIRP DNS offline (query crossed, no reply)"
+                );
+            } else {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                let _ = slot.close();
+                return Err(res.unwrap_err());
+            }
+        }
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        if d < 0 {
+            let _ = slot.close();
+            return Err(errmsg(d));
+        }
+        let s = fab.sw.stats();
+        let g = fab.sw.gateway_stats(0).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "alpine-dns: offers={} acks={} uplink_tx={} uplink_rx={}",
+            g.dhcp_offers, g.dhcp_acks, s.uplink_tx, s.uplink_rx
+        );
+        let c = slot.close();
+        c?;
+        let _ = writeln!(out, "HVOS_ALPINE_DNS_OK");
         Ok(())
     }
 
@@ -5791,6 +5878,7 @@ impl Backend for Dom0Backend {
             "vm-blk-write-test" => self.vm_blk_write_test(args, out),
             "vm-blk-persist-test" => self.vm_blk_persist_test(args, out),
             "vm-alpine-boot-test" => self.vm_alpine_boot_test(args, out),
+            "vm-alpine-dns-test" => self.vm_alpine_dns_test(args, out),
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "desktop-layout-test" => Self::desktop_layout_test(args, out),

@@ -322,3 +322,5 @@ START 13.0 2026-12-03T19:44:07Z
 13.0 diagnosis: gate bug independent of my change (gate-12.4 uses `--features dom0` + `cargo xtask iso --dom0-shell`). Not edited. Ran gate-13.0's QEMU step by hand with that build: HVOS_TSC_CAL_OK khz=4337201 source=pit, [xsave] xcr0=0x7, dom0>, HVOS_REAL_LINUX_READY, HVOS_REAL_OK, bye all present; no PANIC/UNHANDLED/[exc].
 RESULT: stopped: gate-13.0.sh defective (needs human: build_iso args, e.g. use --features dom0 for cargo and xtask iso --dom0-shell). 1 of 2 attempts used. Implementation uncommitted (cpu.rs, cpuid.rs, domain.rs, sched.rs, main.rs, DECISIONS/PROGRESS/RUN_LOG).
 START 15.0 2026-12-04T03:23:11Z
+START 24.1 2026-12-07 23:28
+DONE 24.1 gate-24.1 PASS attempt 3; attempts 1-2 failed dom0-side (guest `ip` applet broke the default.script lease config; fixed with reference-style ifconfig/route script) — guest lease 10.0.2.15 + ifconfig rc=0, nslookup 10.0.2.3, dom0 offers=1 acks=1 uplink_tx=5 uplink_rx=5, free=112130 before/after

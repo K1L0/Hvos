@@ -196,7 +196,7 @@
 | ID | Task | Status | Notes |
 |---|---|---|---|
 | 24.0 | Deterministic Alpine Linux ext4 rootfs builder & vm-alpine-boot-test | done | gate-24.0 PASS attempt 1 (alpine-rootfs.img sha256 stable; 192 MiB domain, free=112132 before and after; 22.x/23.3/19.0/12.4 re-run green) |
-| 24.1 | Alpine DHCP + 10.0.2.3 DNS resolution over QEMU SLIRP uplink (vm-alpine-dns-test) | todo | card: docs/cards/24.1.md |
+| 24.1 | Alpine DHCP + 10.0.2.3 DNS resolution over QEMU SLIRP uplink (vm-alpine-dns-test) | done | gate-24.1 PASS attempt 3; guest: udhcpc lease 10.0.2.15 + ifconfig rc=0 (reference-style $subnet/dev-route script), nslookup 10.0.2.3; dom0: offers=1 acks=1 uplink_tx=5 uplink_rx=5, free=112130 before/after | card: docs/cards/24.1.md |
 | 24.2 | Deterministic local apk repository & persistent apk add across reboot (vm-alpine-apk-test) | todo | card: docs/cards/24.2.md |
 | 24.3 | Persistent networked HiDPI Alpine Linux desktop (vm-alpine-desktop) | todo | card: docs/cards/24.3.md |
 | 24.4 | Docs + fast parallel Batch 23-24 regression | todo | card: docs/cards/24.4.md |
