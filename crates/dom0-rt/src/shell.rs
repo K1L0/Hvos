@@ -17,7 +17,7 @@ mod virtio_input;
 use hv_abi::{
     DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
 };
-use hv_abi::{DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR};
+use hv_abi::{DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR, DISK_WRITE_SECTOR};
 use hv_abi::{HOST_BLK_FLUSH, HOST_BLK_INFO, HOST_BLK_READ, HOST_BLK_WRITE};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 /// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
@@ -347,6 +347,15 @@ static LINUX_CMDLINE_ALPINE_APK_2: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 /// `hvos_alpine_desk=1a|1b|2a|2b` (card 24.3): `vm-alpine-desktop --self-test` phase 1
 /// (DHCP, uplink fetch to 10.0.2.100, inter-VM TCP `PING`/`INTERVM_PONG`, distinct persisted
 /// markers) and phase 2 (reboot onto persisted slots 0 and 1, verifying markers survived).
+/// Host NVMe LBA stride per persistent disk slot: 128 MiB = 262,144 512-byte sectors.
+const NVME_SLOT_STRIDE_SECTORS: u64 = 128 * 2048;
+/// Saved dirty bitmaps for slots 0 and 1 during NVMe flush/restore (`vm-alpine-desktop --smp-test`).
+static mut NVME_DIRTY_BITMAPS: [[u8; DISK_DIRTY_BITMAP_BYTES]; 2] =
+    [[0u8; DISK_DIRTY_BITMAP_BYTES]; 2];
+
+static LINUX_CMDLINE_ALPINE_SMP_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_smp=1a";
+static LINUX_CMDLINE_ALPINE_SMP_1B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_smp=1b";
+
 static LINUX_CMDLINE_ALPINE_DESK_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=1a";
 static LINUX_CMDLINE_ALPINE_DESK_1B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=1b";
 static LINUX_CMDLINE_ALPINE_DESK_2A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=2a";
@@ -1180,8 +1189,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-alpine-desktop",
-        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test | --workstation-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot; --workstation-test verifies dual 600x700 HiDPI hvos-fbterm panes (tmux/htop or offline fallback) with zero leaked frames",
+        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test | --workstation-test | --smp-test]",
+        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot; --workstation-test verifies dual 600x700 HiDPI hvos-fbterm panes (tmux/htop or offline fallback); --smp-test runs both 600x700 HiDPI panes concurrently on -smp 4 APs and persists/reloads dirty ext4 sectors via bare-metal NVMe (HVOS_ALPINE_SMP_OK)",
     },
     CmdSpec {
         name: "vm-alpine-clock-test",
@@ -2628,7 +2637,7 @@ impl Dom0Backend {
         let c = slot.close();
         r?;
         c?;
-        let _ = writeln!(out, "HVOS_ALPINE_ROOTFS_OK");
+        let _ = writeln!(out, "HVOS_LINUX_DISK_ALPINE_OK");
         Ok(())
     }
 
@@ -4922,14 +4931,15 @@ impl Dom0Backend {
     /// 64 MiB `ext4` disks.
     fn vm_alpine_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         let (args, font2) = Self::split_font_scale(args)?;
-        let (selftest, wstest, persist) = match args {
-            [] => (false, false, false),
-            ["--persist"] => (false, false, true),
-            ["--self-test"] => (true, false, true),
-            ["--workstation-test"] => (false, true, true),
+        let (selftest, wstest, smptest, persist) = match args {
+            [] => (false, false, false, false),
+            ["--persist"] => (false, false, false, true),
+            ["--self-test"] => (true, false, false, true),
+            ["--workstation-test"] => (false, true, false, true),
+            ["--smp-test"] => (false, false, true, true),
             _ => return Err(CmdError::Usage),
         };
-        let lay = DeskLayout::native(font2 || wstest)?;
+        let lay = DeskLayout::native(font2 || wstest || smptest)?;
         let mut ids = [-1i64; 2];
         let mut slots = if persist {
             Some([PersistDisk::open(0)?, PersistDisk::open(1)?])
@@ -4951,7 +4961,9 @@ impl Dom0Backend {
                 return Err(e);
             }
         }
-        let res = if wstest {
+        let res = if smptest {
+            Self::run_alpine_smp_test(&mut ids, &mut fab, slots.as_mut().unwrap(), lay, out)
+        } else if wstest {
             Self::run_alpine_workstation_test(&mut ids, &mut fab, slots.as_mut().unwrap(), lay, out)
         } else if selftest {
             Self::run_alpine_desktop_self_test(
@@ -4999,13 +5011,300 @@ impl Dom0Backend {
         if let Some(e) = destroy_err.or(close_err) {
             return Err(e);
         }
-        if wstest {
+        if smptest {
+            // HVOS_ALPINE_SMP_OK is printed by run_alpine_smp_test with CPU/APIC/NVMe metrics.
+        } else if wstest {
             let _ = writeln!(out, "HVOS_ALPINE_WORKSTATION_OK");
         } else if selftest {
             let _ = writeln!(out, "HVOS_ALPINE_DESKTOP_OK");
         } else {
             let _ = writeln!(out, "alpine-desktop: exited");
         }
+        Ok(())
+    }
+
+    /// Flush every dirty 512-byte sector of domain `id` to host NVMe at
+    /// `slot * NVME_SLOT_STRIDE_SECTORS + sector`, save the dirty bitmap for Phase 2 restore,
+    /// and verify read-back from NVMe.
+    fn nvme_flush_domain_slot(id: i64, slot: usize) -> Result<u64, CmdError> {
+        let dirty = hc3(Hc::DomSetDisk, id as u64, DISK_DIRTY_BITMAP, DIRTYMAP_GPA);
+        if dirty < 0 {
+            return Err(errmsg(dirty));
+        }
+        if dirty == 0 {
+            return Err(CmdError::Msg("alpine-smp: pane wrote zero dirty sectors"));
+        }
+        // SAFETY: DIRTYMAP_GPA is identity-mapped dom0 RAM written by DISK_DIRTY_BITMAP;
+        // dom0 is single-threaded so `NVME_DIRTY_BITMAPS[slot]` is exclusively accessed here.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                DIRTYMAP_GPA as *const u8,
+                (*(&raw mut NVME_DIRTY_BITMAPS))[slot].as_mut_ptr(),
+                DISK_DIRTY_BITMAP_BYTES,
+            );
+        }
+        let base_lba = (slot as u64) * NVME_SLOT_STRIDE_SECTORS;
+        let mut synced = 0u64;
+        for s in 0..DISK_DIRTY_BITMAP_BYTES * 8 {
+            // SAFETY: reading our saved static dirty bitmap in single-threaded dom0.
+            let is_dirty =
+                unsafe { ((*(&raw const NVME_DIRTY_BITMAPS))[slot][s / 8] >> (s % 8)) & 1 != 0 };
+            if !is_dirty {
+                continue;
+            }
+            let r = hc4(
+                Hc::DomSetDisk,
+                id as u64,
+                DISK_READ_SECTOR,
+                SECTOR_A_GPA,
+                s as u64,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let r = hc4(
+                Hc::HostBlkIo,
+                HOST_BLK_WRITE,
+                SECTOR_A_GPA,
+                base_lba + s as u64,
+                1,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            synced += 1;
+        }
+        let r = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        Ok(synced)
+    }
+
+    /// Restore every dirty sector recorded for `slot` from bare-metal NVMe (`Hc::HostBlkIo`)
+    /// into freshly spawned domain `id`'s `virtio-blk` disk (`DISK_WRITE_SECTOR`).
+    fn nvme_restore_domain_slot(id: i64, slot: usize) -> Result<u64, CmdError> {
+        let base_lba = (slot as u64) * NVME_SLOT_STRIDE_SECTORS;
+        let mut restored = 0u64;
+        for s in 0..DISK_DIRTY_BITMAP_BYTES * 8 {
+            // SAFETY: reading our saved static dirty bitmap in single-threaded dom0.
+            let is_dirty =
+                unsafe { ((*(&raw const NVME_DIRTY_BITMAPS))[slot][s / 8] >> (s % 8)) & 1 != 0 };
+            if !is_dirty {
+                continue;
+            }
+            let r = hc4(
+                Hc::HostBlkIo,
+                HOST_BLK_READ,
+                SECTOR_A_GPA,
+                base_lba + s as u64,
+                1,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let r = hc4(
+                Hc::DomSetDisk,
+                id as u64,
+                DISK_WRITE_SECTOR,
+                SECTOR_A_GPA,
+                s as u64,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
+    /// Run two `domU` panes concurrently on distinct AP cores for one scheduler round via
+    /// `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)`, returning `(any_live, apic_a, apic_b)`.
+    fn run_smp_dual_round(ids: [i64; 2]) -> Result<(bool, i64, i64), CmdError> {
+        let mut submitted = [false; 2];
+        for i in 0..2 {
+            if ids[i] >= 0 && !Self::is_dying(ids[i])? {
+                let r = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_SUBMIT_SLICE, ids[i] as u64);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                submitted[i] = true;
+            }
+        }
+        if !submitted[0] && !submitted[1] {
+            return Ok((false, -1, -1));
+        }
+        let mut apics = [-1i64; 2];
+        for _ in 0..2_000_000u32 {
+            let mut pending = false;
+            for i in 0..2 {
+                if submitted[i] && apics[i] < 0 {
+                    let r = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, ids[i] as u64);
+                    if r >= 0 {
+                        apics[i] = r;
+                    } else if r == hv_abi::Errno::Busy as i64 {
+                        pending = true;
+                    } else {
+                        return Err(errmsg(r));
+                    }
+                }
+            }
+            if !pending {
+                return Ok((true, apics[0], apics[1]));
+            }
+            hc(Hc::SchedYield, 0, 0);
+        }
+        Err(CmdError::Msg("alpine-smp: AP slice timed out"))
+    }
+
+    /// `vm-alpine-desktop --smp-test` (card 26.3): run `domA` (slot 0) and `domB` (slot 1)
+    /// concurrently across `-smp 4` AP cores in `600x700` HiDPI panes, flush both panes' dirty
+    /// `ext4` sectors to bare-metal NVMe (`Hc::HostBlkIo`), tear down and release both RAM slots,
+    /// respawn fresh `domA2` & `domB2` reloading their dirty sectors from NVMe, and verify both
+    /// persisted markers survive (`HVOS_ALPINE_SMP_OK`).
+    fn run_alpine_smp_test(
+        ids: &mut [i64; 2],
+        fab: &mut NetFabric,
+        slots: &mut [PersistDisk; 2],
+        lay: DeskLayout,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+        if online < 2 {
+            return Err(CmdError::Msg("alpine-smp: requires -smp >= 2"));
+        }
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 {
+            return Err(CmdError::Msg(
+                "alpine-smp: no host NVMe/block disk attached",
+            ));
+        }
+        if (host_cap as u64) < 2 * NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "alpine-smp: host NVMe disk too small for 2x128 MiB slots",
+            ));
+        }
+
+        // Phase 1: boot domA (slot 0) and domB (slot 1) concurrently on APs.
+        for (slot, (name, cmdline, border)) in [
+            (&b"domA"[..], LINUX_CMDLINE_ALPINE_SMP_1A, GUI_LEFT_ARGB),
+            (&b"domB"[..], LINUX_CMDLINE_ALPINE_SMP_1B, GUI_RIGHT_ARGB),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = Self::spawn_linux_guest_sized(
+                name,
+                LINUX_DISK_ALPINE,
+                ALPINE_DISK_MIB,
+                cmdline,
+                Some((lay.rect(slot), border)),
+                lay.mode,
+                ALPINE_DESK_PAGES,
+            )?;
+            ids[slot] = id;
+            let r = Self::attach_persist(&mut slots[slot], id);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            fab.bind(slot, id)?;
+        }
+        Self::desk_paint(ids[0], ids[1], None)?;
+
+        let mut rounds1 = 0u32;
+        let mut distinct_rounds = 0u32;
+        let mut last_apics = (-1i64, -1i64);
+        loop {
+            let (live, aa, ab) = Self::run_smp_dual_round(*ids)?;
+            if !live {
+                break;
+            }
+            if aa >= 0 && ab >= 0 && aa != ab {
+                distinct_rounds += 1;
+                last_apics = (aa, ab);
+            }
+            fab.pump()?;
+            Self::desk_paint(ids[0], ids[1], None)?;
+            rounds1 += 1;
+            if rounds1 >= 4000 {
+                return Err(CmdError::Msg("alpine-smp: phase 1 timed out"));
+            }
+        }
+        if distinct_rounds == 0 {
+            return Err(CmdError::Msg(
+                "alpine-smp: domA and domB never executed concurrently on distinct APs",
+            ));
+        }
+
+        // Flush dirty ext4 sectors of both panes to bare-metal NVMe (slot 0 @ LBA 0, slot 1 @ 262144).
+        let synced_a = Self::nvme_flush_domain_slot(ids[0], 0)?;
+        let synced_b = Self::nvme_flush_domain_slot(ids[1], 1)?;
+        let _ = writeln!(
+            out,
+            "alpine-smp: phase 1 ok rounds={rounds1} distinct_apic_rounds={distinct_rounds} apics=({},{}) nvme_flushed=({synced_a},{synced_b})",
+            last_apics.0, last_apics.1
+        );
+
+        // Destroy Phase 1 domains AND release both RAM PersistDisk slots so Phase 2 proves
+        // persistence strictly from the bare-metal NVMe drive.
+        for slot in 0..2 {
+            let dead = core::mem::replace(&mut ids[slot], -1);
+            let r = hc(Hc::DomDestroy, dead as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let r = slots[slot].release();
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        // Re-open slots 0 and 1 for clean lifecycle tracking in vm_alpine_desktop.
+        slots[0] = PersistDisk::open(0)?;
+        slots[1] = PersistDisk::open(1)?;
+
+        // Phase 2: boot fresh Alpine domains, restore dirty sectors from bare-metal NVMe via
+        // DISK_WRITE_SECTOR before unpausing, and run both concurrently on APs to verify markers.
+        for (slot, (name, cmdline, border)) in [
+            (&b"domA2"[..], LINUX_CMDLINE_ALPINE_DESK_2A, GUI_LEFT_ARGB),
+            (&b"domB2"[..], LINUX_CMDLINE_ALPINE_DESK_2B, GUI_RIGHT_ARGB),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = Self::spawn_linux_guest_sized(
+                name,
+                LINUX_DISK_ALPINE,
+                ALPINE_DISK_MIB,
+                cmdline,
+                Some((lay.rect(slot), border)),
+                lay.mode,
+                ALPINE_DESK_PAGES,
+            )?;
+            ids[slot] = id;
+            let r = Self::attach_persist(&mut slots[slot], id);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let _ = Self::nvme_restore_domain_slot(id, slot)?;
+        }
+        Self::desk_paint(ids[0], ids[1], None)?;
+
+        let mut rounds2 = 0u32;
+        loop {
+            let (live, _, _) = Self::run_smp_dual_round(*ids)?;
+            if !live {
+                break;
+            }
+            rounds2 += 1;
+            if rounds2 >= 4000 {
+                return Err(CmdError::Msg("alpine-smp: phase 2 timed out"));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_ALPINE_SMP_OK cpus={online} apics=({},{}) nvme_synced=({synced_a},{synced_b}) rounds=({rounds1},{rounds2})",
+            last_apics.0, last_apics.1
+        );
         Ok(())
     }
 

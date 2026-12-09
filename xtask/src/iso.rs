@@ -2767,6 +2767,62 @@ HVOS_EOF
     echo HVOS_ALPINE_DESK_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_smp=1a "*)
+    # Card 26.3 phase 1 (domA, left HiDPI pane, 10.0.2.15, slot 0 -> NVMe):
+    grep -qx 'ID=alpine' /etc/os-release || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    mount -o remount,rw / || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    while [ $i -lt 30 ] && [ ! -r /sys/class/graphics/fb0/virtual_size ]; do i=$((i+1)); sleep 1; done
+    echo "alpine-smp-1a: fb0=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo none)"
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    cat > /tmp/hvos-smp-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+HVOS_EOF
+    chmod +x /tmp/hvos-smp-udhcpc
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-smp-udhcpc || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    ifconfig eth0 | grep -q 'inet addr:10\.0\.2\.15' || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    echo ALPINE_PANE_A_PERSIST_OK > /var/hvos-alpine-pane.txt && sync || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    [ -x /bin/hvos-fbterm ] && /bin/hvos-fbterm --scale 2 --render-only "SMP Pane A (10.0.2.15)" >/dev/null 2>&1
+    echo HVOS_ALPINE_SMP_1A_OK
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_alpine_smp=1b "*)
+    # Card 26.3 phase 1 (domB, right HiDPI pane, 10.0.2.16, slot 1 -> NVMe):
+    grep -qx 'ID=alpine' /etc/os-release || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    mount -o remount,rw / || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    while [ $i -lt 30 ] && [ ! -r /sys/class/graphics/fb0/virtual_size ]; do i=$((i+1)); sleep 1; done
+    echo "alpine-smp-1b: fb0=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo none)"
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    cat > /tmp/hvos-smp-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+HVOS_EOF
+    chmod +x /tmp/hvos-smp-udhcpc
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-smp-udhcpc || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    ifconfig eth0 | grep -q 'inet addr:10\.0\.2\.16' || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    echo ALPINE_PANE_B_PERSIST_OK > /var/hvos-alpine-pane.txt && sync || { echo HVOS_ALPINE_SMP_GUEST_FAIL; exec sleep 3600; }
+    [ -x /bin/hvos-fbterm ] && /bin/hvos-fbterm --scale 2 --render-only "SMP Pane B (10.0.2.16)" >/dev/null 2>&1
+    echo HVOS_ALPINE_SMP_1B_OK
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_alpine_clock=1 "*)
     # Card 25.0: verify /etc/ssl/certs/ca-certificates.crt is non-empty and wall-clock
     # year (synced from host UTC via hvos_epoch=) is >= 2026.

@@ -137,7 +137,8 @@ static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
 static HHDM: AtomicU64 = AtomicU64::new(0);
 static SVM_MAX_ASIDS: AtomicU32 = AtomicU32::new(2);
 static SVM_FLUSH_BY_ASID: AtomicBool = AtomicBool::new(false);
-static SMP_READY_QUEUE: IrqSpinLock<Vec<Box<crate::domain::Domain>>> = IrqSpinLock::new(Vec::new());
+static SMP_READY_QUEUE: IrqSpinLock<Vec<(Box<crate::domain::Domain>, Option<u32>)>> =
+    IrqSpinLock::new(Vec::new());
 static SMP_IN_FLIGHT: IrqSpinLock<Vec<u32>> = IrqSpinLock::new(Vec::new());
 
 #[repr(C)]
@@ -288,9 +289,11 @@ fn ap_scheduler_loop(hhdm: u64) -> ! {
                 Some(q.remove(0))
             }
         };
-        if let Some(mut dom) = next {
+        if let Some((mut dom, max_preempts)) = next {
             let id = dom.id;
-            let _ = crate::sched::run_to_end(hhdm, &mut dom, None);
+            if !crate::sched::run_to_end(hhdm, &mut dom, max_preempts) {
+                dom.state = hv_abi::DomState::Paused;
+            }
             {
                 let mut t = crate::domain::TABLE.lock();
                 t.doms.push(*dom);
@@ -518,19 +521,22 @@ pub fn prepare_asid(d: &mut crate::domain::Domain) -> (u32, u32) {
 }
 
 /// Submit a ready domain for concurrent execution on an idle AP (or synchronously on BSP
-/// when running single-core `-smp 1`).
-pub fn submit_domain(hhdm: u64, mut dom: crate::domain::Domain) {
+/// when running single-core `-smp 1`). `max_preempts = None` runs to completion; `Some(n)` runs
+/// one preemption-budgeted slice (like `DomUnpause`).
+pub fn submit_domain(hhdm: u64, mut dom: crate::domain::Domain, max_preempts: Option<u32>) {
     let ap_svm_ready = PER_CPU[1..]
         .iter()
         .any(|c| c.online.load(Ordering::Acquire) && c.svm_enabled.load(Ordering::Acquire));
     if !ap_svm_ready {
-        let _ = crate::sched::run_to_end(hhdm, &mut dom, None);
+        if !crate::sched::run_to_end(hhdm, &mut dom, max_preempts) {
+            dom.state = hv_abi::DomState::Paused;
+        }
         crate::domain::TABLE.lock().doms.push(dom);
         return;
     }
     let id = dom.id;
     SMP_IN_FLIGHT.lock().push(id);
-    SMP_READY_QUEUE.lock().push(Box::new(dom));
+    SMP_READY_QUEUE.lock().push((Box::new(dom), max_preempts));
     for cpu in &PER_CPU[1..] {
         if cpu.online.load(Ordering::Acquire) && cpu.svm_enabled.load(Ordering::Acquire) {
             let apic = cpu.apic_id.load(Ordering::Relaxed) as u8;

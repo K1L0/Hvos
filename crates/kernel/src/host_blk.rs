@@ -13,7 +13,8 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
 use hv_abi::Errno;
-use spin::Mutex;
+
+use crate::smp::IrqSpinLock;
 
 const VIRTIO_VENDOR: u32 = 0x1AF4;
 /// Legacy (transitional) `virtio-blk` PCI device ID.
@@ -80,7 +81,7 @@ struct HostBlk {
 // and are only dereferenced while holding the `DISK` mutex.
 unsafe impl Send for HostBlk {}
 
-static DISK: Mutex<Option<HostBlk>> = Mutex::new(None);
+static DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
 
 /// Whether a host block backend (NVMe or `virtio-blk`) was found and initialised.
 pub fn present() -> bool {

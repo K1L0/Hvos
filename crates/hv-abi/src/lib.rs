@@ -254,6 +254,9 @@ pub const DISK_SLOTS: u64 = 4;
 /// `Hc::DomSetDisk` op (card 22.2): copy 512-byte sector `r10` of the target's frame-backed disk
 /// to the caller's GPA in `rdx`. Returns 512. `Inval` for no owned disk or a sector past its end.
 pub const DISK_READ_SECTOR: u64 = 7;
+/// `Hc::DomSetDisk` op (card 26.3): copy 512-byte sector from caller's GPA in `rdx` into sector
+/// `r10` of the target's frame-backed disk (used for NVMe persistence restore). Returns 512.
+pub const DISK_WRITE_SECTOR: u64 = 8;
 /// Size of the dirty bitset: 262144 sectors (128 MiB, the largest disk) / 8.
 pub const DISK_DIRTY_BITMAP_BYTES: usize = 32768;
 /// Maximum number of CPUs reported by `Hc::SmpInfo`.
@@ -444,8 +447,11 @@ pub struct LinuxLoadReq {
 /// ready queue so an idle Application Processor runs it concurrently.
 pub const SMP_RUN_SUBMIT: u64 = 0;
 /// `Hc::DomSmpRun` (`rdi`) operation: poll whether a submitted domain (`rsi = dom_id`) has
-/// finished; returns `Err(Again)` while running, or `Ok(last_apic_id)` once complete.
+/// finished; returns `Err(Busy)` while running, or `Ok(last_apic_id)` once complete.
 pub const SMP_RUN_POLL: u64 = 1;
+/// `Hc::DomSmpRun` (`rdi`) operation: submit a built `Ready` domain (`rsi = dom_id`) to run one
+/// preemption-budgeted slice (`UNPAUSE_PREEMPT_BUDGET`) on an idle AP concurrently.
+pub const SMP_RUN_SUBMIT_SLICE: u64 = 2;
 
 #[cfg(test)]
 mod linux_abi_tests {

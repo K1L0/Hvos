@@ -301,6 +301,22 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             .map_err(|_| Errno::Fault)?;
         return Ok(512);
     }
+    if op == hv_abi::DISK_WRITE_SECTOR {
+        // Card 26.3: restore a 512-byte sector from dom0 (e.g. read from NVMe) into a guest's disk.
+        let sector = dom.vcpu.regs.r10;
+        let (ptr, len) = d.virtio.blk.image().ok_or(Errno::Inval)?;
+        let off = sector.checked_mul(512).ok_or(Errno::Inval)?;
+        if off.saturating_add(512) > len as u64 {
+            return Err(Errno::Inval);
+        }
+        let mut bytes = [0u8; 512];
+        gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, arg, &mut bytes)
+            .map_err(|_| Errno::Fault)?;
+        // SAFETY: `image()` is `len` valid writable bytes owned by the target's disk frames, and
+        // `off + 512 <= len` was checked above.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(off as usize), 512) };
+        return Ok(512);
+    }
     let count = |d: &Domain| d.virtio.blk.dirty().count().min(i64::MAX as u64);
     match op {
         hv_abi::DISK_SET_WRITABLE if arg <= 1 => {
@@ -334,8 +350,8 @@ struct DiskSlot {
     owner: u32,
 }
 
-static DISK_SLOT_TABLE: spin::Mutex<[Option<DiskSlot>; hv_abi::DISK_SLOTS as usize]> =
-    spin::Mutex::new([const { None }; hv_abi::DISK_SLOTS as usize]);
+static DISK_SLOT_TABLE: crate::smp::IrqSpinLock<[Option<DiskSlot>; hv_abi::DISK_SLOTS as usize]> =
+    crate::smp::IrqSpinLock::new([const { None }; hv_abi::DISK_SLOTS as usize]);
 
 /// `DISK_PERSIST` / `DISK_ATTACH` / `DISK_RELEASE` (card 22.1) with the domain table locked.
 fn disk_slot_op(t: &mut crate::domain::DomTable, target: u32, op: u64, arg: u64) -> HvResult {
@@ -1101,7 +1117,7 @@ fn dom_smp_run(hhdm: u64, dom: &mut Domain) -> HvResult {
     let op = dom.vcpu.regs.rdi;
     let id = domid_arg(dom.vcpu.regs.rsi)?;
     match op {
-        hv_abi::SMP_RUN_SUBMIT => {
+        hv_abi::SMP_RUN_SUBMIT | hv_abi::SMP_RUN_SUBMIT_SLICE => {
             let mut child = {
                 let mut t = TABLE.lock();
                 let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
@@ -1112,17 +1128,22 @@ fn dom_smp_run(hhdm: u64, dom: &mut Domain) -> HvResult {
                 t.doms.remove(pos)
             };
             child.state = hv_abi::DomState::Running;
-            crate::smp::submit_domain(hhdm, child);
+            let budget = if op == hv_abi::SMP_RUN_SUBMIT_SLICE {
+                Some(UNPAUSE_PREEMPT_BUDGET)
+            } else {
+                None
+            };
+            crate::smp::submit_domain(hhdm, child, budget);
             Ok(0)
         }
         hv_abi::SMP_RUN_POLL => {
             {
                 let t = TABLE.lock();
                 if let Some(d) = t.doms.iter().find(|d| d.id == id) {
-                    return if d.status != Status::Ready {
+                    return if d.state != hv_abi::DomState::Running {
                         Ok(d.last_apic_id as u64)
                     } else {
-                        Err(Errno::Inval)
+                        Err(Errno::Busy)
                     };
                 }
             }
