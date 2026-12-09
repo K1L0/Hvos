@@ -9,7 +9,7 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("--help") | Some("help") => {
             println!(
-                "usage: cargo xtask <iso|build-linux-guest|build-alpine-guest|test-qemu|shell|dom0-shell>"
+                "usage: cargo xtask <iso|build-linux-guest|build-alpine-guest|test-qemu|shell|dom0-shell|live-gui>"
             );
         }
         Some("test-qemu") => {
@@ -22,6 +22,10 @@ fn main() {
         }
         Some("dom0-shell") => {
             let code = shell::run_dom0(&args[1..]);
+            std::process::exit(code);
+        }
+        Some("live-gui") => {
+            let code = qemu::run_live_gui(&args[1..]);
             std::process::exit(code);
         }
         Some("build-linux-guest") => {

@@ -45,6 +45,14 @@ cargo xtask iso --dom0-shell
 
 ## 3. Booting & QEMU Modes
 
+### Interactive Graphical Desktop (`cargo xtask live-gui`)
+
+```bash
+cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]
+```
+
+Builds `target/hvos.iso` if missing (or when `--build` is passed), starts the SLIRP `HttpResponder` + `target/qemu-test/livegui-persist.img`, launches QEMU with `-display gtk,gl=off` (or `-vnc :0` with `--vnc`) and `-serial mon:stdio`, and automatically injects `vm-alpine-desktop --persist --font-scale <N>` (omitting `--persist` when `--no-persist` is passed).
+
 ### Interactive Serial Shell (`cargo xtask dom0-shell`)
 
 ```bash
@@ -150,7 +158,7 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `vm-alpine-clock-test`: boot a 192 MiB Alpine domain on slot 0 (128 MiB ext4), verify `/etc/ssl/certs/ca-certificates.crt` is non-empty and `date +%Y >= 2026` (synced from host UTC via `hvos_epoch=`), print `HVOS_ALPINE_CLOCK_OK`, and free the slot.
 - `vm-alpine-https-test`: boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink, lease via `udhcpc`, and verify TLS 1.3 against `https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz` (prints `HVOS_ALPINE_HTTPS_OK` or `HVOS_ALPINE_HTTPS_SKIP_OFFLINE`), then free the slot.
 - `vm-alpine-upstream-apk-test`: boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink, install `curl`, `htop`, `tmux` from upstream HTTPS (or `hvos-hello` from `10.0.2.100` when offline), reboot a second domain onto slot 0 to verify persistence, print `HVOS_ALPINE_UPSTREAM_APK_OK` (or `_OFFLINE_OK`), and free the slot.
-- `vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test]`: persistent networked HiDPI Alpine Linux desktop with two panes (`domA` `10.0.2.15` slot 0, `domB` `10.0.2.16` slot 1), `1:1` native-aspect scanouts, `NetSwitch` + SLIRP uplink, and 128 MiB ext4 disks.
+- `vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test | --workstation-test]`: persistent networked HiDPI Alpine Linux desktop with two panes (`domA` `10.0.2.15` slot 0, `domB` `10.0.2.16` slot 1), `1:1` native-aspect scanouts, `NetSwitch` + SLIRP uplink, and 128 MiB ext4 disks; `--workstation-test` verifies dual `600x700` HiDPI `hvos-fbterm` panes (`tmux`/`htop` or offline fallback) with zero leaked frames.
 
 ### Graphics, Compositor & Framebuffer Terminals
 - `win-layout <full|tile>`: set viewport placement for the next graphical guest (`tile` places at `(40, 60, 580, 680)` with a blue trust border).

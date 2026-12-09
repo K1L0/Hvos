@@ -584,6 +584,198 @@ fn read_log(path: &str) -> String {
 /// Returns a `Result`. The child is always killed and reaped before
 /// returning. On failure the caller is expected to print the missing /
 /// forbidden strings, the last 40 log lines, and the log path.
+/// Options for `cargo xtask live-gui` (card 25.3).
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiveGuiOpts {
+    pub vnc: bool,
+    pub font_scale: u8,
+    pub persist: bool,
+    pub kvm: bool,
+    pub build: bool,
+    pub dry_run: bool,
+    pub help: bool,
+}
+
+pub fn parse_live_gui_args(args: &[String]) -> Result2<LiveGuiOpts, String> {
+    let mut vnc = false;
+    let mut font_scale = 2u8;
+    let mut persist = true;
+    let mut no_kvm = false;
+    let mut build = false;
+    let mut dry_run = false;
+    let mut help = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => help = true,
+            "--gtk" => vnc = false,
+            "--vnc" => vnc = true,
+            "--persist" => persist = true,
+            "--no-persist" => persist = false,
+            "--no-kvm" => no_kvm = true,
+            "--build" => build = true,
+            "--dry-run" => dry_run = true,
+            "--font-scale" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--font-scale requires 1 or 2".into());
+                }
+                match args[i].as_str() {
+                    "1" => font_scale = 1,
+                    "2" => font_scale = 2,
+                    other => {
+                        return Err(format!("invalid --font-scale: {other} (expected 1 or 2)"));
+                    }
+                }
+            }
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 1;
+    }
+    let kvm = !no_kvm
+        && fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok();
+    Ok(LiveGuiOpts {
+        vnc,
+        font_scale,
+        persist,
+        kvm,
+        build,
+        dry_run,
+        help,
+    })
+}
+
+fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-M".into(),
+        "q35".into(),
+        "-m".into(),
+        "512M".into(),
+        "-rtc".into(),
+        "base=utc".into(),
+        "-smp".into(),
+        "1".into(),
+        "-no-reboot".into(),
+        "-serial".into(),
+        "mon:stdio".into(),
+        "-device".into(),
+        "isa-debug-exit,iobase=0xf4,iosize=0x04".into(),
+        "-cdrom".into(),
+        "target/hvos.iso".into(),
+        "-netdev".into(),
+        format!("user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:127.0.0.1:{http_port}"),
+        "-device".into(),
+        "virtio-net-pci,netdev=net0,disable-modern=on".into(),
+        "-drive".into(),
+        format!("file={persist_path},if=none,id=persist0,format=raw"),
+        "-device".into(),
+        "virtio-blk-pci,drive=persist0,disable-modern=on".into(),
+    ];
+    if opts.vnc {
+        args.push("-vnc".into());
+        args.push(":0".into());
+    } else {
+        args.push("-display".into());
+        args.push("gtk,gl=off".into());
+    }
+    if opts.kvm {
+        args.extend(["-accel", "kvm", "-cpu", "host"].map(String::from));
+    }
+    args
+}
+
+/// `cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]`:
+/// launch the interactive dual-pane HiDPI Alpine Linux desktop with SLIRP uplink and persistent storage.
+pub fn run_live_gui(args: &[String]) -> i32 {
+    let opts = match parse_live_gui_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    if opts.help {
+        println!(
+            "usage: cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]"
+        );
+        return 0;
+    }
+    let persist_flag = if opts.persist { " --persist" } else { "" };
+    let cmd_line = format!(
+        "vm-alpine-desktop{persist_flag} --font-scale {}",
+        opts.font_scale
+    );
+    if opts.dry_run {
+        let qargs = live_gui_qemu_args(&opts, 0, "target/qemu-test/livegui-persist.img");
+        println!("qemu-system-x86_64 {}", qargs.join(" "));
+        println!("auto-cmd: {cmd_line}");
+        return 0;
+    }
+    if opts.build || !std::path::Path::new("target/hvos.iso").exists() {
+        let iso_code = crate::iso::run(&["--dom0-shell".to_string()]);
+        if iso_code != 0 {
+            return iso_code;
+        }
+    }
+    let log_dir = "target/qemu-test";
+    if let Err(e) = fs::create_dir_all(log_dir) {
+        eprintln!("failed to create {log_dir}: {e}");
+        return 1;
+    }
+    let persist_path = format!("{log_dir}/livegui-persist.img");
+    if let Err(e) = create_persist_image(&persist_path) {
+        eprintln!("failed to create {persist_path}: {e}");
+        return 1;
+    }
+    let _responder = match HttpResponder::start() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("failed to start HttpResponder: {e}");
+            return 1;
+        }
+    };
+    let qargs = live_gui_qemu_args(&opts, _responder.port, &persist_path);
+    println!("launching live-gui ({cmd_line}); Ctrl+Alt+Q exits desktop, Ctrl-A X stops QEMU");
+    let mut child = match Command::new("qemu-system-x86_64")
+        .args(&qargs)
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("failed to spawn qemu-system-x86_64: {e}");
+            return 1;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = stdin.write_all(format!("\r\r\r{cmd_line}\n").as_bytes());
+            let _ = stdin.flush();
+            let mut buf = [0u8; 256];
+            let mut host_in = std::io::stdin();
+            while let Ok(n) = host_in.read(&mut buf) {
+                if n == 0 || stdin.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let _ = stdin.flush();
+            }
+        });
+    }
+    match child.wait() {
+        Ok(s) if s.success() || s.code() == Some(33) => 0,
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("error waiting for qemu: {e}");
+            1
+        }
+    }
+}
+
 pub fn run(opts: &Opts) -> Result {
     let log_dir = "target/qemu-test";
     fs::create_dir_all(log_dir).expect("failed to create target/qemu-test");
@@ -764,6 +956,33 @@ mod tests {
     fn rejects_unknown_or_trailing_escape() {
         assert!(decode_input("\\t").is_err());
         assert!(decode_input("abc\\").is_err());
+    }
+
+    #[test]
+    fn live_gui_parses_defaults_and_flags() {
+        let def = super::parse_live_gui_args(&[]).unwrap();
+        assert!(!def.vnc);
+        assert_eq!(def.font_scale, 2);
+        assert!(def.persist);
+        assert!(!def.dry_run);
+
+        let vnc = super::parse_live_gui_args(&[
+            "--vnc".into(),
+            "--font-scale".into(),
+            "1".into(),
+            "--no-persist".into(),
+            "--no-kvm".into(),
+            "--dry-run".into(),
+        ])
+        .unwrap();
+        assert!(vnc.vnc);
+        assert_eq!(vnc.font_scale, 1);
+        assert!(!vnc.persist);
+        assert!(!vnc.kvm);
+        assert!(vnc.dry_run);
+
+        assert!(super::parse_live_gui_args(&["--font-scale".into(), "3".into()]).is_err());
+        assert!(super::parse_live_gui_args(&["--bogus".into()]).is_err());
     }
 
     #[test]

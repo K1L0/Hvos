@@ -362,6 +362,10 @@ static LINUX_CMDLINE_ALPINE_HTTPS: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 /// (or `hvos-hello` from local `10.0.2.100` if offline); phase 2 verifies reboot persistence.
 static LINUX_CMDLINE_ALPINE_UPK_1: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_upk=1";
 static LINUX_CMDLINE_ALPINE_UPK_2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_upk=2";
+/// `hvos_alpine_ws=a|b` (card 25.3): dual-pane HiDPI Alpine workstation test (`tmux`/`htop` or
+/// `uname`/`top` offline fallback rendered inside 600x700 `hvos-fbterm --scale 2` panes).
+static LINUX_CMDLINE_ALPINE_WS_A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_ws=a";
+static LINUX_CMDLINE_ALPINE_WS_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_ws=b";
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
@@ -1161,8 +1165,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-alpine-desktop",
-        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot with zero leaked frames",
+        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test | --workstation-test]",
+        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot; --workstation-test verifies dual 600x700 HiDPI hvos-fbterm panes (tmux/htop or offline fallback) with zero leaked frames",
     },
     CmdSpec {
         name: "vm-alpine-clock-test",
@@ -4902,13 +4906,14 @@ impl Dom0Backend {
     /// 64 MiB `ext4` disks.
     fn vm_alpine_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         let (args, font2) = Self::split_font_scale(args)?;
-        let (selftest, persist) = match args {
-            [] => (false, false),
-            ["--persist"] => (false, true),
-            ["--self-test"] => (true, true),
+        let (selftest, wstest, persist) = match args {
+            [] => (false, false, false),
+            ["--persist"] => (false, false, true),
+            ["--self-test"] => (true, false, true),
+            ["--workstation-test"] => (false, true, true),
             _ => return Err(CmdError::Usage),
         };
-        let lay = DeskLayout::native(font2)?;
+        let lay = DeskLayout::native(font2 || wstest)?;
         let mut ids = [-1i64; 2];
         let mut slots = if persist {
             Some([PersistDisk::open(0)?, PersistDisk::open(1)?])
@@ -4920,7 +4925,7 @@ impl Dom0Backend {
             Ok(()) => {
                 let _ = writeln!(out, "alpine-desktop: host uplink enabled");
             }
-            Err(CmdError::Msg(m)) if !selftest => {
+            Err(CmdError::Msg(m)) if !selftest && !wstest => {
                 let _ = writeln!(out, "alpine-desktop: no host uplink ({m})");
             }
             Err(e) => {
@@ -4930,7 +4935,9 @@ impl Dom0Backend {
                 return Err(e);
             }
         }
-        let res = if selftest {
+        let res = if wstest {
+            Self::run_alpine_workstation_test(&mut ids, &mut fab, slots.as_mut().unwrap(), lay, out)
+        } else if selftest {
             Self::run_alpine_desktop_self_test(
                 &mut ids,
                 &mut fab,
@@ -4976,11 +4983,89 @@ impl Dom0Backend {
         if let Some(e) = destroy_err.or(close_err) {
             return Err(e);
         }
-        if selftest {
+        if wstest {
+            let _ = writeln!(out, "HVOS_ALPINE_WORKSTATION_OK");
+        } else if selftest {
             let _ = writeln!(out, "HVOS_ALPINE_DESKTOP_OK");
         } else {
             let _ = writeln!(out, "alpine-desktop: exited");
         }
+        Ok(())
+    }
+
+    fn run_alpine_workstation_test(
+        ids: &mut [i64; 2],
+        fab: &mut NetFabric,
+        slots: &mut [PersistDisk; 2],
+        lay: DeskLayout,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        let (w, h) = lay
+            .mode
+            .ok_or(CmdError::Msg("alpine-ws: no native scanout mode"))?;
+        for (slot, (name, cmdline, border)) in [
+            (&b"domA"[..], LINUX_CMDLINE_ALPINE_WS_A, GUI_LEFT_ARGB),
+            (&b"domB"[..], LINUX_CMDLINE_ALPINE_WS_B, GUI_RIGHT_ARGB),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = Self::spawn_linux_guest_sized(
+                name,
+                LINUX_DISK_ALPINE,
+                ALPINE_DISK_MIB,
+                cmdline,
+                Some((lay.rect(slot), border)),
+                lay.mode,
+                ALPINE_DESK_PAGES,
+            )?;
+            ids[slot] = id;
+            let r = Self::attach_persist(&mut slots[slot], id);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            fab.bind(slot, id)?;
+        }
+        Self::desk_paint(ids[0], ids[1], None)?;
+        let mut slices = 0u32;
+        loop {
+            fab.pump()?;
+            let mut live = false;
+            for id in *ids {
+                if Self::is_dying(id)? {
+                    continue;
+                }
+                live = true;
+                let r = hc(Hc::DomUnpause, id as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            if !live {
+                break;
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                return Err(CmdError::Msg("alpine-ws: guests never powered off"));
+            }
+        }
+        let px0 = Self::flushed_px(ids[0])?;
+        let px1 = Self::flushed_px(ids[1])?;
+        if px0 == 0 || px1 == 0 {
+            return Err(CmdError::Msg(
+                "alpine-ws: pane flushed 0 pixels in 1:1 HiDPI mode",
+            ));
+        }
+        let (Some(ga), Some(gb)) = (fab.sw.gateway_stats(0), fab.sw.gateway_stats(1)) else {
+            return Err(CmdError::Msg("alpine-ws: switch ports vanished"));
+        };
+        if ga.dhcp_acks == 0 || gb.dhcp_acks == 0 {
+            return Err(CmdError::Msg("alpine-ws: a domain got no DHCP lease"));
+        }
+        let _ = writeln!(
+            out,
+            "alpine-ws: {w}x{h} HiDPI panes flushed px=({px0},{px1}) in {slices} slices"
+        );
         Ok(())
     }
 

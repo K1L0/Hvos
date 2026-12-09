@@ -2884,6 +2884,76 @@ HVOS_EOF
     echo HVOS_ALPINE_UPK_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_ws=a "*)
+    # Card 25.3 workstation test (domA, left 600x700 HiDPI pane): lease via udhcpc,
+    # run tmux if WAN/cached is available (or sh/uname offline), render in hvos-fbterm --scale 2,
+    # flush DRM dumb buffer, and power off cleanly.
+    mount -o remount,rw / || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    cat > /tmp/hvos-ws-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+for r in $router; do
+  route add default gw "$r" dev "$interface"
+  break
+done
+: > /etc/resolv.conf
+for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+HVOS_EOF
+    chmod +x /tmp/hvos-ws-udhcpc
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-ws-udhcpc || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    if command -v tmux >/dev/null 2>&1 || (timeout 8 wget -T 5 --spider https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz >/dev/null 2>&1 && apk update && apk add tmux); then
+      tmux -V > /var/hvos-ws-a.txt 2>&1 || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    else
+      uname -a > /var/hvos-ws-a.txt 2>&1
+    fi
+    /bin/hvos-fbterm --scale 2 --render-only || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_ALPINE_WS_A_OK
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_alpine_ws=b "*)
+    # Card 25.3 workstation test (domB, right 600x700 HiDPI pane): lease via udhcpc,
+    # run htop if WAN/cached is available (or top -b -n 1 offline), render in hvos-fbterm --scale 2,
+    # flush DRM dumb buffer, and power off cleanly.
+    mount -o remount,rw / || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    cat > /tmp/hvos-ws-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+for r in $router; do
+  route add default gw "$r" dev "$interface"
+  break
+done
+: > /etc/resolv.conf
+for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+HVOS_EOF
+    chmod +x /tmp/hvos-ws-udhcpc
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-ws-udhcpc || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    if command -v htop >/dev/null 2>&1 || (timeout 8 wget -T 5 --spider https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz >/dev/null 2>&1 && apk update && apk add htop); then
+      htop --version > /var/hvos-ws-b.txt 2>&1 || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    else
+      top -b -n 1 | head -5 > /var/hvos-ws-b.txt 2>&1
+    fi
+    /bin/hvos-fbterm --scale 2 --render-only || { echo HVOS_ALPINE_WS_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_ALPINE_WS_B_OK
+    sync
+    exec poweroff -f
+    ;;
 esac
 "#;
 
