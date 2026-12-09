@@ -57,6 +57,8 @@ mod sched;
 #[cfg(feature = "shell")]
 mod shell;
 #[cfg(not(test))]
+mod smp;
+#[cfg(not(test))]
 mod uart16550;
 #[cfg(not(test))]
 mod virtio;
@@ -242,6 +244,7 @@ pub extern "C" fn _start() -> ! {
     // Phase 2 (SVM): probe and enable. Never panics when SVM is unsupported
     // or disabled by firmware (prints a skip message and returns).
     cpuid::host_init();
+    smp::init(hhdm.offset, boot::RSDP.response().map(|r| r.address as u64));
     hv::phase2(hhdm.offset);
     host_net::init(hhdm.offset);
     host_blk::init(hhdm.offset);

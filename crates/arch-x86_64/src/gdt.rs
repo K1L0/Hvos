@@ -70,6 +70,51 @@ pub fn init() {
     }
 }
 
+/// Maximum number of AP GDT/TSS slots (matches `acpi::MAX_CPUS`).
+const MAX_AP_CPUS: usize = 32;
+const AP_DF_STACK_SIZE: usize = 4096 * 2;
+
+#[repr(align(16))]
+#[allow(dead_code)]
+struct ApDfStack([u8; AP_DF_STACK_SIZE]);
+
+static mut AP_DF_STACKS: [ApDfStack; MAX_AP_CPUS] =
+    [const { ApDfStack([0; AP_DF_STACK_SIZE]) }; MAX_AP_CPUS];
+static mut AP_TSS: [TaskStateSegment; MAX_AP_CPUS] =
+    [const { TaskStateSegment::new() }; MAX_AP_CPUS];
+static mut AP_GDT: [GlobalDescriptorTable; MAX_AP_CPUS] =
+    [const { GlobalDescriptorTable::new() }; MAX_AP_CPUS];
+
+/// Initialize and load a dedicated GDT, TSS, and double-fault IST stack for AP `cpu_id`.
+///
+/// # Safety
+///
+/// Must be called at most once per unique `cpu_id` (`1..MAX_AP_CPUS`) on that AP.
+pub unsafe fn init_ap(cpu_id: usize) {
+    if cpu_id == 0 || cpu_id >= MAX_AP_CPUS {
+        return;
+    }
+    // SAFETY: each AP owns its exclusive `cpu_id` slot in `AP_DF_STACKS`, `AP_TSS`, and `AP_GDT`,
+    // and APs are brought up sequentially by the BSP.
+    unsafe {
+        let df_base = &raw const AP_DF_STACKS[cpu_id] as u64;
+        AP_TSS[cpu_id].interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
+            VirtAddr::new(df_base + AP_DF_STACK_SIZE as u64);
+        let tss_ref: &'static TaskStateSegment = &*(&raw const AP_TSS[cpu_id]);
+        let gdt = &mut *(&raw mut AP_GDT[cpu_id]);
+        let code = gdt.append(Descriptor::kernel_code_segment());
+        let data = gdt.append(Descriptor::kernel_data_segment());
+        let tss = gdt.append(Descriptor::tss_segment(tss_ref));
+        let gdt_ref: &'static GlobalDescriptorTable = &*(&raw const AP_GDT[cpu_id]);
+        gdt_ref.load();
+        CS::set_reg(code);
+        SS::set_reg(data);
+        DS::set_reg(data);
+        ES::set_reg(data);
+        load_tss(tss);
+    }
+}
+
 /// Return true if `rsp` lies inside `DF_STACK`'s address range.
 ///
 /// Used by the double-fault handler to prove the IST stack was used.

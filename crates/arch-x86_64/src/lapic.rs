@@ -20,11 +20,18 @@ const IA32_APIC_BASE: u32 = 0x1B;
 const APIC_GLOBAL_ENABLE: u64 = 1 << 11;
 const APIC_PHYS: u64 = 0xFEE0_0000;
 
+const REG_ID: usize = 0x020;
 const REG_EOI: usize = 0x0B0;
 const REG_SVR: usize = 0x0F0;
+const REG_ICR_LO: usize = 0x300;
+const REG_ICR_HI: usize = 0x310;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_TIMER_INIT: usize = 0x380;
 const REG_TIMER_DIV: usize = 0x3E0;
+
+const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+const ICR_INIT_ASSERT: u32 = 0x0000_4500;
+const ICR_SIPI_ASSERT: u32 = 0x0000_4600;
 
 const LVT_MASKED: u32 = 1 << 16;
 const LVT_PERIODIC: u32 = 1 << 17;
@@ -32,12 +39,60 @@ const LVT_PERIODIC: u32 = 1 << 17;
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static BASE: AtomicU64 = AtomicU64::new(0);
 
+fn read(hhdm: u64, reg: usize) -> u32 {
+    let p = (hhdm + APIC_PHYS + reg as u64) as *const u32;
+    // SAFETY: the xAPIC MMIO page at physical 0xFEE00000 is mapped through the HHDM;
+    // `reg` is a 16-byte aligned register offset within the page.
+    unsafe { core::ptr::read_volatile(p) }
+}
+
 fn write(hhdm: u64, reg: usize, v: u32) {
     let p = (hhdm + APIC_PHYS + reg as u64) as *mut u32;
     // SAFETY: the xAPIC MMIO page at physical 0xFEE00000 is covered by the
     // bootloader's HHDM; `reg` is a 16-byte aligned register offset within the
     // page, so the 32-bit volatile access is aligned and in bounds.
     unsafe { core::ptr::write_volatile(p, v) };
+}
+
+/// Enable this CPU's xAPIC (global enable + SVR) without starting the periodic timer.
+pub fn enable_apic(hhdm: u64) {
+    map_mmio(hhdm);
+    // SAFETY: IA32_APIC_BASE (0x1B) exists on every x86-64 CPU with an APIC.
+    unsafe {
+        let v = rdmsr(IA32_APIC_BASE);
+        wrmsr(IA32_APIC_BASE, v | APIC_GLOBAL_ENABLE);
+    }
+    write(hhdm, REG_SVR, 0x100 | SPURIOUS_VECTOR as u32);
+}
+
+/// Read the calling CPU's 8-bit xAPIC ID.
+pub fn id(hhdm: u64) -> u8 {
+    (read(hhdm, REG_ID) >> 24) as u8
+}
+
+fn wait_icr_idle(hhdm: u64) {
+    for _ in 0..1_000_000 {
+        if read(hhdm, REG_ICR_LO) & ICR_DELIVERY_PENDING == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Send an INIT IPI to target `apic_id`.
+pub fn send_init(hhdm: u64, apic_id: u8) {
+    wait_icr_idle(hhdm);
+    write(hhdm, REG_ICR_HI, (apic_id as u32) << 24);
+    write(hhdm, REG_ICR_LO, ICR_INIT_ASSERT);
+    wait_icr_idle(hhdm);
+}
+
+/// Send a Startup IPI (SIPI) to target `apic_id` starting at real-mode page `vector << 12`.
+pub fn send_sipi(hhdm: u64, apic_id: u8, vector: u8) {
+    wait_icr_idle(hhdm);
+    write(hhdm, REG_ICR_HI, (apic_id as u32) << 24);
+    write(hhdm, REG_ICR_LO, ICR_SIPI_ASSERT | (vector as u32));
+    wait_icr_idle(hhdm);
 }
 
 /// Enable the xAPIC and start the periodic timer on [`TIMER_VECTOR`].
@@ -88,7 +143,7 @@ pub(crate) fn on_tick() {
 /// ranges, so the APIC page is usually absent: add a 2 MiB uncached mapping in the
 /// (already present) page directory. Only the L2 entry is filled in; if an upper
 /// level is missing we give up and let the first access fault visibly.
-fn map_mmio(hhdm: u64) {
+pub fn map_mmio(hhdm: u64) {
     const P: u64 = 1;
     const RW: u64 = 1 << 1;
     const PWT: u64 = 1 << 3;

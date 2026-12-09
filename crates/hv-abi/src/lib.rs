@@ -43,6 +43,7 @@ pub enum Hc {
     HostBlkIo = 38,
     DomSetDisk = 39,
     DomGpuMode = 40,
+    SmpInfo = 41,
 }
 
 impl Hc {
@@ -77,6 +78,7 @@ impl Hc {
             38 => Self::HostBlkIo,
             39 => Self::DomSetDisk,
             40 => Self::DomGpuMode,
+            41 => Self::SmpInfo,
             _ => return None,
         })
     }
@@ -252,6 +254,8 @@ pub const DISK_SLOTS: u64 = 4;
 pub const DISK_READ_SECTOR: u64 = 7;
 /// Size of the dirty bitset: 262144 sectors (128 MiB, the largest disk) / 8.
 pub const DISK_DIRTY_BITMAP_BYTES: usize = 32768;
+/// Maximum number of CPUs reported by `Hc::SmpInfo`.
+pub const SMP_MAX_CPUS: usize = 32;
 
 /// `Hc::DomSetFocus` op (rsi): make `rdi` the focused domain (`FOCUS_NONE` clears focus).
 pub const FOCUS_SET: u64 = 0;
@@ -460,7 +464,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostBlkIo as u64, 38);
         assert_eq!(Hc::from_u64(40), Some(Hc::DomGpuMode));
         assert_eq!(Hc::DomGpuMode as u64, 40);
-        assert_eq!(Hc::from_u64(41), None);
+        assert_eq!(Hc::from_u64(41), Some(Hc::SmpInfo));
+        assert_eq!(Hc::SmpInfo as u64, 41);
+        assert_eq!(Hc::from_u64(42), None);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
 
@@ -480,7 +486,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostNetIo as u64, 37);
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
-        assert_eq!(Hc::from_u64(41), None);
+        assert_eq!(Hc::from_u64(42), None);
     }
 
     #[test]

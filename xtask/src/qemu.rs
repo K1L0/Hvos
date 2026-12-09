@@ -484,8 +484,10 @@ fn build_args(
         args.push("kvm".into());
         args.push("-cpu".into());
         args.push("host".into());
-        args.push("-smp".into());
-        args.push("1".into());
+        if !opts.extra.iter().any(|a| a == "-smp") {
+            args.push("-smp".into());
+            args.push("1".into());
+        }
     }
 
     args.extend(opts.extra.iter().cloned());

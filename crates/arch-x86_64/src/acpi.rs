@@ -25,6 +25,130 @@ fn sanitize_sig(sig: [u8; 4]) -> [u8; 4] {
     ]
 }
 
+/// Maximum number of logical CPUs enumerated from ACPI MADT.
+pub const MAX_CPUS: usize = 32;
+
+/// CPU topology parsed from the ACPI MADT (`APIC` table).
+#[derive(Clone, Copy, Debug)]
+pub struct CpuTopology {
+    pub lapic_phys: u64,
+    pub apic_ids: [u8; MAX_CPUS],
+    pub count: usize,
+}
+
+/// Parse the ACPI MADT (`APIC`) table reachable from `rsdp_addr` to enumerate all enabled
+/// (or online-capable) Processor Local APIC IDs (MADT Type 0 records).
+///
+/// # Safety
+///
+/// `rsdp_addr` must be a valid RSDP address (physical or HHDM-virtual), and `hhdm` must be the
+/// HHDM offset covering the ACPI tables.
+pub unsafe fn parse_madt(rsdp_addr: u64, hhdm: u64) -> Option<CpuTopology> {
+    let rsdp_virt = if rsdp_addr < hhdm {
+        rsdp_addr + hhdm
+    } else {
+        rsdp_addr
+    };
+    let sig = [
+        read_u8(rsdp_virt),
+        read_u8(rsdp_virt + 1),
+        read_u8(rsdp_virt + 2),
+        read_u8(rsdp_virt + 3),
+        read_u8(rsdp_virt + 4),
+        read_u8(rsdp_virt + 5),
+        read_u8(rsdp_virt + 6),
+        read_u8(rsdp_virt + 7),
+    ];
+    if sig != *b"RSD PTR " {
+        return None;
+    }
+    let revision = read_u8(rsdp_virt + 15);
+    let rsdt_addr = read_u32(rsdp_virt + 16) as u64;
+    let xsdt_addr = read_u64(rsdp_virt + 24);
+    let (sdt_virt, entry_size) = if revision >= 2 && xsdt_addr != 0 {
+        (
+            if xsdt_addr < hhdm {
+                xsdt_addr + hhdm
+            } else {
+                xsdt_addr
+            },
+            8usize,
+        )
+    } else {
+        (
+            if rsdt_addr < hhdm {
+                rsdt_addr + hhdm
+            } else {
+                rsdt_addr
+            },
+            4usize,
+        )
+    };
+    let sdt_len = read_u32(sdt_virt + 4) as u64;
+    if sdt_len < 36 {
+        return None;
+    }
+    let count = ((sdt_len - 36) / entry_size as u64) as usize;
+    if count > 64 {
+        return None;
+    }
+    for i in 0..count {
+        let entry_off = 36 + i * entry_size;
+        let table_phys = if entry_size == 8 {
+            read_u64(sdt_virt + entry_off as u64)
+        } else {
+            read_u32(sdt_virt + entry_off as u64) as u64
+        };
+        let table_virt = if table_phys < hhdm {
+            table_phys + hhdm
+        } else {
+            table_phys
+        };
+        let tsig = [
+            read_u8(table_virt),
+            read_u8(table_virt + 1),
+            read_u8(table_virt + 2),
+            read_u8(table_virt + 3),
+        ];
+        if tsig != *b"APIC" {
+            continue;
+        }
+        let total_len = read_u32(table_virt + 4) as usize;
+        if total_len < 44 {
+            return None;
+        }
+        let lapic_phys = read_u32(table_virt + 36) as u64;
+        let mut topo = CpuTopology {
+            lapic_phys,
+            apic_ids: [0; MAX_CPUS],
+            count: 0,
+        };
+        let mut off = 44usize;
+        while off + 2 <= total_len {
+            let entry_type = read_u8(table_virt + off as u64);
+            let entry_len = read_u8(table_virt + off as u64 + 1) as usize;
+            if entry_len < 2 || off + entry_len > total_len {
+                break;
+            }
+            if entry_type == 0 && entry_len >= 8 {
+                let apic_id = read_u8(table_virt + off as u64 + 3);
+                let flags = read_u32(table_virt + off as u64 + 4);
+                // Bit 0: Processor Enabled; Bit 1: Online Capable (ACPI 6.3+).
+                if (flags & 0x3) != 0
+                    && topo.count < MAX_CPUS
+                    && !topo.apic_ids[..topo.count].contains(&apic_id)
+                {
+                    topo.apic_ids[topo.count] = apic_id;
+                    topo.count += 1;
+                }
+            }
+            off += entry_len;
+        }
+        return Some(topo);
+    }
+    None
+}
+
 /// List the ACPI tables reachable from the RSDP.
 ///
 /// # Safety

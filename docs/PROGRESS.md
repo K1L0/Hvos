@@ -213,7 +213,7 @@
 ## Batch 26 - Bare-Metal Hardware Bring-Up (SMP Multi-Core & NVMe Storage)
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 26.0 | ACPI MADT AP enumeration & per-CPU bring-up (INIT-SIPI-SIPI) | todo | card: docs/cards/26.0.md |
+| 26.0 | ACPI MADT AP enumeration & per-CPU bring-up (INIT-SIPI-SIPI) | done | gate-26.0 PASS (KVM -smp 4, gate-25.0 -smp 1 re-run PASS); MADT Type 0 parser, 0x8000 trampoline + temp 2 MiB identity map, per-CPU GDT/TSS/IST/GS-base, Hc::SmpInfo=41 + smp-probe -> HVOS_SMP_OK online_cpus=4 apic_ids=[0,1,2,3], free=111940 before/after | card: docs/cards/26.0.md |
 | 26.1 | Per-CPU SVM enablement (HSAVE), ASID allocator & SMP scheduler | todo | card: docs/cards/26.1.md |
 | 26.2 | Physical PCIe storage controller driver (AHCI SATA / NVMe) | todo | card: docs/cards/26.2.md |
 | 26.3 | Physical storage persistence + multi-core HiDPI Alpine desktop | todo | card: docs/cards/26.3.md |

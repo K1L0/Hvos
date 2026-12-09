@@ -82,6 +82,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomConsoleInput) => dom_console_input(dom),
         Some(Hc::DomSetViewport) => dom_set_viewport(hhdm, dom),
         Some(Hc::DomGpuMode) => dom_gpu_mode(dom),
+        Some(Hc::SmpInfo) => smp_info(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
@@ -218,7 +219,7 @@ fn sys_info(hhdm: u64, dom: &mut Domain) -> HvResult {
     let info = hv_abi::SysInfo {
         abi: hv_abi::ABI_VERSION,
         hv_version: hv_abi::HV_VERSION,
-        nr_cpus: 1,
+        nr_cpus: crate::smp::online_cpus(),
         nr_domains: crate::sched::nr_domains().max(1),
         total_pages: total,
         pool_free_pages: free,
@@ -261,6 +262,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::HostBlkIo
             | Hc::DomSetDisk
             | Hc::DomGpuMode
+            | Hc::SmpInfo
     )
 }
 
@@ -439,6 +441,21 @@ fn dom_set_viewport(hhdm: u64, dom: &mut Domain) -> HvResult {
         .ok_or(Errno::NoEnt)?;
     d.virtio.gpu.g2d.viewport = vp;
     Ok(0)
+}
+
+/// `SmpInfo` (card 26.0): dom0-only; rdi = GPA of `[u32; SMP_MAX_CPUS]` buffer. Copies the
+/// APIC IDs of all online CPUs and returns the online CPU count.
+fn smp_info(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let gpa = dom.vcpu.regs.rdi;
+    let mut ids = [0u32; hv_abi::SMP_MAX_CPUS];
+    let n = crate::smp::online_apic_ids(&mut ids);
+    let mut bytes = [0u8; hv_abi::SMP_MAX_CPUS * 4];
+    for (i, &id) in ids.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
+    }
+    gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, gpa, &bytes)
+        .map_err(|_| Errno::Fault)?;
+    Ok(n as u64)
 }
 
 /// `DomGpuMode` (card 23.0): rdi = dom_id, rsi = width, rdx = height. Sets the scanout size the

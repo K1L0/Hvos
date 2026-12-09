@@ -1009,6 +1009,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "show hypervisor ABI, CPU and memory summary",
     },
     CmdSpec {
+        name: "smp-probe",
+        usage: "smp-probe",
+        help: "query online CPU count and APIC IDs via Hc::SmpInfo (HVOS_SMP_OK)",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -6821,7 +6826,27 @@ impl Backend for Dom0Backend {
             "cpuid" => self.cpuid(args, out),
             "pci-ls" => self.pci_ls(args, out),
             "virtio-test" => self.virtio_test(args, out),
-            "sys-info" | "mem" if !args.is_empty() => Err(CmdError::Usage),
+            "sys-info" | "mem" | "smp-probe" if !args.is_empty() => Err(CmdError::Usage),
+            "smp-probe" => {
+                let r = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let n = (r as usize).min(hv_abi::SMP_MAX_CPUS);
+                let _ = write!(out, "HVOS_SMP_OK online_cpus={n} apic_ids=[");
+                for i in 0..n {
+                    // SAFETY: SECTOR_A_GPA is identity-mapped dom0 RAM filled by Hc::SmpInfo
+                    // with `n` u32 APIC IDs (`n <= 32`, fits inside 128 bytes < 512 bytes).
+                    let id =
+                        unsafe { core::ptr::read_volatile((SECTOR_A_GPA as *const u32).add(i)) };
+                    if i > 0 {
+                        let _ = write!(out, ",");
+                    }
+                    let _ = write!(out, "{id}");
+                }
+                let _ = writeln!(out, "]");
+                Ok(())
+            }
             "sys-info" => {
                 let s = sysinfo()?;
                 let _ = writeln!(
