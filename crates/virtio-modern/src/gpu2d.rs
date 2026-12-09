@@ -921,6 +921,100 @@ pub fn render_status_bar_with_clip(
     p.written
 }
 
+/// One browser-style tab pill in the top bar (card 28.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabPill<'a> {
+    pub dom_id: u32,
+    pub label: &'a [u8],
+    pub accent_rgb: u32,
+    pub is_disposable: bool,
+}
+
+/// State of the browser-style multi-tab top bar (card 28.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabBarState<'a> {
+    pub tabs: &'a [TabPill<'a>],
+    pub active_idx: Option<usize>,
+    pub split_mode: bool,
+}
+
+/// Render the browser-style multi-tab top bar (`[1: WORK] [2: VAULT] ... [TAB|SPLIT] [CLIP: ...]`)
+/// into rows `0..BAR_H` of `fb`, highlighting the active tab in its trust-zone accent color.
+/// Rows `>= BAR_H` are never touched. Returns the number of non-zero pixels written.
+pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u32, u32)>) -> u32 {
+    let width = fb.width;
+    let mut p = BarPainter { fb, written: 0 };
+    p.rect(0, 0, width, BAR_H, BAR_BG);
+    p.rect(0, BAR_H - 1, width, 1, BAR_RULE);
+    let mut x = p.text(12, 10, b"HVOS", BAR_TEXT) + 14;
+
+    for (i, tab) in st.tabs.iter().enumerate() {
+        let active = st.active_idx == Some(i);
+        let mut l = Line::new();
+        l.s(b"[");
+        l.num((i + 1) as u32);
+        l.s(b": ");
+        if tab.label.is_empty() {
+            l.s(b"d");
+            l.num(tab.dom_id);
+        } else {
+            l.s(tab.label);
+        }
+        if tab.is_disposable {
+            l.s(b"*");
+        }
+        l.s(b"]");
+        let w = 8 + 12 + 6 + l.len as u32 * FONT_W + 8;
+        let bg = if active { 0x0026_2E3D } else { BAR_BADGE_BG };
+        let swatch = if active {
+            tab.accent_rgb
+        } else {
+            (tab.accent_rgb >> 1) & 0x007F_7F7F
+        };
+        p.rect(x, 4, w, 28, bg);
+        p.rect(x + 8, 10, 12, 16, swatch);
+        p.text(
+            x + 26,
+            10,
+            l.bytes(),
+            if active { BAR_TEXT } else { BAR_TEXT_DIM },
+        );
+        if active {
+            p.outline(x, 4, w, 28, 2, tab.accent_rgb);
+        }
+        x = x.saturating_add(w + 8);
+    }
+
+    // Layout mode badge: [SPLIT] or [TAB].
+    let mode_text: &[u8] = if st.split_mode { b"[SPLIT]" } else { b"[TAB]" };
+    let mode_accent = if st.split_mode {
+        0x0034_D399
+    } else {
+        0x0038_BDF8
+    };
+    let mw = 16 + mode_text.len() as u32 * FONT_W;
+    p.rect(x, 4, mw, 28, BAR_BADGE_BG);
+    p.text(x + 8, 10, mode_text, BAR_TEXT);
+    p.outline(x, 4, mw, 28, 2, mode_accent);
+
+    if let Some((src_id, bytes)) = clip
+        && bytes > 0
+    {
+        let mut l = Line::new();
+        l.s(b"[CLIP: dom");
+        l.num(src_id);
+        l.s(b" ");
+        l.num(bytes);
+        l.s(b"B]");
+        let w = 16 + l.len as u32 * FONT_W;
+        let cx = width.saturating_sub(w + 12);
+        p.rect(cx, 4, w, 28, BAR_BADGE_BG);
+        p.text(cx + 8, 10, l.bytes(), BAR_TEXT);
+        p.outline(cx, 4, w, 28, 2, 0x00F5_9E0B);
+    }
+    p.written
+}
+
 /// FNV-1a over the pixel bytes of rows `y0..height` (visible `width` pixels per row); lets a
 /// caller prove a region was not touched. Folded to 32 bits.
 pub fn checksum_rows(fb: &HostFb, y0: u32) -> u32 {
@@ -1582,5 +1676,69 @@ mod tests {
         c.hide(&mut fb);
         // Backing was re-saved from the new bar, so hiding yields exactly the bar.
         assert_eq!(checksum_rows(&fb, 0), bar);
+    }
+
+    #[test]
+    fn status_bar_tabs_renders_pills_mode_and_clip_within_bar_h() {
+        let pills = [
+            TabPill {
+                dom_id: 2,
+                label: b"WORK",
+                accent_rgb: 0x0038_BDF8,
+                is_disposable: false,
+            },
+            TabPill {
+                dom_id: 3,
+                label: b"VAULT",
+                accent_rgb: 0x00F4_3F5E,
+                is_disposable: false,
+            },
+            TabPill {
+                dom_id: 4,
+                label: b"DEV",
+                accent_rgb: 0x0010_B981,
+                is_disposable: false,
+            },
+        ];
+        let mut buf_a = vec![0x5Au8; (FULL_W * 64 * 4) as usize];
+        let mut fb_a = HostFb {
+            pixels: &mut buf_a,
+            width: FULL_W,
+            height: 64,
+            pitch: FULL_W * 4,
+        };
+        let below_before = checksum_rows(&fb_a, BAR_H);
+        let st_split = TabBarState {
+            tabs: &pills,
+            active_idx: Some(0),
+            split_mode: true,
+        };
+        let written = render_status_bar_tabs(&mut fb_a, &st_split, None);
+        assert!(written > 0);
+        assert_eq!(checksum_rows(&fb_a, BAR_H), below_before);
+        let sum_split_tab0 = checksum_rows(&fb_a, 0);
+
+        let st_split_tab1 = TabBarState {
+            tabs: &pills,
+            active_idx: Some(1),
+            split_mode: true,
+        };
+        render_status_bar_tabs(&mut fb_a, &st_split_tab1, None);
+        let sum_split_tab1 = checksum_rows(&fb_a, 0);
+        assert_ne!(sum_split_tab0, sum_split_tab1);
+
+        let st_tabbed = TabBarState {
+            tabs: &pills,
+            active_idx: Some(1),
+            split_mode: false,
+        };
+        render_status_bar_tabs(&mut fb_a, &st_tabbed, None);
+        let sum_tabbed_tab1 = checksum_rows(&fb_a, 0);
+        assert_ne!(sum_split_tab1, sum_tabbed_tab1);
+
+        render_status_bar_tabs(&mut fb_a, &st_tabbed, Some((2, 20)));
+        let sum_with_clip = checksum_rows(&fb_a, 0);
+        assert_ne!(sum_tabbed_tab1, sum_with_clip);
+        assert_eq!(checksum_rows(&fb_a, BAR_H), below_before);
     }
 }

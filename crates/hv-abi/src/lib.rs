@@ -306,6 +306,47 @@ pub const FOCUS_DRAW_CURSOR: u64 = 6;
 /// `Hc::DomSetFocus` op (dom0-only): host framebuffer size, returned as `(width << 32) | height`
 /// (`NoEnt` without a host framebuffer).
 pub const FOCUS_FB_INFO: u64 = 7;
+/// `Hc::DomSetFocus` op (card 28.0, dom0-only): render the browser-style multi-tab top bar
+/// (rows 0..36) from a `TabBarReq` at `dom0` GPA `rdi`. Returns non-zero pixels written, or
+/// `NoEnt` without a host framebuffer.
+pub const FOCUS_DRAW_TABS: u64 = 8;
+/// Maximum number of active browser-style tabs rendered in the top bar (card 28.0).
+pub const TAB_BAR_MAX: usize = 4;
+/// `TabBarReq.view_mode` value for maximized single-tab view (`[TAB]`).
+pub const TAB_VIEW_TABBED: u32 = 0;
+/// `TabBarReq.view_mode` value for side-by-side split view (`[SPLIT]`).
+pub const TAB_VIEW_SPLIT: u32 = 1;
+
+/// One tab pill descriptor inside `TabBarReq` (24 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabPillReq {
+    /// Domain ID backing this tab (0 = unused).
+    pub dom_id: u32,
+    /// Accent color (`0x00RRGGBB`) for the tab's trust zone.
+    pub accent_rgb: u32,
+    /// Short ASCII tab label (e.g. `"WORK"`, `"VAULT"`, `"DEV"`), zero-padded.
+    pub label: [u8; 12],
+    /// Valid byte count in `label` (`0..=12`).
+    pub label_len: u8,
+    /// Non-zero if this tab is a disposable VM (`@dispvm`).
+    pub is_disposable: u8,
+    pub _pad: [u8; 2],
+}
+
+/// Request struct for `Hc::DomSetFocus` op `FOCUS_DRAW_TABS = 8` (112 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabBarReq {
+    /// Active tab count in `tabs[..count]` (`0..=TAB_BAR_MAX`).
+    pub count: u32,
+    /// 0-based active tab index (`u32::MAX` if none).
+    pub active_idx: u32,
+    /// `TAB_VIEW_TABBED` (0) or `TAB_VIEW_SPLIT` (1).
+    pub view_mode: u32,
+    pub _pad: u32,
+    pub tabs: [TabPillReq; TAB_BAR_MAX],
+}
 /// `Hc::DomNetIo` op (dom0-only; rdi = dom_id, rdx = GPA of a dom0 buffer): pop the oldest
 /// Ethernet frame the guest transmitted (virtio-net header already stripped) into the buffer,
 /// which must hold `NET_FRAME_MAX` bytes. Returns the frame length, or `NoEnt` when none is queued.
@@ -554,6 +595,8 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(46), None);
         assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
+        assert_eq!(core::mem::size_of::<TabPillReq>(), 24);
+        assert_eq!(core::mem::size_of::<TabBarReq>(), 112);
     }
 
     #[test]

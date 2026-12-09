@@ -7,6 +7,8 @@ use hv_abi::{ABI_VERSION, HV_VERSION, Hc, ImageKind, SysInfo, split_version};
 
 #[cfg(feature = "shell")]
 mod shell;
+#[cfg(feature = "shell")]
+mod tabs;
 
 /// Staging buffers inside dom0's 32 MiB of RAM (see docs/DOM0.md).
 const SYSINFO_GPA: u64 = 0x0180_0000;

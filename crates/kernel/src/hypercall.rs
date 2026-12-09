@@ -629,6 +629,48 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 Err(Errno::NoEnt)
             }
         }
+        hv_abi::FOCUS_DRAW_TABS => {
+            let req = read_struct::<hv_abi::TabBarReq>(hhdm, dom, dom.vcpu.regs.rdi)?;
+            let count = usize::try_from(req.count).map_err(|_| Errno::Inval)?;
+            if count > hv_abi::TAB_BAR_MAX {
+                return Err(Errno::Inval);
+            }
+            let mut pills = [gpu2d::TabPill {
+                dom_id: 0,
+                label: &[],
+                accent_rgb: 0,
+                is_disposable: false,
+            }; hv_abi::TAB_BAR_MAX];
+            for (dst, src) in pills.iter_mut().zip(req.tabs.iter()).take(count) {
+                let len = (src.label_len as usize).min(src.label.len());
+                *dst = gpu2d::TabPill {
+                    dom_id: src.dom_id,
+                    label: &src.label[..len],
+                    accent_rgb: src.accent_rgb,
+                    is_disposable: src.is_disposable != 0,
+                };
+            }
+            let active_idx = if req.active_idx == u32::MAX {
+                None
+            } else {
+                let idx = req.active_idx as usize;
+                if idx < count { Some(idx) } else { None }
+            };
+            let st = gpu2d::TabBarState {
+                tabs: &pills[..count],
+                active_idx,
+                split_mode: req.view_mode == hv_abi::TAB_VIEW_SPLIT,
+            };
+            let packed = CLIP_BAR_INFO.load(Ordering::Relaxed);
+            let clip = if (packed & 0xFFFF_FFFF) > 0 {
+                Some(((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32))
+            } else {
+                None
+            };
+            crate::fb::with_host_fb(|fb| fb.map(|fb| gpu2d::render_status_bar_tabs(fb, &st, clip)))
+                .map(u64::from)
+                .ok_or(Errno::NoEnt)
+        }
         _ => Err(Errno::Inval),
     }
 }

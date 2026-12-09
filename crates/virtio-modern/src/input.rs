@@ -140,6 +140,10 @@ pub const fn focus_allows(focused: u32, dom: u32) -> bool {
 // ---- Host PS/2 (i8042) bridge, card 17.1 -------------------------------------------------
 // Pure and allocation-free: dom0 includes this file by path (see shell.rs).
 
+pub const KEY_1: u16 = 2;
+pub const KEY_2: u16 = 3;
+pub const KEY_3: u16 = 4;
+pub const KEY_4: u16 = 5;
 pub const KEY_TAB: u16 = 15;
 pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_RIGHTALT: u16 = 100;
@@ -265,6 +269,10 @@ pub enum KeyAction {
     ClipCopy,
     /// `Ctrl+Shift+V`: push `dom0` global staging clipboard into focused domain (one-shot).
     ClipPaste,
+    /// `Ctrl+1..4`: switch focus to the Nth active tab (1-based: `1..=4`).
+    TabSelect(u8),
+    /// `Ctrl+Tab`: toggle between `Tabbed` (maximized) and `Split` (side-by-side) view modes.
+    ToggleViewMode,
     /// The release of a hotkey that was handled by dom0; dropped.
     Swallow,
 }
@@ -315,6 +323,13 @@ impl Hotkeys {
             KEY_F1 => KeyAction::Focus(0),
             KEY_F2 => KeyAction::Focus(1),
             KEY_TAB if self.alt != 0 => KeyAction::Cycle,
+            KEY_TAB if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => {
+                KeyAction::ToggleViewMode
+            }
+            KEY_1 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(1),
+            KEY_2 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(2),
+            KEY_3 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(3),
+            KEY_4 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(4),
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
             KEY_C if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipCopy,
             KEY_V if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipPaste,
@@ -808,5 +823,51 @@ mod tests {
         assert_eq!(config_byte(CFG_ID_NAME, 0, 2) as usize, NAME.len());
         assert_eq!(config_byte(CFG_ID_NAME, 0, 8), NAME[0]);
         assert_eq!(config_byte(CFG_ID_NAME, 0, 0x200), 0);
+    }
+
+    #[test]
+    fn tab_select_and_toggle_view_mode_hotkeys() {
+        let mut h = Hotkeys::new();
+        let act = |h: &mut Hotkeys, code, down| h.on_key(KeyEvent { code, down });
+        // Plain 1..4 forward normally.
+        for code in [KEY_1, KEY_2, KEY_3, KEY_4] {
+            let ev = KeyEvent { code, down: true };
+            assert_eq!(h.on_key(ev), KeyAction::Forward(ev));
+            let up = KeyEvent { code, down: false };
+            assert_eq!(h.on_key(up), KeyAction::Forward(up));
+        }
+        // Hold Left Ctrl: Ctrl+1..4 produce TabSelect(1..=4) and swallow releases.
+        assert!(matches!(
+            act(&mut h, KEY_LEFTCTRL, true),
+            KeyAction::Forward(_)
+        ));
+        for (i, code) in [KEY_1, KEY_2, KEY_3, KEY_4].into_iter().enumerate() {
+            assert_eq!(act(&mut h, code, true), KeyAction::TabSelect((i + 1) as u8));
+            assert_eq!(act(&mut h, code, false), KeyAction::Swallow);
+        }
+        // Ctrl+Tab produces ToggleViewMode and swallows release.
+        assert_eq!(act(&mut h, KEY_TAB, true), KeyAction::ToggleViewMode);
+        assert_eq!(act(&mut h, KEY_TAB, false), KeyAction::Swallow);
+        // Release Ctrl: plain Tab forwards again.
+        assert!(matches!(
+            act(&mut h, KEY_LEFTCTRL, false),
+            KeyAction::Forward(_)
+        ));
+        let tab = KeyEvent {
+            code: KEY_TAB,
+            down: true,
+        };
+        assert_eq!(h.on_key(tab), KeyAction::Forward(tab));
+        // Alt+Tab still produces Cycle.
+        act(&mut h, KEY_LEFTALT, true);
+        assert_eq!(act(&mut h, KEY_TAB, true), KeyAction::Cycle);
+        assert_eq!(act(&mut h, KEY_TAB, false), KeyAction::Swallow);
+        act(&mut h, KEY_LEFTALT, false);
+        // Right Ctrl also works.
+        act(&mut h, KEY_RIGHTCTRL, true);
+        assert_eq!(act(&mut h, KEY_3, true), KeyAction::TabSelect(3));
+        assert_eq!(act(&mut h, KEY_3, false), KeyAction::Swallow);
+        assert_eq!(act(&mut h, KEY_TAB, true), KeyAction::ToggleViewMode);
+        assert_eq!(act(&mut h, KEY_TAB, false), KeyAction::Swallow);
     }
 }

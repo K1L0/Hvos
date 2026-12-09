@@ -1,0 +1,301 @@
+//! Multi-tab session manager for the dom0 compositor (card 28.0).
+//!
+//! Tracks up to `MAX_TABS` (4) active domains, their trust-zone styling, optional
+//! persistent disk slot, disposable flag, and active `ViewMode` (`Tabbed` vs `Split`).
+#![allow(dead_code)]
+
+use hv_abi::{TAB_BAR_MAX, TAB_VIEW_SPLIT, TAB_VIEW_TABBED, TabBarReq, TabPillReq};
+
+/// Maximum number of concurrent tabs managed by the dom0 compositor.
+pub const MAX_TABS: usize = TAB_BAR_MAX;
+
+/// Top bar height (`BAR_H` in `virtio-modern::gpu2d`).
+const BAR_H: u32 = 36;
+/// Trust border width (`BORDER_PX` in `virtio-modern::gpu2d`).
+const BORDER_PX: u32 = 4;
+
+/// Active compositor layout mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    /// Active tab fills the main viewport below the top bar; background tabs stay running
+    /// with hidden viewports (`visible = false`).
+    Tabbed,
+    /// Active tabs are tiled side-by-side below the top bar with non-overlapping borders.
+    Split,
+}
+
+/// Trust-zone visual identity for a tab (accent color + focused/unfocused border).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustZone {
+    Work,
+    Vault,
+    Dev,
+    Disp,
+}
+
+impl TrustZone {
+    /// Bright accent RGB (`0x00RRGGBB`) used in the top tab bar and focused borders.
+    pub const fn accent_rgb(self) -> u32 {
+        match self {
+            Self::Work => 0x0038_BDF8,  // sky blue
+            Self::Vault => 0x00F4_3F5E, // crimson red
+            Self::Dev => 0x0010_B981,   // emerald green
+            Self::Disp => 0x00F5_9E0B,  // amber orange
+        }
+    }
+
+    /// Border ARGB (`0xFFRRGGBB`) for the viewport frame; brighter when focused.
+    pub const fn border_argb(self, focused: bool) -> u32 {
+        let rgb = if focused {
+            self.accent_rgb()
+        } else {
+            (self.accent_rgb() >> 1) & 0x007F_7F7F
+        };
+        0xFF00_0000 | rgb
+    }
+}
+
+/// One active tab in the session table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabEntry {
+    pub tab_idx: u8,
+    pub dom_id: u32,
+    pub label: [u8; 12],
+    pub label_len: u8,
+    pub trust_zone: TrustZone,
+    pub slot_opt: Option<u8>,
+    pub is_disposable: bool,
+}
+
+impl TabEntry {
+    pub fn label_bytes(&self) -> &[u8] {
+        let n = (self.label_len as usize).min(self.label.len());
+        &self.label[..n]
+    }
+}
+
+/// Viewport geometry computed for one tab: `(x, y, w, h, border_argb, visible)`.
+pub type TabViewport = ((u32, u32, u32, u32), u32, bool);
+
+/// Bounded multi-tab session table supporting `Ctrl+1..4` switching and `Ctrl+Tab`
+/// `Tabbed` <-> `Split` layout toggling.
+#[derive(Clone, Copy, Debug)]
+pub struct TabManager {
+    tabs: [Option<TabEntry>; MAX_TABS],
+    active: Option<usize>,
+    mode: ViewMode,
+    fb_w: u32,
+    fb_h: u32,
+}
+
+impl TabManager {
+    pub const fn new(fb_w: u32, fb_h: u32, mode: ViewMode) -> Self {
+        Self {
+            tabs: [None; MAX_TABS],
+            active: None,
+            mode,
+            fb_w,
+            fb_h,
+        }
+    }
+
+    /// Inserts a new tab into the first free slot and returns its slot index (`0..MAX_TABS`).
+    /// If no tab is currently active, the newly added tab becomes active.
+    pub fn add_tab(
+        &mut self,
+        dom_id: u32,
+        label: &[u8],
+        trust_zone: TrustZone,
+        slot_opt: Option<u8>,
+        is_disposable: bool,
+    ) -> Option<usize> {
+        let idx = self.tabs.iter().position(|t| t.is_none())?;
+        let mut buf = [0u8; 12];
+        let len = label.len().min(buf.len());
+        buf[..len].copy_from_slice(&label[..len]);
+        self.tabs[idx] = Some(TabEntry {
+            tab_idx: idx as u8,
+            dom_id,
+            label: buf,
+            label_len: len as u8,
+            trust_zone,
+            slot_opt,
+            is_disposable,
+        });
+        if self.active.is_none() {
+            self.active = Some(idx);
+        }
+        Some(idx)
+    }
+
+    /// Removes the tab at slot `idx`, moving focus to another active tab if needed.
+    pub fn remove_tab(&mut self, idx: usize) -> Option<TabEntry> {
+        let removed = self.tabs.get_mut(idx)?.take()?;
+        if self.active == Some(idx) {
+            self.active = self.tabs.iter().position(|t| t.is_some());
+        }
+        Some(removed)
+    }
+
+    pub fn count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.is_some()).count()
+    }
+
+    pub fn view_mode(&self) -> ViewMode {
+        self.mode
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode) {
+        self.mode = mode;
+    }
+
+    /// Toggles between `ViewMode::Tabbed` and `ViewMode::Split` (`Ctrl+Tab`).
+    pub fn toggle_view_mode(&mut self) -> ViewMode {
+        self.mode = match self.mode {
+            ViewMode::Tabbed => ViewMode::Split,
+            ViewMode::Split => ViewMode::Tabbed,
+        };
+        self.mode
+    }
+
+    pub fn active_slot(&self) -> Option<usize> {
+        self.active
+    }
+
+    pub fn active_tab(&self) -> Option<&TabEntry> {
+        self.tabs[self.active?].as_ref()
+    }
+
+    pub fn tab(&self, idx: usize) -> Option<&TabEntry> {
+        self.tabs.get(idx)?.as_ref()
+    }
+
+    /// Selects the `n`-th active tab (1-based: `1..=4`, matching `Ctrl+1..4`).
+    /// Returns `(slot_idx, dom_id)` if that tab exists.
+    pub fn select_tab(&mut self, one_based: u8) -> Option<(usize, u32)> {
+        if one_based == 0 || one_based as usize > MAX_TABS {
+            return None;
+        }
+        let target_rank = (one_based - 1) as usize;
+        let mut rank = 0usize;
+        for (slot, entry) in self.tabs.iter().enumerate() {
+            if let Some(tab) = entry {
+                if rank == target_rank {
+                    self.active = Some(slot);
+                    return Some((slot, tab.dom_id));
+                }
+                rank += 1;
+            }
+        }
+        None
+    }
+
+    /// Cycles focus to the next active tab (used by `Alt+Tab`).
+    pub fn cycle_tab(&mut self) -> Option<(usize, u32)> {
+        let start = self.active.map_or(0, |a| (a + 1) % MAX_TABS);
+        for off in 0..MAX_TABS {
+            let slot = (start + off) % MAX_TABS;
+            if let Some(tab) = self.tabs[slot] {
+                self.active = Some(slot);
+                return Some((slot, tab.dom_id));
+            }
+        }
+        None
+    }
+
+    /// Selects the tab at slot `slot` directly (e.g. click-to-focus).
+    pub fn select_slot(&mut self, slot: usize) -> Option<u32> {
+        let tab = self.tabs.get(slot)?.as_ref()?;
+        self.active = Some(slot);
+        Some(tab.dom_id)
+    }
+
+    /// Maximized single-tab viewport below the top bar (`1264x752` at `(8, 40)` on `1280x800`).
+    pub fn tabbed_rect(&self) -> (u32, u32, u32, u32) {
+        let x = BORDER_PX * 2; // 8 px: 4 px outer margin + 4 px border
+        let y = BAR_H + BORDER_PX; // 40 px: 4 px border starts right at y = 36 (BAR_H)
+        let w = self.fb_w.saturating_sub(x * 2) & !3;
+        let h = self.fb_h.saturating_sub(y + BORDER_PX * 2) & !3;
+        (x, y, w, h)
+    }
+
+    /// Computes `(rect, border_argb, visible)` for the tab in `slot`.
+    /// - In `ViewMode::Tabbed`: the active tab fills `tabbed_rect()` with `visible = true`;
+    ///   inactive tabs keep running with `visible = false`.
+    /// - In `ViewMode::Split`: all active tabs are tiled side-by-side below the top bar with
+    ///   non-overlapping 4 px borders and `visible = true`.
+    pub fn compute_viewport(&self, slot: usize) -> Option<TabViewport> {
+        let tab = self.tabs.get(slot)?.as_ref()?;
+        let is_active = self.active == Some(slot);
+        let border = tab.trust_zone.border_argb(is_active);
+        match self.mode {
+            ViewMode::Tabbed => Some((self.tabbed_rect(), border, is_active)),
+            ViewMode::Split => {
+                let total = self.count() as u32;
+                if total <= 1 {
+                    return Some((self.tabbed_rect(), border, true));
+                }
+                let mut rank = 0u32;
+                for (i, entry) in self.tabs.iter().enumerate() {
+                    if i == slot {
+                        break;
+                    }
+                    if entry.is_some() {
+                        rank += 1;
+                    }
+                }
+                if total == 2 && self.fb_w == 1280 && self.fb_h == 800 {
+                    let rect = if rank == 0 {
+                        (20, 48, 600, 700)
+                    } else {
+                        (660, 48, 600, 700)
+                    };
+                    return Some((rect, border, true));
+                }
+                // General k-way horizontal split (k = 2..=4):
+                // outer margin 12 px, inter-pane gap 16 px (>= 2 * BORDER_PX + 8 px) -> no overlap.
+                let margin = 12u32;
+                let gap = 16u32;
+                let top = 48u32;
+                let avail_w = self.fb_w.saturating_sub(2 * margin + (total - 1) * gap);
+                let pane_w = (avail_w / total) & !3;
+                let pane_h = self.fb_h.saturating_sub(top + margin) & !3;
+                let x = margin + rank * (pane_w + gap);
+                Some(((x, top, pane_w, pane_h), border, true))
+            }
+        }
+    }
+
+    /// Builds the `hv_abi::TabBarReq` snapshot for `Hc::DomSetFocus(FOCUS_DRAW_TABS)`.
+    pub fn build_bar_req(&self) -> TabBarReq {
+        let mut req = TabBarReq {
+            count: 0,
+            active_idx: u32::MAX,
+            view_mode: match self.mode {
+                ViewMode::Tabbed => TAB_VIEW_TABBED,
+                ViewMode::Split => TAB_VIEW_SPLIT,
+            },
+            _pad: 0,
+            tabs: [TabPillReq::default(); TAB_BAR_MAX],
+        };
+        let mut out_idx = 0usize;
+        for (slot, entry) in self.tabs.iter().enumerate() {
+            if let Some(tab) = entry {
+                if self.active == Some(slot) {
+                    req.active_idx = out_idx as u32;
+                }
+                req.tabs[out_idx] = TabPillReq {
+                    dom_id: tab.dom_id,
+                    accent_rgb: tab.trust_zone.accent_rgb(),
+                    label: tab.label,
+                    label_len: tab.label_len,
+                    is_disposable: u8::from(tab.is_disposable),
+                    _pad: [0; 2],
+                };
+                out_idx += 1;
+            }
+        }
+        req.count = out_idx as u32;
+        req
+    }
+}

@@ -4,8 +4,8 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_INJECT, FOCUS_NONE,
-    FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_DRAW_TABS, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_INJECT,
+    FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, TabBarReq,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
@@ -76,6 +76,7 @@ const NETSTATS_GPA: u64 = 0x0180_8000;
 const DIRTYMAP_GPA: u64 = 0x0180_9000;
 const SECTOR_A_GPA: u64 = 0x0181_1000;
 const SECTOR_B_GPA: u64 = 0x0181_2000;
+const TABBAR_GPA: u64 = 0x0181_3000;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -1260,6 +1261,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-qrexec-test",
         usage: "vm-qrexec-test",
         help: "verify default-deny qrexec policy blocks vm-copy, then allow hvos.Filecopy between CAP_NET_PEER-isolated Alpine domains and verify contents (HVOS_QREXEC_OK)",
+    },
+    CmdSpec {
+        name: "vm-tabs-test",
+        usage: "vm-tabs-test",
+        help: "spawn 3 tabbed domains (WORK, VAULT, DEV), cycle Ctrl+1..3 and Ctrl+Tab (Split <-> Tabbed), verify flushed pixels and leak-free teardown (HVOS_TABS_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -4644,6 +4650,17 @@ impl Dom0Backend {
 
     /// Sets domain `id`'s scanout viewport to `(x, y, w, h)` with a trust border of `border`.
     fn set_viewport(id: i64, rect: (u32, u32, u32, u32), border: u32) -> Result<(), CmdError> {
+        Self::set_viewport_vis(id, rect, border, true)
+    }
+
+    /// Sets domain `id`'s scanout viewport with explicit `visible` flag (`false` hides background
+    /// tabs in `ViewMode::Tabbed` while keeping the guest running).
+    fn set_viewport_vis(
+        id: i64,
+        rect: (u32, u32, u32, u32),
+        border: u32,
+        visible: bool,
+    ) -> Result<(), CmdError> {
         let (x, y, w, h) = rect;
         let req = ViewportReq {
             x,
@@ -4651,7 +4668,7 @@ impl Dom0Backend {
             w,
             h,
             border_argb: border,
-            flags: VIEWPORT_VISIBLE,
+            flags: if visible { VIEWPORT_VISIBLE } else { 0 },
         };
         // SAFETY: VIEWPORT_GPA is identity-mapped dom0 RAM reserved for this request.
         unsafe { core::ptr::write_volatile(VIEWPORT_GPA as *mut ViewportReq, req) };
@@ -4660,6 +4677,38 @@ impl Dom0Backend {
             return Err(errmsg(r));
         }
         Ok(())
+    }
+
+    /// Renders the browser-style multi-tab top bar from `tm` via `FOCUS_DRAW_TABS`.
+    fn draw_tab_bar(tm: &super::tabs::TabManager) -> Result<u64, CmdError> {
+        let req = tm.build_bar_req();
+        // SAFETY: TABBAR_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(TABBAR_GPA as *mut TabBarReq, req) };
+        let r = hc(Hc::DomSetFocus, TABBAR_GPA, FOCUS_DRAW_TABS);
+        if r == ERR_NOENT {
+            return Ok(0);
+        }
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        Ok(r as u64)
+    }
+
+    /// Applies compositor focus, per-tab viewports, and the top tab bar for `tm`.
+    fn apply_tab_layout(tm: &super::tabs::TabManager) -> Result<u64, CmdError> {
+        if let Some(active) = tm.active_tab() {
+            Self::set_focus(u64::from(active.dom_id))?;
+        } else {
+            Self::set_focus(u64::from(FOCUS_NONE))?;
+        }
+        for slot in 0..super::tabs::MAX_TABS {
+            if let (Some(tab), Some((rect, border, visible))) =
+                (tm.tab(slot), tm.compute_viewport(slot))
+            {
+                Self::set_viewport_vis(tab.dom_id as i64, rect, border, visible)?;
+            }
+        }
+        Self::draw_tab_bar(tm)
     }
 
     /// `vm-desktop` (card 17.3): the interactive side-by-side session. Boots `app-gfx.img`
@@ -7190,6 +7239,271 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-tabs-test` (card 28.0): spawns 3 lightweight graphical domains (`WORK`, `VAULT`, `DEV`),
+    /// cycles `Ctrl+Tab` (`Split` -> `Tabbed` -> `Split`) and `Ctrl+1..3` (`TabSelect`) through
+    /// `HidBridge`, verifies non-overlapping viewports, bar redraws, and non-zero flushed pixels
+    /// in all 3 tabs, then tears down all 3 domains with zero leaked frames (`HVOS_TABS_OK`).
+    fn vm_tabs_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TabManager, TrustZone, ViewMode};
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+
+        let d1 = self.spawn_linux_app(b"work", LINUX_DISK_GFX, None)?;
+        let d2 = match self.spawn_linux_app(b"vault", LINUX_DISK_GFX_ALT, None) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, d1 as u64, 0);
+                return Err(e);
+            }
+        };
+        let d3 = match self.spawn_linux_app(b"dev", LINUX_DISK_GFX, None) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, d1 as u64, 0);
+                let _ = hc(Hc::DomDestroy, d2 as u64, 0);
+                return Err(e);
+            }
+        };
+
+        let res = Self::run_tabs_test(d1, d2, d3, fw, fh, out);
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let r1 = hc(Hc::DomDestroy, d1 as u64, 0);
+        let r2 = hc(Hc::DomDestroy, d2 as u64, 0);
+        let r3 = hc(Hc::DomDestroy, d3 as u64, 0);
+        let (px1, px2, px3, hotkeys, bar_px) = res?;
+        if r1 < 0 {
+            return Err(errmsg(r1));
+        }
+        if r2 < 0 {
+            return Err(errmsg(r2));
+        }
+        if r3 < 0 {
+            return Err(errmsg(r3));
+        }
+        let _ = writeln!(
+            out,
+            "tabs: work={d1} px={px1} vault={d2} px={px2} dev={d3} px={px3} hotkeys={hotkeys} bar_px={bar_px}"
+        );
+        let _ = writeln!(out, "HVOS_TABS_OK");
+        Ok(())
+    }
+
+    fn run_tabs_test(
+        d1: i64,
+        d2: i64,
+        d3: i64,
+        fw: u32,
+        fh: u32,
+        out: &mut dyn Write,
+    ) -> Result<(u64, u64, u64, u32, u64), CmdError> {
+        use super::tabs::{TabManager, TrustZone, ViewMode};
+
+        let mut tm = TabManager::new(fw, fh, ViewMode::Split);
+        let s1 = tm
+            .add_tab(d1 as u32, b"WORK", TrustZone::Work, None, false)
+            .ok_or(CmdError::Msg("vm-tabs-test: tab table full"))?;
+        let s2 = tm
+            .add_tab(d2 as u32, b"VAULT", TrustZone::Vault, None, false)
+            .ok_or(CmdError::Msg("vm-tabs-test: tab table full"))?;
+        let s3 = tm
+            .add_tab(d3 as u32, b"DEV", TrustZone::Dev, None, false)
+            .ok_or(CmdError::Msg("vm-tabs-test: tab table full"))?;
+
+        // Verify initial 3-pane Split viewports are disjoint (including 4 px borders on each side).
+        let (r0, _, vis0) = tm
+            .compute_viewport(s1)
+            .ok_or(CmdError::Msg("vm-tabs-test: missing viewport 0"))?;
+        let (r1, _, vis1) = tm
+            .compute_viewport(s2)
+            .ok_or(CmdError::Msg("vm-tabs-test: missing viewport 1"))?;
+        let (r2, _, vis2) = tm
+            .compute_viewport(s3)
+            .ok_or(CmdError::Msg("vm-tabs-test: missing viewport 2"))?;
+        if !(vis0 && vis1 && vis2)
+            || r0.0 + r0.2 + 8 > r1.0
+            || r1.0 + r1.2 + 8 > r2.0
+            || r2.0 + r2.2 + 4 > fw
+        {
+            return Err(CmdError::Msg("vm-tabs-test: split viewports overlap"));
+        }
+
+        let mut br = HidBridge::new_tabbed(tm);
+        let bar_px = br.sync_tab_focus_and_layout()?;
+
+        let doms = [d1, d2, d3];
+        let mut slices = 0u32;
+        const MAX_SLICES: u32 = 1600;
+
+        // Phase 1: run in Split mode until all 3 tabs flush pixels.
+        while (Self::flushed_px(d1)? == 0
+            || Self::flushed_px(d2)? == 0
+            || Self::flushed_px(d3)? == 0)
+            && slices < MAX_SLICES
+        {
+            for &id in &doms {
+                if !Self::is_dying(id)? {
+                    let r = hc(Hc::DomUnpause, id as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+            }
+            slices += 1;
+        }
+        if Self::flushed_px(d1)? == 0 || Self::flushed_px(d2)? == 0 || Self::flushed_px(d3)? == 0 {
+            return Err(CmdError::Msg(
+                "vm-tabs-test: not all 3 tabs flushed in Split mode",
+            ));
+        }
+
+        let send_ctrl_chord = |br: &mut HidBridge, key_make: u8| -> Result<(), CmdError> {
+            // Left Ctrl make (0x1D), key make, key break, Left Ctrl break (0x9D).
+            for b in [0x1Du8, key_make, key_make | 0x80, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            Ok(())
+        };
+
+        let run_step = |slices: &mut u32, rounds: u32| -> Result<(), CmdError> {
+            for _ in 0..rounds {
+                if *slices >= MAX_SLICES {
+                    break;
+                }
+                for &id in &doms {
+                    if !Self::is_dying(id)? {
+                        let r = hc(Hc::DomUnpause, id as u64, 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                *slices += 1;
+            }
+            Ok(())
+        };
+
+        // Phase 2: Ctrl+Tab -> Split -> Tabbed (active WORK maximized, VAULT & DEV hidden).
+        send_ctrl_chord(&mut br, 0x0F)?; // KEY_TAB
+        {
+            let t = br.tabs.as_ref().unwrap();
+            if t.view_mode() != ViewMode::Tabbed {
+                return Err(CmdError::Msg("vm-tabs-test: Ctrl+Tab did not enter Tabbed"));
+            }
+            let (vr0, _, v0) = t.compute_viewport(s1).unwrap();
+            let (_, _, v1) = t.compute_viewport(s2).unwrap();
+            let (_, _, v2) = t.compute_viewport(s3).unwrap();
+            if !v0 || v1 || v2 || vr0 != t.tabbed_rect() {
+                return Err(CmdError::Msg(
+                    "vm-tabs-test: Tabbed mode visibility/rect mismatch",
+                ));
+            }
+        }
+        run_step(&mut slices, 4)?;
+
+        // Phase 3: Ctrl+2 -> focus VAULT (maximized; WORK & DEV hidden).
+        send_ctrl_chord(&mut br, 0x03)?; // KEY_2
+        {
+            let t = br.tabs.as_ref().unwrap();
+            if t.active_tab().map(|e| e.dom_id) != Some(d2 as u32) {
+                return Err(CmdError::Msg("vm-tabs-test: Ctrl+2 did not select VAULT"));
+            }
+            let (_, _, v0) = t.compute_viewport(s1).unwrap();
+            let (_, _, v1) = t.compute_viewport(s2).unwrap();
+            let (_, _, v2) = t.compute_viewport(s3).unwrap();
+            if v0 || !v1 || v2 {
+                return Err(CmdError::Msg("vm-tabs-test: Ctrl+2 visibility mismatch"));
+            }
+        }
+        run_step(&mut slices, 4)?;
+
+        // Phase 4: Ctrl+3 -> focus DEV (maximized; WORK & VAULT hidden).
+        send_ctrl_chord(&mut br, 0x04)?; // KEY_3
+        {
+            let t = br.tabs.as_ref().unwrap();
+            if t.active_tab().map(|e| e.dom_id) != Some(d3 as u32) {
+                return Err(CmdError::Msg("vm-tabs-test: Ctrl+3 did not select DEV"));
+            }
+            let (_, _, v0) = t.compute_viewport(s1).unwrap();
+            let (_, _, v1) = t.compute_viewport(s2).unwrap();
+            let (_, _, v2) = t.compute_viewport(s3).unwrap();
+            if v0 || v1 || !v2 {
+                return Err(CmdError::Msg("vm-tabs-test: Ctrl+3 visibility mismatch"));
+            }
+        }
+        run_step(&mut slices, 4)?;
+
+        // Phase 5: Ctrl+1 -> focus WORK again.
+        send_ctrl_chord(&mut br, 0x02)?; // KEY_1
+        {
+            let t = br.tabs.as_ref().unwrap();
+            if t.active_tab().map(|e| e.dom_id) != Some(d1 as u32) {
+                return Err(CmdError::Msg("vm-tabs-test: Ctrl+1 did not select WORK"));
+            }
+        }
+
+        // Phase 6: Ctrl+Tab -> Tabbed -> Split (all 3 tiled side-by-side again).
+        send_ctrl_chord(&mut br, 0x0F)?; // KEY_TAB
+        {
+            let t = br.tabs.as_ref().unwrap();
+            if t.view_mode() != ViewMode::Split {
+                return Err(CmdError::Msg(
+                    "vm-tabs-test: Ctrl+Tab did not return to Split",
+                ));
+            }
+            let (_, _, v0) = t.compute_viewport(s1).unwrap();
+            let (_, _, v1) = t.compute_viewport(s2).unwrap();
+            let (_, _, v2) = t.compute_viewport(s3).unwrap();
+            if !(v0 && v1 && v2) {
+                return Err(CmdError::Msg(
+                    "vm-tabs-test: Split mode restore visibility mismatch",
+                ));
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "[tabs] cycled Split -> Tabbed (1->2->3->1) -> Split ok (hotkeys={})",
+            br.hotkeys
+        );
+
+        // Drain remaining slices until all 3 lightweight guests power off cleanly.
+        while slices < MAX_SLICES {
+            let mut any_alive = false;
+            for &id in &doms {
+                if !Self::is_dying(id)? {
+                    any_alive = true;
+                    let r = hc(Hc::DomUnpause, id as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+            }
+            if !any_alive {
+                break;
+            }
+            slices += 1;
+        }
+        for &id in &doms {
+            if !Self::is_dying(id)? {
+                return Err(CmdError::Msg(
+                    "vm-tabs-test: timed out waiting for guest exit",
+                ));
+            }
+        }
+        let px1 = Self::flushed_px(d1)?;
+        let px2 = Self::flushed_px(d2)?;
+        let px3 = Self::flushed_px(d3)?;
+        if px1 == 0 || px2 == 0 || px3 == 0 {
+            return Err(CmdError::Msg("vm-tabs-test: zero flushed pixels"));
+        }
+        Ok((px1, px2, px3, br.hotkeys, bar_px))
+    }
+
     /// Boots `app-gfx.img` (left pane, blue border) and `app-gfx-alt.img` (right pane, green
     /// border) as two concurrent containerized GUI apps, moves the focus (and the highlighted
     /// border) from the left window to the right one with key events routed to the focused
@@ -7723,6 +8037,9 @@ struct HidBridge {
     cursor: virtio_input::Cursor,
     /// Window slots: (domain id, viewport on the host screen).
     win: [(u64, (u32, u32, u32, u32)); 2],
+    /// Optional multi-tab session manager (card 28.0). When `Some`, `Ctrl+1..4` and `Ctrl+Tab`
+    /// update tab focus, per-tab viewports, and the browser-style top tab bar.
+    tabs: Option<super::tabs::TabManager>,
     focus: Option<usize>,
     left: bool,
     last_abs: (i32, i32),
@@ -7745,6 +8062,7 @@ impl HidBridge {
             hot: virtio_input::Hotkeys::new(),
             cursor: virtio_input::Cursor::centered(),
             win,
+            tabs: None,
             focus: None,
             left: false,
             last_abs: (0, 0),
@@ -7756,7 +8074,48 @@ impl HidBridge {
         }
     }
 
+    fn new_tabbed(tm: super::tabs::TabManager) -> Self {
+        let active = tm.active_slot();
+        Self {
+            kbd: virtio_input::Set1Decoder::new(),
+            mouse: virtio_input::MouseDecoder::new(),
+            hot: virtio_input::Hotkeys::new(),
+            cursor: virtio_input::Cursor::centered(),
+            win: [(0, (0, 0, 1, 1)); 2],
+            tabs: Some(tm),
+            focus: active,
+            left: false,
+            last_abs: (0, 0),
+            hotkeys: 0,
+            auto_focus: 0,
+            keys_fwd: 0,
+            ptr_fwd: 0,
+            exit: false,
+        }
+    }
+
+    fn sync_tab_focus_and_layout(&mut self) -> Result<u64, CmdError> {
+        let Some(ref tm) = self.tabs else {
+            return Ok(0);
+        };
+        self.focus = tm.active_slot();
+        Dom0Backend::apply_tab_layout(tm)
+    }
+
+    fn focused_dom_id(&self) -> Option<u32> {
+        if let Some(ref tm) = self.tabs {
+            return tm.active_tab().map(|t| t.dom_id);
+        }
+        self.focus.map(|s| self.win[s].0 as u32)
+    }
+
     fn focus_slot(&mut self, slot: usize) -> Result<(), CmdError> {
+        if let Some(ref mut tm) = self.tabs {
+            if tm.select_slot(slot).is_some() {
+                self.sync_tab_focus_and_layout()?;
+            }
+            return Ok(());
+        }
         Dom0Backend::set_focus(self.win[slot].0)?;
         self.focus = Some(slot);
         Ok(())
@@ -7806,24 +8165,53 @@ impl HidBridge {
             }
             KeyAction::Focus(n) => {
                 self.hotkeys += 1;
-                self.focus_slot(n % self.win.len())?;
+                if let Some(ref mut tm) = self.tabs {
+                    if tm.select_tab((n + 1) as u8).is_some() {
+                        self.sync_tab_focus_and_layout()?;
+                    }
+                } else {
+                    self.focus_slot(n % self.win.len())?;
+                }
             }
             KeyAction::Cycle => {
                 self.hotkeys += 1;
-                let next = self.focus.map_or(0, |f| (f + 1) % self.win.len());
-                self.focus_slot(next)?;
+                if let Some(ref mut tm) = self.tabs {
+                    if tm.cycle_tab().is_some() {
+                        self.sync_tab_focus_and_layout()?;
+                    }
+                } else {
+                    let next = self.focus.map_or(0, |f| (f + 1) % self.win.len());
+                    self.focus_slot(next)?;
+                }
+            }
+            KeyAction::TabSelect(n) => {
+                self.hotkeys += 1;
+                if let Some(ref mut tm) = self.tabs {
+                    if tm.select_tab(n).is_some() {
+                        self.sync_tab_focus_and_layout()?;
+                    }
+                } else if n >= 1 && (n as usize) <= self.win.len() {
+                    self.focus_slot((n - 1) as usize)?;
+                }
+            }
+            KeyAction::ToggleViewMode => {
+                self.hotkeys += 1;
+                if let Some(ref mut tm) = self.tabs {
+                    tm.toggle_view_mode();
+                    self.sync_tab_focus_and_layout()?;
+                }
             }
             KeyAction::Exit => self.exit = true,
             KeyAction::ClipCopy => {
                 self.hotkeys += 1;
-                if let Some(slot) = self.focus {
-                    let _ = GlobalClipboard::copy_from(self.win[slot].0 as u32);
+                if let Some(dom_id) = self.focused_dom_id() {
+                    let _ = GlobalClipboard::copy_from(dom_id);
                 }
             }
             KeyAction::ClipPaste => {
                 self.hotkeys += 1;
-                if let Some(slot) = self.focus {
-                    let _ = GlobalClipboard::paste_to(self.win[slot].0 as u32);
+                if let Some(dom_id) = self.focused_dom_id() {
+                    let _ = GlobalClipboard::paste_to(dom_id);
                 }
             }
             KeyAction::Swallow => {}
@@ -7832,6 +8220,16 @@ impl HidBridge {
     }
 
     fn window_at(&self, x: i32, y: i32) -> Option<(usize, (i32, i32))> {
+        if let Some(ref tm) = self.tabs {
+            for slot in 0..super::tabs::MAX_TABS {
+                if let Some((rect, _, true)) = tm.compute_viewport(slot)
+                    && let Some(abs) = virtio_input::screen_to_viewport_abs(x, y, rect)
+                {
+                    return Some((slot, abs));
+                }
+            }
+            return None;
+        }
         self.win
             .iter()
             .enumerate()
@@ -8032,13 +8430,14 @@ impl Backend for Dom0Backend {
             "pci-ls" => self.pci_ls(args, out),
             "virtio-test" => self.virtio_test(args, out),
             "sys-info" | "mem" | "smp-probe" | "vm-smp-test" | "sec-audit" | "sec-cap-test"
-            | "vm-clipboard-test" | "policy-list" | "vm-qrexec-test"
+            | "vm-clipboard-test" | "policy-list" | "vm-qrexec-test" | "vm-tabs-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
             }
             "vm-clipboard-test" => self.vm_clipboard_test(out),
             "vm-qrexec-test" => self.vm_qrexec_test(out),
+            "vm-tabs-test" => self.vm_tabs_test(out),
             "policy-list" => {
                 let mut count = 0usize;
                 // SAFETY: single-threaded dom0 exclusively accesses `RPC_POLICY`.

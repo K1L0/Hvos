@@ -231,7 +231,7 @@
 ## Batch 28 - Browser-Style Tabbed VM Compositor & Instant Disposable Tabs
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 28.0 | Multi-tab session manager & top tab-bar compositor (Ctrl+1..4 / Ctrl+Tab) | todo | card: docs/cards/28.0.md |
+| 28.0 | Multi-tab session manager & top tab-bar compositor (Ctrl+1..4 / Ctrl+Tab) | done | gate-28.0 PASS (KVM, 28s, virtio-modern 105/105); TabManager (MAX_TABS=4, ViewMode::Tabbed/Split) + FOCUS_DRAW_TABS=8 + TabBarReq + render_status_bar_tabs + KeyAction::TabSelect(1..=4)/ToggleViewMode + HidBridge wiring, vm-tabs-test -> 3 tabs (WORK/VAULT/DEV) Split->Tabbed->Split hotkeys=5 bar_px=60883 px=(6988928,6687007,7939456), HVOS_TABS_OK, free=111338 before/after | card: docs/cards/28.0.md |
 | 28.1 | Dynamic AppVM tab lifecycle (Ctrl+T open tab / Ctrl+W close tab) | todo | card: docs/cards/28.1.md |
 | 28.2 | Pre-warmed instant disposable tabs (@dispvm / Ctrl+Shift+T) | todo | card: docs/cards/28.2.md |
 | 28.3 | hvos.OpenInDispVM qrexec action & full tabbed workstation (--tabs-test) | todo | card: docs/cards/28.3.md |

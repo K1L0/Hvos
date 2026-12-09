@@ -111,6 +111,8 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
   - `F1`: focus left pane (`domA`).
   - `F2`: focus right pane (`domB`).
   - `Alt+Tab`: cycle focus between panes.
+  - `Ctrl+1..4`: switch focus to the Nth active browser-style tab (`[1: WORK]`, `[2: VAULT]`, `[3: DEV]`, ...).
+  - `Ctrl+Tab`: toggle between `Tabbed` view (active tab maximized below the top bar; background tabs stay running with hidden viewports) and `Split` view (active tabs tiled side-by-side).
   - **Mouse click**: clicking inside a pane focuses it and forwards pointer coordinates.
 - **Secure Clipboard (`dom0`-mediated)**:
   - `Ctrl+Shift+C`: pull the focused domain's staged clipboard (`hvos-clip put`) into `dom0`'s 4 KiB `GlobalClipboard` (enforcing `CAP_CLIPBOARD_OUT` and displaying `[CLIP: dom<id> <len>B]` on the status bar).
@@ -139,6 +141,7 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `policy-set <src_dom> <dst_dom> <service> <allow|deny>`: add or update a `qrexec` policy rule in `dom0`.
 - `vm-copy <src_dom> <dst_dom> <src_path> [dst_path]`: `dom0`-brokered file transfer (`hvos.Filecopy`) over `virtio-vsock` port `1236` enforcing `RpcPolicyTable` + `CAP_FILE_XFER` (`HVOS_VMCOPY_OK`).
 - `vm-qrexec-test`: boot `CAP_NET_PEER`-isolated Alpine `domA` and `domB`, verify default-deny blocks `vm-copy`, allow `(domA, domB, hvos.Filecopy)`, transfer `/tmp/secret.txt` into `/home/user/QubesIncoming/dom<src>/secret.txt`, verify contents, and tear down cleanly (`HVOS_QREXEC_OK`).
+- `vm-tabs-test`: spawn 3 tabbed graphical domains (`WORK`, `VAULT`, `DEV`), cycle `Ctrl+1..3` (`TabSelect`) and `Ctrl+Tab` (`Split` <-> `Tabbed` view mode) through `HidBridge`, verify non-zero flushed pixels and top tab-bar rendering, and tear down all 3 domains with zero leaked frames (`HVOS_TABS_OK`).
 - `mem`: print free and total 4 KiB physical frames.
 - `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
 - `pci-ls`: list PCI bus 0 devices visible to `dom0`.
