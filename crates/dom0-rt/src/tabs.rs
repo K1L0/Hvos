@@ -4,7 +4,10 @@
 //! persistent disk slot, disposable flag, and active `ViewMode` (`Tabbed` vs `Split`).
 #![allow(dead_code)]
 
-use hv_abi::{TAB_BAR_MAX, TAB_VIEW_SPLIT, TAB_VIEW_TABBED, TabBarReq, TabPillReq};
+use hv_abi::{
+    CAP_ALL, CAP_CLIPBOARD_IN, CAP_FILE_XFER, CAP_NET_PEER, CAP_NET_WAN, TAB_BAR_MAX,
+    TAB_VIEW_SPLIT, TAB_VIEW_TABBED, TabBarReq, TabPillReq,
+};
 
 /// Maximum number of concurrent tabs managed by the dom0 compositor.
 pub const MAX_TABS: usize = TAB_BAR_MAX;
@@ -53,6 +56,26 @@ impl TrustZone {
         };
         0xFF00_0000 | rgb
     }
+
+    /// Short uppercase label shown in the top tab bar.
+    pub const fn label(self) -> &'static [u8] {
+        match self {
+            Self::Work => b"WORK",
+            Self::Vault => b"VAULT",
+            Self::Dev => b"DEV",
+            Self::Disp => b"DISP",
+        }
+    }
+
+    /// Default `DomCaps` capability mask for this trust zone (card 27.3 / 28.1).
+    pub const fn default_caps(self) -> u64 {
+        match self {
+            Self::Work => CAP_ALL & !CAP_NET_PEER,
+            Self::Vault => CAP_CLIPBOARD_IN | CAP_FILE_XFER,
+            Self::Dev => CAP_ALL,
+            Self::Disp => CAP_NET_WAN | CAP_CLIPBOARD_IN,
+        }
+    }
 }
 
 /// One active tab in the session table.
@@ -64,6 +87,7 @@ pub struct TabEntry {
     pub label_len: u8,
     pub trust_zone: TrustZone,
     pub slot_opt: Option<u8>,
+    pub net_port: u8,
     pub is_disposable: bool,
 }
 
@@ -99,6 +123,18 @@ impl TabManager {
         }
     }
 
+    /// Returns the lowest unused `NetSwitch` port (`0..MAX_TABS`) so dynamic `tab_open`
+    /// assigns `10.0.2.(15 + port)` without colliding with any live tab.
+    pub fn alloc_free_net_port(&self) -> Option<u8> {
+        for p in 0..MAX_TABS as u8 {
+            let in_use = self.tabs.iter().flatten().any(|t| t.net_port == p);
+            if !in_use {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     /// Inserts a new tab into the first free slot and returns its slot index (`0..MAX_TABS`).
     /// If no tab is currently active, the newly added tab becomes active.
     pub fn add_tab(
@@ -108,6 +144,31 @@ impl TabManager {
         trust_zone: TrustZone,
         slot_opt: Option<u8>,
         is_disposable: bool,
+    ) -> Option<usize> {
+        let port = self.alloc_free_net_port()?;
+        self.add_tab_with_port(
+            dom_id,
+            label,
+            trust_zone,
+            slot_opt,
+            port,
+            is_disposable,
+            false,
+        )
+    }
+
+    /// Inserts a new tab with an explicit `net_port` (`0..MAX_TABS`), optionally focusing it
+    /// immediately (used by dynamic `tab_open` / `Ctrl+T`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tab_with_port(
+        &mut self,
+        dom_id: u32,
+        label: &[u8],
+        trust_zone: TrustZone,
+        slot_opt: Option<u8>,
+        net_port: u8,
+        is_disposable: bool,
+        focus_new: bool,
     ) -> Option<usize> {
         let idx = self.tabs.iter().position(|t| t.is_none())?;
         let mut buf = [0u8; 12];
@@ -120,9 +181,10 @@ impl TabManager {
             label_len: len as u8,
             trust_zone,
             slot_opt,
+            net_port,
             is_disposable,
         });
-        if self.active.is_none() {
+        if focus_new || self.active.is_none() {
             self.active = Some(idx);
         }
         Some(idx)
@@ -133,6 +195,34 @@ impl TabManager {
         let removed = self.tabs.get_mut(idx)?.take()?;
         if self.active == Some(idx) {
             self.active = self.tabs.iter().position(|t| t.is_some());
+        }
+        Some(removed)
+    }
+
+    /// Removes the tab at `idx`, shifts subsequent tabs left so active tabs remain compact
+    /// (`0..count`), updates each tab's `tab_idx`, and focuses the adjacent tab if any remain.
+    pub fn compact_remove(&mut self, idx: usize) -> Option<TabEntry> {
+        let removed = self.tabs.get_mut(idx)?.take()?;
+        let mut write = 0usize;
+        for read in 0..MAX_TABS {
+            if let Some(mut entry) = self.tabs[read].take() {
+                entry.tab_idx = write as u8;
+                self.tabs[write] = Some(entry);
+                write += 1;
+            }
+        }
+        if write == 0 {
+            self.active = None;
+        } else if let Some(cur) = self.active {
+            if cur == idx {
+                self.active = Some(idx.min(write - 1));
+            } else if cur > idx {
+                self.active = Some(cur - 1);
+            } else {
+                self.active = Some(cur.min(write - 1));
+            }
+        } else {
+            self.active = Some(0);
         }
         Some(removed)
     }

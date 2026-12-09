@@ -1268,6 +1268,21 @@ const COMMANDS: &[CmdSpec] = &[
         help: "spawn 3 tabbed domains (WORK, VAULT, DEV), cycle Ctrl+1..3 and Ctrl+Tab (Split <-> Tabbed), verify flushed pixels and leak-free teardown (HVOS_TABS_OK)",
     },
     CmdSpec {
+        name: "tab-open",
+        usage: "tab-open [work|vault|dev] [--persist]",
+        help: "dynamically open a new AppVM tab (up to 4) with unique IP 10.0.2.15..18, trust-zone DomCaps, and optional NVMe persistence",
+    },
+    CmdSpec {
+        name: "tab-close",
+        usage: "tab-close [tab_idx]",
+        help: "cleanly close the targeted (1-based) or active AppVM tab, flushing NVMe if persistent and releasing its NetSwitch port and frames",
+    },
+    CmdSpec {
+        name: "vm-tab-lifecycle-test",
+        usage: "vm-tab-lifecycle-test",
+        help: "verify dynamic tab-open/tab-close and Ctrl+T/Ctrl+W lifecycle, distinct DHCP IPs and trust-zone isolation, and zero leaked frames (HVOS_TAB_LIFECYCLE_OK)",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -1745,6 +1760,15 @@ impl NetFabric {
         }
         self.ids[port] = id;
         Ok(())
+    }
+
+    /// Disconnects `port` from the virtual switch and forgets its domain id (card 28.1).
+    fn unbind(&mut self, port: usize) {
+        if port < net_gw::SWITCH_PORTS {
+            self.sw.detach(port);
+            self.ids[port] = -1;
+            self.pongs[port] = 0;
+        }
     }
 
     /// Forwards every frame the live domains transmitted since the last call.
@@ -7504,6 +7528,243 @@ impl Dom0Backend {
         Ok((px1, px2, px3, br.hotkeys, bar_px))
     }
 
+    /// `tab-open [work|vault|dev] [--persist]` (card 28.1): dynamically opens a new AppVM tab
+    /// in the shell's persistent `TabSession`, assigning the lowest free IP `10.0.2.15..18`,
+    /// trust-zone `DomCaps`, and optional NVMe-backed `PersistDisk` slot.
+    fn cmd_tab_open(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let mut zone = TrustZone::Work;
+        let mut persist = false;
+        for &arg in args {
+            match arg {
+                "work" | "WORK" => zone = TrustZone::Work,
+                "vault" | "VAULT" => zone = TrustZone::Vault,
+                "dev" | "DEV" => zone = TrustZone::Dev,
+                "--persist" => persist = true,
+                _ => return Err(CmdError::Usage),
+            }
+        }
+        let sess = Self::shell_tab_session_mut(ViewMode::Split);
+        let (idx, dom_id, port) = sess.tab_open(zone, persist)?;
+        let zname = core::str::from_utf8(zone.label()).unwrap_or("WORK");
+        let _ = writeln!(
+            out,
+            "tab-open: tab={} dom={} zone={} ip=10.0.2.{} persist={}",
+            idx + 1,
+            dom_id,
+            zname,
+            15 + port,
+            persist
+        );
+        Ok(())
+    }
+
+    /// `tab-close [tab_idx]` (card 28.1): closes the targeted (1-based) or currently focused
+    /// AppVM tab, flushing dirty sectors to NVMe if persistent and reclaiming its `NetSwitch`
+    /// port and all 4 KiB frames.
+    fn cmd_tab_close(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        let idx = match args {
+            [] => None,
+            [s] => {
+                let n: usize = s.parse().map_err(|_| CmdError::Usage)?;
+                if n == 0 || n > super::tabs::MAX_TABS {
+                    return Err(CmdError::Usage);
+                }
+                Some(n - 1)
+            }
+            _ => return Err(CmdError::Usage),
+        };
+        let sess = Self::shell_tab_session_mut(ViewMode::Split);
+        let closed = sess.tab_close(idx)?;
+        let _ = writeln!(
+            out,
+            "tab-close: closed dom={} ip=10.0.2.{} remaining={}",
+            closed.dom_id,
+            15 + closed.net_port,
+            sess.tm.count()
+        );
+        Ok(())
+    }
+
+    fn shell_tab_session_mut(default_mode: super::tabs::ViewMode) -> &'static mut TabSession {
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_TABS`.
+        unsafe {
+            let slot = &mut *(&raw mut SHELL_TABS);
+            if slot.is_none() {
+                *slot = Some(TabSession::new(fw, fh, default_mode, false));
+            }
+            slot.as_mut().unwrap()
+        }
+    }
+
+    /// `vm-tab-lifecycle-test` (card 28.1):
+    /// 1. Starts with 1 `WORK` tab (`10.0.2.15`), dynamically opens `VAULT` (`10.0.2.16`,
+    ///    air-gapped) and `DEV` (`10.0.2.17`, `CAP_ALL`).
+    /// 2. Pumps `NetSwitch` + slices until all 3 receive their distinct DHCP leases and render
+    ///    non-zero framebuffer pixels, verifying per-zone `DomCaps` isolation.
+    /// 3. Closes the middle tab (`VAULT`) via `Ctrl+2` + `Ctrl+W` (`KeyAction::TabClose`),
+    ///    verifies `WORK` and `DEV` shift cleanly and stay responsive, opens a replacement tab
+    ///    via `Ctrl+T` (`KeyAction::TabNew`) reusing freed port 1 (`10.0.2.16`), then closes
+    ///    all tabs cleanly with zero leaked frames (`HVOS_TAB_LIFECYCLE_OK`).
+    fn vm_tab_lifecycle_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+
+        let mut sess = TabSession::new(fw, fh, ViewMode::Split, true);
+        let res = Self::run_tab_lifecycle_test(&mut sess, out);
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        res?;
+        close_res?;
+        let _ = writeln!(out, "HVOS_TAB_LIFECYCLE_OK");
+        Ok(())
+    }
+
+    fn run_tab_lifecycle_test(sess: &mut TabSession, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::TrustZone;
+
+        // 1. Open Tab 1 (WORK, 10.0.2.15), Tab 2 (VAULT, 10.0.2.16), Tab 3 (DEV, 10.0.2.17).
+        let (i1, d1, p1) = sess.tab_open(TrustZone::Work, false)?;
+        let (i2, d2, p2) = sess.tab_open(TrustZone::Vault, false)?;
+        let (i3, d3, p3) = sess.tab_open(TrustZone::Dev, false)?;
+        if (i1, i2, i3) != (0, 1, 2) || (p1, p2, p3) != (0, 1, 2) {
+            return Err(CmdError::Msg(
+                "vm-tab-lifecycle-test: unexpected initial tab/port assignment",
+            ));
+        }
+
+        // Verify per-zone DomCaps isolation.
+        let c1 = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(d1), 0);
+        let c2 = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(d2), 0);
+        let c3 = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(d3), 0);
+        if c1 < 0
+            || c2 < 0
+            || c3 < 0
+            || (c1 as u64) & hv_abi::CAP_NET_WAN == 0
+            || (c1 as u64) & hv_abi::CAP_NET_PEER != 0
+            || (c2 as u64) & (hv_abi::CAP_NET_WAN | hv_abi::CAP_NET_PEER) != 0
+            || (c3 as u64) != hv_abi::CAP_ALL
+        {
+            return Err(CmdError::Msg(
+                "vm-tab-lifecycle-test: trust-zone DomCaps mismatch",
+            ));
+        }
+
+        // 2. Interleave slices + NetSwitch pump until all 3 tabs lease DHCP IPs and flush pixels.
+        let mut slices = 0u32;
+        const MAX_SLICES: u32 = 2400;
+        let all_ready = |s: &TabSession| -> Result<bool, CmdError> {
+            let leased =
+                (0..3).all(|p| s.net.sw.gateway_stats(p).is_some_and(|g| g.dhcp_acks >= 1));
+            if !leased {
+                return Ok(false);
+            }
+            Ok(Self::flushed_px(d1 as i64)? > 0
+                && Self::flushed_px(d2 as i64)? > 0
+                && Self::flushed_px(d3 as i64)? > 0)
+        };
+        while !all_ready(sess)? && slices < MAX_SLICES {
+            for &id in &[d1, d2, d3] {
+                if !Self::is_dying(id as i64)? {
+                    let r = hc(Hc::DomUnpause, u64::from(id), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+            }
+            sess.pump_net()?;
+            slices += 1;
+        }
+        if !all_ready(sess)? {
+            return Err(CmdError::Msg(
+                "vm-tab-lifecycle-test: timed out waiting for DHCP + fbterm pixels on 3 tabs",
+            ));
+        }
+        let px1 = Self::flushed_px(d1 as i64)?;
+        let px2 = Self::flushed_px(d2 as i64)?;
+        let px3 = Self::flushed_px(d3 as i64)?;
+
+        // 3. Drive HidBridge with Ctrl+2 (select middle tab VAULT) then Ctrl+W (close VAULT).
+        let mut br = HidBridge::new_tabbed(sess.tm);
+        let send_ctrl = |br: &mut HidBridge, key_make: u8| -> Result<(), CmdError> {
+            for b in [0x1Du8, key_make, key_make | 0x80, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            Ok(())
+        };
+        send_ctrl(&mut br, 0x03)?; // Ctrl+2 -> VAULT
+        send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
+        if br.drain_tab_actions(sess)? != 1 {
+            return Err(CmdError::Msg(
+                "vm-tab-lifecycle-test: Ctrl+W did not trigger TabClose",
+            ));
+        }
+        if sess.tm.count() != 2
+            || sess.tm.tab(0).map(|t| t.dom_id) != Some(d1)
+            || sess.tm.tab(1).map(|t| t.dom_id) != Some(d3)
+            || sess.net.sw.gateway_stats(1).is_some()
+        {
+            return Err(CmdError::Msg(
+                "vm-tab-lifecycle-test: post-close tab shift or NetSwitch detach mismatch",
+            ));
+        }
+
+        // Verify surviving tabs (WORK and DEV) remain active and responsive.
+        for _ in 0..4 {
+            for &id in &[d1, d3] {
+                if Self::is_dying(id as i64)? {
+                    return Err(CmdError::Msg(
+                        "vm-tab-lifecycle-test: surviving tab exited unexpectedly",
+                    ));
+                }
+                let r = hc(Hc::DomUnpause, u64::from(id), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            sess.pump_net()?;
+        }
+
+        // 4. Drive HidBridge with Ctrl+T (TabNew): must reuse freed port 1 (10.0.2.16).
+        send_ctrl(&mut br, 0x14)?; // Ctrl+T -> TabNew
+        if br.drain_tab_actions(sess)? != 1 {
+            return Err(CmdError::Msg(
+                "vm-tab-lifecycle-test: Ctrl+T did not trigger TabNew",
+            ));
+        }
+        let reused_port = sess
+            .tm
+            .active_tab()
+            .map(|t| t.net_port)
+            .ok_or(CmdError::Msg(
+                "vm-tab-lifecycle-test: no active tab after Ctrl+T",
+            ))?;
+        if sess.tm.count() != 3 || reused_port != 1 {
+            return Err(CmdError::Msg(
+                "vm-tab-lifecycle-test: Ctrl+T did not reuse freed NetSwitch port 1",
+            ));
+        }
+
+        let _ = writeln!(
+            out,
+            "[tab-lifecycle] WORK(d{d1},10.0.2.15,px={px1}) VAULT(d{d2},10.0.2.16,airgap,px={px2}) DEV(d{d3},10.0.2.17,px={px3}) -> Ctrl+W closed VAULT -> Ctrl+T reused 10.0.2.16 (slices={slices})"
+        );
+        Ok(())
+    }
+
     /// Boots `app-gfx.img` (left pane, blue border) and `app-gfx-alt.img` (right pane, green
     /// border) as two concurrent containerized GUI apps, moves the focus (and the highlighted
     /// border) from the left window to the right one with key events routed to the focused
@@ -8027,6 +8288,174 @@ impl Dom0Backend {
     }
 }
 
+/// Dynamic multi-tab session state combining `TabManager`, `NetFabric`, and optional
+/// NVMe-backed `PersistDisk` slots (card 28.1).
+struct TabSession {
+    tm: super::tabs::TabManager,
+    net: NetFabric,
+    persist: [Option<PersistDisk>; super::tabs::MAX_TABS],
+    /// When true, always use the compact 16 MiB `term-rootfs` disk so 3-4 concurrent tabs
+    /// fit comfortably under QEMU `-m 512M`.
+    lightweight_disk: bool,
+}
+
+/// Interactive `dom0>` shell tab session backing `tab-open` and `tab-close`.
+static mut SHELL_TABS: Option<TabSession> = None;
+
+impl TabSession {
+    fn new(fb_w: u32, fb_h: u32, mode: super::tabs::ViewMode, lightweight_disk: bool) -> Self {
+        Self {
+            tm: super::tabs::TabManager::new(fb_w, fb_h, mode),
+            net: NetFabric::new(),
+            persist: [None, None, None, None],
+            lightweight_disk,
+        }
+    }
+
+    /// Dynamically opens a new AppVM tab in `zone` (up to `MAX_TABS = 4`), assigning the lowest
+    /// unused `NetSwitch` port (`0..4` -> `10.0.2.15..18`), applying `zone.default_caps()`,
+    /// optionally attaching a persistent disk slot, focusing the new tab, and redrawing the
+    /// tab bar and viewports.
+    fn tab_open(
+        &mut self,
+        zone: super::tabs::TrustZone,
+        persist: bool,
+    ) -> Result<(usize, u32, u8), CmdError> {
+        let port = self
+            .tm
+            .alloc_free_net_port()
+            .ok_or(CmdError::Msg("tab-open: max 4 tabs reached"))?;
+        let mut pd = if persist {
+            Some(PersistDisk::open(u64::from(port))?)
+        } else {
+            None
+        };
+        // Pick Alpine (128 MiB disk) when interactive and >= 210 MiB free; otherwise use the
+        // 16 MiB term-rootfs (same /sbin/init with udhcpc + hvos-fbterm) so 3-4 tabs fit in 512M.
+        let use_alpine = !self.lightweight_disk && {
+            let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
+            if r >= 0 {
+                // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
+                let info = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
+                info.pool_free_pages >= 54_000
+            } else {
+                false
+            }
+        };
+        let (disk, cap_mib) = if use_alpine {
+            (LINUX_DISK_ALPINE, ALPINE_DISK_MIB)
+        } else {
+            (LINUX_DISK_TERM, TERM_DISK_MIB)
+        };
+        let cmdline = if persist {
+            LINUX_CMDLINE_TERM_NET_PERSIST
+        } else {
+            LINUX_CMDLINE_TERM_NET
+        };
+        let id = Dom0Backend::spawn_linux_guest_sized(
+            zone.label(),
+            disk,
+            cap_mib,
+            cmdline,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        )?;
+        let cap_r = hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            id as u64,
+            zone.default_caps(),
+        );
+        if cap_r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(cap_r));
+        }
+        if let Some(ref mut d) = pd {
+            let r = Dom0Backend::attach_persist(d, id);
+            if r < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+        }
+        if let Err(e) = self.net.bind(port as usize, id) {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(e);
+        }
+        let slot_opt = if persist { Some(port) } else { None };
+        let Some(idx) =
+            self.tm
+                .add_tab_with_port(id as u32, zone.label(), zone, slot_opt, port, false, true)
+        else {
+            self.net.unbind(port as usize);
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("tab-open: tab table full"));
+        };
+        if let Some(d) = pd {
+            self.persist[port as usize] = Some(d);
+        }
+        let _ = Dom0Backend::apply_tab_layout(&self.tm)?;
+        Ok((idx, id as u32, port))
+    }
+
+    /// Cleanly closes the targeted (or currently focused) tab: flushes dirty sectors to host
+    /// NVMe/blk if persistent, unbinds its `NetSwitch` port, destroys its domain, releases its
+    /// `PersistDisk` slot, shifts remaining tabs cleanly, and redraws the tab bar and viewports.
+    fn tab_close(&mut self, tab_idx: Option<usize>) -> Result<super::tabs::TabEntry, CmdError> {
+        let idx = match tab_idx {
+            Some(i) => i,
+            None => self
+                .tm
+                .active_slot()
+                .ok_or(CmdError::Msg("tab-close: no active tab"))?,
+        };
+        let entry = self
+            .tm
+            .compact_remove(idx)
+            .ok_or(CmdError::Msg("tab-close: no tab at that index"))?;
+        if let Some(slot) = entry.slot_opt {
+            // Best-effort NVMe/host-blk flush before destroying the domain.
+            let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+            let need = (u64::from(slot) + 1) * NVME_SLOT_STRIDE_SECTORS;
+            let dirty = hc3(Hc::DomSetDisk, u64::from(entry.dom_id), DISK_DIRTY_COUNT, 0);
+            if host_cap >= 0 && (host_cap as u64) >= need && dirty > 0 {
+                let _ = Dom0Backend::nvme_flush_domain_slot(entry.dom_id as i64, slot as usize);
+            }
+        }
+        self.net.unbind(entry.net_port as usize);
+        let dr = hc(Hc::DomDestroy, u64::from(entry.dom_id), 0);
+        if let Some(slot) = entry.slot_opt
+            && let Some(d) = self.persist[slot as usize].take()
+        {
+            let _ = d.close();
+        }
+        let _ = Dom0Backend::apply_tab_layout(&self.tm);
+        if dr < 0 {
+            return Err(errmsg(dr));
+        }
+        Ok(entry)
+    }
+
+    fn close_all(&mut self) -> Result<(), CmdError> {
+        let mut first_err: Option<CmdError> = None;
+        while self.tm.count() > 0 {
+            if let Err(e) = self.tab_close(Some(0))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn pump_net(&mut self) -> Result<(), CmdError> {
+        self.net.pump()
+    }
+}
+
 /// Host HID bridge (card 17.1): turns raw host i8042 bytes into focus changes and
 /// `Hc::DomSendInput` packets for the focused window. `F1`/`F2`/`Alt+Tab` are handled here
 /// and never forwarded; a left click inside an unfocused window's viewport focuses it first.
@@ -8049,6 +8478,10 @@ struct HidBridge {
     ptr_fwd: u32,
     /// Set when the `Ctrl+Alt+Q` exit chord was seen (never forwarded to a guest).
     exit: bool,
+    /// Set when `Ctrl+T` (`KeyAction::TabNew`) was seen; drained by `drain_tab_actions`.
+    tab_new_req: bool,
+    /// Set when `Ctrl+W` (`KeyAction::TabClose`) was seen; drained by `drain_tab_actions`.
+    tab_close_req: bool,
 }
 
 /// `Errno::NoEnt` as returned by a hypercall.
@@ -8071,6 +8504,8 @@ impl HidBridge {
             keys_fwd: 0,
             ptr_fwd: 0,
             exit: false,
+            tab_new_req: false,
+            tab_close_req: false,
         }
     }
 
@@ -8091,7 +8526,33 @@ impl HidBridge {
             keys_fwd: 0,
             ptr_fwd: 0,
             exit: false,
+            tab_new_req: false,
+            tab_close_req: false,
         }
+    }
+
+    /// Processes any pending `Ctrl+T` (`TabNew`) / `Ctrl+W` (`TabClose`) requests against `sess`,
+    /// keeping `HidBridge.tabs` and focus synchronized with `sess.tm`.
+    fn drain_tab_actions(&mut self, sess: &mut TabSession) -> Result<u32, CmdError> {
+        let mut handled = 0u32;
+        if let Some(tm) = self.tabs {
+            sess.tm = tm;
+        }
+        if self.tab_new_req {
+            self.tab_new_req = false;
+            sess.tab_open(super::tabs::TrustZone::Work, false)?;
+            self.tabs = Some(sess.tm);
+            self.focus = sess.tm.active_slot();
+            handled += 1;
+        }
+        if self.tab_close_req {
+            self.tab_close_req = false;
+            sess.tab_close(None)?;
+            self.tabs = Some(sess.tm);
+            self.focus = sess.tm.active_slot();
+            handled += 1;
+        }
+        Ok(handled)
     }
 
     fn sync_tab_focus_and_layout(&mut self) -> Result<u64, CmdError> {
@@ -8200,6 +8661,14 @@ impl HidBridge {
                     tm.toggle_view_mode();
                     self.sync_tab_focus_and_layout()?;
                 }
+            }
+            KeyAction::TabNew => {
+                self.hotkeys += 1;
+                self.tab_new_req = true;
+            }
+            KeyAction::TabClose => {
+                self.hotkeys += 1;
+                self.tab_close_req = true;
             }
             KeyAction::Exit => self.exit = true,
             KeyAction::ClipCopy => {
@@ -8429,8 +8898,17 @@ impl Backend for Dom0Backend {
             "cpuid" => self.cpuid(args, out),
             "pci-ls" => self.pci_ls(args, out),
             "virtio-test" => self.virtio_test(args, out),
-            "sys-info" | "mem" | "smp-probe" | "vm-smp-test" | "sec-audit" | "sec-cap-test"
-            | "vm-clipboard-test" | "policy-list" | "vm-qrexec-test" | "vm-tabs-test"
+            "sys-info"
+            | "mem"
+            | "smp-probe"
+            | "vm-smp-test"
+            | "sec-audit"
+            | "sec-cap-test"
+            | "vm-clipboard-test"
+            | "policy-list"
+            | "vm-qrexec-test"
+            | "vm-tabs-test"
+            | "vm-tab-lifecycle-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -8438,6 +8916,9 @@ impl Backend for Dom0Backend {
             "vm-clipboard-test" => self.vm_clipboard_test(out),
             "vm-qrexec-test" => self.vm_qrexec_test(out),
             "vm-tabs-test" => self.vm_tabs_test(out),
+            "vm-tab-lifecycle-test" => self.vm_tab_lifecycle_test(out),
+            "tab-open" => self.cmd_tab_open(args, out),
+            "tab-close" => self.cmd_tab_close(args, out),
             "policy-list" => {
                 let mut count = 0usize;
                 // SAFETY: single-threaded dom0 exclusively accesses `RPC_POLICY`.

@@ -113,6 +113,8 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
   - `Alt+Tab`: cycle focus between panes.
   - `Ctrl+1..4`: switch focus to the Nth active browser-style tab (`[1: WORK]`, `[2: VAULT]`, `[3: DEV]`, ...).
   - `Ctrl+Tab`: toggle between `Tabbed` view (active tab maximized below the top bar; background tabs stay running with hidden viewports) and `Split` view (active tabs tiled side-by-side).
+  - `Ctrl+T`: dynamically open a new `WORK` AppVM tab (up to 4 tabs, auto-assigning free IP `10.0.2.15..18` and `NetSwitch` port).
+  - `Ctrl+W`: cleanly close the currently focused AppVM tab, flushing dirty NVMe sectors if persistent and releasing its `NetSwitch` port and frames.
   - **Mouse click**: clicking inside a pane focuses it and forwards pointer coordinates.
 - **Secure Clipboard (`dom0`-mediated)**:
   - `Ctrl+Shift+C`: pull the focused domain's staged clipboard (`hvos-clip put`) into `dom0`'s 4 KiB `GlobalClipboard` (enforcing `CAP_CLIPBOARD_OUT` and displaying `[CLIP: dom<id> <len>B]` on the status bar).
@@ -142,6 +144,9 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `vm-copy <src_dom> <dst_dom> <src_path> [dst_path]`: `dom0`-brokered file transfer (`hvos.Filecopy`) over `virtio-vsock` port `1236` enforcing `RpcPolicyTable` + `CAP_FILE_XFER` (`HVOS_VMCOPY_OK`).
 - `vm-qrexec-test`: boot `CAP_NET_PEER`-isolated Alpine `domA` and `domB`, verify default-deny blocks `vm-copy`, allow `(domA, domB, hvos.Filecopy)`, transfer `/tmp/secret.txt` into `/home/user/QubesIncoming/dom<src>/secret.txt`, verify contents, and tear down cleanly (`HVOS_QREXEC_OK`).
 - `vm-tabs-test`: spawn 3 tabbed graphical domains (`WORK`, `VAULT`, `DEV`), cycle `Ctrl+1..3` (`TabSelect`) and `Ctrl+Tab` (`Split` <-> `Tabbed` view mode) through `HidBridge`, verify non-zero flushed pixels and top tab-bar rendering, and tear down all 3 domains with zero leaked frames (`HVOS_TABS_OK`).
+- `tab-open [work|vault|dev] [--persist]`: dynamically open a new AppVM tab (up to 4) with unique guest IP `10.0.2.15..18`, trust-zone `DomCaps`, optional NVMe-backed `PersistDisk` slot, and immediate focus.
+- `tab-close [tab_idx]`: cleanly close the targeted (1-based) or currently focused AppVM tab, flushing dirty NVMe sectors if persistent and reclaiming its `NetSwitch` port and 4 KiB frames.
+- `vm-tab-lifecycle-test`: start with 1 `WORK` tab (`10.0.2.15`), dynamically open `VAULT` (`10.0.2.16`, air-gapped) and `DEV` (`10.0.2.17`), verify distinct DHCP leases, `DomCaps` isolation, and non-zero pixels, close `VAULT` via `Ctrl+W`, verify `WORK`/`DEV` stay responsive, open a new tab via `Ctrl+T` reusing `10.0.2.16`, and close all tabs with zero leaked frames (`HVOS_TAB_LIFECYCLE_OK`).
 - `mem`: print free and total 4 KiB physical frames.
 - `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
 - `pci-ls`: list PCI bus 0 devices visible to `dom0`.

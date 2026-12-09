@@ -145,11 +145,13 @@ pub const KEY_2: u16 = 3;
 pub const KEY_3: u16 = 4;
 pub const KEY_4: u16 = 5;
 pub const KEY_TAB: u16 = 15;
+pub const KEY_Q: u16 = 16;
+pub const KEY_W: u16 = 17;
+pub const KEY_T: u16 = 20;
 pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_RIGHTALT: u16 = 100;
 pub const KEY_LEFTCTRL: u16 = 29;
 pub const KEY_RIGHTCTRL: u16 = 97;
-pub const KEY_Q: u16 = 16;
 pub const KEY_F1: u16 = 59;
 pub const KEY_F2: u16 = 60;
 
@@ -273,6 +275,10 @@ pub enum KeyAction {
     TabSelect(u8),
     /// `Ctrl+Tab`: toggle between `Tabbed` (maximized) and `Split` (side-by-side) view modes.
     ToggleViewMode,
+    /// `Ctrl+T`: open a new AppVM tab in `dom0`.
+    TabNew,
+    /// `Ctrl+W`: close the currently focused AppVM tab in `dom0`.
+    TabClose,
     /// The release of a hotkey that was handled by dom0; dropped.
     Swallow,
 }
@@ -330,6 +336,8 @@ impl Hotkeys {
             KEY_2 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(2),
             KEY_3 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(3),
             KEY_4 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(4),
+            KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabNew,
+            KEY_W if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabClose,
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
             KEY_C if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipCopy,
             KEY_V if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipPaste,
@@ -869,5 +877,40 @@ mod tests {
         assert_eq!(act(&mut h, KEY_3, false), KeyAction::Swallow);
         assert_eq!(act(&mut h, KEY_TAB, true), KeyAction::ToggleViewMode);
         assert_eq!(act(&mut h, KEY_TAB, false), KeyAction::Swallow);
+    }
+
+    #[test]
+    fn tab_new_and_close_hotkeys() {
+        let mut h = Hotkeys::new();
+        let act = |h: &mut Hotkeys, code, down| h.on_key(KeyEvent { code, down });
+        // Plain T and W forward normally.
+        for code in [KEY_T, KEY_W] {
+            let ev = KeyEvent { code, down: true };
+            assert_eq!(h.on_key(ev), KeyAction::Forward(ev));
+            let up = KeyEvent { code, down: false };
+            assert_eq!(h.on_key(up), KeyAction::Forward(up));
+        }
+        // Ctrl+T -> TabNew, Ctrl+W -> TabClose (releases swallowed).
+        act(&mut h, KEY_LEFTCTRL, true);
+        assert_eq!(act(&mut h, KEY_T, true), KeyAction::TabNew);
+        assert_eq!(act(&mut h, KEY_T, false), KeyAction::Swallow);
+        assert_eq!(act(&mut h, KEY_W, true), KeyAction::TabClose);
+        assert_eq!(act(&mut h, KEY_W, false), KeyAction::Swallow);
+        // Ctrl+Shift+T does not trigger TabNew (reserved for 28.2 disposable tabs).
+        act(&mut h, 42, true); // KEY_LEFTSHIFT
+        let shift_t = KeyEvent {
+            code: KEY_T,
+            down: true,
+        };
+        assert_eq!(h.on_key(shift_t), KeyAction::Forward(shift_t));
+        act(&mut h, KEY_T, false);
+        act(&mut h, 42, false);
+        act(&mut h, KEY_LEFTCTRL, false);
+        // Right Ctrl also triggers TabNew / TabClose.
+        act(&mut h, KEY_RIGHTCTRL, true);
+        assert_eq!(act(&mut h, KEY_T, true), KeyAction::TabNew);
+        assert_eq!(act(&mut h, KEY_T, false), KeyAction::Swallow);
+        assert_eq!(act(&mut h, KEY_W, true), KeyAction::TabClose);
+        assert_eq!(act(&mut h, KEY_W, false), KeyAction::Swallow);
     }
 }
