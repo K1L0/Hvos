@@ -660,7 +660,7 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
         "-rtc".into(),
         "base=utc".into(),
         "-smp".into(),
-        "1".into(),
+        "4".into(),
         "-no-reboot".into(),
         "-serial".into(),
         "mon:stdio".into(),
@@ -673,9 +673,9 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
         "-device".into(),
         "virtio-net-pci,netdev=net0,disable-modern=on".into(),
         "-drive".into(),
-        format!("file={persist_path},if=none,id=persist0,format=raw"),
+        format!("file={persist_path},if=none,id=nvme0,format=raw"),
         "-device".into(),
-        "virtio-blk-pci,drive=persist0,disable-modern=on".into(),
+        "nvme,serial=hvos0,drive=nvme0".into(),
     ];
     if opts.vnc {
         args.push("-vnc".into());
@@ -706,11 +706,8 @@ pub fn run_live_gui(args: &[String]) -> i32 {
         );
         return 0;
     }
-    let persist_flag = if opts.persist { " --persist" } else { "" };
-    let cmd_line = format!(
-        "vm-alpine-desktop{persist_flag} --font-scale {}",
-        opts.font_scale
-    );
+    let _persist_flag = if opts.persist { " --persist" } else { "" };
+    let cmd_line = format!("vm-alpine-desktop --tabs --font-scale {}", opts.font_scale);
     if opts.dry_run {
         let qargs = live_gui_qemu_args(&opts, 0, "target/qemu-test/livegui-persist.img");
         println!("qemu-system-x86_64 {}", qargs.join(" "));

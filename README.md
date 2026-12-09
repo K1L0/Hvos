@@ -27,7 +27,7 @@ cargo xtask test-qemu --image target/hvos.iso --name demo --kvm --timeout 120 \
 ## Documentation
 
 - **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`live-gui`, `dom0-shell`, `test-qemu`), desktop/clipboard hotkeys, and complete `dom0>` command reference (including SMP, NVMe, and zero-trust `qrexec` commands).
-- **[Architecture Book](docs/BOOK.md)** — 13-chapter technical deep dive covering boot, AMD SVM, VirtIO, Alpine containers, HiDPI compositor, SMP bring-up, bare-metal NVMe storage, and Qubes-style zero-trust isolation.
+- **[Architecture Book](docs/BOOK.md)** — 14-chapter technical deep dive covering boot, AMD SVM, VirtIO, Alpine containers, HiDPI compositor, SMP bring-up, bare-metal NVMe storage, Qubes-style zero-trust isolation, and browser-style tabbed microVMs (`@dispvm`).
 - **[v1.0.0 Release Guide](docs/RELEASE_v1.0.0.md)** — architecture, capabilities, verified KVM gate coverage (Batches 0–26), and bare-metal boundaries.
 - **[Project Progress](docs/PROGRESS.md)** — batch-by-batch milestone log and gate results.
 - **[Hypervisor ABI](docs/ABI.md)** — hypercalls, structs, and memory layouts.

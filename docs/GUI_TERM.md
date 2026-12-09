@@ -40,3 +40,9 @@ Gates check these strings on ttyS0. dom0 cannot read guest output, so the dom0 s
 ## Batch 25: `cargo xtask live-gui` & dual-pane workstation
 - `cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]` launches QEMU (`-display gtk,gl=off` or `-vnc :0`), starts `HttpResponder` + `livegui-persist.img`, and runs `vm-alpine-desktop --persist --font-scale <N>` automatically.
 - `vm-alpine-desktop --workstation-test` verifies `600x700` `1:1` HiDPI `hvos-fbterm --scale 2` panes (`tmux`/`htop` or offline fallback) flush non-zero pixels with zero leaked frames (`HVOS_ALPINE_WORKSTATION_OK`).
+
+## Batch 28: browser-style tabbed compositor & `@dispvm` (cards 28.0–28.4)
+- `TabManager` (`MAX_TABS = 4`, `ViewMode::{Tabbed, Split}`) and `FOCUS_DRAW_TABS = 8` render numbered trust-zone tab pills (`[1: WORK] [2: VAULT] ... [TAB|SPLIT] [CLIP: ...]`) in the top bar.
+- Shortcuts: `Ctrl+1..4` (`TabSelect`), `Ctrl+Tab` (`ToggleViewMode`), `Ctrl+T` (`TabNew` / `tab-open`), `Ctrl+Shift+T` (`DispTabNew` / `dispvm-open` from pre-warmed `DispVmPool`), `Ctrl+W` (`TabClose` / `tab-close`), `Ctrl+Shift+C/V` (clipboard), and `Ctrl+Alt+Q` (exit).
+- `vm-open-dispvm <src_dom> <src_path>` enforces `RpcPolicyTable` (`hvos.OpenInDispVM`) to open an untrusted file in a fresh ephemeral `[DISP]` tab.
+- `cargo xtask live-gui` launches `vm-alpine-desktop --tabs --font-scale 2` on `-smp 4` + NVMe; `vm-tabs-test`, `vm-tab-lifecycle-test`, `vm-dispvm-test`, and `vm-alpine-desktop --tabs-test` verify all flows under KVM.

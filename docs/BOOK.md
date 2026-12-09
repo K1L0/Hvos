@@ -4,7 +4,7 @@
 
 ## Preface
 
-hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 28 milestone batches (Batches 0–27) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`), and runs full 128 MiB Alpine Linux containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2 virtual switching with QEMU SLIRP WAN/TLS uplink, and bare-metal PCIe NVMe persistence.
+hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 29 milestone batches (Batches 0–28) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`), and runs full Alpine Linux / `term-rootfs` containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor (`Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+W`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2 virtual switching with QEMU SLIRP WAN/TLS uplink, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
@@ -263,3 +263,24 @@ Every hvOS batch is verified by deterministic, zero-leak regression gates:
 ### 13.4 Zero-Trust Workstation (`vm-alpine-desktop --qubes-test`)
 - `domA` (`work`, blue border, `CAP_ALL & !CAP_NET_PEER`) and `domB` (`vault`, emerald border, air-gapped `CAP_CLIPBOARD_IN | CAP_FILE_XFER`) run concurrently on `-smp 4` in `600x700` HiDPI panes with `[WORK]` / `[VAULT]` status-bar badges and atomic SMP `Uart16550` line buffering (`gate-27.3.sh`).
 - `vault` network egress and unauthorized clipboard exfiltration are blocked and audited, while `dom0`-mediated clipboard paste and policy-gated `vm-copy` deliver data into `/home/user/QubesIncoming/dom<src>/` and flush dirty `ext4` sectors to bare-metal NVMe with zero leaked frames (`HVOS_ALPINE_QUBES_OK`).
+
+---
+
+## Chapter 14: Browser-Style Tabbed MicroVMs & Ephemeral Disposable Domains (`@dispvm`)
+
+### 14.1 Multi-Tab Session Manager & Top Tab-Bar Compositor (`TabManager`, `FOCUS_DRAW_TABS`)
+- `TabManager` (`crates/dom0-rt/src/tabs.rs`) tracks up to `MAX_TABS = 4` active domains `(tab_idx, dom_id, label, trust_zone, slot_opt, net_port, is_disposable)` and toggles between `ViewMode::Tabbed` (active tab maximized at `1264x752` on `1280x800` while background tabs remain running with `visible = false`) and `ViewMode::Split` (active tabs tiled side-by-side with non-overlapping 4 px trust borders).
+- `Hc::DomSetFocus` op `FOCUS_DRAW_TABS = 8` (`TabBarReq`, `crates/hv-abi/src/lib.rs`) renders numbered trust-zone tab pills (`[1: WORK] [2: VAULT] [3: DISP*] ... [TAB|SPLIT] [CLIP: ...]`) in `gpu2d::render_status_bar_tabs`.
+- `virtio-modern::input::Hotkeys` intercepts `Ctrl+1..4` (`KeyAction::TabSelect`) and `Ctrl+Tab` (`KeyAction::ToggleViewMode`) in `dom0`'s `HidBridge` (`vm-tabs-test`, `HVOS_TABS_OK`).
+
+### 14.2 Dynamic AppVM Tab Lifecycle (`Ctrl+T` / `Ctrl+W`)
+- `TabSession` (`crates/dom0-rt/src/shell.rs`) couples `TabManager`, `NetFabric`, and optional NVMe-backed `PersistDisk` slots: `tab_open` (`Ctrl+T` / `tab-open`) allocates the lowest free `NetSwitch` port (`10.0.2.15..18`), applies `TrustZone::default_caps()`, boots a fresh domain, and focuses it immediately.
+- `tab_close` (`Ctrl+W` / `tab-close`) flushes dirty sectors to NVMe if persistent, detaches the `NetSwitch` port (`NetFabric::unbind`), destroys the domain, compacts remaining tabs (`compact_remove`), and redraws the tab bar (`vm-tab-lifecycle-test`, `HVOS_TAB_LIFECYCLE_OK`).
+
+### 14.3 Pre-Warmed Instant Disposable Tabs (`DispVmPool` / `Ctrl+Shift+T`)
+- `DispVmPool` maintains a 1-slot standby `TrustZone::Disposable` (`[DISP]` amber border, `CAP_NET_WAN | CAP_CLIPBOARD_IN | CAP_FILE_XFER` with `CAP_NET_PEER` revoked) domain booted in pure RAM with `visible = false` and zero `PersistDisk` / NVMe writeback.
+- `Ctrl+Shift+T` (`KeyAction::DispTabNew`) or `dispvm-open` promotes the pre-warmed domain instantaneously into `[N: DISP]` and replenishes the pool when memory allows; closing it with `Ctrl+W` destroys every frame with zero NVMe persistence (`vm-dispvm-test`, `HVOS_DISPVM_OK`).
+
+### 14.4 `hvos.OpenInDispVM` & Tabbed Workstation (`vm-alpine-desktop --tabs`)
+- `RpcPolicyTable` supports the `DOM_DISPVM` (`dispvm`) sentinel destination for service `"hvos.OpenInDispVM"` (`vm-open-dispvm <src_dom> <src_path>`), enforcing default-deny policy + `CAP_FILE_XFER` before pulling via `VirtioVsock` port `1236`, opening a fresh `[DISP]` tab, and streaming the file into `/home/user/QubesIncoming/dom<src>/<filename>`.
+- `cargo xtask live-gui` launches `vm-alpine-desktop --tabs --font-scale 2` on `-smp 4` + NVMe (`[1: WORK]` + `[2: VAULT]`), and `vm-alpine-desktop --tabs-test` verifies the full end-to-end workflow under KVM (`HVOS_ALPINE_TABS_OK`).

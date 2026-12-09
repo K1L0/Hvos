@@ -5275,6 +5275,10 @@ impl Dom0Backend {
             let lay = DeskLayout::native(true)?;
             return Self::run_alpine_tabs_test(lay, out);
         }
+        if args == ["--tabs"] {
+            let lay = DeskLayout::native(font2)?;
+            return Self::run_alpine_tabs_live(lay, out);
+        }
         let (selftest, wstest, smptest, qubestest, persist) = match args {
             [] => (false, false, false, false, false),
             ["--persist"] => (false, false, false, false, true),
@@ -6117,6 +6121,71 @@ impl Dom0Backend {
 
         let res = Self::run_alpine_tabs_inner(&mut sess, lay, online, out);
         RpcPolicyTable::clear();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        res?;
+        close_res?;
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --tabs [--font-scale 1|2]` (card 28.4): interactive browser-tabbed
+    /// workstation using `TabSession` + `HidBridge` with `[1: WORK]` (NVMe slot 0) and
+    /// `[2: VAULT]` (NVMe slot 1), supporting `Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`,
+    /// `Ctrl+Shift+T`, `Ctrl+W`, `Ctrl+Shift+C/V`, and `Ctrl+Alt+Q` exit with NVMe flush.
+    fn run_alpine_tabs_live(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Split, false);
+        match sess.net.enable_uplink() {
+            Ok(()) => {
+                let _ = writeln!(out, "alpine-tabs: host uplink enabled");
+            }
+            Err(CmdError::Msg(m)) => {
+                let _ = writeln!(out, "alpine-tabs: no host uplink ({m})");
+            }
+            Err(e) => return Err(e),
+        }
+        let cmd_work = if lay.font2 {
+            LINUX_CMDLINE_TERM_NET_PERSIST_FS2
+        } else {
+            LINUX_CMDLINE_TERM_NET_PERSIST
+        };
+        let res = (|| -> Result<(), CmdError> {
+            let (_i1, d1, _p1) =
+                sess.tab_open_custom(TrustZone::Work, true, Some(cmd_work), lay.mode)?;
+            let (_i2, d2, _p2) =
+                sess.tab_open_custom(TrustZone::Vault, true, Some(cmd_work), lay.mode)?;
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+            while !br.exit && sess.tm.count() > 0 {
+                br.pump_host()?;
+                let _ = br.drain_tab_actions(&mut sess)?;
+                for slot in 0..super::tabs::MAX_TABS {
+                    if let Some(tab) = sess.tm.tab(slot) {
+                        let id = tab.dom_id as i64;
+                        if !Self::is_dying(id)? {
+                            let r = hc(Hc::DomUnpause, tab.dom_id as u64, 0);
+                            if r < 0 {
+                                return Err(errmsg(r));
+                            }
+                        }
+                    }
+                }
+                sess.pump_net()?;
+            }
+            let _ = hc3(Hc::DomSetFocus, 0, 0, FOCUS_DRAW_CURSOR);
+            let _ = writeln!(
+                out,
+                "alpine-tabs: exited (work=d{d1} vault=d{d2} hotkeys={})",
+                br.hotkeys
+            );
+            Ok(())
+        })();
         let close_res = sess.close_all();
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         res?;
