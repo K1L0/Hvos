@@ -129,6 +129,8 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `sys-info`: show hypervisor ABI, CPU, and memory summary.
 - `smp-probe`: query online CPU count and APIC IDs via `Hc::SmpInfo` (`HVOS_SMP_OK`).
 - `vm-smp-test`: spawn two CPU-bound flat domains concurrently across distinct AP cores via `Hc::DomSmpRun`, verify distinct host APIC IDs, and tear down cleanly (`HVOS_VM_SMP_OK`).
+- `sec-audit`: display denied capability/policy events from the kernel security audit ring buffer (`Hc::DomSetCaps` `CAPS_AUDIT_READ`).
+- `sec-cap-test`: revoke `CAP_GRANT_OFFER` on a guest domain, verify `GrantOffer` returns `-EPERM` and emits a `sec-audit` entry, restore `CAP_ALL` and verify `GrantOffer` succeeds (`HVOS_SEC_CAP_OK`).
 - `mem`: print free and total 4 KiB physical frames.
 - `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
 - `pci-ls`: list PCI bus 0 devices visible to `dom0`.

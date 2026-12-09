@@ -65,7 +65,10 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
             outcome = Outcome::Yield;
             Ok(0)
         }
-        Some(hc) if needs_privilege(&hc) && !dom.privileged => Err(Errno::Perm),
+        Some(hc) if needs_privilege(&hc) && !dom.privileged => {
+            audit_deny(dom.id, hc as u32, 0);
+            Err(Errno::Perm)
+        }
         Some(Hc::DomCreate) => dom_create(hhdm, dom),
         Some(Hc::DomBuild) => dom_build(hhdm, dom),
         Some(Hc::DomUnpause) => dom_unpause(hhdm, dom),
@@ -84,6 +87,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomGpuMode) => dom_gpu_mode(dom),
         Some(Hc::SmpInfo) => smp_info(hhdm, dom),
         Some(Hc::DomSmpRun) => dom_smp_run(hhdm, dom),
+        Some(Hc::DomSetCaps) => dom_set_caps(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
@@ -91,8 +95,13 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::HostBlkIo) => host_blk_io(hhdm, dom),
         Some(Hc::DomSetDisk) => dom_set_disk(hhdm, dom),
         Some(Hc::GrantOffer) => {
-            let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
-            crate::grant::offer(hhdm, dom, gpa, flags)
+            if dom.caps & hv_abi::CAP_GRANT_OFFER == 0 {
+                audit_deny(dom.id, Hc::GrantOffer as u32, hv_abi::CAP_GRANT_OFFER);
+                Err(Errno::Perm)
+            } else {
+                let (gpa, flags) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi);
+                crate::grant::offer(hhdm, dom, gpa, flags)
+            }
         }
         Some(Hc::GrantMap) => {
             match read_struct::<hv_abi::GrantMapReq>(hhdm, dom, dom.vcpu.regs.rdi) {
@@ -265,6 +274,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomGpuMode
             | Hc::SmpInfo
             | Hc::DomSmpRun
+            | Hc::DomSetCaps
     )
 }
 
@@ -1109,6 +1119,116 @@ fn dom_load_linux(hhdm: u64, dom: &mut Domain) -> HvResult {
 
 /// Timer-preempted slices a child may use per `DomUnpause` before control returns to the caller.
 const UNPAUSE_PREEMPT_BUDGET: u32 = 16;
+
+/// Bounded kernel security audit ring buffer (card 27.0).
+struct SecAuditRing {
+    next_seq: u64,
+    head: usize,
+    count: usize,
+    entries: [hv_abi::SecAuditEntry; hv_abi::SEC_AUDIT_MAX],
+}
+
+static SEC_AUDIT: crate::smp::IrqSpinLock<SecAuditRing> =
+    crate::smp::IrqSpinLock::new(SecAuditRing {
+        next_seq: 1,
+        head: 0,
+        count: 0,
+        entries: [hv_abi::SecAuditEntry {
+            seq: 0,
+            tsc: 0,
+            dom_id: 0,
+            op_code: 0,
+            missing_cap: 0,
+        }; hv_abi::SEC_AUDIT_MAX],
+    });
+
+/// Record a denied hypercall or capability violation in the kernel security audit ring buffer.
+pub fn audit_deny(dom_id: u32, op_code: u32, missing_cap: u64) {
+    // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let seq = {
+        let mut ring = SEC_AUDIT.lock();
+        let seq = ring.next_seq;
+        ring.next_seq = ring.next_seq.wrapping_add(1);
+        let idx = (ring.head + ring.count) % hv_abi::SEC_AUDIT_MAX;
+        ring.entries[idx] = hv_abi::SecAuditEntry {
+            seq,
+            tsc,
+            dom_id,
+            op_code,
+            missing_cap,
+        };
+        if ring.count < hv_abi::SEC_AUDIT_MAX {
+            ring.count += 1;
+        } else {
+            ring.head = (ring.head + 1) % hv_abi::SEC_AUDIT_MAX;
+        }
+        seq
+    };
+    arch_x86_64::serial_println!(
+        "[sec-audit] seq={} deny dom={} op={} cap={:#x}",
+        seq,
+        dom_id,
+        op_code,
+        missing_cap
+    );
+}
+
+/// `DomSetCaps` (card 27.0): rdi = op (`CAPS_SET`/`CAPS_GET`/`CAPS_AUDIT_READ`/`CAPS_AUDIT_CLEAR`),
+/// rsi = dom_id, rdx = mask or dom0 buffer GPA. Dom0-only.
+fn dom_set_caps(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let id_raw = dom.vcpu.regs.rsi;
+    let arg = dom.vcpu.regs.rdx;
+    match op {
+        hv_abi::CAPS_SET => {
+            let id = domid_arg(id_raw)?;
+            if id == dom.id {
+                return Err(Errno::Inval);
+            }
+            let mask = arg & hv_abi::CAP_ALL;
+            let mut t = TABLE.lock();
+            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            d.caps = mask;
+            Ok(mask)
+        }
+        hv_abi::CAPS_GET => {
+            let id = domid_arg(id_raw)?;
+            if id == dom.id {
+                return Ok(dom.caps);
+            }
+            let t = TABLE.lock();
+            let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            Ok(d.caps)
+        }
+        hv_abi::CAPS_AUDIT_READ => {
+            let mut tmp = [hv_abi::SecAuditEntry::default(); hv_abi::SEC_AUDIT_MAX];
+            let n = {
+                let ring = SEC_AUDIT.lock();
+                for i in 0..ring.count {
+                    tmp[i] = ring.entries[(ring.head + i) % hv_abi::SEC_AUDIT_MAX];
+                }
+                ring.count
+            };
+            let byte_len = n * core::mem::size_of::<hv_abi::SecAuditEntry>();
+            if byte_len > 0 {
+                // SAFETY: `SecAuditEntry` is `#[repr(C)]` plain integer fields with no padding holes.
+                let bytes =
+                    unsafe { core::slice::from_raw_parts(tmp.as_ptr() as *const u8, byte_len) };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, bytes)
+                    .map_err(|_| Errno::Fault)?;
+            }
+            Ok(n as u64)
+        }
+        hv_abi::CAPS_AUDIT_CLEAR => {
+            let mut ring = SEC_AUDIT.lock();
+            ring.head = 0;
+            ring.count = 0;
+            Ok(0)
+        }
+        _ => Err(Errno::Inval),
+    }
+}
 
 /// `DomSmpRun` (card 26.1): rdi = op (`SMP_RUN_SUBMIT` / `SMP_RUN_POLL`), rsi = domid.
 /// Submits a built `Ready` domain to the SMP ready queue for concurrent AP execution, or polls

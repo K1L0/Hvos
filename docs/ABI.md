@@ -196,3 +196,12 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
   - `SMP_RUN_POLL = 1`: returns `Err(Busy)` while the domain is queued or running, or `Ok(last_apic_id)` once complete.
   - `SMP_RUN_SUBMIT_SLICE = 2`: submits a `Ready` domain to run one `UNPAUSE_PREEMPT_BUDGET` slice on an idle AP, setting `DomState::Paused` on preemption.
 - `Hc::DomSetDisk = 39` op `DISK_WRITE_SECTOR = 8` (dom0-only, card 26.3): rdi = dom_id, rdx = dom0 buffer GPA, r10 = sector. Copies 512 bytes from `dom0` RAM into sector `r10` of the target domain's frame-backed disk (used to restore persisted sectors from bare-metal NVMe). Returns 512.
+
+## Batch 27 (card 27.0): `Hc::DomSetCaps = 43` & Security Audit Ring
+- `DomCaps` bitflags: `CAP_NET_WAN = 1 << 0`, `CAP_NET_PEER = 1 << 1`, `CAP_CLIPBOARD_OUT = 1 << 2`, `CAP_CLIPBOARD_IN = 1 << 3`, `CAP_FILE_XFER = 1 << 4`, `CAP_GRANT_OFFER = 1 << 5`, `CAP_ALL = 0x3F`. New domains default to `CAP_ALL`.
+- `Hc::DomSetCaps = 43` (dom0-only): `rdi = op`, `rsi = dom_id`, `rdx = arg`:
+  - `CAPS_SET = 0`: sets `dom_id`'s capability mask to `rdx & CAP_ALL`, returns new mask.
+  - `CAPS_GET = 1`: returns `dom_id`'s capability mask.
+  - `CAPS_AUDIT_READ = 2`: copies up to `SEC_AUDIT_MAX` (64) `SecAuditEntry` (32 B: `seq`, `tsc`, `dom_id`, `op_code`, `missing_cap`) records to `dom0` GPA `rdx`, returns entry count.
+  - `CAPS_AUDIT_CLEAR = 3`: clears the audit ring buffer.
+- `Hc::GrantOffer` checks `CAP_GRANT_OFFER`, returning `-EPERM` and logging to `SEC_AUDIT` when cleared. `NetSwitch` enforces `PORT_CAP_NET_WAN` / `PORT_CAP_NET_PEER` per port.

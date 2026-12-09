@@ -222,7 +222,7 @@
 ## Batch 27 - Qubes-Style Zero-Trust Policy & dom0-Mediated Inter-VM Isolation
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 27.0 | Per-domain capability masks (DomCaps) & security audit log | todo | card: docs/cards/27.0.md |
+| 27.0 | Per-domain capability masks (DomCaps) & security audit log | done | gate-27.0 PASS (KVM, virtio-modern 103/103, xtask 17/17); DomCaps bitflags + Hc::DomSetCaps=43 + IrqSpinLock 64-entry SecAuditRing + GrantOffer CAP_GRANT_OFFER enforcement + NetSwitch CAP_NET_WAN/CAP_NET_PEER enforcement, sec-cap-test -> HVOS_SEC_CAP_OK dom_denied=2 audit_entries=1 dom_allowed=3, free=111782 before/after | card: docs/cards/27.0.md |
 | 27.1 | dom0-mediated secure clipboard (Ctrl+Shift+C / Ctrl+Shift+V) | todo | card: docs/cards/27.1.md |
 | 27.2 | Default-deny qrexec-style policy engine & vm-copy file transfer | todo | card: docs/cards/27.2.md |
 | 27.3 | End-to-end zero-trust workstation (vm-alpine-desktop --qubes-test) | todo | card: docs/cards/27.3.md |

@@ -61,6 +61,8 @@ pub struct Domain {
     pub last_asid_gen: u32,
     /// Host Local APIC ID of the physical core that last executed this domain.
     pub last_apic_id: u32,
+    /// Per-domain capability mask (`hv_abi::CAP_*`, card 27.0).
+    pub caps: u64,
 }
 
 // SAFETY: a `Domain` is exclusively owned by one CPU at a time (either in `TABLE`, in
@@ -191,6 +193,7 @@ impl Domain {
             last_asid: 0,
             last_asid_gen: 0,
             last_apic_id: 0,
+            caps: hv_abi::CAP_ALL,
         }
     }
 
@@ -237,6 +240,7 @@ impl Domain {
             last_asid: 0,
             last_asid_gen: 0,
             last_apic_id: 0,
+            caps: hv_abi::CAP_ALL,
         })
     }
 

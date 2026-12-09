@@ -1028,6 +1028,16 @@ const COMMANDS: &[CmdSpec] = &[
         help: "run two domains concurrently on distinct AP cores via Hc::DomSmpRun (HVOS_VM_SMP_OK)",
     },
     CmdSpec {
+        name: "sec-audit",
+        usage: "sec-audit",
+        help: "print denied capability/policy events from the kernel security audit ring buffer",
+    },
+    CmdSpec {
+        name: "sec-cap-test",
+        usage: "sec-cap-test",
+        help: "revoke CAP_GRANT_OFFER on a domain, verify GrantOffer fails with -EPERM + audit log, restore and verify success (HVOS_SEC_CAP_OK)",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -1498,6 +1508,10 @@ impl NetFabric {
         let mac = [0x52, 0x54, 0x00, 0x12, 0x34, id as u8];
         if !self.sw.attach(port, mac) {
             return Err(CmdError::Msg("net-desktop: cannot attach switch port"));
+        }
+        let caps = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, id as u64, 0);
+        if caps >= 0 {
+            self.sw.set_port_caps(port, caps as u64);
         }
         self.ids[port] = id;
         Ok(())
@@ -7228,8 +7242,171 @@ impl Backend for Dom0Backend {
             "cpuid" => self.cpuid(args, out),
             "pci-ls" => self.pci_ls(args, out),
             "virtio-test" => self.virtio_test(args, out),
-            "sys-info" | "mem" | "smp-probe" | "vm-smp-test" if !args.is_empty() => {
+            "sys-info" | "mem" | "smp-probe" | "vm-smp-test" | "sec-audit" | "sec-cap-test"
+                if !args.is_empty() =>
+            {
                 Err(CmdError::Usage)
+            }
+            "sec-audit" => {
+                let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+                if n < 0 {
+                    return Err(errmsg(n));
+                }
+                let count = (n as usize).min(hv_abi::SEC_AUDIT_MAX);
+                if count == 0 {
+                    let _ = writeln!(out, "sec-audit: 0 entries");
+                } else {
+                    let _ = writeln!(out, "sec-audit: {count} entries");
+                    for i in 0..count {
+                        // SAFETY: DIRTYMAP_GPA holds `count` `SecAuditEntry` structs written by
+                        // `Hc::DomSetCaps(CAPS_AUDIT_READ)` (`count <= 64`, `<= 2048` bytes).
+                        let e = unsafe {
+                            core::ptr::read_volatile(
+                                (DIRTYMAP_GPA as *const hv_abi::SecAuditEntry).add(i),
+                            )
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  seq={} dom={} op={} cap={:#x} tsc={}",
+                            e.seq, e.dom_id, e.op_code, e.missing_cap, e.tsc
+                        );
+                    }
+                }
+                Ok(())
+            }
+            "sec-cap-test" => {
+                // Guest 1: calls Hc::GrantOffer(0x10000, 0), asserts rax == -1 (Errno::Perm), else ud2.
+                const CAP_DENY_CODE: [u8; 25] = [
+                    0xB8, 0x16, 0x00, 0x00, 0x00, // mov eax, 22 (Hc::GrantOffer)
+                    0xBF, 0x00, 0x00, 0x01, 0x00, // mov edi, 0x10000
+                    0x31, 0xF6, // xor esi, esi
+                    0x0F, 0x01, 0xD9, // vmmcall
+                    0x48, 0x83, 0xF8, 0xFF, // cmp rax, -1
+                    0x74, 0x02, // je +2
+                    0x0F, 0x0B, // ud2
+                    0xFA, // cli
+                    0xF4, // hlt
+                ];
+                // Guest 2: calls Hc::GrantOffer(0x10000, 0), asserts rax >= 0 (grant ref), else ud2.
+                const CAP_ALLOW_CODE: [u8; 24] = [
+                    0xB8, 0x16, 0x00, 0x00, 0x00, // mov eax, 22 (Hc::GrantOffer)
+                    0xBF, 0x00, 0x00, 0x01, 0x00, // mov edi, 0x10000
+                    0x31, 0xF6, // xor esi, esi
+                    0x0F, 0x01, 0xD9, // vmmcall
+                    0x48, 0x85, 0xC0, // test rax, rax
+                    0x79, 0x02, // jns +2
+                    0x0F, 0x0B, // ud2
+                    0xFA, // cli
+                    0xF4, // hlt
+                ];
+                let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+
+                let spawn_flat = |tag: &[u8], code: &[u8]| -> Result<u32, CmdError> {
+                    // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            code.as_ptr(),
+                            SECTOR_A_GPA as *mut u8,
+                            code.len(),
+                        );
+                    }
+                    let mut name = [0u8; 16];
+                    let l = tag.len().min(15);
+                    name[..l].copy_from_slice(&tag[..l]);
+                    let req = DomCreate {
+                        abi: ABI_VERSION,
+                        flags: 0,
+                        mem_pages: CHILD_PAGES,
+                        nr_vcpus: 1,
+                        _pad: 0,
+                        name,
+                    };
+                    // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM.
+                    unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+                    let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+                    if id < 0 {
+                        return Err(errmsg(id));
+                    }
+                    let build = DomBuild {
+                        domid: id as u32,
+                        kind: ImageKind::Flat as u32,
+                        src_gpa: SECTOR_A_GPA,
+                        src_len: code.len() as u64,
+                        load_gpa: CHILD_LOAD_GPA,
+                    };
+                    // SAFETY: DOMBUILD_GPA is identity-mapped dom0 RAM.
+                    unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+                    let r = hc(Hc::DomBuild, DOMBUILD_GPA, 0);
+                    if r < 0 {
+                        hc(Hc::DomDestroy, id as u64, 0);
+                        return Err(errmsg(r));
+                    }
+                    Ok(id as u32)
+                };
+
+                // Phase 1: revoke CAP_GRANT_OFFER, verify GrantOffer fails with -EPERM and logs audit.
+                let id1 = spawn_flat(b"cap-deny", &CAP_DENY_CODE)?;
+                let revoked = hv_abi::CAP_ALL & !hv_abi::CAP_GRANT_OFFER;
+                let r_set = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id1 as u64, revoked);
+                let r_get = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, id1 as u64, 0);
+                let r_run1 = if r_set >= 0 && r_get == revoked as i64 {
+                    hc(Hc::DomUnpause, id1 as u64, 0)
+                } else {
+                    -1
+                };
+                hc(Hc::DomDestroy, id1 as u64, 0);
+                if r_set < 0 || r_get != revoked as i64 || r_run1 < 0 {
+                    return Err(CmdError::Msg("sec-cap-test: phase 1 (deny) failed"));
+                }
+
+                let audit_n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+                if audit_n < 1 {
+                    return Err(CmdError::Msg(
+                        "sec-cap-test: expected audit entry after deny",
+                    ));
+                }
+                // SAFETY: DIRTYMAP_GPA holds `audit_n >= 1` `SecAuditEntry` structs.
+                let first = unsafe {
+                    core::ptr::read_volatile(DIRTYMAP_GPA as *const hv_abi::SecAuditEntry)
+                };
+                if first.dom_id != id1
+                    || first.op_code != Hc::GrantOffer as u32
+                    || first.missing_cap != hv_abi::CAP_GRANT_OFFER
+                {
+                    return Err(CmdError::Msg("sec-cap-test: audit entry fields mismatch"));
+                }
+
+                // Phase 2: restore CAP_ALL, verify GrantOffer succeeds with no new audit entry.
+                let id2 = spawn_flat(b"cap-allow", &CAP_ALLOW_CODE)?;
+                let r_set2 = hc3(
+                    Hc::DomSetCaps,
+                    hv_abi::CAPS_SET,
+                    id2 as u64,
+                    hv_abi::CAP_ALL,
+                );
+                let r_run2 = if r_set2 >= 0 {
+                    hc(Hc::DomUnpause, id2 as u64, 0)
+                } else {
+                    -1
+                };
+                hc(Hc::DomDestroy, id2 as u64, 0);
+                if r_set2 < 0 || r_run2 < 0 {
+                    return Err(CmdError::Msg("sec-cap-test: phase 2 (allow) failed"));
+                }
+                let audit_n2 = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+                if audit_n2 != audit_n {
+                    return Err(CmdError::Msg(
+                        "sec-cap-test: unexpected audit entry on allowed GrantOffer",
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "HVOS_SEC_CAP_OK dom_denied={id1} audit_entries={audit_n2} dom_allowed={id2}"
+                );
+                Ok(())
             }
             "vm-smp-test" => {
                 // CPU-bound flat 64-bit guest: `mov ecx, 16_000_000; dec ecx; jnz -4; cli; hlt`.

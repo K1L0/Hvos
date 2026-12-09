@@ -641,9 +641,16 @@ const NO_PORT: Option<SwitchPort> = None;
 ///   (Ethernet addresses rewritten, TTL untouched).
 ///
 /// Heap-free: delivery is a callback, so the caller pushes each frame to the device.
+/// Capability bitmask constants mirrored from `hv-abi` for `NetSwitch` port policy (card 27.0).
+pub const PORT_CAP_NET_WAN: u64 = 1 << 0;
+pub const PORT_CAP_NET_PEER: u64 = 1 << 1;
+pub const PORT_CAP_DEFAULT: u64 = PORT_CAP_NET_WAN | PORT_CAP_NET_PEER;
+
 #[derive(Clone, Debug)]
 pub struct NetSwitch {
     ports: [Option<SwitchPort>; SWITCH_PORTS],
+    /// Per-port network capability bitmask (`PORT_CAP_NET_WAN`, `PORT_CAP_NET_PEER`).
+    port_caps: [u64; SWITCH_PORTS],
     table: [Option<([u8; 6], u8)>; MAC_TABLE],
     next_evict: usize,
     /// MAC of the host uplink NIC; `Some` enables the uplink (see `enable_uplink`).
@@ -666,6 +673,7 @@ impl NetSwitch {
     pub const fn new() -> Self {
         NetSwitch {
             ports: [NO_PORT; SWITCH_PORTS],
+            port_caps: [PORT_CAP_DEFAULT; SWITCH_PORTS],
             table: [None; MAC_TABLE],
             next_evict: 0,
             uplink_mac: None,
@@ -699,6 +707,18 @@ impl NetSwitch {
             gw: NetGateway::new(port as u8 + 1),
         });
         true
+    }
+
+    /// Set network capability bitmask (`PORT_CAP_NET_WAN`, `PORT_CAP_NET_PEER`) for `port`.
+    pub fn set_port_caps(&mut self, port: usize, caps: u64) {
+        if port < SWITCH_PORTS {
+            self.port_caps[port] = caps;
+        }
+    }
+
+    /// Return the current network capability bitmask for `port`.
+    pub fn port_caps(&self, port: usize) -> u64 {
+        self.port_caps.get(port).copied().unwrap_or(0)
     }
 
     /// Detaches `port` and forgets the MACs learned on it.
@@ -780,6 +800,29 @@ impl NetSwitch {
         deliver: &mut dyn FnMut(usize, &[u8]) -> Result<(), E>,
     ) -> Option<Result<(), E>> {
         let uplink = self.uplink_mac?;
+        if self.port_caps[port] & PORT_CAP_NET_WAN == 0 {
+            let ty = u16::from_be_bytes([frame[12], frame[13]]);
+            let p = &frame[ETH_HLEN..];
+            if ty == ETHERTYPE_IPV4 && frame[0..6] == GW_MAC && p.len() >= IP_HLEN && p[0] >> 4 == 4
+            {
+                let ihl = usize::from(p[0] & 0x0F) * 4;
+                let dst = [p[16], p[17], p[18], p[19]];
+                let is_dhcp = p[9] == PROTO_UDP
+                    && ihl >= IP_HLEN
+                    && p.len() >= ihl + 4
+                    && u16::from_be_bytes([p[ihl + 2], p[ihl + 3]]) == DHCP_SERVER_PORT;
+                if !is_dhcp
+                    && dst != GW_IP
+                    && dst != [255; 4]
+                    && dst != BROADCAST_IP
+                    && !self.is_lease(dst)
+                {
+                    self.stats.dropped += 1;
+                    return Some(Ok(()));
+                }
+            }
+            return None;
+        }
         let ty = u16::from_be_bytes([frame[12], frame[13]]);
         let p = &frame[ETH_HLEN..];
         if ty == ETHERTYPE_ARP {
@@ -888,6 +931,7 @@ impl NetSwitch {
             let dst = [p[16], p[17], p[18], p[19]];
             if let Some((port, mac)) = self.nat_lookup(dst)
                 && self.ports[port].is_some()
+                && self.port_caps[port] & PORT_CAP_NET_WAN != 0
             {
                 let n = frame.len();
                 self.scratch[..n].copy_from_slice(frame);
@@ -989,9 +1033,13 @@ impl NetSwitch {
         frame: &[u8],
         deliver: &mut dyn FnMut(usize, &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
+        if self.port_caps[from] & PORT_CAP_NET_PEER == 0 {
+            self.stats.dropped += 1;
+            return Ok(());
+        }
         self.stats.flooded += 1;
         for i in 0..SWITCH_PORTS {
-            if i != from && self.ports[i].is_some() {
+            if i != from && self.ports[i].is_some() && self.port_caps[i] & PORT_CAP_NET_PEER != 0 {
                 deliver(i, frame)?;
             }
         }
@@ -1030,6 +1078,12 @@ impl NetSwitch {
             if ty == ETHERTYPE_IPV4
                 && let Some((target, mac)) = self.route_target(port, &frame[ETH_HLEN..])
             {
+                if self.port_caps[port] & PORT_CAP_NET_PEER == 0
+                    || self.port_caps[target] & PORT_CAP_NET_PEER == 0
+                {
+                    self.stats.dropped += 1;
+                    return Ok(());
+                }
                 let n = frame.len();
                 self.scratch[..n].copy_from_slice(frame);
                 self.scratch[0..6].copy_from_slice(&mac);
@@ -1056,6 +1110,12 @@ impl NetSwitch {
                 Ok(())
             }
             Some(p) => {
+                if self.port_caps[port] & PORT_CAP_NET_PEER == 0
+                    || self.port_caps[p] & PORT_CAP_NET_PEER == 0
+                {
+                    self.stats.dropped += 1;
+                    return Ok(());
+                }
                 self.stats.unicast += 1;
                 deliver(p, frame)
             }
@@ -2186,5 +2246,36 @@ mod switch_tests {
         assert_eq!(d1[0].1[6..12], GW_MAC);
         assert_eq!(&d1[0].1[12..], &seg1[12..]);
         assert_eq!((sw.stats().uplink_tx, sw.stats().uplink_rx), (1, 2));
+    }
+
+    #[test]
+    fn port_caps_enforce_wan_and_peer_isolation() {
+        let mut sw = NetSwitch::new();
+        sw.attach(0, MA);
+        sw.attach(1, MB);
+        sw.enable_uplink(UP, Some(SLIRP));
+
+        // Revoke CAP_NET_WAN on port 0: WAN IPv4 frame is dropped.
+        sw.set_port_caps(0, PORT_CAP_NET_PEER);
+        let syn = ip_frame(GW_MAC, MA, PROTO_TCP, IPA, [151, 101, 1, 91], &[0u8; 20]);
+        let out = run(&mut sw, 0, &syn);
+        assert!(out.is_empty());
+        assert_eq!(sw.stats().uplink_tx, 0);
+        assert_eq!(sw.stats().dropped, 1);
+
+        // Revoke CAP_NET_PEER on port 0: routed peer IPv4 frame to port 1 is dropped.
+        sw.set_port_caps(0, PORT_CAP_NET_WAN);
+        let peer_pkt = ip_frame(GW_MAC, MA, PROTO_TCP, IPA, IPB, &[0u8; 20]);
+        let out2 = run(&mut sw, 0, &peer_pkt);
+        assert!(out2.is_empty());
+        assert_eq!(sw.stats().routed, 0);
+        assert_eq!(sw.stats().dropped, 2);
+
+        // Restore CAP_NET_PEER on port 0: peer frame now routes to port 1.
+        sw.set_port_caps(0, PORT_CAP_DEFAULT);
+        let out3 = run(&mut sw, 0, &peer_pkt);
+        assert_eq!(out3.len(), 1);
+        assert_eq!(out3[0].0, 1);
+        assert_eq!(sw.stats().routed, 1);
     }
 }

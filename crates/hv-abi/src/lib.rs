@@ -45,6 +45,7 @@ pub enum Hc {
     DomGpuMode = 40,
     SmpInfo = 41,
     DomSmpRun = 42,
+    DomSetCaps = 43,
 }
 
 impl Hc {
@@ -81,6 +82,7 @@ impl Hc {
             40 => Self::DomGpuMode,
             41 => Self::SmpInfo,
             42 => Self::DomSmpRun,
+            43 => Self::DomSetCaps,
             _ => return None,
         })
     }
@@ -453,6 +455,38 @@ pub const SMP_RUN_POLL: u64 = 1;
 /// preemption-budgeted slice (`UNPAUSE_PREEMPT_BUDGET`) on an idle AP concurrently.
 pub const SMP_RUN_SUBMIT_SLICE: u64 = 2;
 
+/// Per-domain capability bitflags (`DomCaps`, card 27.0).
+pub const CAP_NET_WAN: u64 = 1 << 0;
+pub const CAP_NET_PEER: u64 = 1 << 1;
+pub const CAP_CLIPBOARD_OUT: u64 = 1 << 2;
+pub const CAP_CLIPBOARD_IN: u64 = 1 << 3;
+pub const CAP_FILE_XFER: u64 = 1 << 4;
+pub const CAP_GRANT_OFFER: u64 = 1 << 5;
+pub const CAP_ALL: u64 = 0x3F;
+
+/// `Hc::DomSetCaps` (`rdi`) op: set domain `rsi`'s capability mask to `rdx & CAP_ALL`.
+pub const CAPS_SET: u64 = 0;
+/// `Hc::DomSetCaps` (`rdi`) op: query domain `rsi`'s capability mask.
+pub const CAPS_GET: u64 = 1;
+/// `Hc::DomSetCaps` (`rdi`) op: copy security audit ring entries into `dom0` buffer GPA `rdx`.
+pub const CAPS_AUDIT_READ: u64 = 2;
+/// `Hc::DomSetCaps` (`rdi`) op: clear the kernel security audit ring buffer.
+pub const CAPS_AUDIT_CLEAR: u64 = 3;
+
+/// Maximum number of entries retained in the kernel security audit ring buffer.
+pub const SEC_AUDIT_MAX: usize = 64;
+
+/// One security audit record written on capability/policy denial (32 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SecAuditEntry {
+    pub seq: u64,
+    pub tsc: u64,
+    pub dom_id: u32,
+    pub op_code: u32,
+    pub missing_cap: u64,
+}
+
 #[cfg(test)]
 mod linux_abi_tests {
     use super::*;
@@ -483,7 +517,10 @@ mod linux_abi_tests {
         assert_eq!(Hc::SmpInfo as u64, 41);
         assert_eq!(Hc::from_u64(42), Some(Hc::DomSmpRun));
         assert_eq!(Hc::DomSmpRun as u64, 42);
-        assert_eq!(Hc::from_u64(43), None);
+        assert_eq!(Hc::from_u64(43), Some(Hc::DomSetCaps));
+        assert_eq!(Hc::DomSetCaps as u64, 43);
+        assert_eq!(Hc::from_u64(44), None);
+        assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
 
@@ -503,7 +540,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostNetIo as u64, 37);
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
-        assert_eq!(Hc::from_u64(43), None);
+        assert_eq!(Hc::from_u64(44), None);
     }
 
     #[test]
