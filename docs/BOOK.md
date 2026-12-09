@@ -4,7 +4,7 @@
 
 ## Preface
 
-hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 27 milestone batches (Batches 0–26) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`), and runs full 128 MiB Alpine Linux containers concurrently across physical cores with paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2 virtual switching with QEMU SLIRP WAN/TLS uplink, and bare-metal PCIe NVMe persistence.
+hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 28 milestone batches (Batches 0–27) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`), and runs full 128 MiB Alpine Linux containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2 virtual switching with QEMU SLIRP WAN/TLS uplink, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
@@ -15,16 +15,17 @@ hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `
 +---------------------------------v-----------v-------v-------------------+
 |                   hvOS Bare-Metal Kernel (Ring 0 / Host)                |
 |  GDT/TSS/IST | Bitmap PMM | Kernel Heap | IrqSpinLock | SMP AP Queue    |
-|  Virtual PCI Bus (00:00..00:06) | vLAPIC | IOAPIC | 8259 PIC | ACPI     |
+|  DomCaps + SecAudit Ring | vPCI (00:00..00:06) | vLAPIC/IOAPIC/PIC/ACPI |
 +------------------------------------+------------------------------------+
-                                     | VMMCALL (Hc 0..=42)
+                                     | VMMCALL (Hc 0..=45)
         +----------------------------+----------------------------+
         |                                                         |
 +-------v-----------------------------------+     +---------------v-------+
 |         dom0 (Domain 1, 32 MiB)           |     |   domU Guests (d2+)   |
-|  hvsh Shell | NetSwitch + NetFabric       |     |  Linux + BusyBox /    |
-|  HidBridge  | PersistDisk (NVMe Slots 0-1)|     |  Alpine 3.21.10       |
-|  DeskLayout | hvos_epoch= CMOS RTC Sync   |     |  hvos-fbterm (HiDPI)  |
+|  hvsh Shell | NetSwitch + NetFabric       |     |  WORK / VAULT Zones   |
+|  HidBridge  | GlobalClipboard + RpcPolicy |     |  Alpine 3.21.10       |
+|  DeskLayout | PersistDisk (NVMe Slots 0-1)|     |  hvos-fbterm / clip / |
+|             | hvos_epoch= CMOS RTC Sync   |     |  hvos-filexfer        |
 +-------------------------------------------+     +-----------------------+
 ```
 
@@ -206,7 +207,7 @@ QEMU launches with `-rtc base=utc`. `sched.rs` forwards 1-byte `0x70`/`0x71` CMO
 Every hvOS batch is verified by deterministic, zero-leak regression gates:
 - **Host Unit Crates (`scripts/host-crates.txt`)**: `mm`, `svm-defs`, `npt`, `gmem`, `hv-abi`, `hvsh`, `elf64`, `linux-boot`, `vlapic`, `ioapic`, `virtio-modern`, `xtask` (including `every_dom0_command_is_documented_in_usage_md`).
 - **KVM QEMU Gates (`scripts/gate-*.sh`)**: `cargo xtask test-qemu --kvm` captures `ttyS0` output, asserts expected markers (`--expect`) and absence of panics/exceptions (`--not`), and checks `mem: free=` before and after every command to guarantee zero leaked 4 KiB frames.
-- **Fast Parallel Regressions**: `scripts/gate-25.4.sh` (`p240`–`p243`, `p250`–`p253`) and `scripts/gate-26.4.sh` (`p250`–`p253`, `p260`–`p263`) run 8 KVM gates concurrently (`xargs -P 3`) against a single ISO in under a minute.
+- **Fast Parallel Regressions**: `scripts/gate-25.4.sh` (`p240`–`p243`, `p250`–`p253`), `scripts/gate-26.4.sh` (`p250`–`p253`, `p260`–`p263`), and `scripts/gate-27.4.sh` (`p260`–`p263`, `p270`–`p273`) run 8 KVM gates concurrently (`xargs -P 3`) against a single ISO in under a minute.
 - **Baseline Integrity Guard (`scripts/guard.sh --clean`)**: Enforces that protected test harnesses, linker scripts, and `scripts/` remain unmodified relative to `handoff-baseline` and the working tree is clean with zero stray QEMU processes.
 
 ---
@@ -239,3 +240,26 @@ Every hvOS batch is verified by deterministic, zero-leak regression gates:
 ### 12.2 Per-Slot NVMe Persistence & Multi-Core HiDPI Alpine Desktop
 - `dom0` partitions host NVMe LBA space by `NVME_SLOT_STRIDE_SECTORS = 262_144` (128 MiB per slot: slot 0 at LBA `0`, slot 1 at LBA `262144`).
 - `vm-alpine-desktop --smp-test` (`gate-26.3.sh` under `-smp 4` + 280 MiB NVMe) runs `domA` (`10.0.2.15`, slot 0) and `domB` (`10.0.2.16`, slot 1) concurrently across AP cores in `600x700` HiDPI panes, flushes dirty `ext4` sectors to NVMe via `Hc::HostBlkIo`, releases both RAM slots completely, respawns fresh `domA2`/`domB2` restoring dirty sectors strictly from NVMe via `DISK_WRITE_SECTOR = 8`, and verifies both persisted markers survive (`HVOS_ALPINE_SMP_OK`).
+
+---
+
+## Chapter 13: Qubes-Style Zero-Trust Compartmentalization (`DomCaps`, `sec-audit`, `dom0`-Mediated Clipboard, and Default-Deny `qrexec` `vm-copy`)
+
+### 13.1 Per-Domain Capability Masks (`DomCaps`) & Security Audit Ring (`sec-audit`)
+- `crates/hv-abi/src/lib.rs` defines `DomCaps` bitflags stored on every `Domain` (`caps: u64`, defaulting to `CAP_ALL = 0x3F`): `CAP_NET_WAN` (`1<<0`), `CAP_NET_PEER` (`1<<1`), `CAP_CLIPBOARD_OUT` (`1<<2`), `CAP_CLIPBOARD_IN` (`1<<3`), `CAP_FILE_XFER` (`1<<4`), and `CAP_GRANT_OFFER` (`1<<5`).
+- `Hc::DomSetCaps = 43` (`dom0`-only) provides `CAPS_SET = 0`, `CAPS_GET = 1`, `CAPS_AUDIT_READ = 2`, and `CAPS_AUDIT_CLEAR = 3`.
+- Unauthorized hypercalls (`Hc::GrantOffer` without `CAP_GRANT_OFFER`, unprivileged `domU` calling `dom0`-only hypercalls, or denied clipboard/file transfers) return `-EPERM` and append a 32-byte `SecAuditEntry` (`seq`, `tsc`, `dom_id`, `op_code`, `missing_cap`) to the `IrqSpinLock`-protected 64-entry `SEC_AUDIT` ring buffer (`sec-audit`, `sec-cap-test`).
+- `NetSwitch` (`crates/virtio-modern/src/net_gw.rs`) enforces `PORT_CAP_NET_WAN` and `PORT_CAP_NET_PEER` per switch port (synced by `NetFabric::bind`), dropping unauthorized WAN or peer Ethernet frames.
+
+### 13.2 `dom0`-Mediated Secure Clipboard (`Ctrl+Shift+C` / `Ctrl+Shift+V`)
+- Guests have zero direct clipboard visibility across domains: `/bin/hvos-clip` communicates only with that domain's isolated `VirtioVsock` port `1235` `clip_out` / `clip_in` buffers (`crates/kernel/src/virtio.rs`).
+- `Hc::DomClipboard = 44` (`CLIP_PULL = 0`, `CLIP_PUSH = 1`, `CLIP_BAR_SET = 2`, `CLIPBOARD_MAX = 4096`) enforces `CAP_CLIPBOARD_OUT` on copy and `CAP_CLIPBOARD_IN` on paste, logging denials to `SEC_AUDIT`.
+- `GlobalClipboard` in `dom0` implements Qubes one-shot semantics: `Ctrl+Shift+C` pulls the focused domain's staged selection and displays `[CLIP: dom<id> <len>B]` in `FOCUS_DRAW_BAR`; `Ctrl+Shift+V` pushes into the newly focused domain and clears both `GlobalClipboard` and the status-bar badge (`vm-clipboard-test`).
+
+### 13.3 Default-Deny `qrexec` Policy & `vm-copy` (`hvos.Filecopy`)
+- `RpcPolicyTable` in `dom0` stores `(src_dom, dst_dom, service) -> allow|deny` rules, defaulting to `Deny` when no matching rule exists (`policy-list`, `policy-set`).
+- `Hc::DomFileXfer = 45` (`XFER_PULL = 0`, `XFER_PUSH = 1`, `XFER_AUDIT_POLICY = 2`, `FILE_XFER_MAX = 32768`) bridges `/bin/hvos-filexfer` over `VirtioVsock` port `1236` (`xfer_out`/`xfer_in`), enforcing `CAP_FILE_XFER` on both domains (`vm-copy`, `vm-qrexec-test`).
+
+### 13.4 Zero-Trust Workstation (`vm-alpine-desktop --qubes-test`)
+- `domA` (`work`, blue border, `CAP_ALL & !CAP_NET_PEER`) and `domB` (`vault`, emerald border, air-gapped `CAP_CLIPBOARD_IN | CAP_FILE_XFER`) run concurrently on `-smp 4` in `600x700` HiDPI panes with `[WORK]` / `[VAULT]` status-bar badges and atomic SMP `Uart16550` line buffering (`gate-27.3.sh`).
+- `vault` network egress and unauthorized clipboard exfiltration are blocked and audited, while `dom0`-mediated clipboard paste and policy-gated `vm-copy` deliver data into `/home/user/QubesIncoming/dom<src>/` and flush dirty `ext4` sectors to bare-metal NVMe with zero leaked frames (`HVOS_ALPINE_QUBES_OK`).
