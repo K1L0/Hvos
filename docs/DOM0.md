@@ -155,3 +155,10 @@ Needs /dev/kvm and qemu-system-x86_64. Build dom0-rt with the shell, stage the I
 
 ## Batch 24 (card 24.0): Alpine rootfs
 - `cargo xtask build-alpine-guest` writes `target/linux-guest/alpine-rootfs.img` (+ `alpine-rootfs.head`, embedded by dom0-rt); `cargo xtask iso --dom0-shell` runs it too and only warns if the tarball cannot be fetched. `vm-alpine-boot-test` boots a 192 MiB domain on the writable 64 MiB image (persistent slot 0) and prints `HVOS_ALPINE_ROOTFS_OK`. dom0's staging buffers now start at `0x0180_0000` (see docs/ABI.md).
+
+## Batch 24 commands (Alpine rootfs, DNS, `apk`, and desktop)
+- `vm-alpine-boot-test` (24.0): 192 MiB Alpine domain on writable 64 MiB `alpine-rootfs.img` (slot 0); prints `HVOS_ALPINE_ROOTFS_OK`.
+- `vm-alpine-dns-test` (24.1): DHCP lease (`10.0.2.15`) + DNS query to `10.0.2.3` over SLIRP uplink; prints `HVOS_ALPINE_DNS_OK`.
+- `vm-alpine-apk-test` (24.2): `apk update && apk add --allow-untrusted hvos-hello` from `10.0.2.100`, executes `/usr/bin/hvos-hello`, reboots a second domain on slot 0 to verify persistence; prints `HVOS_ALPINE_APK_OK`.
+- `vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test]` (24.3): two 128 MiB Alpine panes (`10.0.2.15` slot 0, `10.0.2.16` slot 1) with `1:1` HiDPI scanouts (`600x700` on `1280x800`), `NetSwitch` + SLIRP uplink, and persistent 64 MiB `ext4` disks; `--self-test` prints `HVOS_ALPINE_DESKTOP_OK`.
+- `scripts/gate-24.4.sh` runs the fast parallel Batch 23–24 regression (`p233`, `p240`–`p243`) three at a time. See `docs/USAGE.md` and `docs/ALPINE.md`.

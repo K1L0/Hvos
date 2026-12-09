@@ -16,3 +16,7 @@ Gates check these strings on ttyS0. dom0 prints them after the guest's clean pow
 - Terminal desktop (22.3): `vm-term-desktop --persist` and `vm-net-desktop --persist` use slots 0 (`domA`) and 1 (`domB`); respawned panes re-attach the same slot. `--persist-test` is headless. Details in docs/GUI_TERM.md.
 - Regression (22.4): `scripts/gate-22.4.sh` checks that STORAGE/GUI_TERM/VIRTIO/ABI/DOM0 mention Batch 22 and runs p190, p213, p220-p223 three at a time against one ISO.
 - 64 MiB disks (24.0): `VirtioBlk` tracks and accepts writes up to sector 131071 (host tests `bitmap_covers_64_mib`, `write_to_last_sector_of_64_mib_is_dirty`); a `PersistDisk` slot holds the whole 64 MiB `alpine-rootfs.img` as contiguous frames (`vm-alpine-boot-test` uses slot 0 and frees it before the marker).
+
+## Batch 24: 64 MiB persistent Alpine disks
+- `DISK_DIRTY_BITMAP_BYTES` was raised from `8192` to `16384` (131,072 sectors = 64 MiB) and `MAX_LINUX_DISK` / `MAX_LINUX_DISK_CAP_MIB` to 12 MiB / 64 MiB to support `alpine-rootfs.img` (64 MiB `ext4`, `.head` ~9.6 MiB).
+- `vm-alpine-boot-test` (24.0), `vm-alpine-dns-test` (24.1), `vm-alpine-apk-test` (24.2), and `vm-alpine-desktop` (24.3) all use `PersistDisk` slots `0`/`1` (`DISK_PERSIST` / `DISK_ATTACH` / `DISK_RELEASE`), surviving domain destruction and reboot with zero leaked frames.
