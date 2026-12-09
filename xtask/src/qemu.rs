@@ -7,10 +7,218 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::result::Result as Result2;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::verdict;
+
+/// APK package name for the test package.
+const APK_PKG_NAME: &str = "hvos-hello";
+/// APK package description.
+const APK_PKG_DESC: &str = "Hello binary for hvos apk testing";
+/// APK package version.
+const APK_PKG_VERSION: &str = "1.0.0-r0";
+/// HTTP path for the local Alpine APKINDEX.
+pub const APK_INDEX_PATH: &str = "/alpine/v3.21/main/x86_64/APKINDEX.tar.gz";
+/// HTTP path for the local `hvos-hello` APK package.
+pub const APK_PKG_PATH: &str = "/alpine/v3.21/main/x86_64/hvos-hello-1.0.0-r0.apk";
+/// Key filename under `/etc/apk/keys/` used to verify signatures.
+const APK_SIGN_KEY_NAME: &str = "hvos-test@local.rsa.pub";
+
+/// Build a ustar tar archive from `(name, data, mode, typeflag)` entries.
+/// When `end_of_archive` is false (like `abuild-tar --cut`), the two trailing
+/// 512-byte zero blocks are omitted so another gzipped tar stream can follow.
+fn tar_entries_typed(entries: &[(&str, &[u8], u32, u8)], end_of_archive: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(name, data, mode, typeflag) in entries {
+        let mut header = [0u8; 512];
+        assert!(name.len() <= 100, "tar entry name too long: {name}");
+        let is_dir = typeflag == b'5';
+        let size = if is_dir { 0 } else { data.len() };
+        // Name (0..100)
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        // Mode (100..108) - 7 octal digits + NUL
+        let mode_str = format!("{:07o}\0", mode);
+        header[100..108].copy_from_slice(mode_str.as_bytes());
+        // UID / GID (108..124)
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        // Size (124..136) - 11 octal digits + NUL
+        let size_str = format!("{:011o}\0", size);
+        header[124..136].copy_from_slice(size_str.as_bytes());
+        // Mtime (136..148) - deterministic timestamp (1700000000 = 0o14524705200)
+        header[136..148].copy_from_slice(b"14524705200\0");
+        // Checksum field (148..156) MUST be 8 ASCII spaces (0x20) before summing
+        header[148..156].copy_from_slice(b"        ");
+        // Typeflag (156) - '5' for directory, '0' for regular file, 'x' for PAX header
+        header[156] = typeflag;
+        // Magic (257..263) + Version (263..265)
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        // Uname / Gname
+        header[265..269].copy_from_slice(b"root");
+        header[297..301].copy_from_slice(b"root");
+
+        // Compute unsigned byte sum and format as 6 octal digits + NUL + space
+        let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+        let checksum_str = format!("{:06o}\0 ", checksum);
+        header[148..156].copy_from_slice(checksum_str.as_bytes());
+
+        out.extend_from_slice(&header);
+        if !is_dir {
+            out.extend_from_slice(data);
+            let padding = (512 - (data.len() % 512)) % 512;
+            out.extend_from_slice(&vec![0u8; padding]);
+        }
+    }
+    if end_of_archive {
+        out.extend_from_slice(&[0u8; 1024]);
+    }
+    out
+}
+
+fn tar_entries(entries: &[(&str, &[u8], u32)], end_of_archive: bool) -> Vec<u8> {
+    let typed: Vec<_> = entries
+        .iter()
+        .map(|&(name, data, mode)| {
+            let tf = if name.ends_with('/') { b'5' } else { b'0' };
+            (name, data, mode, tf)
+        })
+        .collect();
+    tar_entries_typed(&typed, end_of_archive)
+}
+
+/// Build a standard ustar tar archive with the two trailing 512-byte zero blocks.
+fn tar(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    tar_entries(entries, true)
+}
+
+/// Build a ustar tar segment without end-of-archive blocks (`abuild-tar --cut` semantics).
+fn tar_cut(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    tar_entries(entries, false)
+}
+
+/// Deterministic gzip compression using flate2 (mtime=0, OS=Unix).
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(0)
+        .operating_system(3)
+        .write(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(data)
+        .expect("failed to write to gzip encoder");
+    encoder.finish().expect("failed to finish gzip encoder")
+}
+
+/// Compute raw digest bytes using `openssl dgst -<alg> -binary` via stdin/stdout.
+fn openssl_dgst_binary(alg: &str, data: &[u8]) -> Vec<u8> {
+    let mut child = Command::new("openssl")
+        .args(["dgst", alg, "-binary"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn openssl dgst");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(data)
+        .expect("failed to write to openssl stdin");
+    let out = child
+        .wait_with_output()
+        .expect("failed to wait for openssl dgst");
+    assert!(out.status.success(), "openssl dgst {alg} failed");
+    out.stdout
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Build the signed `hvos-hello-1.0.0-r0.apk` package and also return its `control_gz`
+/// stream (whose SHA-1 digest is the `C:Q1...` package checksum in `APKINDEX`).
+fn hvos_hello_apk_parts() -> (Vec<u8>, Vec<u8>) {
+    let script = b"#!/bin/sh\necho HVOS_ALPINE_HELLO_OK\n";
+    let script_sha1 = hex_encode(&openssl_dgst_binary("-sha1", script));
+    let pax_rec = format!("68 APK-TOOLS.checksum.SHA1={script_sha1}\n");
+    assert_eq!(pax_rec.len(), 68);
+    let data_tar = tar_entries_typed(
+        &[
+            ("usr/", b"", 0o755, b'5'),
+            ("usr/bin/", b"", 0o755, b'5'),
+            (
+                "PaxHeader/usr/bin/hvos-hello",
+                pax_rec.as_bytes(),
+                0o644,
+                b'x',
+            ),
+            ("usr/bin/hvos-hello", script, 0o755, b'0'),
+        ],
+        true,
+    );
+    let data_gz = gzip(&data_tar);
+    let datahash = hex_encode(&openssl_dgst_binary("-sha256", &data_gz));
+    let pkginfo = format!(
+        "pkgname = {APK_PKG_NAME}\n\
+         pkgver = {APK_PKG_VERSION}\n\
+         pkgdesc = {APK_PKG_DESC}\n\
+         url = https://alpinelinux.org\n\
+         builddate = 1700000000\n\
+         packager = hvos <hvos-test@local>\n\
+         size = 4096\n\
+         arch = x86_64\n\
+         origin = {APK_PKG_NAME}\n\
+         license = MIT\n\
+         datahash = {datahash}\n"
+    );
+    let control_tar = tar_cut(&[(".PKGINFO", pkginfo.as_bytes(), 0o644)]);
+    let control_gz = gzip(&control_tar);
+    let sig = sign_apkindex_with_openssl(&control_gz);
+    let sig_name = format!(".SIGN.RSA256.{APK_SIGN_KEY_NAME}");
+    let sig_gz = gzip(&tar_cut(&[(&sig_name, &sig, 0o644)]));
+
+    let mut apk = Vec::with_capacity(sig_gz.len() + control_gz.len() + data_gz.len());
+    apk.extend_from_slice(&sig_gz);
+    apk.extend_from_slice(&control_gz);
+    apk.extend_from_slice(&data_gz);
+    (apk, control_gz)
+}
+
+/// Build the `hvos-hello-1.0.0-r0.apk` package bytes.
+#[allow(dead_code)]
+pub fn hvos_hello_apk() -> Vec<u8> {
+    hvos_hello_apk_parts().0
+}
 
 pub struct Opts {
     pub image: String,
@@ -41,24 +249,94 @@ struct HttpResponder {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-fn serve_conn(mut s: TcpStream) {
-    let _ = s.set_nonblocking(false);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    // Read the request head first so closing never resets a connection with unread data.
-    let mut req = Vec::new();
-    let mut buf = [0u8; 512];
-    while req.len() < 8192 && !req.windows(4).any(|w| w == b"\r\n\r\n") {
-        match s.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => req.extend_from_slice(&buf[..n]),
-        }
+/// Prebuilt deterministic local Alpine apk repository artifacts served by `HttpResponder`.
+struct ApkRepo {
+    index: Vec<u8>,
+    pkg: Vec<u8>,
+}
+
+impl ApkRepo {
+    fn build() -> Self {
+        let (pkg, control_gz) = hvos_hello_apk_parts();
+        let index = apkindex_bytes_for(pkg.len(), &control_gz);
+        Self { index, pkg }
     }
-    if s.write_all(HOST_HTTP_RESPONSE).is_ok() {
-        let _ = s.flush();
-        let _ = s.shutdown(Shutdown::Write);
-        // Drain until the peer closes (bounded by the read timeout) for a clean FIN exchange.
-        while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+}
+
+fn parse_request_line(req: &[u8]) -> (&str, bool) {
+    let first_line = req
+        .split(|&b| b == b'\r' || b == b'\n')
+        .next()
+        .unwrap_or(&[]);
+    let line = std::str::from_utf8(first_line).unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let _method = parts.next();
+    let path = parts.next().unwrap_or("/");
+    let is_http11 = parts.next().is_some_and(|v| v.contains("1.1"));
+    (path, is_http11)
+}
+
+fn serve_conn(mut s: TcpStream, repo: Arc<ApkRepo>, stop: Arc<AtomicBool>) {
+    let _ = s.set_nonblocking(false);
+    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+    let mut pending = Vec::new();
+    let mut buf = [0u8; 512];
+    // QEMU's `-netdev user,guestfwd=tcp:...:80-tcp:127.0.0.1:<port>` opens a single
+    // persistent chardev TCP connection at startup and multiplexes sequential guest
+    // requests over it. Keep reading HTTP/1.1 requests until EOF or responder shutdown;
+    // close after a single HTTP/1.0 request so `read_to_end()` callers finish cleanly.
+    while !stop.load(Ordering::Relaxed) {
+        let header_end = loop {
+            if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+            if pending.len() >= 8192 || stop.load(Ordering::Relaxed) {
+                break None;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break None,
+                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => break None,
+            }
+        };
+        let Some(end) = header_end else {
+            break;
+        };
+        let req: Vec<u8> = pending.drain(..end).collect();
+        let (path, is_http11) = parse_request_line(&req);
+        let proto = if is_http11 { "HTTP/1.1" } else { "HTTP/1.0" };
+        let write_ok = match path {
+            APK_INDEX_PATH => {
+                let head = format!(
+                    "{proto} 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\n\r\n",
+                    repo.index.len()
+                );
+                s.write_all(head.as_bytes()).is_ok() && s.write_all(&repo.index).is_ok()
+            }
+            APK_PKG_PATH => {
+                let head = format!(
+                    "{proto} 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                    repo.pkg.len()
+                );
+                s.write_all(head.as_bytes()).is_ok() && s.write_all(&repo.pkg).is_ok()
+            }
+            _ => s.write_all(HOST_HTTP_RESPONSE).is_ok(),
+        };
+        if !write_ok || s.flush().is_err() {
+            break;
+        }
+        if !is_http11 {
+            let _ = s.shutdown(Shutdown::Write);
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+            break;
+        }
     }
 }
 
@@ -68,12 +346,15 @@ impl HttpResponder {
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let repo = Arc::new(ApkRepo::build());
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((s, _)) => {
-                        std::thread::spawn(move || serve_conn(s));
+                        let repo = repo.clone();
+                        let conn_stop = flag.clone();
+                        std::thread::spawn(move || serve_conn(s, repo, conn_stop));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
@@ -207,6 +488,86 @@ fn build_args(
 
     args.extend(opts.extra.iter().cloned());
     args
+}
+
+/// Deterministic RSA-2048 private key (PKCS#8 PEM) for APKINDEX signing.
+#[allow(dead_code)]
+const TEST_APK_PRIVKEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDfQquErAwZ9GnE\nEQNCwy+9efn0Wd6wSd3y0HnH1P4jsXO/QyoUekguXRPMq2ZXPEym4R9+hebNkAcT\nM3ttzQ4LK5OpMrawqP7Tf778hlml8SdtQkb3+RBy6L+kfqzwK/geY5c16wO0pU6r\nkhdYj37vITvLZzMVslCQsUBySpp5jo4E8KPt1HNYGUaw3wnJ8r7FgbYVGOUTRwWR\nsTv4X0uE97hWEmxFaWiwpqgWFKoSAtYaX6ptctEwx0HsNcVO8o5ezdT1vy/2ctkc\ntdBPOoNg+JMXRYOCTTY2xn+kQTe8wSOWwvi3Nv1POjDD1/xgxZQ8gs3ZhrsTXLzd\nOZSBiY8BAgMBAAECggEAFwLNYFWGQseS/iMdwawR99bCWTnJDsTyRBRSNPNCRWYF\nDs3KoMUwutybjZEN8YhUwy95WkZNUVsaq5M3EcxcefDCHaKNO1yTtTNZuTfUthqK\nrIN0AptwY1OTaw4mX3O8tU8g9uzz2xLdrqfWUamqlNWJTu/iT0ZrcNpgENeZH9WN\nDBSrERnA+cm/RVKQtGCWPUw41pL6rwsoqPRR5oNvvLMtl1VCgiBLp3b/tcxKHjax\nILJbL6VGtgHjgNpKf3WCB5/LXmB/zH36Sd73ajy37UX6Q/HMRxairH7aCprIICWq\nw0CVdbCl03/t07SnfFkg7YB7xrMUVvPfv6wZ7oYbUQKBgQDvwQ/qDYlT6iyeL+Pt\nJ1VwE6vZxDeiXsisviM1t7kvpbb+sBsCu307P/6ODR1zcYM2qVfKbKFxBrTIcbC/\nYsY/WtN+y6w8GhcTA3y6B/+t1c3z2KXp5t/kapcn4l8YCVXOIKLxjBvMCTAuDbY0\nY2B8UgaD1ptc9fjo4wl1ecRZ6QKBgQDuY38hQVAYGpDpTxVRczNw3X8uCz841Ni1\nxSAaZv154q+ZEGI8wXFkaZxue3WXdZz9xHxL5v2vcFfUaw4Xab4ZGU2JAlnksSIl\nl2iLhXb+Nbd9+0O7uISbr8wj3Y5z1wO4fsgL24XvY74RKjfU0ZHN2K0cnFJ2K45h\nmuVe1qbFWQKBgQC+OmHFJE5k3XXfYUIoZcAdeA4vb8dwtmHk5cwMECUIECUc+V/F\nEDvx6fmwfelzMoqYsU5t1zlU86w3KjXB9L41gHw0q6eR3GWYeXjaJgSQygZqRuiF\nqODWXFhole07phSFw1Fl8/QONPAcala6RGtG2NJAguOso6GGLrXPlvjbGQKBgAyY\nt1QDhn7vkG6znhXCt5okKh89uuZ+4MCiHPMoNAanws2cvwQk2KAMsJZp8anCLjx+\nkG7WUttdXVa9HW6BSOk8nAs8U5GxBnPkD0MoF0SRhBOlHkwiEOfFH01Z3LgkSW8L\nS/jMbcRbieSQTYjyVfkBlQwo+naCELD5pVsgjolpAoGBANO9roo9gnqJQstNASYJ\n1mMxjBgxZqezDNrlgC1lCoEnnCVX+mGaNAI4mh2KcTCVHA90Dh3im/QJKmqjZH6G\n9W9mAOVw8U+kqjnBFLdi21c2+nG5M/l58DLdTb+xK4F8ta7c524WdWQuDFr8AwVy\nIKf2Gz8U37Ms25B2SvU2f7WS\n-----END PRIVATE KEY-----";
+
+/// Deterministic RSA-2048 public key (SPKI PEM) for guest verification.
+#[allow(dead_code)]
+const TEST_APK_PUBKEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA30KrhKwMGfRpxBEDQsMv\nvXn59FnesEnd8tB5x9T+I7Fzv0MqFHpILl0TzKtmVzxMpuEffoXmzZAHEzN7bc0O\nCyuTqTK2sKj+03++/IZZpfEnbUJG9/kQcui/pH6s8Cv4HmOXNesDtKVOq5IXWI9+\n7yE7y2czFbJQkLFAckqaeY6OBPCj7dRzWBlGsN8JyfK+xYG2FRjlE0cFkbE7+F9L\nhPe4VhJsRWlosKaoFhSqEgLWGl+qbXLRMMdB7DXFTvKOXs3U9b8v9nLZHLXQTzqD\nYPiTF0WDgk02NsZ/pEE3vMEjlsL4tzb9Tzoww9f8YMWUPILN2Ya7E1y83TmUgYmP\nAQIDAQAB\n-----END PUBLIC KEY-----";
+
+/// Build the deterministic local `APKINDEX.tar.gz` for `hvos-hello` (card 24.2).
+///
+/// In apk-tools v2, `.SIGN.RSA256.<keyname>` signs the **compressed bytes** of the second gzip
+/// member (`unsigned_gz`) with RSA-SHA256 (`abuild-sign` semantics), wrapped in a cut ustar
+/// member (`abuild-tar --cut`) concatenated before `unsigned_gz`.
+fn apkindex_bytes_for(apk_len: usize, control_gz: &[u8]) -> Vec<u8> {
+    let sha1 = openssl_dgst_binary("-sha1", control_gz);
+    let c_b64 = base64_encode(&sha1);
+    let idx = format!(
+        "C:Q1{c_b64}\n\
+         P:{APK_PKG_NAME}\n\
+         V:{APK_PKG_VERSION}\n\
+         A:x86_64\n\
+         S:{apk_len}\n\
+         I:4096\n\
+         T:{APK_PKG_DESC}\n\
+         U:https://alpinelinux.org\n\
+         L:MIT\n\
+         o:{APK_PKG_NAME}\n\
+         m:hvos <hvos-test@local>\n\
+         t:1700000000\n\
+         \n"
+    );
+    let unsigned_gz = gzip(&tar(&[
+        ("DESCRIPTION", b"hvos deterministic local apk repo\n", 0o644),
+        ("APKINDEX", idx.as_bytes(), 0o644),
+    ]));
+    let sig = sign_apkindex_with_openssl(&unsigned_gz);
+    let sig_name = format!(".SIGN.RSA256.{APK_SIGN_KEY_NAME}");
+    let sig_gz = gzip(&tar_cut(&[(&sig_name, &sig, 0o644)]));
+    let mut out = Vec::with_capacity(sig_gz.len() + unsigned_gz.len());
+    out.extend_from_slice(&sig_gz);
+    out.extend_from_slice(&unsigned_gz);
+    out
+}
+
+/// Build the deterministic local `APKINDEX.tar.gz` bytes.
+#[allow(dead_code)]
+pub fn apkindex_bytes() -> Vec<u8> {
+    let (pkg, control_gz) = hvos_hello_apk_parts();
+    apkindex_bytes_for(pkg.len(), &control_gz)
+}
+
+/// Sign data with OpenSSL using RSA-SHA256 (process- and thread-safe temp paths).
+fn sign_apkindex_with_openssl(compressed_bytes: &[u8]) -> Vec<u8> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let key_path = std::env::temp_dir().join(format!("hvos_apk_priv_{pid}_{seq}.pem"));
+    std::fs::write(&key_path, TEST_APK_PRIVKEY_PEM).expect("failed to write private key");
+
+    let mut child = Command::new("openssl")
+        .args(["dgst", "-sha256", "-sign", key_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn openssl");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(compressed_bytes)
+        .expect("failed to write data to openssl stdin");
+    let out = child
+        .wait_with_output()
+        .expect("failed to wait for openssl");
+    let _ = std::fs::remove_file(&key_path);
+    assert!(out.status.success(), "openssl dgst -sha256 -sign failed");
+    out.stdout
 }
 
 fn read_log(path: &str) -> String {
@@ -367,6 +728,34 @@ mod tests {
         for h in hs {
             assert_eq!(h.join().unwrap(), super::HOST_HTTP_RESPONSE);
         }
+    }
+
+    #[test]
+    fn responder_serves_apk_repo_endpoints() {
+        use std::io::{Read, Write};
+        let r = super::HttpResponder::start().unwrap();
+        let port = r.port;
+        let fetch = |path: &str| {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = format!("GET {path} HTTP/1.0\r\nHost: 10.0.2.100\r\n\r\n");
+            c.write_all(req.as_bytes()).unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            let split = got
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP response missing header separator");
+            let head = std::str::from_utf8(&got[..split]).unwrap().to_string();
+            let body = got[split + 4..].to_vec();
+            (head, body)
+        };
+        let (idx_head, idx_body) = fetch(super::APK_INDEX_PATH);
+        assert!(idx_head.starts_with("HTTP/1.0 200 OK"), "{idx_head}");
+        assert_eq!(idx_body, super::apkindex_bytes());
+
+        let (pkg_head, pkg_body) = fetch(super::APK_PKG_PATH);
+        assert!(pkg_head.starts_with("HTTP/1.0 200 OK"), "{pkg_head}");
+        assert_eq!(pkg_body, super::hvos_hello_apk());
     }
 
     #[test]

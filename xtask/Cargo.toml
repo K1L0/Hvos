@@ -3,3 +3,6 @@ name = "xtask"
 edition.workspace = true
 version.workspace = true
 publish = false
+
+[dependencies]
+flate2 = "1.1.11"

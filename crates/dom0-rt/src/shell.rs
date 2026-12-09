@@ -331,6 +331,15 @@ static LINUX_CMDLINE_ALPINE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,t
 /// gateway (udhcpc's default.script writes `nameserver 10.0.2.3` to `/etc/resolv.conf`), runs
 /// an active DNS query against SLIRP's DNS and powers off only if lease + resolv.conf held.
 static LINUX_CMDLINE_ALPINE_DNS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_dns=1";
+/// `hvos_alpine_apk=1` (card 24.2 phase 1): the Alpine `/sbin/init` remounts `/` rw, pins
+/// `/etc/apk/repositories` to the local `10.0.2.100` repo only (deterministic offline),
+/// leases via udhcpc, runs `apk update` + `apk add --allow-untrusted hvos-hello` against the
+/// deterministic local repo served by `xtask test-qemu` (`guestfwd` over the SLIRP uplink),
+/// executes `/usr/bin/hvos-hello` (needs `HVOS_ALPINE_HELLO_OK`), syncs and powers off.
+static LINUX_CMDLINE_ALPINE_APK_1: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_apk=1";
+/// `hvos_alpine_apk=2` (card 24.2 phase 2): a fresh domain on the same persisted disk must
+/// find `/usr/bin/hvos-hello` still installed and running, then power off.
+static LINUX_CMDLINE_ALPINE_APK_2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_apk=2";
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
@@ -1121,6 +1130,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-alpine-dns-test",
         usage: "vm-alpine-dns-test",
         help: "boot a 192 MiB Alpine Linux domain on the writable alpine-rootfs.img (persistent slot 0) with the SLIRP uplink enabled: the guest leases via udhcpc (nameserver 10.0.2.3), runs an active DNS query against 10.0.2.3 over the uplink and powers off; dom0 requires the lease plus a DNS query on the uplink (a reply only when the host resolver is online), then destroys it and frees the slot",
+    },
+    CmdSpec {
+        name: "vm-alpine-apk-test",
+        usage: "vm-alpine-apk-test",
+        help: "boot a 192 MiB Alpine Linux domain on the writable alpine-rootfs.img (persistent slot 0) with the SLIRP uplink enabled: the guest leases, runs `apk update` + `apk add --allow-untrusted hvos-hello` from the deterministic local repo at 10.0.2.100 (xtask test-qemu over the uplink), runs the installed binary and powers off; destroy it, boot a fresh domain on the same slot and verify the package survived the reboot, then free the slot",
     },
     CmdSpec {
         name: "vm-fbterm-render-test",
@@ -2395,6 +2409,108 @@ impl Dom0Backend {
         let c = slot.close();
         c?;
         let _ = writeln!(out, "HVOS_ALPINE_DNS_OK");
+        Ok(())
+    }
+
+    /// `vm-alpine-apk-test` (card 24.2): phase 1 boots a 192 MiB Alpine domain onto the 64 MiB
+    /// `alpine-rootfs.img` (writable, persistent slot 0) with the `NetSwitch` uplink:
+    /// `/sbin/init` (`hvos_alpine_apk=1`) leases, runs `apk update` +
+    /// `apk add --allow-untrusted hvos-hello` against the deterministic local repo served by
+    /// `xtask test-qemu` (`10.0.2.100`, `guestfwd` over the SLIRP uplink), executes
+    /// `/usr/bin/hvos-hello` and powers off; the domain is destroyed while slot 0 keeps the
+    /// frames. Phase 2 boots a fresh domain on the same slot: `/usr/bin/hvos-hello` must still
+    /// be installed and run; the domain powers off and is destroyed, the slot is released
+    /// (frames freed) and `HVOS_ALPINE_APK_OK` is printed.
+    fn vm_alpine_apk_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut slot = PersistDisk::open(0)?;
+        let r = Self::alpine_apk_boots(&mut slot, out);
+        let c = slot.close();
+        r?;
+        c?;
+        let _ = writeln!(out, "HVOS_ALPINE_APK_OK");
+        Ok(())
+    }
+
+    /// The two boots of `vm-alpine-apk-test` against `slot`. Both domains are destroyed on
+    /// every path; the slot keeps the frames until it is closed.
+    fn alpine_apk_boots(slot: &mut PersistDisk, out: &mut dyn Write) -> Result<(), CmdError> {
+        // Phase 1: install hvos-hello from the local 10.0.2.100 repo over the uplink.
+        let mut fab = NetFabric::new();
+        fab.enable_uplink()?;
+        let id = Self::spawn_linux_guest_sized(
+            b"alpine-apk",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_APK_1,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let mut r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r >= 0 {
+            r = Self::attach_persist(slot, id);
+        }
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        // The APKINDEX fetch and the .apk download both cross the uplink, so a lease plus at
+        // least two frames each way is the success bar.
+        let res = Self::run_uplink_guest_min(id, &mut fab, 2);
+        let dirty = hc4(Hc::DomSetDisk, id as u64, DISK_DIRTY_COUNT, 0, 0);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let s = fab.sw.stats();
+        let g = fab.sw.gateway_stats(0).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "alpine-apk: phase 1 offers={} acks={} uplink_tx={} uplink_rx={} dirty={dirty}",
+            g.dhcp_offers, g.dhcp_acks, s.uplink_tx, s.uplink_rx
+        );
+        res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        if dirty < 0 {
+            return Err(errmsg(dirty));
+        }
+        if dirty == 0 {
+            return Err(CmdError::Msg(
+                "alpine-apk: phase 1 wrote no sectors to the disk",
+            ));
+        }
+        // Phase 2: the package must survive the reboot onto the same persisted slot.
+        let id2 = Self::spawn_linux_guest_sized(
+            b"alpine-apk2",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_APK_2,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let mut r2 = hc4(Hc::DomSetDisk, id2 as u64, DISK_SET_WRITABLE, 1, 0);
+        if r2 >= 0 {
+            r2 = Self::attach_persist(slot, id2);
+        }
+        if r2 < 0 {
+            let _ = hc(Hc::DomDestroy, id2 as u64, 0);
+            return Err(errmsg(r2));
+        }
+        let ended = Self::run_to_dying(id2);
+        let d2 = hc(Hc::DomDestroy, id2 as u64, 0);
+        if ended < 0 {
+            return Err(errmsg(ended));
+        }
+        if d2 < 0 {
+            return Err(errmsg(d2));
+        }
+        let _ = writeln!(
+            out,
+            "alpine-apk: phase 2 verified the package survived the reboot"
+        );
         Ok(())
     }
 
@@ -5879,6 +5995,7 @@ impl Backend for Dom0Backend {
             "vm-blk-persist-test" => self.vm_blk_persist_test(args, out),
             "vm-alpine-boot-test" => self.vm_alpine_boot_test(args, out),
             "vm-alpine-dns-test" => self.vm_alpine_dns_test(args, out),
+            "vm-alpine-apk-test" => self.vm_alpine_apk_test(args, out),
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "desktop-layout-test" => Self::desktop_layout_test(args, out),

@@ -324,3 +324,4 @@ RESULT: stopped: gate-13.0.sh defective (needs human: build_iso args, e.g. use -
 START 15.0 2026-12-04T03:23:11Z
 START 24.1 2026-12-07 23:28
 DONE 24.1 gate-24.1 PASS attempt 3; attempts 1-2 failed dom0-side (guest `ip` applet broke the default.script lease config; fixed with reference-style ifconfig/route script) — guest lease 10.0.2.15 + ifconfig rc=0, nslookup 10.0.2.3, dom0 offers=1 acks=1 uplink_tx=5 uplink_rx=5, free=112130 before/after
+DONE 24.2 gate-24.2 PASS (KVM, 19s) + gate-21.2 PASS; deterministic RSA-SHA256 signed APKINDEX.tar.gz + PAX-checksummed hvos-hello-1.0.0-r0.apk served over persistent HTTP/1.1 guestfwd, phase 1 offers=1 acks=1 uplink_tx=11 uplink_rx=9 dirty=328, phase 2 verified /usr/bin/hvos-hello survived reboot, free=112124 before/after

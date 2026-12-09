@@ -2596,6 +2596,64 @@ HVOS_EOF
     echo HVOS_ALPINE_DNS_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_apk=1 "*)
+    # Card 24.2 phase 1: `apk update` + `apk add --allow-untrusted hvos-hello` from the
+    # deterministic local repo (10.0.2.100, served by xtask test-qemu over the SLIRP uplink).
+    # /etc/apk/repositories is pinned to the local repo only, so the install is deterministic
+    # offline (the upstream mirror would make `apk update` fail without internet).
+    mount -o remount,rw / || { echo HVOS_ALPINE_APK_GUEST_FAIL; exec sleep 3600; }
+    mkdir -p /etc/apk/keys
+    cat > /etc/apk/keys/hvos-test@local.rsa.pub <<'HVOS_PUBKEY_EOF'
+-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA30KrhKwMGfRpxBEDQsMv
+vXn59FnesEnd8tB5x9T+I7Fzv0MqFHpILl0TzKtmVzxMpuEffoXmzZAHEzN7bc0O
+CyuTqTK2sKj+03++/IZZpfEnbUJG9/kQcui/pH6s8Cv4HmOXNesDtKVOq5IXWI9+
+7yE7y2czFbJQkLFAckqaeY6OBPCj7dRzWBlGsN8JyfK+xYG2FRjlE0cFkbE7+F9L
+hPe4VhJsRWlosKaoFhSqEgLWGl+qbXLRMMdB7DXFTvKOXs3U9b8v9nLZHLXQTzqD
+YPiTF0WDgk02NsZ/pEE3vMEjlsL4tzb9Tzoww9f8YMWUPILN2Ya7E1y83TmUgYmP
+AQIDAQAB
+-----END PUBLIC KEY-----
+HVOS_PUBKEY_EOF
+    printf 'http://10.0.2.100/alpine/v3.21/main\n' > /etc/apk/repositories
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_APK_GUEST_FAIL; exec sleep 3600; }
+    cat > /tmp/hvos-apk-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+for r in $router; do
+  route add default gw "$r" dev "$interface"
+  break
+done
+HVOS_EOF
+    chmod +x /tmp/hvos-apk-udhcpc
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-apk-udhcpc || { echo HVOS_ALPINE_APK_GUEST_FAIL; exec sleep 3600; }
+    apk update || { echo HVOS_ALPINE_APK_GUEST_FAIL; exec sleep 3600; }
+    apk add --allow-untrusted hvos-hello || { echo HVOS_ALPINE_APK_GUEST_FAIL; exec sleep 3600; }
+    if [ -x /usr/bin/hvos-hello ] && [ "$(/usr/bin/hvos-hello)" = "HVOS_ALPINE_HELLO_OK" ]; then
+      echo HVOS_ALPINE_APK_GUEST_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_ALPINE_APK_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_alpine_apk=2 "*)
+    # Card 24.2 phase 2: the package installed in phase 1 must survive a reboot onto the
+    # same persisted disk: /usr/bin/hvos-hello is still present and still runs.
+    if [ -x /usr/bin/hvos-hello ] && [ "$(/usr/bin/hvos-hello)" = "HVOS_ALPINE_HELLO_OK" ]; then
+      echo HVOS_ALPINE_APK_GUEST_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_ALPINE_APK_GUEST_FAIL
+    exec sleep 3600
+    ;;
 esac
 "#;
 
