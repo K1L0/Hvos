@@ -90,7 +90,7 @@ cargo xtask test-qemu --image target/hvos.iso --name <run> --kvm --timeout <secs
   - `vm-uplink-http` and `vm-net-desktop --uplink-test` (`GET /` -> `HVOS_HOST_HTTP_OK`).
   - `vm-alpine-apk-test` (`/alpine/v3.21/main/x86_64/APKINDEX.tar.gz` and `hvos-hello-1.0.0-r0.apk`).
   - `vm-alpine-desktop --self-test` (`GET /`).
-- **Host persistence disk (`persist0`)**: `host-blk-sync-test`.
+- **Host persistence disk (`persist0` or `-device nvme`)**: `host-blk-sync-test`, `host-nvme-probe`, `vm-alpine-desktop --smp-test`.
 
 #### Scripted vs. Interactive Sessions
 - **Scripted**: Pass `--input '\r\r\rmem\nsys-info\nquit\n'`. The leading `\r\r\r` prevents early bytes from being dropped before UART initialization. Supported escapes are `\r`, `\n`, and `\\`.

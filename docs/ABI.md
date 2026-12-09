@@ -188,3 +188,11 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 - dom0-rt staging GPAs moved from `0x0100_xxxx` to `0x0180_xxxx` (SysInfo `0x0180_0000` ... dirty bitmap `0x0180_9000`..`0x0180_D000`, sector buffers `0x0180_D000` / `0x0180_E000`): the 9.6 MiB `alpine-rootfs.head` pushes dom0's `.rodata` past `0x0100_0000`.
 - `DISK_DIRTY_BITMAP_BYTES` = 16384 (131072 sectors = 64 MiB, the largest disk). `DomCreate.mem_pages` up to 65536 (256 MiB); `LinuxLoadReq.disk_len` up to 12 MiB and `disk_cap_mib` up to 64. `DomLoadLinux` keeps the domain's whole contiguous RAM (at least 64 MiB): identity page tables and the e820 map cover it (max 1 GiB).
 - The kernel asks Limine for a 256 KiB boot stack (`StackSizeRequest`): the larger `Domain` (dirty bitset) overflowed the default 64 KiB in the Phase 3 stages.
+
+## Batch 26 (cards 26.0–26.3): SMP Multi-Core & Bare-Metal NVMe
+- `Hc::SmpInfo = 41` (dom0-only, card 26.0): rdi = dom0 buffer GPA (at least `SMP_MAX_CPUS * 4` = 128 bytes). Writes the active Local APIC IDs (`u32` each) of all online CPUs and returns the online CPU count (`SysInfo.nr_cpus` also reports `smp::online_cpus()`). Used by `smp-probe`.
+- `Hc::DomSmpRun = 42` (dom0-only, cards 26.1 & 26.3): rdi = op, rsi = dom_id.
+  - `SMP_RUN_SUBMIT = 0`: dequeues a built `Ready` domain from `TABLE` and submits it to run to completion on an idle AP (woken via `WAKEUP_VECTOR = 0x21`, or synchronously on BSP under `-smp 1`).
+  - `SMP_RUN_POLL = 1`: returns `Err(Busy)` while the domain is queued or running, or `Ok(last_apic_id)` once complete.
+  - `SMP_RUN_SUBMIT_SLICE = 2`: submits a `Ready` domain to run one `UNPAUSE_PREEMPT_BUDGET` slice on an idle AP, setting `DomState::Paused` on preemption.
+- `Hc::DomSetDisk = 39` op `DISK_WRITE_SECTOR = 8` (dom0-only, card 26.3): rdi = dom_id, rdx = dom0 buffer GPA, r10 = sector. Copies 512 bytes from `dom0` RAM into sector `r10` of the target domain's frame-backed disk (used to restore persisted sectors from bare-metal NVMe). Returns 512.

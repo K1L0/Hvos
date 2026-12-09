@@ -4,26 +4,26 @@
 
 ## Preface
 
-hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 26 milestone batches (Batches 0–25) under strict verification gates, it boots via Limine, isolates a privileged `dom0` control domain (`crates/dom0-rt`), and runs full 128 MiB Alpine Linux containers with paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2 virtual switching with QEMU SLIRP WAN/TLS uplink, and persistent `ext4` block storage.
+hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 27 milestone batches (Batches 0–26) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`), and runs full 128 MiB Alpine Linux containers concurrently across physical cores with paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2 virtual switching with QEMU SLIRP WAN/TLS uplink, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
-|                    Host Hardware / QEMU-KVM (-M q35)                    |
-|  AMD SVM (VMCB / VMRUN / NPT)  |  Limine FB  |  i8042  |  Legacy VirtIO |
-+--------------------------------+-------------+---------+----------------+
-                                 |             |         | (host_net/blk)
-+--------------------------------v-------------v---------v----------------+
+|                 Host Hardware / QEMU-KVM (-M q35 -smp 4)                |
+| AMD SVM (BSP+APs, HSAVE, ASIDs) | Limine FB | i8042 | NVMe / VirtIO PCI |
++---------------------------------+-----------+-------+-------------------+
+                                  |           |       | (host_net/nvme/blk)
++---------------------------------v-----------v-------v-------------------+
 |                   hvOS Bare-Metal Kernel (Ring 0 / Host)                |
-|  GDT/IDT/IST | Bitmap PMM | Kernel Heap | LAPIC Timer | Sched | Grants  |
+|  GDT/TSS/IST | Bitmap PMM | Kernel Heap | IrqSpinLock | SMP AP Queue    |
 |  Virtual PCI Bus (00:00..00:06) | vLAPIC | IOAPIC | 8259 PIC | ACPI     |
 +------------------------------------+------------------------------------+
-                                     | VMMCALL (Hc 0..=40)
+                                     | VMMCALL (Hc 0..=42)
         +----------------------------+----------------------------+
         |                                                         |
 +-------v-----------------------------------+     +---------------v-------+
 |         dom0 (Domain 1, 32 MiB)           |     |   domU Guests (d2+)   |
 |  hvsh Shell | NetSwitch + NetFabric       |     |  Linux + BusyBox /    |
-|  HidBridge  | PersistDisk (Slots 0..3)    |     |  Alpine 3.21.10       |
+|  HidBridge  | PersistDisk (NVMe Slots 0-1)|     |  Alpine 3.21.10       |
 |  DeskLayout | hvos_epoch= CMOS RTC Sync   |     |  hvos-fbterm (HiDPI)  |
 +-------------------------------------------+     +-----------------------+
 ```
@@ -206,5 +206,36 @@ QEMU launches with `-rtc base=utc`. `sched.rs` forwards 1-byte `0x70`/`0x71` CMO
 Every hvOS batch is verified by deterministic, zero-leak regression gates:
 - **Host Unit Crates (`scripts/host-crates.txt`)**: `mm`, `svm-defs`, `npt`, `gmem`, `hv-abi`, `hvsh`, `elf64`, `linux-boot`, `vlapic`, `ioapic`, `virtio-modern`, `xtask` (including `every_dom0_command_is_documented_in_usage_md`).
 - **KVM QEMU Gates (`scripts/gate-*.sh`)**: `cargo xtask test-qemu --kvm` captures `ttyS0` output, asserts expected markers (`--expect`) and absence of panics/exceptions (`--not`), and checks `mem: free=` before and after every command to guarantee zero leaked 4 KiB frames.
-- **Fast Parallel Regressions**: `scripts/gate-25.4.sh` runs `p240`–`p243` and `p250`–`p253` concurrently (`xargs -P 3`) against a single ISO in under a minute.
+- **Fast Parallel Regressions**: `scripts/gate-25.4.sh` (`p240`–`p243`, `p250`–`p253`) and `scripts/gate-26.4.sh` (`p250`–`p253`, `p260`–`p263`) run 8 KVM gates concurrently (`xargs -P 3`) against a single ISO in under a minute.
 - **Baseline Integrity Guard (`scripts/guard.sh --clean`)**: Enforces that protected test harnesses, linker scripts, and `scripts/` remain unmodified relative to `handoff-baseline` and the working tree is clean with zero stray QEMU processes.
+
+---
+
+## Chapter 11: Bare-Metal SMP Multi-Core Bring-Up (`INIT-SIPI-SIPI`, `HSAVE`, ASIDs & Scheduler)
+
+### 11.1 ACPI MADT Enumeration & `INIT-SIPI-SIPI` Trampoline
+- `crates/arch-x86_64/src/acpi.rs` (`parse_madt`) walks MADT Type 0 (`Processor Local APIC`) records (`flags & 1 != 0` or online-capable) to collect up to `MAX_CPUS = 32` enabled Local APIC IDs alongside the BSP.
+- `crates/kernel/src/smp.rs` (`smp::init`) allocates per-AP 64 KiB kernel stacks (`AP_STACK_BYTES`), initializes per-AP GDT/TSS/IST (`arch_x86_64::gdt::init_ap(id)`), loads the shared IDT, enables each AP's xAPIC, and sets `IA32_GS_BASE` to `&PER_CPU[id]`.
+- A 16->32->64-bit trampoline at physical `0x8000` (with GDTs staged at `0x8E00`/`0x8E40` and a temporary 2 MiB identity map in `PML4[0]` using reserved low pages `0x9000`/`0xA000`) wakes each AP sequentially via `INIT` (10 ms) -> `SIPI` (200 us) -> `SIPI`, setting `EFER.LME | EFER.NXE` before `CR0.PG`. Under `-smp 1`, the trampoline and IPI sequence are skipped completely.
+
+### 11.2 Per-CPU SVM Enablement, `IrqSpinLock`, and ASID Generation Allocator
+- Each AP allocates its own 4 KiB `VM_HSAVE_PA` frame at boot, mirrors BSP's `HOST_XCR0` via `cpu::enable_xsave`, and executes `arch_x86_64::svm::enable_with_hsave(hsave_pa)` so any core can run `VMRUN`.
+- `IrqSpinLock<T>` (`crates/kernel/src/smp.rs`) saves `RFLAGS`, executes `cli`, acquires `spin::Mutex`, and drops the `ManuallyDrop<MutexGuard>` before restoring `IF`. It protects `memory::FRAMES`, `domain::TABLE`, `host_blk::DISK`, `hypercall::DISK_SLOT_TABLE`, and SMP queues; `arch_x86_64::serial` uses an atomic spinlock to prevent interleaved SMP logs.
+- `PerCpu` holds per-CPU `next_asid`, `asid_gen`, `timer_depth`, `fast_host_tick`, and `preempted` (`gs:[0]`). `smp::prepare_asid(d)` assigns a core-local ASID + `TLB_CTL` (flushing on CPU migration or generation wrap) and records `d.last_apic_id`.
+
+### 11.3 Concurrent AP Dispatch (`Hc::DomSmpRun`)
+- `Hc::DomSmpRun = 42` supports `SMP_RUN_SUBMIT = 0` (run to completion), `SMP_RUN_POLL = 1` (returns `Busy` while in flight or `Ok(last_apic_id)` once done), and `SMP_RUN_SUBMIT_SLICE = 2` (runs one `UNPAUSE_PREEMPT_BUDGET` slice on an AP).
+- `ap_scheduler_loop` uses a race-free `cli` -> check `SMP_READY_QUEUE` -> `sti; hlt; cli` loop woken by fixed IPI (`lapic::WAKEUP_VECTOR = 0x21`). `smp-probe` (`Hc::SmpInfo = 41`) and `vm-smp-test` verify `-smp 4` bring-up and concurrent multi-core `VMRUN`.
+
+---
+
+## Chapter 12: Bare-Metal PCIe NVMe Storage & Physical Slot Persistence
+
+### 12.1 PCIe NVMe 1.4/2.0 Controller Driver (`crates/kernel/src/nvme.rs`)
+- Scans PCI buses `0..8` (`0x0CF8`/`0x0CFC`) for `class=0x01`, `subclass=0x08`, `prog_if=0x02`, enables Bus Master + Memory Space, and maps BAR0 MMIO uncached (`P | RW | PWT | PCD | PS | NX` 2 MiB PDEs via HHDM).
+- Resets the controller (`CC.EN = 0` -> `CSTS.RDY == 0`), allocates 5 permanent boot-time 4 KiB DMA pages (`ASQ`, `ACQ`, `IOSQ`, `IOCQ`, bounce buffer), issues `Identify Controller` (`CNS = 1`) and `Identify Namespace 1` (`NSID = 1`, parsing `NSZE` and `FLBAS`/`LBAF` for 512B or 4096B LBAs), creates polled I/O CQ/SQ (`qid = 1`), and serves synchronous `read`/`write`/`flush` via CQE phase-bit polling.
+- `crates/kernel/src/host_blk.rs` probes `nvme` first and falls back cleanly to legacy `virtio-blk-pci` (`1af4:1001`) when no NVMe controller is present.
+
+### 12.2 Per-Slot NVMe Persistence & Multi-Core HiDPI Alpine Desktop
+- `dom0` partitions host NVMe LBA space by `NVME_SLOT_STRIDE_SECTORS = 262_144` (128 MiB per slot: slot 0 at LBA `0`, slot 1 at LBA `262144`).
+- `vm-alpine-desktop --smp-test` (`gate-26.3.sh` under `-smp 4` + 280 MiB NVMe) runs `domA` (`10.0.2.15`, slot 0) and `domB` (`10.0.2.16`, slot 1) concurrently across AP cores in `600x700` HiDPI panes, flushes dirty `ext4` sectors to NVMe via `Hc::HostBlkIo`, releases both RAM slots completely, respawns fresh `domA2`/`domB2` restoring dirty sectors strictly from NVMe via `DISK_WRITE_SECTOR = 8`, and verifies both persisted markers survive (`HVOS_ALPINE_SMP_OK`).

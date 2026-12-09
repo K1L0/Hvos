@@ -1,6 +1,6 @@
 # hvOS
 
-A bare-metal x86_64 AMD SVM (AMD-V + NPT) hypervisor written in Rust, featuring a privileged `dom0` shell, inter-VM grant/event channels, virtual PCI/VirtIO devices, a 2D framebuffer compositor, L2 virtual switching with QEMU SLIRP uplink, persistent `ext4` disk slots, and full Alpine Linux containers.
+A bare-metal x86_64 AMD SVM (AMD-V + NPT) hypervisor written in Rust, featuring SMP multi-core execution (`INIT-SIPI-SIPI`, per-CPU `HSAVE`/ASIDs), a privileged `dom0` shell, inter-VM grant/event channels, virtual PCI/VirtIO devices, bare-metal PCIe NVMe storage, a 2D framebuffer compositor, L2 virtual switching with QEMU SLIRP uplink, persistent `ext4` disk slots, and full Alpine Linux containers.
 
 ## 60-Second Quickstart
 
@@ -26,7 +26,8 @@ cargo xtask test-qemu --image target/hvos.iso --name demo --kvm --timeout 120 \
 
 ## Documentation
 
-- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`live-gui`, `dom0-shell`, `test-qemu`), desktop hotkeys, and complete `dom0>` command reference.
-- **[v1.0.0 Release Guide](docs/RELEASE_v1.0.0.md)** — architecture, capabilities, verified KVM gate coverage (Batches 0–25), and bare-metal boundaries.
+- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`live-gui`, `dom0-shell`, `test-qemu`), desktop hotkeys, and complete `dom0>` command reference (including SMP & NVMe diagnostics).
+- **[Architecture Book](docs/BOOK.md)** — 12-chapter technical deep dive covering boot, AMD SVM, VirtIO, Alpine containers, HiDPI compositor, SMP bring-up, and bare-metal NVMe storage.
+- **[v1.0.0 Release Guide](docs/RELEASE_v1.0.0.md)** — architecture, capabilities, verified KVM gate coverage (Batches 0–26), and bare-metal boundaries.
 - **[Project Progress](docs/PROGRESS.md)** — batch-by-batch milestone log and gate results.
 - **[Hypervisor ABI](docs/ABI.md)** — hypercalls, structs, and memory layouts.
