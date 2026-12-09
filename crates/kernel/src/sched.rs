@@ -357,6 +357,23 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                             .handle_io(id, io.port, !io.is_in, (rax & mask) as u32)
                     } else if matches!(io.port, 0x20..=0x21 | 0xA0..=0xA1) {
                         d.pic.handle_io(io.port, !io.is_in, (rax & mask) as u32)
+                    } else if d.id == 1 && matches!(io.port, 0x70..=0x71) && io.size == 1 {
+                        // Allow dom0 to read the host CMOS RTC (0x70/0x71) for wall-clock epoch sync.
+                        if io.is_in {
+                            let b: u8;
+                            // SAFETY: port 0x70/0x71 are standard CMOS RTC I/O ports, read on behalf of privileged dom0.
+                            unsafe {
+                                core::arch::asm!("in al, dx", out("al") b, in("dx") io.port, options(nomem, nostack, preserves_flags));
+                            }
+                            u32::from(b)
+                        } else {
+                            let b = (rax & 0xFF) as u8;
+                            // SAFETY: port 0x70/0x71 are standard CMOS RTC I/O ports, written on behalf of privileged dom0.
+                            unsafe {
+                                core::arch::asm!("out dx, al", in("dx") io.port, in("al") b, options(nomem, nostack, preserves_flags));
+                            }
+                            0
+                        }
                     } else {
                         // PIT Ch2 / port 0x61 are modelled; other legacy ports read 0.
                         d.pit.handle_io(io.port, !io.is_in, (rax & mask) as u32)

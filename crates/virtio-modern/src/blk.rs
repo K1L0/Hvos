@@ -16,8 +16,8 @@ pub const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 /// Bytes per sector.
 pub const SECTOR_SIZE: usize = 512;
-/// `u64` words of the dirty bitset: 2048 * 64 = 131072 sectors = 64 MiB, the largest disk.
-pub const DIRTY_WORDS: usize = 2048;
+/// `u64` words of the dirty bitset: 4096 * 64 = 262144 sectors = 128 MiB, the largest disk.
+pub const DIRTY_WORDS: usize = 4096;
 /// Sectors the dirty bitset can track.
 pub const DIRTY_SECTORS: u64 = DIRTY_WORDS as u64 * 64;
 

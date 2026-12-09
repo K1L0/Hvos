@@ -27,6 +27,8 @@ fn qemu_args(kvm: bool) -> Vec<String> {
         "q35",
         "-m",
         "512M",
+        "-rtc",
+        "base=utc",
         "-smp",
         "1",
         "-display",

@@ -74,8 +74,8 @@ const NETSTATS_GPA: u64 = 0x0180_8000;
 /// Staging buffers for `host-blk-sync-test` (card 22.2): the 16 KiB dirty bitset (four pages, 64 MiB disks) and two
 /// 512-byte sector buffers (guest copy / host read-back).
 const DIRTYMAP_GPA: u64 = 0x0180_9000;
-const SECTOR_A_GPA: u64 = 0x0180_D000;
-const SECTOR_B_GPA: u64 = 0x0180_E000;
+const SECTOR_A_GPA: u64 = 0x0181_1000;
+const SECTOR_B_GPA: u64 = 0x0181_2000;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -225,17 +225,17 @@ static LINUX_DISK_GFX_ALT: &[u8] = include_bytes!("../../../target/linux-guest/a
 /// restores the capacity from `LinuxLoadReq.disk_cap_mib` = `TERM_DISK_MIB`.
 static LINUX_DISK_TERM: &[u8] = include_bytes!("../../../target/linux-guest/term-rootfs.head");
 const TERM_DISK_MIB: u32 = 16;
-/// Alpine Linux rootfs (card 24.0): `alpine-rootfs.img` without its all-zero tail (~8.5 MiB of the
-/// 64 MiB ext4 image); empty when not built (`cargo xtask build-alpine-guest`, then rebuild the
-/// ISO). The hypervisor restores the capacity from `LinuxLoadReq.disk_cap_mib` = `ALPINE_DISK_MIB`.
+/// Alpine Linux rootfs (card 24.0 / 25.0): `alpine-rootfs.img` without its all-zero tail
+/// (~9.4 MiB of the 128 MiB ext4 image); empty when not built (`cargo xtask build-alpine-guest`,
+/// then rebuild the ISO). The hypervisor restores the capacity from `LinuxLoadReq.disk_cap_mib` = `ALPINE_DISK_MIB`.
 static LINUX_DISK_ALPINE: &[u8] = include_bytes!("../../../target/linux-guest/alpine-rootfs.head");
-const ALPINE_DISK_MIB: u32 = 64;
+const ALPINE_DISK_MIB: u32 = 128;
 /// RAM of an Alpine domain: 192 MiB (`LinuxLoadReq` keeps the whole domain extent).
 const ALPINE_PAGES: u64 = 192 * 256;
-/// RAM of each pane in `vm-alpine-desktop` (card 24.3): 128 MiB per pane so two concurrent
-/// Alpine domains (256 MiB) plus two persistent 64 MiB ext4 disks (128 MiB) = 384 MiB fit
+/// RAM of each pane in `vm-alpine-desktop` (card 24.3 / 25.0): 64 MiB per pane so two concurrent
+/// Alpine domains (128 MiB) plus two persistent 128 MiB ext4 disks (256 MiB) = 384 MiB fit
 /// comfortably inside the ~438 MiB (`112k` frames) free budget under `-m 512M`.
-const ALPINE_DESK_PAGES: u64 = 128 * 256;
+const ALPINE_DESK_PAGES: u64 = 64 * 256;
 /// Persistent disk slot manager (card 22.1). A slot is the whole disk of the first attached domain
 /// (the 16 MiB `term-rootfs.img`, or the 64 MiB `alpine-rootfs.img` since card 24.0: contiguous
 /// frames whatever the size, dirty bitset of 131072 sectors) whose frames the hypervisor holds
@@ -351,6 +351,9 @@ static LINUX_CMDLINE_ALPINE_DESK_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=
 static LINUX_CMDLINE_ALPINE_DESK_1B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=1b";
 static LINUX_CMDLINE_ALPINE_DESK_2A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=2a";
 static LINUX_CMDLINE_ALPINE_DESK_2B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=2b";
+/// `hvos_alpine_clock=1` (card 25.0): verify `/etc/ssl/certs/ca-certificates.crt` is non-empty
+/// and `date -u +%Y` (synced from host UTC via `hvos_epoch=`) is `>= 2026`.
+static LINUX_CMDLINE_ALPINE_CLOCK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_clock=1";
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
@@ -1151,7 +1154,12 @@ const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "vm-alpine-desktop",
         usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 64 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot with zero leaked frames",
+        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot with zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-alpine-clock-test",
+        usage: "vm-alpine-clock-test",
+        help: "boot a 192 MiB Alpine domain on persistent slot 0 (128 MiB ext4), verify /etc/ssl/certs/ca-certificates.crt is non-empty and date +%Y >= 2026 (synced via hvos_epoch=), print HVOS_ALPINE_CLOCK_OK, and free slot 0",
     },
     CmdSpec {
         name: "vm-fbterm-render-test",
@@ -2289,6 +2297,103 @@ impl Dom0Backend {
         r?;
         c?;
         let _ = writeln!(out, "HVOS_BLK_PERSIST_OK");
+        Ok(())
+    }
+
+    /// Read host UTC Unix timestamp from CMOS RTC (ports 0x70/0x71).
+    fn read_cmos_epoch() -> Option<u64> {
+        let cmos = |reg: u8| -> u8 {
+            let val: u8;
+            // SAFETY: ports 0x70/0x71 are the standard CMOS RTC ports, forwarded to host by kernel for dom0.
+            unsafe {
+                asm!("out dx, al", in("dx") 0x70u16, in("al") reg, options(nostack));
+                asm!("in al, dx", in("dx") 0x71u16, out("al") val, options(nostack));
+            }
+            val
+        };
+        for _ in 0..10_000 {
+            if cmos(0x0A) & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut sec = cmos(0x00);
+        let mut min = cmos(0x02);
+        let mut hour = cmos(0x04);
+        let mut day = cmos(0x07);
+        let mut month = cmos(0x08);
+        let mut year = cmos(0x09);
+        let mut century = cmos(0x32);
+        let reg_b = cmos(0x0B);
+        let bcd = |v: u8| (v >> 4) * 10 + (v & 0x0F);
+        if reg_b & 0x04 == 0 {
+            sec = bcd(sec);
+            min = bcd(min);
+            hour = bcd(hour & 0x7F) | (hour & 0x80);
+            day = bcd(day);
+            month = bcd(month);
+            year = bcd(year);
+            century = bcd(century);
+        }
+        if reg_b & 0x02 == 0 && hour & 0x80 != 0 {
+            hour = ((hour & 0x7F) + 12) % 24;
+        }
+        let full_year = if century >= 19 {
+            u64::from(century) * 100 + u64::from(year)
+        } else {
+            2000 + u64::from(year)
+        };
+        if full_year < 2026 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+        let y = full_year - u64::from(month <= 2);
+        let era = y / 400;
+        let yoe = y - era * 400;
+        let m = u64::from(month);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        Some(days * 86_400 + u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec))
+    }
+
+    /// `vm-alpine-clock-test` (card 25.0): boots a 192 MiB Alpine domain onto the 128 MiB
+    /// `alpine-rootfs.img` (persistent slot 0), verifies `/etc/ssl/certs/ca-certificates.crt` is
+    /// non-empty and `date +%Y >= 2026` (synced from host UTC via `hvos_epoch=`), frees slot 0,
+    /// and prints `HVOS_ALPINE_CLOCK_OK`.
+    fn vm_alpine_clock_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut slot = PersistDisk::open(0)?;
+        let id = Self::spawn_linux_guest_sized(
+            b"alpine-clk",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_CLOCK,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let mut r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r >= 0 {
+            r = Self::attach_persist(&mut slot, id);
+        }
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            let _ = slot.close();
+            return Err(errmsg(r));
+        }
+        let ended = Self::run_to_dying(id);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let c = slot.close();
+        if ended < 0 {
+            return Err(errmsg(ended));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        c?;
+        let _ = writeln!(out, "HVOS_ALPINE_CLOCK_OK");
         Ok(())
     }
 
@@ -5947,6 +6052,35 @@ impl Dom0Backend {
                 return Err(errmsg(r));
             }
         }
+        let mut cmdline_buf = [0u8; 512];
+        let cmdline_bytes: &[u8] = if let Some(epoch) = Self::read_cmos_epoch()
+            && cmdline.len() + 24 <= cmdline_buf.len()
+        {
+            cmdline_buf[..cmdline.len()].copy_from_slice(cmdline);
+            let mut pos = cmdline.len();
+            let prefix = b" hvos_epoch=";
+            cmdline_buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+            pos += prefix.len();
+            let mut digits = [0u8; 20];
+            let mut d = 0usize;
+            let mut v = epoch;
+            loop {
+                digits[d] = b'0' + (v % 10) as u8;
+                d += 1;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            while d > 0 {
+                d -= 1;
+                cmdline_buf[pos] = digits[d];
+                pos += 1;
+            }
+            &cmdline_buf[..pos]
+        } else {
+            cmdline
+        };
         let load = LinuxLoadReq {
             dom_id: id as u32,
             disk_cap_mib,
@@ -5954,8 +6088,8 @@ impl Dom0Backend {
             bzimage_len: LINUX_BZIMAGE_REAL.len() as u64,
             initrd_gpa: LINUX_INITRAMFS_REAL.as_ptr() as u64,
             initrd_len: LINUX_INITRAMFS_REAL.len() as u64,
-            cmdline_gpa: cmdline.as_ptr() as u64,
-            cmdline_len: cmdline.len() as u64,
+            cmdline_gpa: cmdline_bytes.as_ptr() as u64,
+            cmdline_len: cmdline_bytes.len() as u64,
             disk_gpa: disk.as_ptr() as u64,
             disk_len: disk.len() as u64,
         };
@@ -6368,6 +6502,7 @@ impl Backend for Dom0Backend {
             "vm-alpine-dns-test" => self.vm_alpine_dns_test(args, out),
             "vm-alpine-apk-test" => self.vm_alpine_apk_test(args, out),
             "vm-alpine-desktop" => self.vm_alpine_desktop(args, out),
+            "vm-alpine-clock-test" => self.vm_alpine_clock_test(args, out),
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "desktop-layout-test" => Self::desktop_layout_test(args, out),

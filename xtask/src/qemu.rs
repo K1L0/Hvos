@@ -431,6 +431,8 @@ fn build_args(
         "-no-reboot".into(),
         "-m".into(),
         "512M".into(),
+        "-rtc".into(),
+        "base=utc".into(),
     ];
     match in_path {
         Some(inp) => {

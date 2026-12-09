@@ -204,7 +204,7 @@
 ## Batch 25 - Real Outbound Internet, TLS & Workstation Apps
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 25.0 | Alpine CA trust store, wall-clock epoch sync & 128 MiB rootfs | todo | card: docs/cards/25.0.md |
+| 25.0 | Alpine CA trust store, wall-clock epoch sync & 128 MiB rootfs | done | gate-25.0 PASS (KVM, 12s, gate-24.3 re-run PASS); 128 MiB deterministic alpine-rootfs.img + /etc/ssl/certs/ca-certificates.crt, CMOS RTC passthrough for dom0 -> hvos_epoch=, vm-alpine-clock-test (year=2026), free=112104 before/after | card: docs/cards/25.0.md |
 | 25.1 | Outbound WAN TCP/TLS forwarding & vm-alpine-https-test | todo | card: docs/cards/25.1.md |
 | 25.2 | Live upstream apk add (curl, htop, tmux) & reboot persistence | todo | card: docs/cards/25.2.md |
 | 25.3 | cargo xtask live-gui launcher & dual-pane tmux/htop workstation | todo | card: docs/cards/25.3.md |

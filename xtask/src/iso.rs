@@ -1227,13 +1227,16 @@ __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n mov %rsp,%rdi\n and $-16,%rsp\
 const TERM_INIT: &str = r#"#!/bin/sh
 export PATH=/bin:/sbin
 echo HVOS_BLK_SWITCH_OK
-mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
-# Card 23.1: hvos_font_scale=2 on the kernel command line selects the 16x32 font.
+# Card 23.1 / 25.0: hvos_font_scale=2 selects 16x32; hvos_epoch=<unix> syncs UTC clock.
 fscale=
 for t in $(cat /proc/cmdline); do
-  case "$t" in hvos_font_scale=*) fscale=${t#hvos_font_scale=} ;; esac
+  case "$t" in
+    hvos_font_scale=*) fscale=${t#hvos_font_scale=} ;;
+    hvos_epoch=*) date -u -s "@${t#hvos_epoch=}" >/dev/null 2>&1 || true ;;
+  esac
 done
 case "$fscale" in 2) fscale="--scale 2" ;; *) fscale= ;; esac
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 case " $(cat /proc/cmdline) " in
   *" hvos_fbterm=2 "*)
     case " $(cat /proc/cmdline) " in
@@ -2521,11 +2524,11 @@ const ALPINE_TARBALL: &str = "alpine-minirootfs-3.21.10-x86_64.tar.gz";
 const ALPINE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz";
 const ALPINE_SHA256: &str = "d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa";
 const ALPINE_CACHE_DIR: &str = "target/cache";
-/// Deterministic 64 MiB ext4 rootfs behind the Alpine guest's virtio-blk.
+/// Deterministic 128 MiB ext4 rootfs behind the Alpine guest's virtio-blk.
 const ALPINE_DISK: &str = "alpine-rootfs.img";
 /// `ALPINE_DISK` without its all-zero tail: what dom0-rt embeds (same scheme as `TERM_DISK_HEAD`).
 const ALPINE_DISK_HEAD: &str = "alpine-rootfs.head";
-const ALPINE_DISK_MIB: usize = 64;
+const ALPINE_DISK_MIB: usize = 128;
 /// Largest used prefix of the image (`LinuxLoadReq` accepts up to 12 MiB, `MAX_LINUX_DISK`).
 const ALPINE_HEAD_MAX: usize = 12 * 1024 * 1024;
 const ALPINE_UUID: &str = "0b8d1f4e-6c5a-4a0e-9f3b-5d2a7c1e8b64";
@@ -2765,6 +2768,19 @@ HVOS_EOF
     echo HVOS_ALPINE_DESK_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_clock=1 "*)
+    # Card 25.0: verify /etc/ssl/certs/ca-certificates.crt is non-empty and wall-clock
+    # year (synced from host UTC via hvos_epoch=) is >= 2026.
+    yr=$(date -u +%Y 2>/dev/null || echo 0)
+    echo "alpine-clock: utc=$(date -u 2>/dev/null) year=$yr"
+    if [ -s /etc/ssl/certs/ca-certificates.crt ] && [ "$yr" -ge 2026 ]; then
+      echo HVOS_ALPINE_CLOCK_GUEST_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_ALPINE_CLOCK_GUEST_FAIL
+    exec sleep 3600
+    ;;
 esac
 "#;
 
@@ -2903,6 +2919,37 @@ fn build_alpine_rootfs(tarball: &str, path: &str, head_path: &str) -> Result<(),
     res
 }
 
+/// Collect a deterministic CA certificate bundle from the build host's
+/// `/etc/ssl/certs/ca-certificates.crt` (and sorted `/etc/ssl/certs/*.pem` when the bundle
+/// is small, e.g. in a proxy-CA environment) so Alpine TLS tools can verify both host/proxy
+/// and upstream Mozilla root CAs.
+fn host_ca_bundle() -> Result<Vec<u8>, String> {
+    let primary = "/etc/ssl/certs/ca-certificates.crt";
+    let mut bundle = fs::read(primary).map_err(|e| format!("failed to read {primary}: {e}"))?;
+    if bundle.is_empty() {
+        return Err(format!("{primary} is empty"));
+    }
+    if bundle.len() < 4096
+        && let Ok(entries) = fs::read_dir("/etc/ssl/certs")
+    {
+        let mut pems: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("pem"))
+            .collect();
+        pems.sort();
+        for p in pems {
+            if let Ok(bytes) = fs::read(&p) {
+                if !bundle.ends_with(b"\n") {
+                    bundle.push(b'\n');
+                }
+                bundle.extend_from_slice(&bytes);
+            }
+        }
+    }
+    Ok(bundle)
+}
+
 fn build_alpine_rootfs_in(
     tarball: &str,
     stage: &str,
@@ -2943,6 +2990,11 @@ fn build_alpine_rootfs_in(
         0o644,
     )?;
     inject("etc/hvos-term-release", ALPINE_RELEASE.as_bytes(), 0o644)?;
+    inject(
+        "etc/ssl/certs/ca-certificates.crt",
+        &host_ca_bundle()?,
+        0o644,
+    )?;
     // The unpacked tree is root-owned in the image whoever extracted it; make sure the host can
     // still read every directory.
     run_cmd("chmod", &["-R", "u+rwX", stage])?;
