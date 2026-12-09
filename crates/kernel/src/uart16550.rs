@@ -20,8 +20,11 @@ pub struct Uart16550 {
     tx_seen: bool,
     /// Transmit-holding-register-empty interrupt waiting to be reported in IIR.
     thre_pending: bool,
-    /// A `[linux-ttyS0]` line has been opened and not yet terminated.
+    /// A `[linux-ttyS0]` line has been opened and not yet terminated (single-core byte-immediate mode).
     mid_line: bool,
+    /// Line buffer used under SMP (`online_cpus() > 1`) so concurrent APs emit atomic lines.
+    line: [u8; 256],
+    line_len: usize,
 }
 
 impl Uart16550 {
@@ -39,6 +42,8 @@ impl Uart16550 {
             tx_seen: false,
             thre_pending: false,
             mid_line: false,
+            line: [0; 256],
+            line_len: 0,
         }
     }
 
@@ -170,8 +175,35 @@ impl Uart16550 {
         }
     }
 
+    fn flush_line(&mut self, dom_id: u32) {
+        if self.line_len == 0 {
+            return;
+        }
+        let s = core::str::from_utf8(&self.line[..self.line_len]).unwrap_or("");
+        arch_x86_64::serial_println!("[linux-ttyS0] (d{}) {}", dom_id, s);
+        self.line_len = 0;
+    }
+
     fn put(&mut self, dom_id: u32, b: u8) {
         self.tx_seen = true;
+        if crate::smp::online_cpus() > 1 {
+            match b {
+                b'\r' => {}
+                b'\n' => {
+                    let s = core::str::from_utf8(&self.line[..self.line_len]).unwrap_or("");
+                    arch_x86_64::serial_println!("[linux-ttyS0] (d{}) {}", dom_id, s);
+                    self.line_len = 0;
+                }
+                _ => {
+                    if self.line_len >= self.line.len() {
+                        self.flush_line(dom_id);
+                    }
+                    self.line[self.line_len] = b;
+                    self.line_len += 1;
+                }
+            }
+            return;
+        }
         match b {
             b'\r' => {}
             b'\n' => {
@@ -193,7 +225,10 @@ impl Uart16550 {
     }
 
     /// Terminate a partially printed line (guest halted or died mid-line).
-    pub fn flush(&mut self, _dom_id: u32) {
+    pub fn flush(&mut self, dom_id: u32) {
+        if self.line_len > 0 {
+            self.flush_line(dom_id);
+        }
         if self.mid_line {
             arch_x86_64::serial_println!();
             self.mid_line = false;

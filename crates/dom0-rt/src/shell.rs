@@ -359,6 +359,8 @@ static LINUX_CMDLINE_ALPINE_CLIP_A: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 static LINUX_CMDLINE_ALPINE_CLIP_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_clip=b";
 static LINUX_CMDLINE_ALPINE_QREXEC_A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qrexec=a";
 static LINUX_CMDLINE_ALPINE_QREXEC_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qrexec=b";
+static LINUX_CMDLINE_ALPINE_QUBES_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qubes=work";
+static LINUX_CMDLINE_ALPINE_QUBES_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qubes=vault";
 
 /// Default-deny `qrexec`-style RPC policy rule (`(src, dst, service) -> allow`, card 27.2).
 #[derive(Clone, Copy)]
@@ -1421,8 +1423,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-alpine-desktop",
-        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test | --workstation-test | --smp-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot; --workstation-test verifies dual 600x700 HiDPI hvos-fbterm panes (tmux/htop or offline fallback); --smp-test runs both 600x700 HiDPI panes concurrently on -smp 4 APs and persists/reloads dirty ext4 sectors via bare-metal NVMe (HVOS_ALPINE_SMP_OK)",
+        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test | --workstation-test | --smp-test | --qubes-test]",
+        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot; --workstation-test verifies dual 600x700 HiDPI hvos-fbterm panes; --smp-test runs both panes concurrently on -smp 4 APs with NVMe persistence; --qubes-test enforces WORK vs air-gapped VAULT trust zones, dom0-mediated clipboard + policy-gated vm-copy, and NVMe persistence on -smp 4 (HVOS_ALPINE_QUBES_OK)",
     },
     CmdSpec {
         name: "vm-alpine-clock-test",
@@ -5167,15 +5169,16 @@ impl Dom0Backend {
     /// 64 MiB `ext4` disks.
     fn vm_alpine_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         let (args, font2) = Self::split_font_scale(args)?;
-        let (selftest, wstest, smptest, persist) = match args {
-            [] => (false, false, false, false),
-            ["--persist"] => (false, false, false, true),
-            ["--self-test"] => (true, false, false, true),
-            ["--workstation-test"] => (false, true, false, true),
-            ["--smp-test"] => (false, false, true, true),
+        let (selftest, wstest, smptest, qubestest, persist) = match args {
+            [] => (false, false, false, false, false),
+            ["--persist"] => (false, false, false, false, true),
+            ["--self-test"] => (true, false, false, false, true),
+            ["--workstation-test"] => (false, true, false, false, true),
+            ["--smp-test"] => (false, false, true, false, true),
+            ["--qubes-test"] => (false, false, false, true, true),
             _ => return Err(CmdError::Usage),
         };
-        let lay = DeskLayout::native(font2 || wstest || smptest)?;
+        let lay = DeskLayout::native(font2 || wstest || smptest || qubestest)?;
         let mut ids = [-1i64; 2];
         let mut slots = if persist {
             Some([PersistDisk::open(0)?, PersistDisk::open(1)?])
@@ -5197,7 +5200,9 @@ impl Dom0Backend {
                 return Err(e);
             }
         }
-        let res = if smptest {
+        let res = if qubestest {
+            Self::run_alpine_qubes_test(&mut ids, &mut fab, slots.as_mut().unwrap(), lay, out)
+        } else if smptest {
             Self::run_alpine_smp_test(&mut ids, &mut fab, slots.as_mut().unwrap(), lay, out)
         } else if wstest {
             Self::run_alpine_workstation_test(&mut ids, &mut fab, slots.as_mut().unwrap(), lay, out)
@@ -5247,8 +5252,8 @@ impl Dom0Backend {
         if let Some(e) = destroy_err.or(close_err) {
             return Err(e);
         }
-        if smptest {
-            // HVOS_ALPINE_SMP_OK is printed by run_alpine_smp_test with CPU/APIC/NVMe metrics.
+        if smptest || qubestest {
+            // HVOS_ALPINE_SMP_OK / HVOS_ALPINE_QUBES_OK printed by runner with full metrics.
         } else if wstest {
             let _ = writeln!(out, "HVOS_ALPINE_WORKSTATION_OK");
         } else if selftest {
@@ -5933,6 +5938,164 @@ impl Dom0Backend {
             return Err(errmsg(d2));
         }
         let _ = writeln!(out, "HVOS_QREXEC_OK src={id_a} dst={id_b} bytes={bytes}");
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --qubes-test` (card 27.3): end-to-end zero-trust workstation combining
+    /// WORK (`domA`, `CAP_ALL & !CAP_NET_PEER`) vs air-gapped VAULT (`domB`, `CAP_CLIPBOARD_IN |
+    /// CAP_FILE_XFER`) trust-zone profiles, `-smp 4` concurrent execution, `NetSwitch` isolation,
+    /// audited exfil denial, `dom0`-mediated clipboard + policy-gated `vm-copy`, and NVMe flush.
+    fn run_alpine_qubes_test(
+        ids: &mut [i64; 2],
+        fab: &mut NetFabric,
+        slots: &mut [PersistDisk; 2],
+        lay: DeskLayout,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+        if online < 2 {
+            return Err(CmdError::Msg("alpine-qubes: requires -smp >= 2"));
+        }
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 || (host_cap as u64) < 2 * NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "alpine-qubes: requires >= 256 MiB host NVMe disk",
+            ));
+        }
+        RpcPolicyTable::clear();
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        const CAP_WORK: u64 = hv_abi::CAP_ALL & !hv_abi::CAP_NET_PEER;
+        const CAP_VAULT: u64 = hv_abi::CAP_CLIPBOARD_IN | hv_abi::CAP_FILE_XFER;
+
+        for (slot, (name, cmdline, border, caps)) in [
+            (
+                &b"work"[..],
+                LINUX_CMDLINE_ALPINE_QUBES_WORK,
+                GUI_LEFT_ARGB,
+                CAP_WORK,
+            ),
+            (
+                &b"vault"[..],
+                LINUX_CMDLINE_ALPINE_QUBES_VAULT,
+                GUI_RIGHT_ARGB,
+                CAP_VAULT,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = Self::spawn_linux_guest_sized(
+                name,
+                LINUX_DISK_ALPINE,
+                ALPINE_DISK_MIB,
+                cmdline,
+                Some((lay.rect(slot), border)),
+                lay.mode,
+                ALPINE_DESK_PAGES,
+            )?;
+            ids[slot] = id;
+            let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id as u64, caps);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let r = Self::attach_persist(&mut slots[slot], id);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            fab.bind(slot, id)?;
+        }
+        Self::desk_paint(ids[0], ids[1], None)?;
+
+        let mut rounds = 0u32;
+        let mut distinct_rounds = 0u32;
+        let mut last_apics = (-1i64, -1i64);
+        let mut mediated = false;
+        loop {
+            let (live, aa, ab) = Self::run_smp_dual_round(*ids)?;
+            if !live {
+                break;
+            }
+            if aa >= 0 && ab >= 0 && aa != ab {
+                distinct_rounds += 1;
+                last_apics = (aa, ab);
+            }
+            fab.pump()?;
+            Self::desk_paint(ids[0], ids[1], None)?;
+
+            if !mediated && Self::is_dying(ids[0])? {
+                // 1. Verify unauthorized clipboard exfiltration from VAULT is DENIED & audited.
+                if GlobalClipboard::copy_from(ids[1] as u32).is_ok() {
+                    return Err(CmdError::Msg(
+                        "alpine-qubes: vault clipboard exfil succeeded despite revoked CAP_CLIPBOARD_OUT",
+                    ));
+                }
+                // 2. dom0-mediated clipboard transfer WORK -> VAULT (one-shot).
+                let clen = GlobalClipboard::copy_from(ids[0] as u32)?;
+                if clen != 22 {
+                    return Err(CmdError::Msg(
+                        "alpine-qubes: unexpected work clipboard length",
+                    ));
+                }
+                Self::desk_paint(ids[0], ids[1], None)?;
+                let plen = GlobalClipboard::paste_to(ids[1] as u32)?;
+                if plen != 22 || GlobalClipboard::staged() != (None, 0) {
+                    return Err(CmdError::Msg(
+                        "alpine-qubes: clipboard paste to vault failed",
+                    ));
+                }
+                // 3. Policy-gated vm-copy: blocked under default-deny, then allowed via policy-set.
+                if Self::vm_copy_exec(ids[0] as u32, ids[1] as u32, "/tmp/report.txt", None, out)
+                    .is_ok()
+                {
+                    return Err(CmdError::Msg(
+                        "alpine-qubes: vm-copy succeeded before policy-set allow",
+                    ));
+                }
+                RpcPolicyTable::set(ids[0] as u32, ids[1] as u32, "hvos.Filecopy", true)?;
+                let _ =
+                    Self::vm_copy_exec(ids[0] as u32, ids[1] as u32, "/tmp/report.txt", None, out)?;
+                mediated = true;
+            }
+
+            rounds += 1;
+            if rounds >= 4000 {
+                return Err(CmdError::Msg("alpine-qubes: timed out"));
+            }
+        }
+        RpcPolicyTable::clear();
+        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
+
+        if !mediated {
+            return Err(CmdError::Msg(
+                "alpine-qubes: work -> vault mediation never ran",
+            ));
+        }
+        if distinct_rounds == 0 {
+            return Err(CmdError::Msg(
+                "alpine-qubes: panes never ran concurrently on distinct APs",
+            ));
+        }
+        let dropped = fab.sw.stats().dropped;
+        if dropped == 0 {
+            return Err(CmdError::Msg(
+                "alpine-qubes: expected NetSwitch to drop vault egress frames",
+            ));
+        }
+        let audit_n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+        if audit_n < 2 {
+            return Err(CmdError::Msg(
+                "alpine-qubes: expected >= 2 audit entries (vault clip exfil + policy deny)",
+            ));
+        }
+
+        let flushed_a = Self::nvme_flush_domain_slot(ids[0], 0)?;
+        let flushed_b = Self::nvme_flush_domain_slot(ids[1], 1)?;
+        let _ = writeln!(
+            out,
+            "HVOS_ALPINE_QUBES_OK cpus={online} apics=({},{}) dropped={dropped} audit={audit_n} nvme_flushed=({flushed_a},{flushed_b})",
+            last_apics.0, last_apics.1
+        );
         Ok(())
     }
 

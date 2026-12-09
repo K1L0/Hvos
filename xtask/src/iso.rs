@@ -3054,6 +3054,62 @@ HVOS_EOF
     echo HVOS_QREXEC_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_qubes=work "*)
+    # Card 27.3 (domA, WORK zone, blue border, slot 0 -> NVMe):
+    grep -qx 'ID=alpine' /etc/os-release || { echo HVOS_QUBES_GUEST_FAIL; exec sleep 3600; }
+    mount -o remount,rw / || { echo HVOS_QUBES_GUEST_FAIL; exec sleep 3600; }
+    echo WORK_ZONE_OK > /var/hvos-zone.txt
+    [ -x /bin/hvos-fbterm ] && /bin/hvos-fbterm --scale 2 --render-only "WORK Zone (10.0.2.15)" >/dev/null 2>&1
+    /bin/hvos-clip put HVOS_WORK_TO_VAULT_273 || { echo HVOS_QUBES_GUEST_FAIL; exec sleep 3600; }
+    printf 'HVOS_QUBES_REPORT_273\n' > /tmp/report.txt
+    /bin/hvos-filexfer export /tmp/report.txt || { echo HVOS_QUBES_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_QUBES_WORK_READY
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_alpine_qubes=vault "*)
+    # Card 27.3 (domB, VAULT zone, emerald border, air-gapped, slot 1 -> NVMe):
+    grep -qx 'ID=alpine' /etc/os-release || { echo HVOS_QUBES_GUEST_FAIL; exec sleep 3600; }
+    mount -o remount,rw / || { echo HVOS_QUBES_GUEST_FAIL; exec sleep 3600; }
+    echo VAULT_ZONE_OK > /var/hvos-zone.txt
+    [ -x /bin/hvos-fbterm ] && /bin/hvos-fbterm --scale 2 --render-only "VAULT Zone (Air-Gapped)" >/dev/null 2>&1
+    ifconfig lo up
+    i=0
+    while [ $i -lt 30 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    if ifconfig eth0 10.0.2.16 netmask 255.255.255.0 up 2>/dev/null; then
+      if ping -c 1 -W 1 10.0.2.15 >/dev/null 2>&1; then
+        echo "qubes-vault: airgap broken (reached domA)"
+        echo HVOS_QUBES_GUEST_FAIL
+        exec sleep 3600
+      fi
+    fi
+    echo HVOS_QUBES_VAULT_AIRGAP_OK
+    /bin/hvos-clip put VAULT_EXFIL_ATTEMPT || true
+    got_clip=""
+    got_file=""
+    i=0
+    while [ $i -lt 45 ]; do
+      if [ -z "$got_clip" ]; then
+        c=$(/bin/hvos-clip get 2>/dev/null)
+        [ "$c" = "HVOS_WORK_TO_VAULT_273" ] && got_clip="$c"
+      fi
+      if [ -z "$got_file" ]; then
+        dst=$(/bin/hvos-filexfer recv 2>/dev/null)
+        if [ -n "$dst" ] && [ -r "$dst" ] && [ "$(cat "$dst")" = "HVOS_QUBES_REPORT_273" ]; then
+          got_file="$dst"
+        fi
+      fi
+      if [ -n "$got_clip" ] && [ -n "$got_file" ]; then
+        echo "HVOS_QUBES_VAULT_VERIFIED clip=ok file=$got_file"
+        sync
+        exec poweroff -f
+      fi
+      i=$((i + 1))
+      sleep 1
+    done
+    echo HVOS_QUBES_GUEST_FAIL
+    exec sleep 3600
+    ;;
   *" hvos_alpine_clock=1 "*)
     # Card 25.0: verify /etc/ssl/certs/ca-certificates.crt is non-empty and wall-clock
     # year (synced from host UTC via hvos_epoch=) is >= 2026.

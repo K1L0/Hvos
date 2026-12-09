@@ -587,8 +587,21 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             } else {
                 None
             };
+            let zone_for = |dom_id: Option<u32>| -> Option<&'static [u8]> {
+                let id = dom_id?;
+                let t = TABLE.lock();
+                let caps = t.doms.iter().find(|d| d.id == id)?.caps;
+                if caps == (hv_abi::CAP_CLIPBOARD_IN | hv_abi::CAP_FILE_XFER) {
+                    Some(b" [VAULT]")
+                } else if caps & hv_abi::CAP_NET_PEER == 0 {
+                    Some(b" [WORK]")
+                } else {
+                    None
+                }
+            };
+            let zones = (zone_for(st.left), zone_for(st.right));
             crate::fb::with_host_fb(|fb| {
-                fb.map(|fb| gpu2d::render_status_bar_with_clip(fb, &st, clip))
+                fb.map(|fb| gpu2d::render_status_bar_with_clip(fb, &st, clip, zones))
             })
             .map(u64::from)
             .ok_or(Errno::NoEnt)

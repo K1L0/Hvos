@@ -849,15 +849,16 @@ impl Line {
 /// badge per pane (`[F1] d2: left`) with a trust-domain swatch; the focused badge gets a bright
 /// outline, a brighter swatch and white text.
 pub fn render_status_bar(fb: &mut HostFb, st: &BarState) -> u32 {
-    render_status_bar_with_clip(fb, st, None)
+    render_status_bar_with_clip(fb, st, None, (None, None))
 }
 
-/// Render the top status bar, optionally showing a `[CLIP: dom<id> <len>B]` badge on the right
-/// when `dom0`'s global staging clipboard holds data (card 27.1).
+/// Render the top status bar, optionally showing trust-zone labels (`[WORK]` / `[VAULT]`) and a
+/// `[CLIP: dom<id> <len>B]` badge on the right when `dom0`'s global staging clipboard holds data.
 pub fn render_status_bar_with_clip(
     fb: &mut HostFb,
     st: &BarState,
     clip: Option<(u32, u32)>,
+    zones: (Option<&[u8]>, Option<&[u8]>),
 ) -> u32 {
     let width = fb.width;
     let mut p = BarPainter { fb, written: 0 };
@@ -869,7 +870,7 @@ pub fn render_status_bar_with_clip(
             st.left,
             300u32,
             b"[F1] d".as_slice(),
-            b": left".as_slice(),
+            zones.0.unwrap_or(b": left"),
             BAR_LEFT_RGB,
             BAR_LEFT_RGB_FOCUS,
         ),
@@ -877,7 +878,7 @@ pub fn render_status_bar_with_clip(
             st.right,
             660,
             b"[F2] d",
-            b": right",
+            zones.1.unwrap_or(b": right"),
             BAR_RIGHT_RGB,
             BAR_RIGHT_RGB_FOCUS,
         ),
