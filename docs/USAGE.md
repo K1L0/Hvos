@@ -23,7 +23,8 @@ Build the upstream Linux guest artifacts (`bzImage-real`, `initramfs-real.cpio`,
 cargo xtask build-linux-guest          # add --force to rebuild cached images
 ```
 
-Build the deterministic 64 MiB Alpine Linux rootfs (`target/linux-guest/alpine-rootfs.img` from cached `target/cache/alpine-minirootfs-3.21.10-x86_64.tar.gz`):
+`cargo xtask build-alpine-guest`: builds the deterministic **128 MiB** Alpine Linux rootfs (`target/linux-guest/alpine-rootfs.img` from cached `target/cache/alpine-minirootfs-3.21.10-x86_64.tar.gz`) with `/etc/ssl/certs/ca-certificates.crt` staged from the host.
+- `cargo xtask live-gui`: passes `-rtc base=utc` (as does `test-qemu`), enabling `dom0` to read host UTC via CMOS RTC (`0x70`/`0x71`) and inject `hvos_epoch=<unix_seconds>` into every Linux guest kernel command line.
 
 ```bash
 cargo xtask build-alpine-guest         # add --force to rebuild

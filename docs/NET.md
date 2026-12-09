@@ -34,3 +34,6 @@ Every gate checks for fixed marker strings printed to ttyS0 by the guest or `dom
 ## Batch 24: Alpine networking, DNS & local `apk` repository
 - `vm-alpine-dns-test` (24.1) and `vm-alpine-apk-test` (24.2) run Alpine's `udhcpc` with an `ifconfig`/`route` hook over `NetSwitch` + QEMU SLIRP uplink (`Hc::HostNetIo = 37`), resolving DNS via `10.0.2.3` and fetching `APKINDEX.tar.gz` + `hvos-hello-1.0.0-r0.apk` from `xtask/src/qemu.rs`'s `HttpResponder` at `10.0.2.100:80` (kept open for HTTP/1.1 over SLIRP's single persistent `guestfwd` chardev).
 - `vm-alpine-desktop --self-test` (24.3) verifies both Alpine panes (`10.0.2.15` and `10.0.2.16`) over `NetSwitch` + SLIRP uplink and inter-VM TCP (`PING`/`INTERVM_PONG` on port `9000`).
+
+## Batch 25: Outbound WAN TCP/TLS & upstream `apk` repositories
+- `NetSwitch` L2 MAC-NAT preserves IPv4/TCP headers and checksums for arbitrary public WAN IPs (`uplink_forwards_wan_tcp_tls_preserving_ip_and_tcp_headers`), enabling Alpine `wget` + `/usr/bin/ssl_client` (`libssl.so.3`) to complete TLS 1.3 handshakes over QEMU SLIRP (`vm-alpine-https-test`, `vm-alpine-upstream-apk-test`).

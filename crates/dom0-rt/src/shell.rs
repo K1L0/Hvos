@@ -2803,10 +2803,11 @@ impl Dom0Backend {
             ));
         }
         // Phase 2: the package must survive the reboot onto the same persisted slot.
+        static DUMMY_SECTOR: [u8; 512] = [0u8; 512];
         let id2 = Self::spawn_linux_guest_sized(
             b"alpine-apk2",
-            LINUX_DISK_ALPINE,
-            ALPINE_DISK_MIB,
+            &DUMMY_SECTOR,
+            0,
             LINUX_CMDLINE_ALPINE_APK_2,
             None,
             None,

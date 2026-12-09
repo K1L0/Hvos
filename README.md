@@ -11,10 +11,13 @@ A bare-metal x86_64 AMD SVM (AMD-V + NPT) hypervisor written in Rust, featuring 
 cargo xtask build-linux-guest
 cargo xtask build-alpine-guest
 
-# 2. Boot the interactive dom0> serial shell under QEMU/KVM
+# 2. Launch the interactive dual-pane HiDPI Alpine desktop (GTK by default, or --vnc)
+cargo xtask live-gui
+
+# 3. Boot the interactive dom0> serial shell under QEMU/KVM
 cargo xtask dom0-shell
 
-# 3. Or run an automated full-device test (with SLIRP uplink, 10.0.2.100 repo, and persist disk)
+# 4. Or run an automated full-device test (with SLIRP uplink, 10.0.2.100 repo, and persist disk)
 cargo xtask iso --dom0-shell
 cargo xtask test-qemu --image target/hvos.iso --name demo --kvm --timeout 120 \
   --input '\r\r\rmem\nvm-alpine-desktop --self-test\nmem\nquit\n' \
@@ -23,6 +26,7 @@ cargo xtask test-qemu --image target/hvos.iso --name demo --kvm --timeout 120 \
 
 ## Documentation
 
-- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`dom0-shell` vs `test-qemu`), desktop hotkeys, and complete `dom0>` command reference.
+- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`live-gui`, `dom0-shell`, `test-qemu`), desktop hotkeys, and complete `dom0>` command reference.
+- **[v1.0.0 Release Guide](docs/RELEASE_v1.0.0.md)** — architecture, capabilities, verified KVM gate coverage (Batches 0–25), and bare-metal boundaries.
 - **[Project Progress](docs/PROGRESS.md)** — batch-by-batch milestone log and gate results.
 - **[Hypervisor ABI](docs/ABI.md)** — hypercalls, structs, and memory layouts.

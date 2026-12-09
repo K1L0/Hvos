@@ -36,3 +36,7 @@ Gates check these strings on ttyS0. dom0 cannot read guest output, so the dom0 s
 
 ## Batch 24: Alpine Linux HiDPI desktop (`vm-alpine-desktop`)
 - `vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test]` (card 24.3) extends the Batch 23 `1:1` native-aspect HiDPI terminal desktop (`DeskLayout::native`, `Hc::DomGpuMode = 40`, `600x700` scanout on `1280x800`, `hvos-fbterm`) to full 64 MiB `alpine-rootfs.img` containers (`128 MiB` RAM per pane) with `NetSwitch` + SLIRP uplink and persistent disk slots `0`/`1`. `--self-test` verifies `fb0=600,700`, DHCP (`10.0.2.15`/`10.0.2.16`), inter-VM TCP, `10.0.2.100` uplink fetch, and reboot persistence (`HVOS_ALPINE_DESKTOP_OK`).
+
+## Batch 25: `cargo xtask live-gui` & dual-pane workstation
+- `cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]` launches QEMU (`-display gtk,gl=off` or `-vnc :0`), starts `HttpResponder` + `livegui-persist.img`, and runs `vm-alpine-desktop --persist --font-scale <N>` automatically.
+- `vm-alpine-desktop --workstation-test` verifies `600x700` `1:1` HiDPI `hvos-fbterm --scale 2` panes (`tmux`/`htop` or offline fallback) flush non-zero pixels with zero leaked frames (`HVOS_ALPINE_WORKSTATION_OK`).
