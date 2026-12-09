@@ -1,0 +1,179 @@
+# hvOS Operator & Developer Usage Guide
+
+This guide covers building hvOS, booting it under QEMU/KVM, running interactive or scripted `dom0>` sessions, using the graphical desktops, and referencing every `dom0>` shell command.
+
+---
+
+## 1. Host Prerequisites
+
+- **Hardware / KVM**: x86_64 host with AMD-V (`SVM` + `NPT`) and read/write access to `/dev/kvm`. Plain QEMU TCG can boot the host kernel, while hypervisor/domU workloads require `--kvm`.
+- **Toolchain**: Rust `nightly` with the bare-metal target:
+  ```bash
+  rustup target add x86_64-unknown-none
+  ```
+- **System tools**: `qemu-system-x86_64`, `xorriso`, `mke2fs`, `debugfs`, `openssl`, `gcc` (for freestanding guest helpers), and `curl` (to fetch `alpine-minirootfs` if not already cached).
+
+---
+
+## 2. Building Guest Images & the Bootable ISO
+
+Build the upstream Linux guest artifacts (`bzImage-real`, `initramfs-real.cpio`, `term-rootfs.img`, `app-*.img`):
+
+```bash
+cargo xtask build-linux-guest          # add --force to rebuild cached images
+```
+
+Build the deterministic 64 MiB Alpine Linux rootfs (`target/linux-guest/alpine-rootfs.img` from cached `target/cache/alpine-minirootfs-3.21.10-x86_64.tar.gz`):
+
+```bash
+cargo xtask build-alpine-guest         # add --force to rebuild
+```
+
+Build the kernel, `dom0-rt`, and bootable `target/hvos.iso`:
+
+```bash
+cargo xtask iso --dom0-shell
+```
+
+`cargo xtask iso` also accepts:
+- `--kernel <path>`: custom kernel ELF instead of the release build.
+- `--dom0-shell`: bundle `dom0-rt` with the interactive `dom0>` shell.
+- `--linux-image <bzImage>` / `--initramfs <cpio>`: stage custom guest images into `target/linux-guest/`.
+- `--force-synthetic`: regenerate synthetic test payloads even if present.
+
+---
+
+## 3. Booting & QEMU Modes
+
+### Interactive Serial Shell (`cargo xtask dom0-shell`)
+
+```bash
+cargo xtask dom0-shell [--dry-run] [--no-kvm]
+```
+
+Builds `hvos-kernel` (`--features dom0`), stages `target/hvos.iso` (`iso --dom0-shell`), and launches QEMU with:
+- `-M q35 -m 512M -smp 1 -display none -serial mon:stdio -no-reboot`
+- `-device isa-debug-exit,iobase=0xf4,iosize=0x04`
+- `-accel kvm -cpu host` (unless `--no-kvm` or `/dev/kvm` is unavailable)
+
+> **Note:** `cargo xtask dom0-shell` uses `-display none` and does **not** attach the SLIRP `virtio-net-pci` uplink NIC or the `persist0` host disk. Use `cargo xtask test-qemu` (below) for uplink, `10.0.2.100`, host-disk, or graphical runs.
+
+Use `cargo xtask shell [--dry-run] [--no-kvm]` to boot the built-in kernel `hvsh` shell without `dom0`.
+
+### Scripted & Full-Device Runner (`cargo xtask test-qemu`)
+
+```bash
+cargo xtask test-qemu --image target/hvos.iso --name <run> --kvm --timeout <secs> \
+  [--input '<escaped-commands>'] \
+  [--expect '<string>']... [--not '<string>']... \
+  [--qemu-arg '<arg>']...
+```
+
+`test-qemu` writes logs to `target/qemu-test/<run>.log`, starts an ephemeral host `HttpResponder` on `127.0.0.1:0`, and attaches:
+1. **SLIRP Uplink NIC (`virtio-net-pci`)**:
+   `-netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:<port>`
+2. **Host Persistence Disk (`virtio-blk-pci`)**:
+   32 MiB raw sparse image at `target/qemu-test/<run>-persist.img`.
+
+#### Commands Requiring `test-qemu` Devices
+- **SLIRP `virtio-net` uplink**: `host-net-probe`, `vm-uplink-ping`, `vm-uplink-http`, `vm-net-desktop --uplink-test`, `vm-alpine-dns-test`, `vm-alpine-apk-test`, `vm-alpine-desktop`.
+- **`10.0.2.100:80` `guestfwd` HTTP/APK responder**:
+  - `vm-uplink-http` and `vm-net-desktop --uplink-test` (`GET /` -> `HVOS_HOST_HTTP_OK`).
+  - `vm-alpine-apk-test` (`/alpine/v3.21/main/x86_64/APKINDEX.tar.gz` and `hvos-hello-1.0.0-r0.apk`).
+  - `vm-alpine-desktop --self-test` (`GET /`).
+- **Host persistence disk (`persist0`)**: `host-blk-sync-test`.
+
+#### Scripted vs. Interactive Sessions
+- **Scripted**: Pass `--input '\r\r\rmem\nsys-info\nquit\n'`. The leading `\r\r\r` prevents early bytes from being dropped before UART initialization. Supported escapes are `\r`, `\n`, and `\\`.
+- **Interactive with display/PS/2**: Run `test-qemu` with `--qemu-arg -display --qemu-arg gtk` (or `sdl`) and a longer `--timeout`, or invoke `qemu-system-x86_64` directly with `target/hvos.iso` and `-serial mon:stdio`.
+
+---
+
+## 4. Interactive Graphical Desktop Controls
+
+Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-net-desktop`, `vm-alpine-desktop`) composite two side-by-side guest panes under a top status bar with a hardware cursor sprite:
+
+- **Flags**:
+  - `--persist`: attach writable persistent ext4 disk slots `0` (`domA`) and `1` (`domB`) so filesystem changes survive pane respawns.
+  - `--font-scale 1|2`: select `8x16` (`1`) or `16x32` HiDPI (`2`) glyphs in `hvos-fbterm` panes (`Ctrl+=` / `Ctrl+-` also toggles at runtime).
+  - `--self-test`: run automated verification and exit cleanly.
+  - `--uplink-test` (`vm-net-desktop` only): require SLIRP uplink traffic in `--self-test`.
+- **Window Focus**:
+  - `F1`: focus left pane (`domA`).
+  - `F2`: focus right pane (`domB`).
+  - `Alt+Tab`: cycle focus between panes.
+  - **Mouse click**: clicking inside a pane focuses it and forwards pointer coordinates.
+- **Detach & Exit Keys**:
+  - `Ctrl+Alt+Q`: exit the live graphical desktop loop back to `dom0>` (never forwarded to guests).
+  - `Ctrl-]`: detach from `vm-linux-live` back to `dom0>`.
+  - `Ctrl-A` then `X`: terminate QEMU immediately when using `-serial mon:stdio`.
+
+---
+
+## 5. `dom0>` Shell Command Reference
+
+### Built-in Commands
+- `help`: list all available `dom0>` commands and usage summaries.
+- `quit` / `exit`: shut down `dom0` cleanly and exit QEMU (`isa-debug-exit`).
+
+### System & Diagnostics
+- `sys-info`: show hypervisor ABI, CPU, and memory summary.
+- `mem`: print free and total 4 KiB physical frames.
+- `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
+- `pci-ls`: list PCI bus 0 devices visible to `dom0`.
+- `desktop-layout-test`: verify `desktop_pane_rects` for `1280x800`, `1920x1080`, and the active host framebuffer (`HVOS_DESKTOP_1080P_OK`).
+
+### Domain Lifecycle & IPC
+- `vm-create <hello|npf|spin|echo-svc|irq-echo> [name]`: create a minimal domain.
+- `vm-list`: list domains and their states.
+- `vm-run [id]`: run ready domains (or a specific domain ID).
+- `vm-kill <id>`: destroy a domain and free its memory frames.
+- `chan-ping <id> <text>`: send text to an `echo-svc` domain over its `hvchan` grant channel.
+- `irq-ping <id> <text>`: send text to an `irq-echo` domain and wake it with a virtual interrupt.
+- `virtio-test`: run a domU that exercises `virtio-blk` and `virtio-console`.
+
+### Linux Guests, Storage & Persistence
+- `vm-boot-linux`: boot the bundled synthetic Linux `bzImage` + `initramfs` in a domU and run it to completion.
+- `vm-linux-sh`: boot the interactive synthetic Linux guest, feed it a command script over COM1, and run it to halt.
+- `vm-linux-real`: boot the upstream Linux `bzImage` + BusyBox `initramfs`, run a command script over COM1 to power-off.
+- `vm-linux-live`: boot the real guest with a live serial console (host keystrokes go to COM1; `Ctrl-]` detaches).
+- `vm-app`: boot the real guest with `app-hello.img` as `/dev/vda` and run `/app/run` (`hvos.app`), then destroy it.
+- `vm-blk-rootfs-test`: boot the real guest on the 16 MiB ext4 `term-rootfs.img` (`virtio-blk`), `switch_root` into it, run `/sbin/init`, then destroy it.
+- `vm-blk-write-test`: boot the real guest on a writable `term-rootfs.img`, remount `/` rw, write `/persist-marker.txt`, sync, read it back, check dirty sectors, then destroy it.
+- `host-blk-sync-test`: boot the writable real guest (`vm-blk-write-test`), flush dirty 512-byte sectors to the host `virtio-blk-pci` disk via `Hc::HostBlkIo`, verify byte-for-byte, then destroy the guest.
+- `vm-blk-persist-test`: boot `dom1` on persistent disk slot 0 (16 MiB ext4), write a token, destroy `dom1`, boot `dom2` on the same slot, verify the token survived, then destroy and free the slot.
+
+### Alpine Linux Guests
+- `vm-alpine-boot-test`: boot a 192 MiB Alpine domain on writable 64 MiB ext4 `alpine-rootfs.img` (slot 0), verify `/etc/os-release` (`ID=alpine`), `/sbin/apk --version`, and `/etc/resolv.conf`, write a marker, power off, destroy, and free the slot.
+- `vm-alpine-dns-test`: boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink, lease via `udhcpc` (`nameserver 10.0.2.3`), run an active DNS query against `10.0.2.3`, then destroy and free the slot.
+- `vm-alpine-apk-test`: boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink, run `apk update && apk add --allow-untrusted hvos-hello` from `10.0.2.100`, run `/usr/bin/hvos-hello`, reboot a second domain onto slot 0 to verify persistence, then destroy and free the slot.
+- `vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test]`: persistent networked HiDPI Alpine Linux desktop with two panes (`domA` `10.0.2.15` slot 0, `domB` `10.0.2.16` slot 1), `1:1` native-aspect scanouts, `NetSwitch` + SLIRP uplink, and 64 MiB ext4 disks.
+
+### Graphics, Compositor & Framebuffer Terminals
+- `win-layout <full|tile>`: set viewport placement for the next graphical guest (`tile` places at `(40, 60, 580, 680)` with a blue trust border).
+- `win-focus <dom_id|none>`: give `virtio-input` focus to a domain (`none` clears focus).
+- `win-bar`: draw the compositor top status bar (rows `0..36`) and verify rows `>= 44` are untouched.
+- `win-cursor-test`: draw the status bar, move the cursor sprite over it and the desktop, hide it, and verify exact framebuffer restoration.
+- `vm-gfx`: boot the real guest with `app-gfx.img` as `/dev/vda` and run the graphical `/app/run` (`virtio-gpu` + `virtio-input`), then destroy it.
+- `vm-gfx-dual`: boot two graphical guests (`domA` left, `domB` right) concurrently, composite both panes, then destroy both.
+- `vm-app-gui`: run `app-gfx.img` (left, blue border) and `app-gfx-alt.img` (right, green border) side by side, switch highlighted focus, then destroy both.
+- `vm-desktop`: interactive desktop with status bar, `app-gfx` + `app-gfx-alt`, live host PS/2 polling, `F1`/`F2` and click focus switches.
+- `vm-desktop-live [--ticks N | --self-test]`: persistent live desktop with status bar, cursor sprite, auto-respawning panes, and live keyboard/mouse until `Ctrl+Alt+Q` (or `N` iterations with `--ticks`).
+- `vm-term-desktop [--self-test | --persist | --persist-test | --hidpi-test] [--font-scale 1|2]`: two interactive `term-rootfs.img` `hvos-fbterm` shells side by side with `1:1` scanouts, focus hotkeys, auto-respawn, and optional persistent disk slots `0`/`1`.
+- `vm-fbterm-render-test`: boot `term-rootfs.img` in a tiled viewport, let `/bin/hvos-fbterm` render its banner and prompt via DRM dumb buffers, check flushed pixels, then destroy it.
+- `vm-scanout-resize-test`: set a guest's `virtio-gpu` scanout to `600x700` (`Hc::DomGpuMode`), verify `fb0` reports `600,700`, flush into a `1:1` `(20, 48, 600, 700)` viewport, then destroy it.
+- `vm-fbterm-hidpi-test`: boot a `600x700` scanout guest with `hvos_font_scale=2` (`16x32` glyphs, `37x21` cells), run `echo HVOS_SHELL_EXEC_OK` + `exit` via `HidBridge`, then destroy it.
+- `vm-fbterm-shell-test`: boot `term-rootfs.img` with interactive `/bin/hvos-fbterm`, run `echo HVOS_SHELL_EXEC_OK` + `exit` via `HidBridge`, check blitted pixels, then destroy it.
+- `vm-focus-test`: boot `domA` and `domB`, route synthetic keys only to the focused domain, switch focus, then destroy both.
+- `vm-ptr-test`: boot a tiled graphical guest, click inside its viewport via `DomSendInput`, and verify `EV_ABS` + `BTN_LEFT` delivery.
+- `vm-keymap-test`: boot a tiled graphical guest, inject `Shift+H,V,O,S`, `Left`, and `Enter` Set-1 scancodes via `HidBridge`, and verify full QWERTY keymap delivery.
+- `vm-hid-test`: boot `domA` and `domB`, feed PS/2 scancodes and a mouse click through `HidBridge`, and check focus switches and per-domain event counts.
+
+### Networking & SLIRP Uplink
+- `host-net-probe`: read the host uplink `virtio-net` MAC via `Hc::HostNetIo`, send an ARP who-has for the SLIRP gateway, and wait for the reply.
+- `vm-net-probe`: boot the real guest with `virtio-net` `eth0`, drain its raw TX frame and inject an RX frame via `Hc::DomNetIo`, then destroy it.
+- `vm-net-ping`: boot `term-rootfs`, serve DHCP/ARP/ICMP echo (`10.0.2.2`) through `NetGateway` over `Hc::DomNetIo`, then destroy it.
+- `vm-net-http`: boot `term-rootfs`, serve DHCP/ARP and HTTP on `10.0.2.2:8080` through `NetGateway` while BusyBox `wget` fetches it, then destroy it.
+- `vm-uplink-ping`: boot `term-rootfs` on `NetSwitch` with SLIRP uplink enabled, lease via DHCP, and ping `10.0.2.2` via proxy ARP + L2 MAC-NAT over `Hc::HostNetIo`.
+- `vm-uplink-http`: boot `term-rootfs` on `NetSwitch` with SLIRP uplink enabled, lease via DHCP, and `wget http://10.0.2.100/` (`guestfwd` to the `xtask` responder).
+- `vm-net-desktop [--self-test | --uplink-test | --persist] [--font-scale 1|2]`: two networked `term-rootfs.img` containers on `NetSwitch` + `NetGateway`; `--self-test` verifies DHCP and `domA` fetching `INTERVM_PONG` from `domB:9000`.

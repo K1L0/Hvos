@@ -1,0 +1,28 @@
+# hvOS
+
+A bare-metal x86_64 AMD SVM (AMD-V + NPT) hypervisor written in Rust, featuring a privileged `dom0` shell, inter-VM grant/event channels, virtual PCI/VirtIO devices, a 2D framebuffer compositor, L2 virtual switching with QEMU SLIRP uplink, persistent `ext4` disk slots, and full Alpine Linux containers.
+
+## 60-Second Quickstart
+
+**Prerequisites:** Linux with `/dev/kvm` (AMD-V), `qemu-system-x86_64`, `xorriso`, `mke2fs`/`debugfs`, `openssl`, `gcc`, and Rust `nightly` (`rustup target add x86_64-unknown-none`).
+
+```bash
+# 1. Build guest Linux & Alpine rootfs images (cached after first run)
+cargo xtask build-linux-guest
+cargo xtask build-alpine-guest
+
+# 2. Boot the interactive dom0> serial shell under QEMU/KVM
+cargo xtask dom0-shell
+
+# 3. Or run an automated full-device test (with SLIRP uplink, 10.0.2.100 repo, and persist disk)
+cargo xtask iso --dom0-shell
+cargo xtask test-qemu --image target/hvos.iso --name demo --kvm --timeout 120 \
+  --input '\r\r\rmem\nvm-alpine-desktop --self-test\nmem\nquit\n' \
+  --expect 'dom0> ' --expect HVOS_ALPINE_DESKTOP_OK --expect bye
+```
+
+## Documentation
+
+- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`dom0-shell` vs `test-qemu`), desktop hotkeys, and complete `dom0>` command reference.
+- **[Project Progress](docs/PROGRESS.md)** — batch-by-batch milestone log and gate results.
+- **[Hypervisor ABI](docs/ABI.md)** — hypercalls, structs, and memory layouts.

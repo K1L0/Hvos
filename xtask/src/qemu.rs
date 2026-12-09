@@ -763,4 +763,32 @@ mod tests {
         assert!(decode_input("\\t").is_err());
         assert!(decode_input("abc\\").is_err());
     }
+
+    #[test]
+    fn every_dom0_command_is_documented_in_usage_md() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.parent().unwrap();
+        let shell_rs = std::fs::read_to_string(root.join("crates/dom0-rt/src/shell.rs")).unwrap();
+        let usage_md = std::fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
+
+        let start = shell_rs.find("const COMMANDS: &[CmdSpec] = &[").unwrap();
+        let end = shell_rs[start..].find("];").unwrap() + start;
+        let block = &shell_rs[start..end];
+
+        let mut count = 0usize;
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("name: \"") {
+                if let Some(cmd) = rest.strip_suffix("\",") {
+                    count += 1;
+                    let needle = format!("`{cmd}");
+                    assert!(
+                        usage_md.contains(&needle),
+                        "dom0 command `{cmd}` missing from docs/USAGE.md"
+                    );
+                }
+            }
+        }
+        assert!(count >= 50, "expected at least 50 commands, found {count}");
+    }
 }
