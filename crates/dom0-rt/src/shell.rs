@@ -1154,6 +1154,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot the writable real guest (vm-blk-write-test), flush its dirty 512-byte sectors to the host virtio-blk-pci disk with Hc::HostBlkIo, read them back from the host disk and compare byte for byte, then destroy the guest",
     },
     CmdSpec {
+        name: "host-nvme-probe",
+        usage: "host-nvme-probe",
+        help: "verify bare-metal NVMe/host block backend by writing, flushing, reading back, and restoring scratch LBAs 16..18 (HVOS_HOST_NVME_OK)",
+    },
+    CmdSpec {
         name: "vm-blk-persist-test",
         usage: "vm-blk-persist-test",
         help: "boot dom1 on persistent disk slot 0 (16 MiB ext4 clone), write a token and power off, destroy it, boot a new dom2 on the same slot, verify the token, destroy it and free the slot",
@@ -6797,6 +6802,99 @@ impl Backend for Dom0Backend {
             "vm-alpine-https-test" => self.vm_alpine_https_test(args, out),
             "vm-alpine-upstream-apk-test" => self.vm_alpine_upstream_apk_test(args, out),
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
+            "host-nvme-probe" => {
+                if !args.is_empty() {
+                    return Err(CmdError::Usage);
+                }
+                let cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+                if cap == -38 {
+                    return Err(CmdError::Msg("no host NVMe/block disk attached"));
+                }
+                if cap < 0 {
+                    return Err(errmsg(cap));
+                }
+                if cap < 20 {
+                    return Err(CmdError::Msg("host disk too small for LBA 16..18 probe"));
+                }
+                let mut orig = [[0u8; 512]; 2];
+                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                    let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_A_GPA, lba, 1);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                    // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            SECTOR_A_GPA as *const u8,
+                            orig[idx].as_mut_ptr(),
+                            512,
+                        );
+                    }
+                }
+                let mut pat = [[0u8; 512]; 2];
+                for i in 0..512usize {
+                    pat[0][i] = ((i * 7 + 0xA5) & 0xFF) as u8;
+                    pat[1][i] = ((i * 13 + 0x5A) & 0xFF) as u8;
+                }
+                let mut probe_err: Option<CmdError> = None;
+                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                    // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            pat[idx].as_ptr(),
+                            SECTOR_A_GPA as *mut u8,
+                            512,
+                        );
+                    }
+                    let r = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, lba, 1);
+                    if r < 0 {
+                        probe_err = Some(errmsg(r));
+                        break;
+                    }
+                }
+                if probe_err.is_none() {
+                    let r = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+                    if r < 0 {
+                        probe_err = Some(errmsg(r));
+                    }
+                }
+                if probe_err.is_none() {
+                    for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                        // SAFETY: zero SECTOR_B_GPA before reading back.
+                        unsafe { core::ptr::write_bytes(SECTOR_B_GPA as *mut u8, 0, 512) };
+                        let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, lba, 1);
+                        if r < 0 {
+                            probe_err = Some(errmsg(r));
+                            break;
+                        }
+                        // SAFETY: SECTOR_B_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                        let got =
+                            unsafe { core::slice::from_raw_parts(SECTOR_B_GPA as *const u8, 512) };
+                        if got != &pat[idx][..] {
+                            probe_err = Some(CmdError::Msg("NVMe read-back pattern mismatch"));
+                            break;
+                        }
+                    }
+                }
+                // Restore original contents of LBAs 16..18.
+                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                    // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            orig[idx].as_ptr(),
+                            SECTOR_A_GPA as *mut u8,
+                            512,
+                        );
+                    }
+                    let _ = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, lba, 1);
+                }
+                let _ = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+                if let Some(e) = probe_err {
+                    return Err(e);
+                }
+                let _ = writeln!(out, "HVOS_HOST_NVME_OK sectors={cap}");
+                Ok(())
+            }
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "desktop-layout-test" => Self::desktop_layout_test(args, out),
             "vm-scanout-resize-test" => self.vm_scanout_resize_test(args, out),

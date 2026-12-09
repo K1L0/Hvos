@@ -82,19 +82,25 @@ unsafe impl Send for HostBlk {}
 
 static DISK: Mutex<Option<HostBlk>> = Mutex::new(None);
 
-/// Whether a host `virtio-blk` disk was found and initialised.
+/// Whether a host block backend (NVMe or `virtio-blk`) was found and initialised.
 pub fn present() -> bool {
-    DISK.lock().is_some()
+    crate::nvme::present() || DISK.lock().is_some()
 }
 
 /// The disk's capacity in 512-byte sectors.
 pub fn sectors() -> Option<u64> {
+    if let Some(s) = crate::nvme::sectors() {
+        return Some(s);
+    }
     DISK.lock().as_ref().map(|d| d.sectors)
 }
 
 /// Read `buf.len() / 512` sectors starting at `sector` (`buf.len()` a non-zero multiple of 512,
 /// at most one page).
 pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
+    if crate::nvme::present() {
+        return crate::nvme::read(sector, buf);
+    }
     let mut g = DISK.lock();
     let d = g.as_mut().ok_or(Errno::NoSys)?;
     d.check(sector, buf.len())?;
@@ -107,6 +113,9 @@ pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
 
 /// Write `buf.len() / 512` sectors starting at `sector` (same size rules as [`read`]).
 pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
+    if crate::nvme::present() {
+        return crate::nvme::write(sector, buf);
+    }
     let mut g = DISK.lock();
     let d = g.as_mut().ok_or(Errno::NoSys)?;
     d.check(sector, buf.len())?;
@@ -117,6 +126,9 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
 
 /// Flush the device's write cache (a no-op when `VIRTIO_BLK_F_FLUSH` was not offered).
 pub fn flush() -> Result<(), Errno> {
+    if crate::nvme::present() {
+        return crate::nvme::flush();
+    }
     let mut g = DISK.lock();
     let d = g.as_mut().ok_or(Errno::NoSys)?;
     if !d.flush {
@@ -220,7 +232,17 @@ impl HostBlk {
 }
 
 /// Find, initialise and stash the host disk. Prints one `[host-blk]` line either way.
+/// Probe for a bare-metal PCIe NVMe controller first, falling back to legacy host `virtio-blk`.
 pub fn init(hhdm: u64) {
+    if crate::nvme::init(hhdm) {
+        if let Some(s) = crate::nvme::sectors() {
+            arch_x86_64::serial_println!(
+                "[host-blk] using bare-metal NVMe backend (sectors={})",
+                s
+            );
+        }
+        return;
+    }
     match probe(hhdm) {
         Some(d) => {
             arch_x86_64::serial_println!(

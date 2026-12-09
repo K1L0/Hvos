@@ -215,6 +215,6 @@
 |---|---|---|---|
 | 26.0 | ACPI MADT AP enumeration & per-CPU bring-up (INIT-SIPI-SIPI) | done | gate-26.0 PASS (KVM -smp 4, gate-25.0 -smp 1 re-run PASS); MADT Type 0 parser, 0x8000 trampoline + temp 2 MiB identity map, per-CPU GDT/TSS/IST/GS-base, Hc::SmpInfo=41 + smp-probe -> HVOS_SMP_OK online_cpus=4 apic_ids=[0,1,2,3], free=111940 before/after | card: docs/cards/26.0.md |
 | 26.1 | Per-CPU SVM enablement (HSAVE), ASID allocator & SMP scheduler | done | gate-26.1 PASS (KVM -smp 4, gate-26.0 + gate-25.0 -smp 1 PASS); per-AP VM_HSAVE_PA + EFER.SVME + XSAVE (`ap_svm=3`), IrqSpinLock on FRAMES/TABLE, per-CPU ASID/timer/preempt, Hc::DomSmpRun=42 + vm-smp-test -> HVOS_VM_SMP_OK dom_a=2 apic_a=1 dom_b=3 apic_b=2, free=111861 before/after | card: docs/cards/26.1.md |
-| 26.2 | Physical PCIe storage controller driver (AHCI SATA / NVMe) | todo | card: docs/cards/26.2.md |
+| 26.2 | Physical PCIe storage controller driver (AHCI SATA / NVMe) | done | gate-26.2 PASS (KVM NVMe, gate-22.2 virtio-blk fallback PASS); PCI 01:08:02 scan + uncached BAR0 MMIO + Admin/IO SQ/CQ phase-bit polling + Identify Ctrl/NS1 + 512B/4096B sector R/W/Flush wired into host_blk, host-nvme-probe -> HVOS_HOST_NVME_OK sectors=65536, free=111809 before/after | card: docs/cards/26.2.md |
 | 26.3 | Physical storage persistence + multi-core HiDPI Alpine desktop | todo | card: docs/cards/26.3.md |
 | 26.4 | Batch 26 docs, architecture book (docs/BOOK.md) & parallel regression | todo | card: docs/cards/26.4.md |

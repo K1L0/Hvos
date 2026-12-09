@@ -151,7 +151,8 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `vm-app`: boot the real guest with `app-hello.img` as `/dev/vda` and run `/app/run` (`hvos.app`), then destroy it.
 - `vm-blk-rootfs-test`: boot the real guest on the 16 MiB ext4 `term-rootfs.img` (`virtio-blk`), `switch_root` into it, run `/sbin/init`, then destroy it.
 - `vm-blk-write-test`: boot the real guest on a writable `term-rootfs.img`, remount `/` rw, write `/persist-marker.txt`, sync, read it back, check dirty sectors, then destroy it.
-- `host-blk-sync-test`: boot the writable real guest (`vm-blk-write-test`), flush dirty 512-byte sectors to the host `virtio-blk-pci` disk via `Hc::HostBlkIo`, verify byte-for-byte, then destroy the guest.
+- `host-blk-sync-test`: boot the writable real guest (`vm-blk-write-test`), flush dirty 512-byte sectors to the host block disk (NVMe or `virtio-blk-pci`) via `Hc::HostBlkIo`, verify byte-for-byte, then destroy the guest.
+- `host-nvme-probe`: probe the bare-metal PCIe NVMe / host block backend via `Hc::HostBlkIo`, write/flush/read-back/restore scratch LBAs `16..18`, and print `HVOS_HOST_NVME_OK`.
 - `vm-blk-persist-test`: boot `dom1` on persistent disk slot 0 (16 MiB ext4), write a token, destroy `dom1`, boot `dom2` on the same slot, verify the token survived, then destroy and free the slot.
 
 ### Alpine Linux Guests

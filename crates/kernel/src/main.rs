@@ -40,6 +40,8 @@ mod memory;
 #[cfg(not(test))]
 mod msr;
 #[cfg(not(test))]
+mod nvme;
+#[cfg(not(test))]
 mod panic;
 #[cfg(not(test))]
 mod payloads;
