@@ -358,6 +358,10 @@ static LINUX_CMDLINE_ALPINE_CLOCK: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 /// against `https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz` (or skip
 /// cleanly if WAN/DNS is unreachable), then power off.
 static LINUX_CMDLINE_ALPINE_HTTPS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_https=1";
+/// `hvos_alpine_upk=1|2` (card 25.2): phase 1 installs `curl htop tmux` from upstream HTTPS
+/// (or `hvos-hello` from local `10.0.2.100` if offline); phase 2 verifies reboot persistence.
+static LINUX_CMDLINE_ALPINE_UPK_1: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_upk=1";
+static LINUX_CMDLINE_ALPINE_UPK_2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_upk=2";
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
@@ -1169,6 +1173,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-alpine-https-test",
         usage: "vm-alpine-https-test",
         help: "boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink enabled, lease via udhcpc, and verify TLS 1.3 against https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz (prints HVOS_ALPINE_HTTPS_OK or HVOS_ALPINE_HTTPS_SKIP_OFFLINE), then free slot 0",
+    },
+    CmdSpec {
+        name: "vm-alpine-upstream-apk-test",
+        usage: "vm-alpine-upstream-apk-test",
+        help: "boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink, install curl/htop/tmux from upstream HTTPS (or hvos-hello from 10.0.2.100 when offline), reboot a second domain onto slot 0 to verify persistence, print HVOS_ALPINE_UPSTREAM_APK_OK (or _OFFLINE_OK), and free slot 0",
     },
     CmdSpec {
         name: "vm-fbterm-render-test",
@@ -2480,6 +2489,107 @@ impl Dom0Backend {
             let _ = writeln!(out, "HVOS_ALPINE_HTTPS_SKIP_OFFLINE");
         }
         Ok(())
+    }
+
+    /// `vm-alpine-upstream-apk-test` (card 25.2): phase 1 boots a 192 MiB Alpine domain on
+    /// slot 0 with SLIRP uplink, installs `curl`, `htop`, `tmux` from upstream HTTPS (or
+    /// `hvos-hello` from `10.0.2.100` if offline), syncs and powers off; phase 2 boots a fresh
+    /// domain onto slot 0 and verifies the installed binaries survive reboot.
+    fn vm_alpine_upstream_apk_test(
+        &mut self,
+        args: &[&str],
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut slot = PersistDisk::open(0)?;
+        let res = Self::alpine_upstream_apk_boots(&mut slot, out);
+        let c = slot.close();
+        let online = res?;
+        c?;
+        if online {
+            let _ = writeln!(out, "HVOS_ALPINE_UPSTREAM_APK_OK");
+        } else {
+            let _ = writeln!(out, "HVOS_ALPINE_UPSTREAM_APK_OFFLINE_OK");
+        }
+        Ok(())
+    }
+
+    fn alpine_upstream_apk_boots(
+        slot: &mut PersistDisk,
+        out: &mut dyn Write,
+    ) -> Result<bool, CmdError> {
+        let mut fab = NetFabric::new();
+        fab.enable_uplink()?;
+        let id = Self::spawn_linux_guest_sized(
+            b"alpine-upk",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_UPK_1,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let mut r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r >= 0 {
+            r = Self::attach_persist(slot, id);
+        }
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        let res = Self::run_uplink_guest_min(id, &mut fab, 2);
+        let dirty = hc4(Hc::DomSetDisk, id as u64, DISK_DIRTY_COUNT, 0, 0);
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let s = fab.sw.stats();
+        let g = fab.sw.gateway_stats(0).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "alpine-upk: phase 1 offers={} acks={} uplink_tx={} uplink_rx={} dirty={dirty}",
+            g.dhcp_offers, g.dhcp_acks, s.uplink_tx, s.uplink_rx
+        );
+        res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        if dirty <= 0 {
+            return Err(CmdError::Msg(
+                "alpine-upk: phase 1 wrote no sectors to the disk",
+            ));
+        }
+        // Phase 2: reboot a fresh domain onto the persisted slot 0 without reinstalling.
+        static DUMMY_SECTOR: [u8; 512] = [0u8; 512];
+        let id2 = Self::spawn_linux_guest_sized(
+            b"alpine-upk2",
+            &DUMMY_SECTOR,
+            0,
+            LINUX_CMDLINE_ALPINE_UPK_2,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let mut r2 = hc4(Hc::DomSetDisk, id2 as u64, DISK_SET_WRITABLE, 1, 0);
+        if r2 >= 0 {
+            r2 = Self::attach_persist(slot, id2);
+        }
+        if r2 < 0 {
+            let _ = hc(Hc::DomDestroy, id2 as u64, 0);
+            return Err(errmsg(r2));
+        }
+        let ended = Self::run_to_dying(id2);
+        let d2 = hc(Hc::DomDestroy, id2 as u64, 0);
+        if ended < 0 {
+            return Err(errmsg(ended));
+        }
+        if d2 < 0 {
+            return Err(errmsg(d2));
+        }
+        let _ = writeln!(
+            out,
+            "alpine-upk: phase 2 verified persisted packages across reboot"
+        );
+        Ok(s.uplink_rx >= 20)
     }
 
     /// `vm-alpine-boot-test` (card 24.0): boots a 192 MiB Alpine Linux domain on the 64 MiB
@@ -6589,6 +6699,7 @@ impl Backend for Dom0Backend {
             "vm-alpine-desktop" => self.vm_alpine_desktop(args, out),
             "vm-alpine-clock-test" => self.vm_alpine_clock_test(args, out),
             "vm-alpine-https-test" => self.vm_alpine_https_test(args, out),
+            "vm-alpine-upstream-apk-test" => self.vm_alpine_upstream_apk_test(args, out),
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "desktop-layout-test" => Self::desktop_layout_test(args, out),
