@@ -10,6 +10,8 @@ mod cpuid;
 #[cfg(not(test))]
 mod domain;
 #[cfg(not(test))]
+mod e1000e;
+#[cfg(not(test))]
 #[cfg(feature = "selftest-echo")]
 mod echo;
 #[cfg(not(test))]
@@ -22,7 +24,6 @@ mod grant;
 mod guest;
 #[cfg(not(test))]
 mod heap;
-#[cfg(not(test))]
 mod host_blk;
 #[cfg(not(test))]
 mod host_net;

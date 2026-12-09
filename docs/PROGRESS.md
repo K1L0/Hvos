@@ -241,7 +241,7 @@
 | ID | Task | Status | Notes |
 |---|---|---|---|
 | 29.0 | Unprivileged sys-net driver domain & hvchan packet rings | done | gate-29.0 PASS (KVM, 34s); CAP_NET_DRV=1<<6 + HostNetIo delegation + audit_deny on missing cap + NetVmSession (sys-net flat domain + grant-backed hvchan rings), sys-net-test -> [sec-audit] deny dom=2 op=37 cap=0x40 + WORK 10.0.2.15 HVOS_HOST_HTTP_OK via sys-net d3 (uplink_tx=5, uplink_rx=4) -> HVOS_SYSNET_OK, free=109043 before/after | card: docs/cards/29.0.md |
-| 29.1 | Bare-metal PCIe Intel e1000e (8086:10D3) Ethernet driver | todo | card: docs/cards/29.1.md |
+| 29.1 | Bare-metal PCIe Intel e1000e (8086:10D3) Ethernet driver | done | gate-29.1 PASS (KVM e1000e, no virtio-net) + gate-29.0 PASS (virtio-net fallback); PCI 8086:10D3/100E scan + uncached BAR0 MMIO + CTRL.RST + RAL0/RAH0 + 32-desc RX/TX DMA rings wired into host_net, [e1000e] 00:03.0 bar0=0xfeb80000 mac=52:54:00:12:34:56 link=up, host-e1000e-probe -> HVOS_HOST_E1000E_OK gw=52:55:0a:00:02:02, free=108994 before/after | card: docs/cards/29.1.md |
 | 29.2 | Built-in DHCP client & real-LAN uplink in sys-net | todo | card: docs/cards/29.2.md |
 | 29.3 | Crash-isolated sys-net restart & real-hardware boot hardening | todo | card: docs/cards/29.3.md |
 | 29.4 | Batch 29 docs, docs/BOOK.md Chapter 15 & parallel regression | todo | card: docs/cards/29.4.md |

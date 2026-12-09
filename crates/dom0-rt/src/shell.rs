@@ -1310,6 +1310,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "spawn unprivileged sys-net (CAP_NET_DRV) + hvchan packet rings, verify CAP_NET_DRV denial without cap, route Alpine WORK DHCP+HTTP through sys-net, and tear down cleanly (HVOS_SYSNET_OK)",
     },
     CmdSpec {
+        name: "host-e1000e-probe",
+        usage: "host-e1000e-probe",
+        help: "probe bare-metal Intel e1000e (8086:10D3) NIC via Hc::HostNetIo, transmit ARP probe and verify TX/RX round-trip (HVOS_HOST_E1000E_OK)",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -6263,6 +6268,77 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `host-e1000e-probe` (card 29.1): verifies the bare-metal Intel `e1000e` NIC behind
+    /// `Hc::HostNetIo` reports a valid MAC, transmits an ARP discovery frame to `10.0.2.2`,
+    /// receives the gateway ARP reply, and prints `HVOS_HOST_E1000E_OK`.
+    fn host_e1000e_probe(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let r = hc4(Hc::HostNetIo, HOST_NET_INFO, NETSTATS_GPA, 0, 0);
+        if r == -38 {
+            return Err(CmdError::Msg("host-e1000e-probe: no host NIC present"));
+        }
+        if r != 6 {
+            return Err(errmsg(r));
+        }
+        let mut mac = [0u8; 6];
+        // SAFETY: NETSTATS_GPA is identity-mapped dom0 RAM just filled with the 6-byte MAC.
+        unsafe { core::ptr::copy_nonoverlapping(NETSTATS_GPA as *const u8, mac.as_mut_ptr(), 6) };
+        if mac == [0; 6] || mac[0] & 1 != 0 {
+            return Err(CmdError::Msg("host-e1000e-probe: invalid NIC MAC"));
+        }
+
+        let mut req = [0u8; 60];
+        req[0..6].copy_from_slice(&[0xFF; 6]);
+        req[6..12].copy_from_slice(&mac);
+        req[12..14].copy_from_slice(&[0x08, 0x06]);
+        req[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+        req[22..28].copy_from_slice(&mac);
+        req[28..32].copy_from_slice(&UPLINK_OWN_IP);
+        req[38..42].copy_from_slice(&UPLINK_GW_IP);
+
+        let mut buf = [0u8; NET_FRAME_MAX];
+        let mut gw = None;
+        for _ in 0..UPLINK_ARP_TRIES {
+            NetFabric::host_tx(&req)?;
+            for _ in 0..UPLINK_POLLS {
+                let Some(n) = NetFabric::host_rx(&mut buf)? else {
+                    hc(Hc::SchedYield, 0, 0);
+                    continue;
+                };
+                if n >= 42
+                    && buf[12..14] == [0x08, 0x06]
+                    && buf[20..22] == [0, 2]
+                    && buf[28..32] == UPLINK_GW_IP
+                {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(&buf[22..28]);
+                    gw = Some(m);
+                    break;
+                }
+            }
+            if gw.is_some() {
+                break;
+            }
+        }
+        let gw = gw.ok_or(CmdError::Msg("host-e1000e-probe: no ARP reply on RX ring"))?;
+        let _ = writeln!(
+            out,
+            "HVOS_HOST_E1000E_OK mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} gw={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+            gw[0],
+            gw[1],
+            gw[2],
+            gw[3],
+            gw[4],
+            gw[5]
+        );
+        Ok(())
+    }
+
     /// `vm-alpine-desktop --tabs-test` (card 28.3): end-to-end tabbed workstation integration test
     /// on `-smp 4 -m 512M` + 280 MiB NVMe:
     /// 1. Boots Tab 1 `[WORK]` (NVMe slot 0, `10.0.2.15`) and Tab 2 `[VAULT]` (NVMe slot 1,
@@ -9930,6 +10006,7 @@ impl Backend for Dom0Backend {
             | "dispvm-open"
             | "vm-dispvm-test"
             | "sys-net-test"
+            | "host-e1000e-probe"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -9941,6 +10018,7 @@ impl Backend for Dom0Backend {
             "dispvm-open" => self.cmd_dispvm_open(out),
             "vm-dispvm-test" => self.vm_dispvm_test(out),
             "sys-net-test" => self.sys_net_test(out),
+            "host-e1000e-probe" => self.host_e1000e_probe(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),

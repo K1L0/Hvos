@@ -138,16 +138,22 @@ static NIC: Mutex<Option<HostNet>> = Mutex::new(None);
 
 /// Whether an uplink NIC was found and initialised.
 pub fn present() -> bool {
-    NIC.lock().is_some()
+    crate::e1000e::present() || NIC.lock().is_some()
 }
 
 /// The NIC's hardware MAC, read from the device config space at init.
 pub fn mac() -> Option<[u8; 6]> {
+    if let Some(m) = crate::e1000e::mac_addr() {
+        return Some(m);
+    }
     NIC.lock().as_ref().map(|n| n.mac)
 }
 
 /// Transmit one Ethernet frame (`14..=NET_FRAME_MAX` bytes).
 pub fn tx(frame: &[u8]) -> Result<u64, Errno> {
+    if crate::e1000e::present() {
+        return crate::e1000e::send_frame(frame);
+    }
     let mut g = NIC.lock();
     let n = g.as_mut().ok_or(Errno::NoSys)?;
     if !(14..=hv_abi::NET_FRAME_MAX).contains(&frame.len()) {
@@ -175,6 +181,9 @@ pub fn tx(frame: &[u8]) -> Result<u64, Errno> {
 
 /// Pop the oldest received frame into `out`; `NoEnt` when none is pending.
 pub fn rx(out: &mut [u8]) -> Result<usize, Errno> {
+    if crate::e1000e::present() {
+        return crate::e1000e::recv_frame(out).ok_or(Errno::NoEnt);
+    }
     let mut g = NIC.lock();
     let n = g.as_mut().ok_or(Errno::NoSys)?;
     let Some((id, len)) = n.rxq.pop_used() else {
@@ -222,8 +231,23 @@ impl HostNet {
     }
 }
 
-/// Find, initialise and stash the uplink NIC. Prints one `[host-net]` line either way.
+/// Find, initialise and stash the uplink NIC. Probes bare-metal PCIe `e1000e` first (card 29.1),
+/// falling back to legacy `virtio-net-pci` when no `e1000e` controller is present.
 pub fn init(hhdm: u64) {
+    if crate::e1000e::init(hhdm) {
+        if let Some(m) = crate::e1000e::mac_addr() {
+            arch_x86_64::serial_println!(
+                "[host-net] backend=e1000e mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5]
+            );
+        }
+        return;
+    }
     match probe(hhdm) {
         Some(nic) => {
             let m = nic.mac;

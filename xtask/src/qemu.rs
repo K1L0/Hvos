@@ -463,12 +463,14 @@ fn build_args(
     // process gets its own private 10.0.2.0/24 network. Card 21.2 adds a `guestfwd` so the guest
     // reaches the host HTTP responder at 10.0.2.100:80; the only host port involved is the
     // responder's ephemeral 127.0.0.1 listener, so `-P 3` runs cannot collide (no `hostfwd`).
-    args.push("-netdev".into());
-    args.push(format!(
-        "user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:127.0.0.1:{http_port}"
-    ));
-    args.push("-device".into());
-    args.push("virtio-net-pci,netdev=net0,disable-modern=on".into());
+    if !opts.extra.iter().any(|a| a == "-netdev") {
+        args.push("-netdev".into());
+        args.push(format!(
+            "user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:127.0.0.1:{http_port}"
+        ));
+        args.push("-device".into());
+        args.push("virtio-net-pci,netdev=net0,disable-modern=on".into());
+    }
 
     // Host persistence disk (card 22.2): legacy virtio-blk the hypervisor drives itself
     // (`Hc::HostBlkIo`), backed by this run's private raw image.
