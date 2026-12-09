@@ -355,6 +355,100 @@ static mut NVME_DIRTY_BITMAPS: [[u8; DISK_DIRTY_BITMAP_BYTES]; 2] =
 
 static LINUX_CMDLINE_ALPINE_SMP_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_smp=1a";
 static LINUX_CMDLINE_ALPINE_SMP_1B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_smp=1b";
+static LINUX_CMDLINE_ALPINE_CLIP_A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_clip=a";
+static LINUX_CMDLINE_ALPINE_CLIP_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_clip=b";
+
+/// Bounded 4 KiB `dom0` global staging clipboard (one-shot Qubes semantics, card 27.1).
+struct GlobalClipboard {
+    source_dom_id: Option<u32>,
+    len: usize,
+    data: [u8; hv_abi::CLIPBOARD_MAX],
+}
+
+static mut GLOBAL_CLIP: GlobalClipboard = GlobalClipboard {
+    source_dom_id: None,
+    len: 0,
+    data: [0u8; hv_abi::CLIPBOARD_MAX],
+};
+
+impl GlobalClipboard {
+    /// Pull `dom_id`'s staged clipboard via `Hc::DomClipboard(CLIP_PULL)` (enforcing
+    /// `CAP_CLIPBOARD_OUT`). Leaves `GLOBAL_CLIP` untouched if denied.
+    fn copy_from(dom_id: u32) -> Result<usize, CmdError> {
+        let n = hc4(
+            Hc::DomClipboard,
+            hv_abi::CLIP_PULL,
+            u64::from(dom_id),
+            DIRTYMAP_GPA,
+            hv_abi::CLIPBOARD_MAX as u64,
+        );
+        if n < 0 {
+            return Err(errmsg(n));
+        }
+        let len = (n as usize).min(hv_abi::CLIPBOARD_MAX);
+        // SAFETY: single-threaded dom0 exclusively accesses `GLOBAL_CLIP` and `DIRTYMAP_GPA`.
+        unsafe {
+            let gc = &mut *(&raw mut GLOBAL_CLIP);
+            if len > 0 {
+                core::ptr::copy_nonoverlapping(
+                    DIRTYMAP_GPA as *const u8,
+                    gc.data.as_mut_ptr(),
+                    len,
+                );
+            }
+            gc.source_dom_id = if len > 0 { Some(dom_id) } else { None };
+            gc.len = len;
+        }
+        let _ = hc3(
+            Hc::DomClipboard,
+            hv_abi::CLIP_BAR_SET,
+            u64::from(dom_id),
+            len as u64,
+        );
+        Ok(len)
+    }
+
+    /// Push `GLOBAL_CLIP` into `dom_id` via `Hc::DomClipboard(CLIP_PUSH)` (enforcing
+    /// `CAP_CLIPBOARD_IN`). Preserves `GLOBAL_CLIP` if denied; clears it on success (one-shot).
+    fn paste_to(dom_id: u32) -> Result<usize, CmdError> {
+        // SAFETY: single-threaded dom0 exclusively accesses `GLOBAL_CLIP` and `DIRTYMAP_GPA`.
+        let len = unsafe {
+            let gc = &*(&raw const GLOBAL_CLIP);
+            if gc.len == 0 {
+                return Ok(0);
+            }
+            core::ptr::copy_nonoverlapping(gc.data.as_ptr(), DIRTYMAP_GPA as *mut u8, gc.len);
+            gc.len
+        };
+        let n = hc4(
+            Hc::DomClipboard,
+            hv_abi::CLIP_PUSH,
+            u64::from(dom_id),
+            DIRTYMAP_GPA,
+            len as u64,
+        );
+        if n < 0 {
+            return Err(errmsg(n));
+        }
+        // One-shot Qubes semantics: clear global clipboard and status-bar indicator after paste.
+        // SAFETY: single-threaded dom0 exclusively accesses `GLOBAL_CLIP`.
+        unsafe {
+            let gc = &mut *(&raw mut GLOBAL_CLIP);
+            gc.source_dom_id = None;
+            gc.len = 0;
+        }
+        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
+        Ok(n as usize)
+    }
+
+    fn staged() -> (Option<u32>, usize) {
+        // SAFETY: single-threaded dom0 exclusively accesses `GLOBAL_CLIP`.
+        unsafe {
+            let gc = &*(&raw const GLOBAL_CLIP);
+            (gc.source_dom_id, gc.len)
+        }
+    }
+}
 
 static LINUX_CMDLINE_ALPINE_DESK_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=1a";
 static LINUX_CMDLINE_ALPINE_DESK_1B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=1b";
@@ -1036,6 +1130,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "sec-cap-test",
         usage: "sec-cap-test",
         help: "revoke CAP_GRANT_OFFER on a domain, verify GrantOffer fails with -EPERM + audit log, restore and verify success (HVOS_SEC_CAP_OK)",
+    },
+    CmdSpec {
+        name: "vm-clipboard-test",
+        usage: "vm-clipboard-test",
+        help: "verify dom0-mediated secure clipboard isolation, CAP_CLIPBOARD_IN denial/audit, and one-shot paste between Alpine domA and domB (HVOS_CLIPBOARD_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -5322,6 +5421,153 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-clipboard-test` (card 27.1): boot Alpine `domA` (`CAP_ALL`) and `domB` (initially
+    /// `CAP_CLIPBOARD_IN` revoked), stage a secret in `domA`, verify `domB` cannot read it
+    /// directly, pull into `dom0` `GlobalClipboard`, verify paste to `domB` is denied + audited
+    /// while `CAP_CLIPBOARD_IN` is revoked, restore `CAP_CLIPBOARD_IN`, paste one-shot into
+    /// `domB`, verify `domB` receives the exact payload and `GlobalClipboard` clears, and tear
+    /// down with zero leaked frames (`HVOS_CLIPBOARD_OK`).
+    fn vm_clipboard_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let id_a = Self::spawn_linux_guest_sized(
+            b"clipA",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_CLIP_A,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        )?;
+        let id_b = match Self::spawn_linux_guest_sized(
+            b"clipB",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_CLIP_B,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                hc(Hc::DomDestroy, id_a as u64, 0);
+                return Err(e);
+            }
+        };
+
+        let run_res = (|| -> Result<usize, CmdError> {
+            // Revoke CAP_CLIPBOARD_IN on domB before running.
+            let revoked = hv_abi::CAP_ALL & !hv_abi::CAP_CLIPBOARD_IN;
+            let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id_b as u64, revoked);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let mut copied = false;
+            let mut pasted_bytes = 0usize;
+            for _ in 0..4000u32 {
+                let a_dead = Self::is_dying(id_a)?;
+                let b_dead = Self::is_dying(id_b)?;
+                if !a_dead {
+                    let r = hc(Hc::DomUnpause, id_a as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                } else if !copied
+                    && hc4(
+                        Hc::DomClipboard,
+                        hv_abi::CLIP_PULL,
+                        id_b as u64,
+                        DIRTYMAP_GPA,
+                        16,
+                    ) == 7
+                    // SAFETY: DIRTYMAP_GPA holds 7 bytes just written by CLIP_PULL.
+                    && unsafe { core::slice::from_raw_parts(DIRTYMAP_GPA as *const u8, 7) }
+                        == b"B_READY"
+                {
+                    // domA staged its secret and domB verified initial isolation (`B_READY`).
+                    let len = GlobalClipboard::copy_from(id_a as u32)?;
+                    if len != 20 || GlobalClipboard::staged() != (Some(id_a as u32), 20) {
+                        return Err(CmdError::Msg("vm-clipboard-test: unexpected staged length"));
+                    }
+                    // Attempt paste into domB while CAP_CLIPBOARD_IN is revoked: MUST be denied!
+                    if GlobalClipboard::paste_to(id_b as u32).is_ok() {
+                        return Err(CmdError::Msg(
+                            "vm-clipboard-test: paste succeeded despite revoked CAP_CLIPBOARD_IN",
+                        ));
+                    }
+                    // GlobalClipboard must be preserved on denied paste.
+                    if GlobalClipboard::staged() != (Some(id_a as u32), 20) {
+                        return Err(CmdError::Msg(
+                            "vm-clipboard-test: GlobalClipboard cleared on denied paste",
+                        ));
+                    }
+                    // Verify audit entry recorded for domB / CAP_CLIPBOARD_IN.
+                    let an = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+                    if an < 1 {
+                        return Err(CmdError::Msg(
+                            "vm-clipboard-test: missing sec-audit entry for CAP_CLIPBOARD_IN",
+                        ));
+                    }
+                    // SAFETY: DIRTYMAP_GPA holds `an >= 1` `SecAuditEntry` structs.
+                    let entry = unsafe {
+                        core::ptr::read_volatile(DIRTYMAP_GPA as *const hv_abi::SecAuditEntry)
+                    };
+                    if entry.dom_id != id_b as u32
+                        || entry.op_code != Hc::DomClipboard as u32
+                        || entry.missing_cap != hv_abi::CAP_CLIPBOARD_IN
+                    {
+                        return Err(CmdError::Msg("vm-clipboard-test: sec-audit entry mismatch"));
+                    }
+                    // Restore CAP_CLIPBOARD_IN on domB and perform one-shot paste.
+                    let r = hc3(
+                        Hc::DomSetCaps,
+                        hv_abi::CAPS_SET,
+                        id_b as u64,
+                        hv_abi::CAP_ALL,
+                    );
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                    pasted_bytes = GlobalClipboard::paste_to(id_b as u32)?;
+                    if pasted_bytes != 20 || GlobalClipboard::staged() != (None, 0) {
+                        return Err(CmdError::Msg(
+                            "vm-clipboard-test: one-shot paste failed or did not clear GlobalClipboard",
+                        ));
+                    }
+                    copied = true;
+                }
+                if !b_dead {
+                    let r = hc(Hc::DomUnpause, id_b as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                if a_dead && b_dead && copied {
+                    return Ok(pasted_bytes);
+                }
+            }
+            Err(CmdError::Msg("vm-clipboard-test: timed out"))
+        })();
+
+        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
+        let d1 = hc(Hc::DomDestroy, id_a as u64, 0);
+        let d2 = hc(Hc::DomDestroy, id_b as u64, 0);
+        let bytes = run_res?;
+        if d1 < 0 {
+            return Err(errmsg(d1));
+        }
+        if d2 < 0 {
+            return Err(errmsg(d2));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_CLIPBOARD_OK src={id_a} dst={id_b} bytes={bytes} denied_audit=1"
+        );
+        Ok(())
+    }
+
     fn run_alpine_workstation_test(
         ids: &mut [i64; 2],
         fab: &mut NetFabric,
@@ -7037,6 +7283,18 @@ impl HidBridge {
                 self.focus_slot(next)?;
             }
             KeyAction::Exit => self.exit = true,
+            KeyAction::ClipCopy => {
+                self.hotkeys += 1;
+                if let Some(slot) = self.focus {
+                    let _ = GlobalClipboard::copy_from(self.win[slot].0 as u32);
+                }
+            }
+            KeyAction::ClipPaste => {
+                self.hotkeys += 1;
+                if let Some(slot) = self.focus {
+                    let _ = GlobalClipboard::paste_to(self.win[slot].0 as u32);
+                }
+            }
             KeyAction::Swallow => {}
         }
         Ok(())
@@ -7243,10 +7501,12 @@ impl Backend for Dom0Backend {
             "pci-ls" => self.pci_ls(args, out),
             "virtio-test" => self.virtio_test(args, out),
             "sys-info" | "mem" | "smp-probe" | "vm-smp-test" | "sec-audit" | "sec-cap-test"
+            | "vm-clipboard-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
             }
+            "vm-clipboard-test" => self.vm_clipboard_test(out),
             "sec-audit" => {
                 let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
                 if n < 0 {

@@ -88,6 +88,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::SmpInfo) => smp_info(hhdm, dom),
         Some(Hc::DomSmpRun) => dom_smp_run(hhdm, dom),
         Some(Hc::DomSetCaps) => dom_set_caps(hhdm, dom),
+        Some(Hc::DomClipboard) => dom_clipboard(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
@@ -275,6 +276,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::SmpInfo
             | Hc::DomSmpRun
             | Hc::DomSetCaps
+            | Hc::DomClipboard
     )
 }
 
@@ -577,9 +579,17 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 right: id(dom.vcpu.regs.rdx),
                 focused: crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed),
             };
-            crate::fb::with_host_fb(|fb| fb.map(|fb| gpu2d::render_status_bar(fb, &st)))
-                .map(u64::from)
-                .ok_or(Errno::NoEnt)
+            let packed = CLIP_BAR_INFO.load(Ordering::Relaxed);
+            let clip = if (packed & 0xFFFF_FFFF) > 0 {
+                Some(((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32))
+            } else {
+                None
+            };
+            crate::fb::with_host_fb(|fb| {
+                fb.map(|fb| gpu2d::render_status_bar_with_clip(fb, &st, clip))
+            })
+            .map(u64::from)
+            .ok_or(Errno::NoEnt)
         }
         hv_abi::FOCUS_FB_SUM => {
             let y0 = u32::try_from(dom.vcpu.regs.rdi).map_err(|_| Errno::Inval)?;
@@ -1119,6 +1129,71 @@ fn dom_load_linux(hhdm: u64, dom: &mut Domain) -> HvResult {
 
 /// Timer-preempted slices a child may use per `DomUnpause` before control returns to the caller.
 const UNPAUSE_PREEMPT_BUDGET: u32 = 16;
+
+/// Status-bar clipboard indicator: `(source_dom_id << 32) | byte_len`, `0` when empty.
+static CLIP_BAR_INFO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `DomClipboard` (card 27.1): `rdi = op` (`CLIP_PULL`/`CLIP_PUSH`/`CLIP_BAR_SET`), `rsi = dom_id`,
+/// `rdx = dom0_buf_gpa` (or byte len for `CLIP_BAR_SET`), `r10 = len`. Dom0-only.
+fn dom_clipboard(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let id_raw = dom.vcpu.regs.rsi;
+    let arg = dom.vcpu.regs.rdx;
+    let len_arg = dom.vcpu.regs.r10;
+    match op {
+        hv_abi::CLIP_PULL => {
+            let id = domid_arg(id_raw)?;
+            let mut buf = [0u8; hv_abi::CLIPBOARD_MAX];
+            let n = {
+                let t = TABLE.lock();
+                let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+                if d.caps & hv_abi::CAP_CLIPBOARD_OUT == 0 {
+                    drop(t);
+                    audit_deny(id, Hc::DomClipboard as u32, hv_abi::CAP_CLIPBOARD_OUT);
+                    return Err(Errno::Perm);
+                }
+                let n = d.virtio.vsock.clip_out.len().min(hv_abi::CLIPBOARD_MAX);
+                buf[..n].copy_from_slice(&d.virtio.vsock.clip_out[..n]);
+                n
+            };
+            if n > 0 {
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, &buf[..n])
+                    .map_err(|_| Errno::Fault)?;
+            }
+            Ok(n as u64)
+        }
+        hv_abi::CLIP_PUSH => {
+            let id = domid_arg(id_raw)?;
+            let n = usize::try_from(len_arg).map_err(|_| Errno::Inval)?;
+            if n > hv_abi::CLIPBOARD_MAX {
+                return Err(Errno::Inval);
+            }
+            let mut buf = [0u8; hv_abi::CLIPBOARD_MAX];
+            if n > 0 {
+                gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, arg, &mut buf[..n])
+                    .map_err(|_| Errno::Fault)?;
+            }
+            let mut t = TABLE.lock();
+            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            if d.caps & hv_abi::CAP_CLIPBOARD_IN == 0 {
+                drop(t);
+                audit_deny(id, Hc::DomClipboard as u32, hv_abi::CAP_CLIPBOARD_IN);
+                return Err(Errno::Perm);
+            }
+            d.virtio.vsock.clip_in.clear();
+            d.virtio.vsock.clip_in.extend_from_slice(&buf[..n]);
+            Ok(n as u64)
+        }
+        hv_abi::CLIP_BAR_SET => {
+            let src_id = id_raw & 0xFFFF_FFFF;
+            let bytes = arg.min(hv_abi::CLIPBOARD_MAX as u64);
+            let packed = if bytes > 0 { (src_id << 32) | bytes } else { 0 };
+            CLIP_BAR_INFO.store(packed, Ordering::Relaxed);
+            Ok(0)
+        }
+        _ => Err(Errno::Inval),
+    }
+}
 
 /// Bounded kernel security audit ring buffer (card 27.0).
 struct SecAuditRing {

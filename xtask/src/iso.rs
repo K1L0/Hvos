@@ -1866,6 +1866,73 @@ __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n and $-16,%rsp\n call probe_mai
 void probe_main_entry(void) { probe_main(); for (;;) {} }
 "#;
 
+/// Guest-side vsock clipboard helper (`/bin/hvos-clip`, card 27.1): connects to host CID 2,
+/// port 1235 (`VSOCK_PORT_CLIPBOARD`). `hvos-clip put <text>` stages `<text>` into this domain's
+/// isolated `clip_out` buffer; `hvos-clip get` reads any `dom0`-pasted bytes from `clip_in`.
+const HVOS_CLIP_C: &str = r#"#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <linux/vm_sockets.h>
+static int read_exact(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+int main(int argc, char **argv) {
+    struct sockaddr_vm a;
+    int fd;
+    if (argc < 2) return 2;
+    alarm(20);
+    fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    memset(&a, 0, sizeof a);
+    a.svm_family = AF_VSOCK;
+    a.svm_cid = VMADDR_CID_HOST;
+    a.svm_port = 1235;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) return 1;
+    if (strcmp(argv[1], "put") == 0 && argc >= 3) {
+        char req[4104];
+        size_t len = strlen(argv[2]);
+        if (len > 4096) len = 4096;
+        memcpy(req, "PUT ", 4);
+        memcpy(req + 4, argv[2], len);
+        if (write(fd, req, 4 + len) != (ssize_t)(4 + len)) return 1;
+        char ack[3];
+        if (read_exact(fd, ack, 3) < 0) return 1;
+        return memcmp(ack, "OK\n", 3) == 0 ? 0 : 1;
+    } else if (strcmp(argv[1], "get") == 0) {
+        uint8_t hdr[2];
+        char buf[4096];
+        if (write(fd, "GET", 3) != 3) return 1;
+        if (read_exact(fd, hdr, 2) < 0) return 1;
+        size_t len = (size_t)hdr[0] | ((size_t)hdr[1] << 8);
+        if (len > 4096) len = 4096;
+        if (len > 0) {
+            if (read_exact(fd, buf, len) < 0) return 1;
+            (void)write(1, buf, len);
+        }
+        return 0;
+    }
+    return 2;
+}
+"#;
+
+/// Compile [`HVOS_CLIP_C`] into `target/linux-guest/hvos-clip` and return the ELF bytes.
+fn build_hvos_clip() -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/hvos-clip.c");
+    let bin = format!("{LINUX_GUEST_DIR}/hvos-clip");
+    fs::write(&src, HVOS_CLIP_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    run_cmd("gcc", &["-static", "-Os", "-s", "-o", &bin, &src])?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
+
 /// Compile [`VSOCK_PING_C`] into `target/linux-guest/vsock-ping` and return the ELF bytes.
 fn build_vsock_ping() -> Result<Vec<u8>, String> {
     let src = format!("{LINUX_GUEST_DIR}/vsock-ping.c");
@@ -2823,6 +2890,40 @@ HVOS_EOF
     sync
     exec poweroff -f
     ;;
+  *" hvos_alpine_clip=a "*)
+    # Card 27.1 (domA): stage secret clipboard text on vsock port 1235 and power off.
+    if /bin/hvos-clip put HVOS_SECRET_CLIP_271; then
+      echo HVOS_CLIP_A_STAGED
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_CLIP_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_alpine_clip=b "*)
+    # Card 27.1 (domB): verify clipboard is initially isolated (empty), then wait for dom0 paste.
+    init_got=$(/bin/hvos-clip get 2>/dev/null)
+    if [ -n "$init_got" ]; then
+      echo "clip-b: isolation broken got=$init_got"
+      echo HVOS_CLIP_GUEST_FAIL
+      exec sleep 3600
+    fi
+    echo HVOS_CLIP_B_ISOLATED
+    /bin/hvos-clip put B_READY || { echo HVOS_CLIP_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    while [ $i -lt 45 ]; do
+      got=$(/bin/hvos-clip get 2>/dev/null)
+      if [ "$got" = "HVOS_SECRET_CLIP_271" ]; then
+        echo HVOS_CLIP_B_RECEIVED
+        sync
+        exec poweroff -f
+      fi
+      i=$((i + 1))
+      sleep 1
+    done
+    echo HVOS_CLIP_GUEST_FAIL
+    exec sleep 3600
+    ;;
   *" hvos_alpine_clock=1 "*)
     # Card 25.0: verify /etc/ssl/certs/ca-certificates.crt is non-empty and wall-clock
     # year (synced from host UTC via hvos_epoch=) is >= 2026.
@@ -3211,6 +3312,8 @@ fn build_alpine_rootfs_in(
     };
     let fbterm = build_gfx_demo("hvos-fbterm", FBTERM_C)?;
     inject("bin/hvos-fbterm", &fbterm, 0o755)?;
+    let clip = build_hvos_clip()?;
+    inject("bin/hvos-clip", &clip, 0o755)?;
     inject("sbin/init", alpine_init()?.as_bytes(), 0o755)?;
     inject("etc/resolv.conf", ALPINE_RESOLV_CONF.as_bytes(), 0o644)?;
     inject(

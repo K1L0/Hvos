@@ -112,6 +112,9 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
   - `F2`: focus right pane (`domB`).
   - `Alt+Tab`: cycle focus between panes.
   - **Mouse click**: clicking inside a pane focuses it and forwards pointer coordinates.
+- **Secure Clipboard (`dom0`-mediated)**:
+  - `Ctrl+Shift+C`: pull the focused domain's staged clipboard (`hvos-clip put`) into `dom0`'s 4 KiB `GlobalClipboard` (enforcing `CAP_CLIPBOARD_OUT` and displaying `[CLIP: dom<id> <len>B]` on the status bar).
+  - `Ctrl+Shift+V`: push `dom0`'s `GlobalClipboard` one-shot into the focused domain (enforcing `CAP_CLIPBOARD_IN` and clearing `GlobalClipboard` + the status-bar badge).
 - **Detach & Exit Keys**:
   - `Ctrl+Alt+Q`: exit the live graphical desktop loop back to `dom0>` (never forwarded to guests).
   - `Ctrl-]`: detach from `vm-linux-live` back to `dom0>`.
@@ -131,6 +134,7 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `vm-smp-test`: spawn two CPU-bound flat domains concurrently across distinct AP cores via `Hc::DomSmpRun`, verify distinct host APIC IDs, and tear down cleanly (`HVOS_VM_SMP_OK`).
 - `sec-audit`: display denied capability/policy events from the kernel security audit ring buffer (`Hc::DomSetCaps` `CAPS_AUDIT_READ`).
 - `sec-cap-test`: revoke `CAP_GRANT_OFFER` on a guest domain, verify `GrantOffer` returns `-EPERM` and emits a `sec-audit` entry, restore `CAP_ALL` and verify `GrantOffer` succeeds (`HVOS_SEC_CAP_OK`).
+- `vm-clipboard-test`: boot Alpine `domA` and `domB`, verify `domB` cannot read `domA`'s clipboard directly, verify `CAP_CLIPBOARD_IN` denial + `sec-audit`, restore capability, paste one-shot via `dom0` `GlobalClipboard`, and tear down cleanly (`HVOS_CLIPBOARD_OK`).
 - `mem`: print free and total 4 KiB physical frames.
 - `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
 - `pci-ls`: list PCI bus 0 devices visible to `dom0`.

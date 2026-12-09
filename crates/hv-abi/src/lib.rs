@@ -46,6 +46,7 @@ pub enum Hc {
     SmpInfo = 41,
     DomSmpRun = 42,
     DomSetCaps = 43,
+    DomClipboard = 44,
 }
 
 impl Hc {
@@ -83,6 +84,7 @@ impl Hc {
             41 => Self::SmpInfo,
             42 => Self::DomSmpRun,
             43 => Self::DomSetCaps,
+            44 => Self::DomClipboard,
             _ => return None,
         })
     }
@@ -487,6 +489,18 @@ pub struct SecAuditEntry {
     pub missing_cap: u64,
 }
 
+/// Maximum clipboard payload size in bytes (4 KiB).
+pub const CLIPBOARD_MAX: usize = 4096;
+/// `Hc::DomClipboard` (`rdi`) op: pull domain `rsi`'s staged `clip_out` buffer into `dom0` GPA
+/// `rdx` (checking `CAP_CLIPBOARD_OUT`). Returns byte count copied.
+pub const CLIP_PULL: u64 = 0;
+/// `Hc::DomClipboard` (`rdi`) op: push `r10` bytes from `dom0` GPA `rdx` into domain `rsi`'s
+/// `clip_in` buffer (checking `CAP_CLIPBOARD_IN`). Returns byte count pushed.
+pub const CLIP_PUSH: u64 = 1;
+/// `Hc::DomClipboard` (`rdi`) op: update the status bar `[CLIP: dom<rsi> <rdx>B]` indicator
+/// (`rdx = 0` clears the indicator).
+pub const CLIP_BAR_SET: u64 = 2;
+
 #[cfg(test)]
 mod linux_abi_tests {
     use super::*;
@@ -519,7 +533,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomSmpRun as u64, 42);
         assert_eq!(Hc::from_u64(43), Some(Hc::DomSetCaps));
         assert_eq!(Hc::DomSetCaps as u64, 43);
-        assert_eq!(Hc::from_u64(44), None);
+        assert_eq!(Hc::from_u64(44), Some(Hc::DomClipboard));
+        assert_eq!(Hc::DomClipboard as u64, 44);
+        assert_eq!(Hc::from_u64(45), None);
         assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
@@ -540,7 +556,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostNetIo as u64, 37);
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
-        assert_eq!(Hc::from_u64(44), None);
+        assert_eq!(Hc::from_u64(45), None);
     }
 
     #[test]

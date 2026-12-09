@@ -261,16 +261,21 @@ pub enum KeyAction {
     Cycle,
     /// `Ctrl+Alt+Q`: leave the live desktop; the Q make/break never reach a guest.
     Exit,
+    /// `Ctrl+Shift+C`: pull focused domain's clipboard into `dom0` global staging buffer.
+    ClipCopy,
+    /// `Ctrl+Shift+V`: push `dom0` global staging clipboard into focused domain (one-shot).
+    ClipPaste,
     /// The release of a hotkey that was handled by dom0; dropped.
     Swallow,
 }
 
-/// Global hotkey interception. `F1`/`F2` and `Alt+Tab` are consumed together with their
-/// releases, so guests never see them.
+/// Global hotkey interception. `F1`/`F2`, `Alt+Tab`, `Ctrl+Alt+Q`, and `Ctrl+Shift+C/V` are
+/// consumed together with their releases, so guests never see them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Hotkeys {
     alt: u8,
     ctrl: u8,
+    shift: u8,
     swallowed: u128,
 }
 
@@ -279,17 +284,24 @@ impl Hotkeys {
         Self {
             alt: 0,
             ctrl: 0,
+            shift: 0,
             swallowed: 0,
         }
     }
 
     pub fn on_key(&mut self, ev: KeyEvent) -> KeyAction {
+        const KEY_LEFTSHIFT: u16 = 42;
+        const KEY_RIGHTSHIFT: u16 = 54;
+        const KEY_C: u16 = 46;
+        const KEY_V: u16 = 47;
         let bit = if ev.code < 128 { 1u128 << ev.code } else { 0 };
         match ev.code {
             KEY_LEFTALT => self.alt = (self.alt & !1) | u8::from(ev.down),
             KEY_RIGHTALT => self.alt = (self.alt & !2) | (u8::from(ev.down) << 1),
             KEY_LEFTCTRL => self.ctrl = (self.ctrl & !1) | u8::from(ev.down),
             KEY_RIGHTCTRL => self.ctrl = (self.ctrl & !2) | (u8::from(ev.down) << 1),
+            KEY_LEFTSHIFT => self.shift = (self.shift & !1) | u8::from(ev.down),
+            KEY_RIGHTSHIFT => self.shift = (self.shift & !2) | (u8::from(ev.down) << 1),
             _ => {}
         }
         if !ev.down {
@@ -304,6 +316,8 @@ impl Hotkeys {
             KEY_F2 => KeyAction::Focus(1),
             KEY_TAB if self.alt != 0 => KeyAction::Cycle,
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
+            KEY_C if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipCopy,
+            KEY_V if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipPaste,
             _ => return KeyAction::Forward(ev),
         };
         self.swallowed |= bit;

@@ -849,6 +849,16 @@ impl Line {
 /// badge per pane (`[F1] d2: left`) with a trust-domain swatch; the focused badge gets a bright
 /// outline, a brighter swatch and white text.
 pub fn render_status_bar(fb: &mut HostFb, st: &BarState) -> u32 {
+    render_status_bar_with_clip(fb, st, None)
+}
+
+/// Render the top status bar, optionally showing a `[CLIP: dom<id> <len>B]` badge on the right
+/// when `dom0`'s global staging clipboard holds data (card 27.1).
+pub fn render_status_bar_with_clip(
+    fb: &mut HostFb,
+    st: &BarState,
+    clip: Option<(u32, u32)>,
+) -> u32 {
     let width = fb.width;
     let mut p = BarPainter { fb, written: 0 };
     p.rect(0, 0, width, BAR_H, BAR_BG);
@@ -891,6 +901,21 @@ pub fn render_status_bar(fb: &mut HostFb, st: &BarState) -> u32 {
         if focused {
             p.outline(x, 4, w, 28, 2, rgb_focus);
         }
+    }
+    if let Some((src_id, bytes)) = clip
+        && bytes > 0
+    {
+        let mut l = Line::new();
+        l.s(b"[CLIP: dom");
+        l.num(src_id);
+        l.s(b" ");
+        l.num(bytes);
+        l.s(b"B]");
+        let w = 16 + l.len as u32 * FONT_W;
+        let x = width.saturating_sub(w + 12);
+        p.rect(x, 4, w, 28, BAR_BADGE_BG);
+        p.text(x + 8, 10, l.bytes(), BAR_TEXT);
+        p.outline(x, 4, w, 28, 2, 0x00F5_9E0B);
     }
     p.written
 }

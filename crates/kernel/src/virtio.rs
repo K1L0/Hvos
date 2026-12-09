@@ -440,6 +440,8 @@ impl BlkMem for GuestRam<'_> {
 
 /// Host CID (virtio-vsock spec 5.10.2): the echo service lives here.
 pub const VSOCK_HOST_CID: u64 = 2;
+/// Host vsock port for per-domain isolated clipboard staging (`PUT <bytes>` / `GET`, card 27.1).
+const VSOCK_PORT_CLIPBOARD: u32 = 1235;
 /// CID reported to the guest in the device config space.
 pub const VSOCK_GUEST_CID: u64 = 3;
 /// Receive buffer space advertised to the guest (`buf_alloc`).
@@ -481,6 +483,10 @@ pub struct VirtioVsock {
     pending: VecDeque<Vec<u8>>,
     /// Payload bytes received from the guest (the host's `fwd_cnt`).
     fwd_cnt: u32,
+    /// Per-domain local clipboard staged by this guest (`PUT <bytes>` on vsock port 1235).
+    pub clip_out: Vec<u8>,
+    /// Per-domain paste buffer written exclusively by `dom0` (`Hc::DomClipboard` `CLIP_PUSH`).
+    pub clip_in: Vec<u8>,
 }
 
 impl VirtioVsock {
@@ -489,6 +495,8 @@ impl VirtioVsock {
             regs: Regs::new(),
             pending: VecDeque::new(),
             fwd_cnt: 0,
+            clip_out: Vec::new(),
+            clip_in: Vec::new(),
         }
     }
 
@@ -594,11 +602,35 @@ impl VirtioVsock {
             return;
         }
         match op {
-            VSOCK_OP_REQUEST => self.queue_reply(hdr, VSOCK_OP_RESPONSE, &[]),
+            VSOCK_OP_REQUEST => {
+                self.fwd_cnt = 0;
+                self.queue_reply(hdr, VSOCK_OP_RESPONSE, &[]);
+            }
             VSOCK_OP_RW => {
                 let n = (le32(hdr, 24) as usize).min(pkt.len() - VSOCK_HDR);
                 self.fwd_cnt = self.fwd_cnt.wrapping_add(n as u32);
-                self.queue_reply(hdr, VSOCK_OP_RW, &pkt[VSOCK_HDR..VSOCK_HDR + n]);
+                let data = &pkt[VSOCK_HDR..VSOCK_HDR + n];
+                let dst_port = le32(hdr, 20);
+                if dst_port == VSOCK_PORT_CLIPBOARD {
+                    if data.starts_with(b"PUT ") {
+                        let body = &data[4..];
+                        let take = body.len().min(hv_abi::CLIPBOARD_MAX);
+                        self.clip_out.clear();
+                        self.clip_out.extend_from_slice(&body[..take]);
+                        self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
+                    } else if data.starts_with(b"GET") {
+                        let len = self.clip_in.len().min(hv_abi::CLIPBOARD_MAX) as u16;
+                        let mut resp = Vec::with_capacity(2 + usize::from(len));
+                        resp.extend_from_slice(&len.to_le_bytes());
+                        resp.extend_from_slice(&self.clip_in[..usize::from(len)]);
+                        self.clip_in.clear();
+                        self.queue_reply(hdr, VSOCK_OP_RW, &resp);
+                    } else {
+                        self.queue_reply(hdr, VSOCK_OP_RW, b"ERR\n");
+                    }
+                } else {
+                    self.queue_reply(hdr, VSOCK_OP_RW, data);
+                }
             }
             VSOCK_OP_CREDIT_REQUEST => self.queue_reply(hdr, VSOCK_OP_CREDIT_UPDATE, &[]),
             VSOCK_OP_SHUTDOWN => self.queue_reply(hdr, VSOCK_OP_RST, &[]),

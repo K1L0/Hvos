@@ -205,3 +205,7 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
   - `CAPS_AUDIT_READ = 2`: copies up to `SEC_AUDIT_MAX` (64) `SecAuditEntry` (32 B: `seq`, `tsc`, `dom_id`, `op_code`, `missing_cap`) records to `dom0` GPA `rdx`, returns entry count.
   - `CAPS_AUDIT_CLEAR = 3`: clears the audit ring buffer.
 - `Hc::GrantOffer` checks `CAP_GRANT_OFFER`, returning `-EPERM` and logging to `SEC_AUDIT` when cleared. `NetSwitch` enforces `PORT_CAP_NET_WAN` / `PORT_CAP_NET_PEER` per port.
+- `Hc::DomClipboard = 44` (dom0-only, card 27.1): `rdi = op`, `rsi = dom_id`, `rdx = dom0_buf_gpa` (or len for `CLIP_BAR_SET`), `r10 = len` (<= `CLIPBOARD_MAX = 4096`):
+  - `CLIP_PULL = 0`: checks `CAP_CLIPBOARD_OUT` on `dom_id` (denies with `-EPERM` + audit log if cleared); copies guest's `virtio-vsock` port `1235` `clip_out` buffer to `dom0` GPA `rdx` and returns byte count.
+  - `CLIP_PUSH = 1`: checks `CAP_CLIPBOARD_IN` on `dom_id` (denies with `-EPERM` + audit log if cleared); copies `r10` bytes from `dom0` GPA `rdx` into guest's `clip_in` buffer and returns byte count.
+  - `CLIP_BAR_SET = 2`: sets/clears the status-bar `[CLIP: dom<id> <len>B]` indicator rendered by `FOCUS_DRAW_BAR`.
