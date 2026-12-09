@@ -110,6 +110,27 @@ pub fn probe() -> Result<SvmCaps, SvmError> {
     })
 }
 
+/// Enable SVM on the calling CPU using an already-allocated, zeroed 4 KiB `hsave_pa` frame.
+pub fn enable_with_hsave(hsave_pa: u64) -> Result<(), SvmError> {
+    let efer = unsafe {
+        // SAFETY: EFER (0xC0000080) is a valid, readable MSR on x86_64.
+        cpu::rdmsr(MSR_EFER)
+    };
+    if efer & EFER_SVME != 0 {
+        return Err(SvmError::AlreadyEnabled);
+    }
+    unsafe {
+        // SAFETY: VM_HSAVE_PA (0xC0010117) is a valid, writable MSR on a CPU
+        // that advertises SVM (the caller probes before enabling). The value
+        // is the physical address of a zeroed 4 KiB page owned by this CPU.
+        cpu::wrmsr(MSR_VM_HSAVE_PA, hsave_pa);
+        // SAFETY: EFER (0xC0000080) is a valid, writable MSR. Setting the
+        // SVME bit is the documented way to enable SVM.
+        cpu::wrmsr(MSR_EFER, efer | EFER_SVME);
+    }
+    Ok(())
+}
+
 /// Enable SVM: program `VM_HSAVE_PA` with a zeroed frame, then set
 /// `EFER.SVME`. Returns the host-save region.
 ///
@@ -125,16 +146,7 @@ pub fn enable(src: &mut impl FrameSource) -> Result<Region, SvmError> {
         return Err(SvmError::AlreadyEnabled);
     }
     let hsave_pa = src.alloc_zeroed_frame().ok_or(SvmError::OutOfMemory)?;
-    unsafe {
-        // SAFETY: VM_HSAVE_PA (0xC0010117) is a valid, writable MSR on a CPU
-        // that advertises SVM (the caller probes before enabling). The value
-        // is the physical address of a zeroed 4 KiB page we just allocated,
-        // which is exactly what the MSR expects.
-        cpu::wrmsr(MSR_VM_HSAVE_PA, hsave_pa);
-        // SAFETY: EFER (0xC0000080) is a valid, writable MSR. Setting the
-        // SVME bit is the documented way to enable SVM.
-        cpu::wrmsr(MSR_EFER, efer | EFER_SVME);
-    }
+    enable_with_hsave(hsave_pa)?;
     Ok(Region {
         pa: hsave_pa,
         va: src.phys_to_virt(hsave_pa),

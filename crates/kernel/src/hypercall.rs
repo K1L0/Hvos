@@ -83,6 +83,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSetViewport) => dom_set_viewport(hhdm, dom),
         Some(Hc::DomGpuMode) => dom_gpu_mode(dom),
         Some(Hc::SmpInfo) => smp_info(hhdm, dom),
+        Some(Hc::DomSmpRun) => dom_smp_run(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
@@ -263,6 +264,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSetDisk
             | Hc::DomGpuMode
             | Hc::SmpInfo
+            | Hc::DomSmpRun
     )
 }
 
@@ -1091,6 +1093,48 @@ fn dom_load_linux(hhdm: u64, dom: &mut Domain) -> HvResult {
 
 /// Timer-preempted slices a child may use per `DomUnpause` before control returns to the caller.
 const UNPAUSE_PREEMPT_BUDGET: u32 = 16;
+
+/// `DomSmpRun` (card 26.1): rdi = op (`SMP_RUN_SUBMIT` / `SMP_RUN_POLL`), rsi = domid.
+/// Submits a built `Ready` domain to the SMP ready queue for concurrent AP execution, or polls
+/// completion returning the executing host CPU's Local APIC ID.
+fn dom_smp_run(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let id = domid_arg(dom.vcpu.regs.rsi)?;
+    match op {
+        hv_abi::SMP_RUN_SUBMIT => {
+            let mut child = {
+                let mut t = TABLE.lock();
+                let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
+                let d = &t.doms[pos];
+                if !d.built || d.status != Status::Ready {
+                    return Err(Errno::Inval);
+                }
+                t.doms.remove(pos)
+            };
+            child.state = hv_abi::DomState::Running;
+            crate::smp::submit_domain(hhdm, child);
+            Ok(0)
+        }
+        hv_abi::SMP_RUN_POLL => {
+            {
+                let t = TABLE.lock();
+                if let Some(d) = t.doms.iter().find(|d| d.id == id) {
+                    return if d.status != Status::Ready {
+                        Ok(d.last_apic_id as u64)
+                    } else {
+                        Err(Errno::Inval)
+                    };
+                }
+            }
+            if crate::smp::is_in_flight(id) {
+                Err(Errno::Busy)
+            } else {
+                Err(Errno::NoEnt)
+            }
+        }
+        _ => Err(Errno::Inval),
+    }
+}
 
 /// `DomUnpause`: rdi = domid. Runs the built domain until it halts or dies (a yield just
 /// continues it) or it used up its preemption budget (it then stays `Ready` and the call

@@ -53,7 +53,20 @@ pub struct Domain {
     pub xcr0: u64,
     /// Extended FPU/SSE/AVX save area (XSAVE or FXSAVE image, 64-byte aligned inside).
     fpu: alloc::vec::Vec<u8>,
+    /// Logical host CPU index that last executed this domain (`u32::MAX` = none yet).
+    pub last_cpu: u32,
+    /// Per-CPU ASID last assigned to this domain.
+    pub last_asid: u32,
+    /// Per-CPU ASID generation counter matching `last_asid`.
+    pub last_asid_gen: u32,
+    /// Host Local APIC ID of the physical core that last executed this domain.
+    pub last_apic_id: u32,
 }
+
+// SAFETY: a `Domain` is exclusively owned by one CPU at a time (either in `TABLE`, in
+// `smp::SMP_READY_QUEUE`, or actively executing on a single core), so its internal raw
+// VMCB/NPT pointers are never aliased across cores.
+unsafe impl Send for Domain {}
 
 /// Fresh save area: init-state image (FCW 0x37F, MXCSR 0x1F80, XSTATE_BV 0) plus alignment slack.
 fn new_fpu_area() -> alloc::vec::Vec<u8> {
@@ -87,11 +100,11 @@ pub struct DomTable {
     pub next_id: u32,
 }
 
-// SAFETY: the hypervisor runs on a single CPU, so the raw pointers inside Domain are
-// never accessed concurrently.
+// SAFETY: `DomTable` is guarded by `IrqSpinLock` and each `Domain` is exclusively owned
+// by one CPU at a time.
 unsafe impl Send for DomTable {}
 
-pub static TABLE: spin::Mutex<DomTable> = spin::Mutex::new(DomTable {
+pub static TABLE: crate::smp::IrqSpinLock<DomTable> = crate::smp::IrqSpinLock::new(DomTable {
     doms: alloc::vec::Vec::new(),
     next_id: 2,
 });
@@ -174,6 +187,10 @@ impl Domain {
             ioapic: ioapic::Ioapic::new(),
             xcr0: 1,
             fpu: new_fpu_area(),
+            last_cpu: u32::MAX,
+            last_asid: 0,
+            last_asid_gen: 0,
+            last_apic_id: 0,
         }
     }
 
@@ -216,6 +233,10 @@ impl Domain {
             ioapic: ioapic::Ioapic::new(),
             xcr0: 1,
             fpu: new_fpu_area(),
+            last_cpu: u32::MAX,
+            last_asid: 0,
+            last_asid_gen: 0,
+            last_apic_id: 0,
         })
     }
 

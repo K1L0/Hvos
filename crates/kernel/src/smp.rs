@@ -7,12 +7,81 @@
 //! and IPI sequence are skipped completely so single-core boots are unaffected.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::arch::global_asm;
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use arch_x86_64::acpi::{self, MAX_CPUS};
 use arch_x86_64::cpu::{read_cr3, wrmsr};
 use arch_x86_64::lapic;
+use arch_x86_64::svm;
+
+/// Interrupt-disabling spinlock (`cli` before lock, restore `RFLAGS.IF` after unlock).
+pub struct IrqSpinLock<T> {
+    inner: spin::Mutex<T>,
+}
+
+/// RAII guard for [`IrqSpinLock`] that releases the inner spinlock before restoring `RFLAGS.IF`.
+pub struct IrqSpinGuard<'a, T> {
+    guard: ManuallyDrop<spin::MutexGuard<'a, T>>,
+    rflags: u64,
+}
+
+impl<T> IrqSpinLock<T> {
+    pub const fn new(val: T) -> Self {
+        Self {
+            inner: spin::Mutex::new(val),
+        }
+    }
+
+    pub fn lock(&self) -> IrqSpinGuard<'_, T> {
+        let rflags: u64;
+        // SAFETY: reading RFLAGS and clearing IF is permitted at CPL 0 and prevents
+        // interrupt handlers on the same CPU from deadlocking on this lock.
+        unsafe {
+            core::arch::asm!(
+                "pushfq",
+                "pop {}",
+                "cli",
+                out(reg) rflags,
+                options(nomem),
+            );
+        }
+        let guard = ManuallyDrop::new(self.inner.lock());
+        IrqSpinGuard { guard, rflags }
+    }
+}
+
+impl<T> Deref for IrqSpinGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for IrqSpinGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for IrqSpinGuard<'_, T> {
+    fn drop(&mut self) {
+        // Release the spinlock BEFORE restoring interrupts.
+        // SAFETY: `self.guard` is dropped exactly once here in `Drop`.
+        unsafe {
+            ManuallyDrop::drop(&mut self.guard);
+        }
+        if self.rflags & (1 << 9) != 0 {
+            // SAFETY: interrupts were enabled when `lock()` was entered; restoring IF is safe.
+            unsafe {
+                core::arch::asm!("sti", options(nomem, nostack));
+            }
+        }
+    }
+}
 
 const IA32_GS_BASE: u32 = 0xC000_0101;
 const TRAMPOLINE_PHYS: u64 = 0x8000;
@@ -20,13 +89,21 @@ const TRAMPOLINE_VEC: u8 = (TRAMPOLINE_PHYS >> 12) as u8;
 const TRAMPOLINE_ARGS_PHYS: u64 = 0x8F00;
 const TMP_PDPT_PHYS: u64 = 0x9000;
 const TMP_PD_PHYS: u64 = 0xA000;
-const AP_STACK_BYTES: usize = 16 * 1024;
+const AP_STACK_BYTES: usize = 64 * 1024;
 
 #[repr(C, align(64))]
 pub struct PerCpu {
+    /// Logical CPU index (`0` = BSP, `1..MAX_CPUS` = APs). Must stay at offset 0 for `gs:[0]`.
     pub cpu_id: u32,
     pub apic_id: AtomicU32,
     pub online: AtomicBool,
+    pub svm_enabled: AtomicBool,
+    pub hsave_pa: AtomicU64,
+    pub next_asid: AtomicU32,
+    pub asid_gen: AtomicU32,
+    pub timer_depth: AtomicU32,
+    pub fast_host_tick: AtomicBool,
+    pub preempted: AtomicBool,
 }
 
 impl PerCpu {
@@ -35,6 +112,13 @@ impl PerCpu {
             cpu_id,
             apic_id: AtomicU32::new(0),
             online: AtomicBool::new(false),
+            svm_enabled: AtomicBool::new(false),
+            hsave_pa: AtomicU64::new(0),
+            next_asid: AtomicU32::new(1),
+            asid_gen: AtomicU32::new(1),
+            timer_depth: AtomicU32::new(0),
+            fast_host_tick: AtomicBool::new(false),
+            preempted: AtomicBool::new(false),
         }
     }
 }
@@ -51,6 +135,10 @@ static PER_CPU: [PerCpu; MAX_CPUS] = {
 
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
 static HHDM: AtomicU64 = AtomicU64::new(0);
+static SVM_MAX_ASIDS: AtomicU32 = AtomicU32::new(2);
+static SVM_FLUSH_BY_ASID: AtomicBool = AtomicBool::new(false);
+static SMP_READY_QUEUE: IrqSpinLock<Vec<Box<crate::domain::Domain>>> = IrqSpinLock::new(Vec::new());
+static SMP_IN_FLIGHT: IrqSpinLock<Vec<u32>> = IrqSpinLock::new(Vec::new());
 
 #[repr(C)]
 struct TrampolineArgs {
@@ -168,12 +256,57 @@ extern "C" fn ap_entry_rust(cpu_id: u64) -> ! {
     unsafe {
         wrmsr(IA32_GS_BASE, gs_ptr);
     }
+    let host_xcr0 = crate::cpuid::host_xcr0();
+    if host_xcr0 != 0 {
+        // SAFETY: BSP verified XSAVE support and `host_xcr0` is a valid host XCR0 mask.
+        unsafe {
+            arch_x86_64::cpu::enable_xsave(host_xcr0);
+        }
+    }
+    let hsave_pa = PER_CPU[id].hsave_pa.load(Ordering::Acquire);
+    if hsave_pa != 0 && svm::enable_with_hsave(hsave_pa).is_ok() {
+        PER_CPU[id].svm_enabled.store(true, Ordering::Release);
+    }
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
     PER_CPU[id].online.store(true, Ordering::Release);
+    ap_scheduler_loop(hhdm)
+}
+
+/// Idle/dispatch loop executed by every online AP after bring-up.
+fn ap_scheduler_loop(hhdm: u64) -> ! {
     loop {
-        // SAFETY: AP parks in low-power HLT idle loop with interrupts disabled until Card 26.1.
+        // SAFETY: disable interrupts before checking the ready queue so a wakeup IPI
+        // cannot be lost before `sti; hlt`.
         unsafe {
-            core::arch::asm!("cli; hlt", options(nomem, nostack));
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+        let next = {
+            let mut q = SMP_READY_QUEUE.lock();
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.remove(0))
+            }
+        };
+        if let Some(mut dom) = next {
+            let id = dom.id;
+            let _ = crate::sched::run_to_end(hhdm, &mut dom, None);
+            {
+                let mut t = crate::domain::TABLE.lock();
+                t.doms.push(*dom);
+            }
+            {
+                let mut inflight = SMP_IN_FLIGHT.lock();
+                if let Some(pos) = inflight.iter().position(|&x| x == id) {
+                    inflight.remove(pos);
+                }
+            }
+        } else {
+            // SAFETY: `sti; hlt` atomically enables interrupts and halts until a wakeup IPI
+            // arrives; `cli` re-masks before looping.
+            unsafe {
+                core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+            }
         }
     }
 }
@@ -254,10 +387,29 @@ pub fn init(hhdm: u64, rsdp_addr: Option<u64>) {
         core::ptr::write_unaligned((hhdm + 0x8E5A) as *mut u64, 0x8E40u64);
     }
 
+    let svm_caps = svm::probe().ok();
+    if let Some(caps) = svm_caps {
+        SVM_MAX_ASIDS.store(caps.asids.max(2), Ordering::Release);
+        SVM_FLUSH_BY_ASID.store(caps.flush_by_asid, Ordering::Release);
+    }
+
     let mut next_cpu = 1usize;
     for &apic_id in &topo.apic_ids[..topo.count] {
         if apic_id == bsp_apic || next_cpu >= MAX_CPUS {
             continue;
+        }
+        if svm_caps.is_some() {
+            if let Some(pa) = crate::memory::FRAMES
+                .lock()
+                .as_mut()
+                .and_then(|f| f.alloc())
+            {
+                // SAFETY: `pa` is a freshly allocated 4 KiB frame reachable through `hhdm`.
+                unsafe {
+                    core::ptr::write_bytes((hhdm + pa) as *mut u8, 0, 4096);
+                }
+                PER_CPU[next_cpu].hsave_pa.store(pa, Ordering::Release);
+            }
         }
         let stack = Box::leak(alloc::vec![0u8; AP_STACK_BYTES].into_boxed_slice());
         let stack_top = (stack.as_ptr() as u64 + AP_STACK_BYTES as u64) & !0xFu64;
@@ -300,12 +452,96 @@ pub fn init(hhdm: u64, rsdp_addr: Option<u64>) {
         core::arch::asm!("invlpg [{}]", in(reg) TRAMPOLINE_PHYS, options(nostack));
     }
 
+    let svm_cpus = PER_CPU
+        .iter()
+        .filter(|c| c.svm_enabled.load(Ordering::Acquire))
+        .count();
     arch_x86_64::serial_println!(
-        "[smp] {} of {} CPUs online (bsp apic={})",
+        "[smp] {} of {} CPUs online (bsp apic={}, ap_svm={})",
         online_cpus(),
         topo.count,
-        bsp_apic
+        bsp_apic,
+        svm_cpus
     );
+}
+
+/// Record BSP's SVM host-save region and ASID capabilities once `hv::phase2` enables SVM.
+pub fn register_bsp_svm(hsave_pa: u64, max_asids: u32, flush_by_asid: bool) {
+    PER_CPU[0].hsave_pa.store(hsave_pa, Ordering::Release);
+    PER_CPU[0].svm_enabled.store(true, Ordering::Release);
+    SVM_MAX_ASIDS.store(max_asids.max(2), Ordering::Release);
+    SVM_FLUSH_BY_ASID.store(flush_by_asid, Ordering::Release);
+}
+
+/// Return the [`PerCpu`] record for the calling CPU via `gs:[0]`.
+pub fn current_cpu() -> &'static PerCpu {
+    let id: u32;
+    // SAFETY: `IA32_GS_BASE` points to `&PER_CPU[cpu_id]` on BSP and every AP,
+    // with `cpu_id: u32` at offset 0.
+    unsafe {
+        core::arch::asm!("mov {:e}, gs:[0]", out(reg) id, options(nostack, readonly, preserves_flags));
+    }
+    let idx = id as usize;
+    if idx < MAX_CPUS {
+        &PER_CPU[idx]
+    } else {
+        &PER_CPU[0]
+    }
+}
+
+/// Allocate/refresh a per-CPU ASID and TLB control word for `d` before `VMRUN`,
+/// and record the executing host CPU's APIC ID in `d.last_apic_id`.
+pub fn prepare_asid(d: &mut crate::domain::Domain) -> (u32, u32) {
+    let cpu = current_cpu();
+    let max_asids = SVM_MAX_ASIDS.load(Ordering::Relaxed).max(2);
+    let flush_by_asid = SVM_FLUSH_BY_ASID.load(Ordering::Relaxed);
+    let cur_gen = cpu.asid_gen.load(Ordering::Relaxed);
+    let tlb_ctl = if d.last_cpu == cpu.cpu_id && d.last_asid != 0 && d.last_asid_gen == cur_gen {
+        if flush_by_asid { 3 } else { 1 }
+    } else {
+        let mut asid = cpu.next_asid.fetch_add(1, Ordering::Relaxed);
+        let (asid_val, gen_val, ctl) = if asid >= max_asids {
+            cpu.next_asid.store(2, Ordering::Relaxed);
+            let new_gen = cpu.asid_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            asid = 1;
+            (asid, new_gen, 1)
+        } else {
+            (asid, cur_gen, if flush_by_asid { 3 } else { 1 })
+        };
+        d.last_cpu = cpu.cpu_id;
+        d.last_asid = asid_val;
+        d.last_asid_gen = gen_val;
+        ctl
+    };
+    d.last_apic_id = cpu.apic_id.load(Ordering::Relaxed);
+    (d.last_asid, tlb_ctl)
+}
+
+/// Submit a ready domain for concurrent execution on an idle AP (or synchronously on BSP
+/// when running single-core `-smp 1`).
+pub fn submit_domain(hhdm: u64, mut dom: crate::domain::Domain) {
+    let ap_svm_ready = PER_CPU[1..]
+        .iter()
+        .any(|c| c.online.load(Ordering::Acquire) && c.svm_enabled.load(Ordering::Acquire));
+    if !ap_svm_ready {
+        let _ = crate::sched::run_to_end(hhdm, &mut dom, None);
+        crate::domain::TABLE.lock().doms.push(dom);
+        return;
+    }
+    let id = dom.id;
+    SMP_IN_FLIGHT.lock().push(id);
+    SMP_READY_QUEUE.lock().push(Box::new(dom));
+    for cpu in &PER_CPU[1..] {
+        if cpu.online.load(Ordering::Acquire) && cpu.svm_enabled.load(Ordering::Acquire) {
+            let apic = cpu.apic_id.load(Ordering::Relaxed) as u8;
+            lapic::send_ipi(hhdm, apic, lapic::WAKEUP_VECTOR);
+        }
+    }
+}
+
+/// True if `dom_id` is currently queued or executing on an AP.
+pub fn is_in_flight(dom_id: u32) -> bool {
+    SMP_IN_FLIGHT.lock().contains(&dom_id)
 }
 
 /// Number of CPUs currently online (BSP + brought-up APs).

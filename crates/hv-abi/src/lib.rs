@@ -44,6 +44,7 @@ pub enum Hc {
     DomSetDisk = 39,
     DomGpuMode = 40,
     SmpInfo = 41,
+    DomSmpRun = 42,
 }
 
 impl Hc {
@@ -79,6 +80,7 @@ impl Hc {
             39 => Self::DomSetDisk,
             40 => Self::DomGpuMode,
             41 => Self::SmpInfo,
+            42 => Self::DomSmpRun,
             _ => return None,
         })
     }
@@ -438,6 +440,13 @@ pub struct LinuxLoadReq {
     pub disk_len: u64,
 }
 
+/// `Hc::DomSmpRun` (`rdi`) operation: submit a built `Ready` domain (`rsi = dom_id`) to the SMP
+/// ready queue so an idle Application Processor runs it concurrently.
+pub const SMP_RUN_SUBMIT: u64 = 0;
+/// `Hc::DomSmpRun` (`rdi`) operation: poll whether a submitted domain (`rsi = dom_id`) has
+/// finished; returns `Err(Again)` while running, or `Ok(last_apic_id)` once complete.
+pub const SMP_RUN_POLL: u64 = 1;
+
 #[cfg(test)]
 mod linux_abi_tests {
     use super::*;
@@ -466,7 +475,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomGpuMode as u64, 40);
         assert_eq!(Hc::from_u64(41), Some(Hc::SmpInfo));
         assert_eq!(Hc::SmpInfo as u64, 41);
-        assert_eq!(Hc::from_u64(42), None);
+        assert_eq!(Hc::from_u64(42), Some(Hc::DomSmpRun));
+        assert_eq!(Hc::DomSmpRun as u64, 42);
+        assert_eq!(Hc::from_u64(43), None);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
 
@@ -486,7 +497,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostNetIo as u64, 37);
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
-        assert_eq!(Hc::from_u64(42), None);
+        assert_eq!(Hc::from_u64(43), None);
     }
 
     #[test]

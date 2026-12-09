@@ -1014,6 +1014,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "query online CPU count and APIC IDs via Hc::SmpInfo (HVOS_SMP_OK)",
     },
     CmdSpec {
+        name: "vm-smp-test",
+        usage: "vm-smp-test",
+        help: "run two domains concurrently on distinct AP cores via Hc::DomSmpRun (HVOS_VM_SMP_OK)",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -6826,7 +6831,140 @@ impl Backend for Dom0Backend {
             "cpuid" => self.cpuid(args, out),
             "pci-ls" => self.pci_ls(args, out),
             "virtio-test" => self.virtio_test(args, out),
-            "sys-info" | "mem" | "smp-probe" if !args.is_empty() => Err(CmdError::Usage),
+            "sys-info" | "mem" | "smp-probe" | "vm-smp-test" if !args.is_empty() => {
+                Err(CmdError::Usage)
+            }
+            "vm-smp-test" => {
+                // CPU-bound flat 64-bit guest: `mov ecx, 16_000_000; dec ecx; jnz -4; cli; hlt`.
+                const SMP_WORK_CODE: [u8; 11] = [
+                    0xB9, 0x00, 0x24, 0xF4, 0x00, // mov ecx, 16_000_000
+                    0xFF, 0xC9, // dec ecx
+                    0x75, 0xFC, // jnz -4
+                    0xFA, // cli
+                    0xF4, // hlt
+                ];
+                let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+                if online < 0 {
+                    return Err(errmsg(online));
+                }
+                // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        SMP_WORK_CODE.as_ptr(),
+                        SECTOR_A_GPA as *mut u8,
+                        SMP_WORK_CODE.len(),
+                    );
+                }
+                let spawn_worker = |tag: &[u8]| -> Result<u32, CmdError> {
+                    let mut name = [0u8; 16];
+                    let l = tag.len().min(15);
+                    name[..l].copy_from_slice(&tag[..l]);
+                    let req = DomCreate {
+                        abi: ABI_VERSION,
+                        flags: 0,
+                        mem_pages: CHILD_PAGES,
+                        nr_vcpus: 1,
+                        _pad: 0,
+                        name,
+                    };
+                    // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+                    unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+                    let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+                    if id < 0 {
+                        return Err(errmsg(id));
+                    }
+                    let build = DomBuild {
+                        domid: id as u32,
+                        kind: ImageKind::Flat as u32,
+                        src_gpa: SECTOR_A_GPA,
+                        src_len: SMP_WORK_CODE.len() as u64,
+                        load_gpa: CHILD_LOAD_GPA,
+                    };
+                    // SAFETY: DOMBUILD_GPA is identity-mapped dom0 RAM reserved for this request.
+                    unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+                    let r = hc(Hc::DomBuild, DOMBUILD_GPA, 0);
+                    if r < 0 {
+                        hc(Hc::DomDestroy, id as u64, 0);
+                        return Err(errmsg(r));
+                    }
+                    Ok(id as u32)
+                };
+
+                let id_a = spawn_worker(b"smp-a")?;
+                let id_b = match spawn_worker(b"smp-b") {
+                    Ok(id) => id,
+                    Err(e) => {
+                        hc(Hc::DomDestroy, id_a as u64, 0);
+                        return Err(e);
+                    }
+                };
+
+                let r_a = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_SUBMIT, id_a as u64);
+                let r_b = if r_a >= 0 {
+                    hc(Hc::DomSmpRun, hv_abi::SMP_RUN_SUBMIT, id_b as u64)
+                } else {
+                    r_a
+                };
+
+                let mut apic_a: i64 = -1;
+                let mut apic_b: i64 = -1;
+                let mut err: Option<CmdError> = if r_a < 0 {
+                    Some(errmsg(r_a))
+                } else if r_b < 0 {
+                    Some(errmsg(r_b))
+                } else {
+                    None
+                };
+
+                if err.is_none() {
+                    for _ in 0..200_000u32 {
+                        if apic_a < 0 {
+                            let r = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, id_a as u64);
+                            if r >= 0 {
+                                apic_a = r;
+                            } else if r != hv_abi::Errno::Busy as i64 {
+                                err = Some(errmsg(r));
+                                break;
+                            }
+                        }
+                        if apic_b < 0 {
+                            let r = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, id_b as u64);
+                            if r >= 0 {
+                                apic_b = r;
+                            } else if r != hv_abi::Errno::Busy as i64 {
+                                err = Some(errmsg(r));
+                                break;
+                            }
+                        }
+                        if apic_a >= 0 && apic_b >= 0 {
+                            break;
+                        }
+                        hc(Hc::SchedYield, 0, 0);
+                    }
+                    if err.is_none() && (apic_a < 0 || apic_b < 0) {
+                        err = Some(CmdError::Msg("vm-smp-test timed out"));
+                    }
+                }
+
+                hc(Hc::DomDestroy, id_a as u64, 0);
+                hc(Hc::DomDestroy, id_b as u64, 0);
+
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                if online > 1 && apic_a == apic_b {
+                    let _ = writeln!(
+                        out,
+                        "vm-smp-test: expected distinct APIC IDs on {online} CPUs, got apic_a={apic_a} apic_b={apic_b}"
+                    );
+                    return Err(CmdError::Msg("domains did not run on distinct cores"));
+                }
+                let _ = writeln!(
+                    out,
+                    "HVOS_VM_SMP_OK dom_a={id_a} apic_a={apic_a} dom_b={id_b} apic_b={apic_b}"
+                );
+                Ok(())
+            }
             "smp-probe" => {
                 let r = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
                 if r < 0 {

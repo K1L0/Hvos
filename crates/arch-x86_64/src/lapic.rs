@@ -11,6 +11,8 @@ use crate::cpu::{rdmsr, wrmsr};
 
 /// IDT vector used by the LAPIC timer.
 pub const TIMER_VECTOR: u8 = 0x20;
+/// IDT vector used to wake an idle AP via fixed IPI.
+pub const WAKEUP_VECTOR: u8 = 0x21;
 /// Spurious interrupt vector.
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// Periodic timer initial count (divide by 16).
@@ -30,6 +32,7 @@ const REG_TIMER_INIT: usize = 0x380;
 const REG_TIMER_DIV: usize = 0x3E0;
 
 const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+const ICR_FIXED_ASSERT: u32 = 0x0000_4000;
 const ICR_INIT_ASSERT: u32 = 0x0000_4500;
 const ICR_SIPI_ASSERT: u32 = 0x0000_4600;
 
@@ -57,6 +60,7 @@ fn write(hhdm: u64, reg: usize, v: u32) {
 /// Enable this CPU's xAPIC (global enable + SVR) without starting the periodic timer.
 pub fn enable_apic(hhdm: u64) {
     map_mmio(hhdm);
+    BASE.store(hhdm, Ordering::Relaxed);
     // SAFETY: IA32_APIC_BASE (0x1B) exists on every x86-64 CPU with an APIC.
     unsafe {
         let v = rdmsr(IA32_APIC_BASE);
@@ -93,6 +97,22 @@ pub fn send_sipi(hhdm: u64, apic_id: u8, vector: u8) {
     write(hhdm, REG_ICR_HI, (apic_id as u32) << 24);
     write(hhdm, REG_ICR_LO, ICR_SIPI_ASSERT | (vector as u32));
     wait_icr_idle(hhdm);
+}
+
+/// Send a fixed-delivery IPI with IDT `vector` to target `apic_id`.
+pub fn send_ipi(hhdm: u64, apic_id: u8, vector: u8) {
+    wait_icr_idle(hhdm);
+    write(hhdm, REG_ICR_HI, (apic_id as u32) << 24);
+    write(hhdm, REG_ICR_LO, ICR_FIXED_ASSERT | (vector as u32));
+    wait_icr_idle(hhdm);
+}
+
+/// Start the calling CPU's periodic LAPIC timer without resetting global `TICKS`.
+pub fn start_timer(hhdm: u64) {
+    enable_apic(hhdm);
+    write(hhdm, REG_TIMER_DIV, 0x3);
+    write(hhdm, REG_LVT_TIMER, LVT_PERIODIC | TIMER_VECTOR as u32);
+    write(hhdm, REG_TIMER_INIT, INITIAL_COUNT);
 }
 
 /// Enable the xAPIC and start the periodic timer on [`TIMER_VECTOR`].
@@ -136,6 +156,11 @@ pub fn ticks() -> u32 {
 /// Called from the IDT timer handler: count the tick and send EOI.
 pub(crate) fn on_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    eoi(BASE.load(Ordering::Relaxed));
+}
+
+/// Called from the IDT wakeup IPI handler: send EOI.
+pub(crate) fn on_wakeup() {
     eoi(BASE.load(Ordering::Relaxed));
 }
 

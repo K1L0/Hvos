@@ -79,6 +79,10 @@ extern "x86-interrupt" fn lapic_timer(_frame: InterruptStackFrame) {
     crate::lapic::on_tick();
 }
 
+extern "x86-interrupt" fn lapic_wakeup(_frame: InterruptStackFrame) {
+    crate::lapic::on_wakeup();
+}
+
 extern "x86-interrupt" fn lapic_spurious(_frame: InterruptStackFrame) {}
 
 static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
@@ -90,6 +94,7 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     #[cfg(not(feature = "selftest-df"))]
     idt.page_fault.set_handler_fn(page_fault);
     idt[crate::lapic::TIMER_VECTOR].set_handler_fn(lapic_timer);
+    idt[crate::lapic::WAKEUP_VECTOR].set_handler_fn(lapic_wakeup);
     idt[crate::lapic::SPURIOUS_VECTOR].set_handler_fn(lapic_spurious);
     let df_options = idt.double_fault.set_handler_fn(double_fault);
     unsafe {

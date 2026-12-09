@@ -7,7 +7,8 @@
 
 use limine::memmap;
 use mm::frame_alloc::BitmapFrameAllocator;
-use spin::Mutex;
+
+use crate::smp::IrqSpinLock;
 
 /// Covers 32 GiB of physical address space (8 Mi frames * 4 KiB).
 const MAX_FRAMES: u64 = 8 * 1024 * 1024;
@@ -16,7 +17,7 @@ const MAX_FRAMES: u64 = 8 * 1024 * 1024;
 static mut FRAME_BITMAP: [u64; 131072] = [0; 131072];
 
 /// The frame allocator, initialized once by [`init`].
-pub static FRAMES: Mutex<Option<BitmapFrameAllocator<'static>>> = Mutex::new(None);
+pub static FRAMES: IrqSpinLock<Option<BitmapFrameAllocator<'static>>> = IrqSpinLock::new(None);
 
 /// Initialize the frame allocator from the Limine memory map.
 ///

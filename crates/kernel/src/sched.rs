@@ -12,24 +12,25 @@ pub fn nr_domains() -> u32 {
     NR_DOMAINS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-static TIMER_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-/// The host tick was shortened for a guest that runs its PIT channel 0 system tick.
-static FAST_HOST_TICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static PREEMPTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Start the host LAPIC timer (nested calls share one running timer).
+/// Start this CPU's host LAPIC timer (nested calls on the same CPU share one running timer).
 fn timer_start(hhdm: u64) {
     use core::sync::atomic::Ordering::Relaxed;
-    if TIMER_DEPTH.fetch_add(1, Relaxed) == 0 {
-        arch_x86_64::lapic::init(hhdm);
-        FAST_HOST_TICK.store(false, Relaxed);
+    let cpu = crate::smp::current_cpu();
+    if cpu.timer_depth.fetch_add(1, Relaxed) == 0 {
+        if cpu.cpu_id == 0 {
+            arch_x86_64::lapic::init(hhdm);
+        } else {
+            arch_x86_64::lapic::start_timer(hhdm);
+        }
+        cpu.fast_host_tick.store(false, Relaxed);
     }
 }
 
-/// Stop the host LAPIC timer once the outermost scheduler loop ends.
+/// Stop this CPU's host LAPIC timer once the outermost scheduler loop ends.
 fn timer_stop(hhdm: u64) {
     use core::sync::atomic::Ordering::Relaxed;
-    if TIMER_DEPTH.fetch_sub(1, Relaxed) == 1 {
+    let cpu = crate::smp::current_cpu();
+    if cpu.timer_depth.fetch_sub(1, Relaxed) == 1 {
         arch_x86_64::lapic::stop(hhdm);
     }
 }
@@ -95,11 +96,12 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
     use core::sync::atomic::Ordering::Relaxed;
     timer_start(hhdm);
     let mut preempts = 0u32;
+    let cpu = crate::smp::current_cpu();
     let finished = loop {
-        PREEMPTED.store(false, Relaxed);
+        cpu.preempted.store(false, Relaxed);
         match run_until_switch(hhdm, d) {
             Outcome::Yield | Outcome::Resume => {
-                if PREEMPTED.swap(false, Relaxed) {
+                if cpu.preempted.swap(false, Relaxed) {
                     preempts += 1;
                     if max_preempts.is_some_and(|m| preempts >= m) {
                         break false;
@@ -164,7 +166,8 @@ fn pit0_tick(d: &mut Domain) {
     }
     // The 16 ms host tick is slower than a Linux guest's HZ; poll more often while a guest
     // runs its system tick (the next `lapic::init` restores the default).
-    if !FAST_HOST_TICK.swap(true, Relaxed) {
+    let cpu = crate::smp::current_cpu();
+    if !cpu.fast_host_tick.swap(true, Relaxed) {
         arch_x86_64::lapic::set_initial_count(arch_x86_64::lapic::INITIAL_COUNT / 32);
     }
     // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
@@ -313,7 +316,12 @@ fn handle_xsetbv(d: &mut Domain) -> Outcome {
 fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
     loop {
         prepare_virq(d);
-        d.vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
+        let (asid, tlb_ctl) = crate::smp::prepare_asid(d);
+        {
+            let mut v = d.vcpu.view();
+            v.set_u32(svm_defs::OFF_ASID, asid);
+            v.set_u32(svm_defs::OFF_TLB_CTL, tlb_ctl);
+        }
         // SAFETY: SVM enabled, VMCB consistent, CPL 0. Host IF=1 is required for
         // V_INTR_MASKING to allow physical LAPIC timer preemption (VMEXIT_INTR).
         unsafe {
@@ -474,7 +482,9 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 // SAFETY: the IDT is loaded; the handler for vector 0x20 only
                 // touches atomics and the LAPIC EOI register. IF is cleared again.
                 unsafe { core::arch::asm!("sti", "nop", "cli") };
-                PREEMPTED.store(true, core::sync::atomic::Ordering::Relaxed);
+                crate::smp::current_cpu()
+                    .preempted
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
                 vlapic_sync(d);
                 pit0_tick(d);
                 return Outcome::Yield;

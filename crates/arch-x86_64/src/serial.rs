@@ -1,8 +1,25 @@
 //! 16550 UART serial output on COM1 (0x3F8), no external crate.
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cpu::{inb, outb};
+
+static SERIAL_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// Acquire the serial output spinlock, execute `f`, and release it.
+pub fn with_lock<R>(f: impl FnOnce(&mut Serial) -> R) -> R {
+    while SERIAL_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let mut s = Serial;
+    let r = f(&mut s);
+    SERIAL_LOCK.store(false, Ordering::Release);
+    r
+}
 
 /// COM1 base I/O port.
 const COM1: u16 = 0x3F8;
@@ -61,8 +78,9 @@ macro_rules! serial_print {
     ($($arg:tt)*) => {
         {
             use core::fmt::Write;
-            let mut s = $crate::serial::Serial;
-            let _ = s.write_fmt(format_args!($($arg)*));
+            $crate::serial::with_lock(|s| {
+                let _ = s.write_fmt(format_args!($($arg)*));
+            });
         }
     };
 }

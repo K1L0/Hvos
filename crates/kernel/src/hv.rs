@@ -91,6 +91,7 @@ pub fn phase2(hhdm: u64) {
             return;
         }
     };
+    crate::smp::register_bsp_svm(hsave.pa, caps.asids, caps.flush_by_asid);
     let efer = unsafe {
         // SAFETY: EFER (0xC0000080) is a valid, readable MSR on x86_64.
         arch_x86_64::cpu::rdmsr(svm::MSR_EFER)
