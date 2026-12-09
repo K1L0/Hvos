@@ -63,9 +63,9 @@ pub fn init(hhdm: u64, entries: &[&memmap::Entry]) -> (u64, u64) {
         None => panic!("no USABLE region >= 0x10_0000 for the kernel heap"),
     };
 
-    // heap_phys = base aligned up to 4096; heap_size = min(8 MiB, length/2).
+    // heap_phys = base aligned up to 4096; heap_size = min(16 MiB, length/2).
     let heap_phys = (heap_entry.base + 4095) & !4095;
-    let heap_size = (8 * 1024 * 1024).min(heap_entry.length / 2);
+    let heap_size = (16 * 1024 * 1024).min(heap_entry.length / 2);
     alloc.reserve_range(heap_phys, heap_phys + heap_size);
 
     // Store the allocator.

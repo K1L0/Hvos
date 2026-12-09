@@ -1299,6 +1299,64 @@ case " $(cat /proc/cmdline) " in
     ;;
 esac
 case " $(cat /proc/cmdline) " in
+  *" hvos_tabs_test=work "*)
+    # Card 28.3: Tab 1 [WORK] — persistent ext4 write, DHCP lease, HiDPI render, export untrusted doc.
+    mount -o remount,rw / || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_TABS_WORK_NVME_28_3 >/work-tab.txt && sync
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
+    /bin/hvos-fbterm --scale 2 --render-only || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
+    echo "UNTRUSTED_DOC_FOR_DISPVM_28_3" >/tmp/untrusted.txt
+    /bin/hvos-filexfer export /tmp/untrusted.txt || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_TABS_WORK_READY
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_tabs_test=vault "*)
+    # Card 28.3: Tab 2 [VAULT] — persistent ext4 write, air-gap check (WAN/peer blocked), HiDPI render.
+    mount -o remount,rw / || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_TABS_VAULT_NVME_28_3 >/vault-tab.txt && sync
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
+    if wget -T 2 -q -O /dev/null http://10.0.2.100/ 2>/dev/null; then
+      echo HVOS_TABS_GUEST_FAIL
+      exec sleep 3600
+    fi
+    echo HVOS_TABS_VAULT_AIRGAP_OK
+    /bin/hvos-fbterm --scale 2 --render-only || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_TABS_VAULT_READY
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_tabs_test=disp "*)
+    # Card 28.3: Tab 3 [DISP] — ephemeral disposable tab receiving hvos.OpenInDispVM payload.
+    /bin/hvos-fbterm --scale 2 --render-only || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    got=0
+    while [ $i -lt 40 ]; do
+      dst=$(/bin/hvos-filexfer recv 2>/dev/null)
+      if [ -n "$dst" ] && [ -f "$dst" ]; then
+        if [ "$(cat "$dst")" = "UNTRUSTED_DOC_FOR_DISPVM_28_3" ]; then
+          echo "HVOS_TABS_DISP_VERIFIED path=$dst"
+          got=1
+          break
+        fi
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    if [ $got -eq 1 ]; then
+      exec poweroff -f
+    fi
+    echo HVOS_TABS_GUEST_FAIL
+    exec sleep 3600
+    ;;
   *" hvos_blk_write=1 "*)
     # Card 22.0: remount the root rw, write a marker through virtio-blk T_OUT, sync (T_FLUSH),
     # drop the page cache and read the marker back from the device before powering off.
@@ -2534,9 +2592,12 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     let release = format!("{stage}/hvos-term-release");
     let init = format!("{stage}/init");
     let fbterm = format!("{stage}/hvos-fbterm");
+    let filexfer = format!("{stage}/hvos-filexfer");
     let udhcpc_script = format!("{stage}/udhcpc-default.script");
     fs::write(&fbterm, build_gfx_demo("hvos-fbterm", FBTERM_C)?)
         .map_err(|e| format!("failed to write {fbterm}: {e}"))?;
+    fs::write(&filexfer, build_hvos_filexfer()?)
+        .map_err(|e| format!("failed to write {filexfer}: {e}"))?;
     fs::write(&udhcpc_script, UDHCPC_SCRIPT)
         .map_err(|e| format!("failed to write {udhcpc_script}: {e}"))?;
     fs::write(&release, TERM_RELEASE).map_err(|e| format!("failed to write {release}: {e}"))?;
@@ -2545,6 +2606,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         (&release, 0o644),
         (&init, 0o755),
         (&fbterm, 0o755),
+        (&filexfer, 0o755),
         (&udhcpc_script, 0o755),
     ] {
         fs::set_permissions(f, fs::Permissions::from_mode(mode))
@@ -2574,6 +2636,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     cmds.push_str(&format!("write {release} etc/hvos-term-release\n"));
     cmds.push_str(&format!("write {init} sbin/init\n"));
     cmds.push_str(&format!("write {fbterm} bin/hvos-fbterm\n"));
+    cmds.push_str(&format!("write {filexfer} bin/hvos-filexfer\n"));
     cmds.push_str(&format!(
         "write {udhcpc_script} usr/share/udhcpc/default.script\n"
     ));

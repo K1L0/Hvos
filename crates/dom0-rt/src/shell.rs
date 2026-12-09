@@ -362,6 +362,13 @@ static LINUX_CMDLINE_ALPINE_QREXEC_A: &[u8] = b"console=ttyS0,115200 earlyprintk
 static LINUX_CMDLINE_ALPINE_QREXEC_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qrexec=b";
 static LINUX_CMDLINE_ALPINE_QUBES_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qubes=work";
 static LINUX_CMDLINE_ALPINE_QUBES_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qubes=vault";
+static LINUX_CMDLINE_TABS_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=work";
+static LINUX_CMDLINE_TABS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=vault";
+static LINUX_CMDLINE_TABS_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=disp";
+
+/// Sentinel destination ID in `RpcPolicyTable` representing a fresh Disposable VM (`dispvm`)
+/// for `hvos.OpenInDispVM` (card 28.3).
+const DOM_DISPVM: u32 = 0xFFFF_FFFE;
 
 /// Default-deny `qrexec`-style RPC policy rule (`(src, dst, service) -> allow`, card 27.2).
 #[derive(Clone, Copy)]
@@ -1291,6 +1298,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-dispvm-test",
         usage: "vm-dispvm-test",
         help: "pre-warm DispVmPool, open via Ctrl+Shift+T, write /tmp/disp_secret.txt, close via Ctrl+W (zero NVMe flush), open 2nd DispVM and verify zero persistence (HVOS_DISPVM_OK)",
+    },
+    CmdSpec {
+        name: "vm-open-dispvm",
+        usage: "vm-open-dispvm <src_dom> <src_path>",
+        help: "qrexec hvos.OpenInDispVM: enforce policy + CAP_FILE_XFER, pull file from src_dom, open a fresh [DISP] tab, push file into /home/user/QubesIncoming/dom<src>/, and focus it",
     },
     CmdSpec {
         name: "mem",
@@ -5259,6 +5271,10 @@ impl Dom0Backend {
     /// 64 MiB `ext4` disks.
     fn vm_alpine_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         let (args, font2) = Self::split_font_scale(args)?;
+        if args == ["--tabs-test"] {
+            let lay = DeskLayout::native(true)?;
+            return Self::run_alpine_tabs_test(lay, out);
+        }
         let (selftest, wstest, smptest, qubestest, persist) = match args {
             [] => (false, false, false, false, false),
             ["--persist"] => (false, false, false, false, true),
@@ -5920,6 +5936,356 @@ impl Dom0Backend {
             body.len()
         );
         Ok(body.len())
+    }
+
+    /// `vm-open-dispvm <src_dom> <src_path>` (card 28.3): enforces `RpcPolicyTable` for
+    /// `(src, DOM_DISPVM, "hvos.OpenInDispVM")` + `CAP_FILE_XFER`, pulls `<src_path>` from `src`
+    /// via `XFER_PULL`, opens/promotes a fresh `[DISP]` tab in `sess`, pushes the payload into
+    /// `/home/user/QubesIncoming/dom<src>/<filename>`, focuses the disposable tab, and prints
+    /// `HVOS_OPEN_IN_DISPVM_OK`.
+    fn vm_open_dispvm_exec(
+        sess: &mut TabSession,
+        src: u32,
+        src_path: &str,
+        disp_cmdline: Option<&'static [u8]>,
+        gpu_mode: Option<(u32, u32)>,
+        out: &mut dyn Write,
+    ) -> Result<(u32, usize), CmdError> {
+        if !RpcPolicyTable::check(src, DOM_DISPVM, "hvos.OpenInDispVM") {
+            let _ = hc4(
+                Hc::DomFileXfer,
+                hv_abi::XFER_AUDIT_POLICY,
+                u64::from(src),
+                0,
+                0,
+            );
+            return Err(CmdError::Msg("vm-open-dispvm: denied by qrexec policy"));
+        }
+        let c_src = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(src), 0);
+        if c_src < 0 {
+            return Err(CmdError::Msg("vm-open-dispvm: invalid source domain id"));
+        }
+        if (c_src as u64) & hv_abi::CAP_FILE_XFER == 0 {
+            let _ = hc4(
+                Hc::DomFileXfer,
+                hv_abi::XFER_AUDIT_POLICY,
+                u64::from(src),
+                0,
+                0,
+            );
+            return Err(CmdError::Msg("vm-open-dispvm: denied by CAP_FILE_XFER"));
+        }
+        let n = hc4(
+            Hc::DomFileXfer,
+            hv_abi::XFER_PULL,
+            u64::from(src),
+            DIRTYMAP_GPA,
+            hv_abi::FILE_XFER_MAX as u64,
+        );
+        if n <= 0 {
+            return Err(CmdError::Msg(
+                "vm-open-dispvm: no exported file staged in source domain",
+            ));
+        }
+        let total = (n as usize).min(hv_abi::FILE_XFER_MAX);
+        let mut staged = [0u8; 4096];
+        let copy_len = total.min(staged.len());
+        // SAFETY: DIRTYMAP_GPA holds `total` bytes just written by `XFER_PULL`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                DIRTYMAP_GPA as *const u8,
+                staged.as_mut_ptr(),
+                copy_len,
+            );
+        }
+        let Some(nl) = staged[..copy_len].iter().position(|&b| b == b'\n') else {
+            return Err(CmdError::Msg("vm-open-dispvm: malformed exported header"));
+        };
+        if &staged[..nl] != src_path.as_bytes() {
+            return Err(CmdError::Msg(
+                "vm-open-dispvm: staged path does not match src_path",
+            ));
+        }
+        let body = &staged[nl + 1..copy_len];
+
+        // Policy & pull succeeded: now open/promote a fresh [DISP] tab and push the payload.
+        let (_idx, disp_id, _port, _prewarmed) = sess.dispvm_open_custom(disp_cmdline, gpu_mode)?;
+
+        struct StrBuf<'a> {
+            buf: &'a mut [u8],
+            pos: usize,
+        }
+        impl core::fmt::Write for StrBuf<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let b = s.as_bytes();
+                let take = b.len().min(self.buf.len().saturating_sub(self.pos));
+                self.buf[self.pos..self.pos + take].copy_from_slice(&b[..take]);
+                self.pos += take;
+                Ok(())
+            }
+        }
+        let base = src_path.rsplit('/').next().unwrap_or(src_path);
+        let mut hdr = [0u8; 256];
+        let mut w = StrBuf {
+            buf: &mut hdr[..255],
+            pos: 0,
+        };
+        let _ = write!(w, "/home/user/QubesIncoming/dom{src}/{base}");
+        let mut hlen = w.pos;
+        hdr[hlen] = b'\n';
+        hlen += 1;
+        let out_total = hlen + body.len();
+        if out_total > hv_abi::FILE_XFER_MAX {
+            return Err(CmdError::Msg(
+                "vm-open-dispvm: payload exceeds FILE_XFER_MAX",
+            ));
+        }
+        // SAFETY: DIRTYMAP_GPA is identity-mapped 32 KiB dom0 scratch RAM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(hdr.as_ptr(), DIRTYMAP_GPA as *mut u8, hlen);
+            core::ptr::copy_nonoverlapping(
+                body.as_ptr(),
+                (DIRTYMAP_GPA as *mut u8).add(hlen),
+                body.len(),
+            );
+        }
+        let r = hc4(
+            Hc::DomFileXfer,
+            hv_abi::XFER_PUSH,
+            u64::from(disp_id),
+            DIRTYMAP_GPA,
+            out_total as u64,
+        );
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_OPEN_IN_DISPVM_OK src={src} disp={disp_id} bytes={}",
+            body.len()
+        );
+        Ok((disp_id, body.len()))
+    }
+
+    fn cmd_vm_open_dispvm(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        if args.len() != 2 {
+            return Err(CmdError::Usage);
+        }
+        let src: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
+        let sess = Self::shell_tab_session_mut(ViewMode::Tabbed);
+        let _ = Self::vm_open_dispvm_exec(sess, src, args[1], None, None, out)?;
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --tabs-test` (card 28.3): end-to-end tabbed workstation integration test
+    /// on `-smp 4 -m 512M` + 280 MiB NVMe:
+    /// 1. Boots Tab 1 `[WORK]` (NVMe slot 0, `10.0.2.15`) and Tab 2 `[VAULT]` (NVMe slot 1,
+    ///    `10.0.2.16`, air-gapped) concurrently across AP cores in `600x700` HiDPI panes.
+    /// 2. Cycles `Split` -> `Tabbed` (`Ctrl+Tab`) and `Ctrl+1`/`Ctrl+2` through `HidBridge`.
+    /// 3. Verifies default-deny blocks `vm-open-dispvm` before `policy-set` (and audits it),
+    ///    allows `(work, dispvm, "hvos.OpenInDispVM")`, opens Tab 3 `[DISP]` with `/tmp/untrusted.txt`,
+    ///    verifies `[DISP]` receives it while `[VAULT]` stays air-gapped.
+    /// 4. Closes Tab 3 `[DISP]` via `Ctrl+W` (asserting zero NVMe writeback for `DISP`), flushes
+    ///    `WORK` and `VAULT` dirty sectors to NVMe, and closes all tabs with zero leaked frames
+    ///    (`HVOS_ALPINE_TABS_OK`).
+    fn run_alpine_tabs_test(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+
+        let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+        if online < 2 {
+            return Err(CmdError::Msg("alpine-tabs: requires -smp >= 2"));
+        }
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 || (host_cap as u64) < 2 * NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "alpine-tabs: requires >= 256 MiB host NVMe disk",
+            ));
+        }
+        RpcPolicyTable::clear();
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+
+        let mut sess = TabSession::new(fw, fh, ViewMode::Split, true);
+        let _ = sess.net.enable_uplink();
+
+        let res = Self::run_alpine_tabs_inner(&mut sess, lay, online, out);
+        RpcPolicyTable::clear();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        res?;
+        close_res?;
+        Ok(())
+    }
+
+    fn run_alpine_tabs_inner(
+        sess: &mut TabSession,
+        lay: DeskLayout,
+        online: i64,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+
+        // 1. Open Tab 1 [WORK] (persistent slot 0, 10.0.2.15) and Tab 2 [VAULT] (persistent slot 1, 10.0.2.16).
+        let (_i1, d_work, p1) = sess.tab_open_custom(
+            TrustZone::Work,
+            true,
+            Some(LINUX_CMDLINE_TABS_WORK),
+            lay.mode,
+        )?;
+        let (_i2, d_vault, p2) = sess.tab_open_custom(
+            TrustZone::Vault,
+            true,
+            Some(LINUX_CMDLINE_TABS_VAULT),
+            lay.mode,
+        )?;
+        if (p1, p2) != (0, 1) {
+            return Err(CmdError::Msg("alpine-tabs: unexpected port assignment"));
+        }
+
+        // 2. Drive HidBridge with Ctrl+Tab (Split -> Tabbed), Ctrl+2, Ctrl+1, Ctrl+Tab (Tabbed -> Split).
+        let mut br = HidBridge::new_tabbed(sess.tm);
+        let send_ctrl = |br: &mut HidBridge, key_make: u8| -> Result<(), CmdError> {
+            for b in [0x1Du8, key_make, key_make | 0x80, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            Ok(())
+        };
+        send_ctrl(&mut br, 0x0F)?; // Ctrl+Tab -> Tabbed
+        if br.tabs.unwrap().view_mode() != ViewMode::Tabbed {
+            return Err(CmdError::Msg("alpine-tabs: Ctrl+Tab did not enter Tabbed"));
+        }
+        send_ctrl(&mut br, 0x03)?; // Ctrl+2 -> VAULT
+        if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_vault) {
+            return Err(CmdError::Msg("alpine-tabs: Ctrl+2 did not focus VAULT"));
+        }
+        send_ctrl(&mut br, 0x02)?; // Ctrl+1 -> WORK
+        if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_work) {
+            return Err(CmdError::Msg("alpine-tabs: Ctrl+1 did not focus WORK"));
+        }
+        send_ctrl(&mut br, 0x0F)?; // Ctrl+Tab -> Split
+        if br.tabs.unwrap().view_mode() != ViewMode::Split {
+            return Err(CmdError::Msg(
+                "alpine-tabs: Ctrl+Tab did not return to Split",
+            ));
+        }
+        sess.tm = br.tabs.unwrap();
+
+        // 3. Run WORK & VAULT concurrently on -smp 4 until WORK finishes exporting /tmp/untrusted.txt.
+        let mut rounds = 0u32;
+        let mut distinct_rounds = 0u32;
+        let mut last_apics = (-1i64, -1i64);
+        while !Self::is_dying(d_work as i64)? && rounds < 2500 {
+            let (_live, aa, ab) = Self::run_smp_dual_round([d_work as i64, d_vault as i64])?;
+            if aa >= 0 && ab >= 0 && aa != ab {
+                distinct_rounds += 1;
+                last_apics = (aa, ab);
+            }
+            sess.pump_net()?;
+            rounds += 1;
+        }
+        if !Self::is_dying(d_work as i64)? {
+            return Err(CmdError::Msg("alpine-tabs: WORK timed out"));
+        }
+
+        // 4. Verify default-deny blocks vm-open-dispvm before policy-set (zero DISP tab spawned).
+        if Self::vm_open_dispvm_exec(
+            sess,
+            d_work,
+            "/tmp/untrusted.txt",
+            Some(LINUX_CMDLINE_TABS_DISP),
+            lay.mode,
+            out,
+        )
+        .is_ok()
+        {
+            return Err(CmdError::Msg(
+                "alpine-tabs: vm-open-dispvm succeeded under default-deny",
+            ));
+        }
+        if sess.tm.count() != 2 {
+            return Err(CmdError::Msg(
+                "alpine-tabs: denied vm-open-dispvm spawned a tab",
+            ));
+        }
+        let audit_n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+        if audit_n < 1 {
+            return Err(CmdError::Msg(
+                "alpine-tabs: denied vm-open-dispvm produced no audit entry",
+            ));
+        }
+
+        // 5. Allow hvos.OpenInDispVM for (d_work -> dispvm) and open Tab 3 [DISP].
+        RpcPolicyTable::set(d_work, DOM_DISPVM, "hvos.OpenInDispVM", true)?;
+        let (d_disp, _bytes) = Self::vm_open_dispvm_exec(
+            sess,
+            d_work,
+            "/tmp/untrusted.txt",
+            Some(LINUX_CMDLINE_TABS_DISP),
+            lay.mode,
+            out,
+        )?;
+        br.tabs = Some(sess.tm);
+        br.focus = sess.tm.active_slot();
+        if sess.tm.count() != 3 || sess.tm.active_tab().map(|t| t.dom_id) != Some(d_disp) {
+            return Err(CmdError::Msg(
+                "alpine-tabs: Tab 3 [DISP] was not opened and focused",
+            ));
+        }
+
+        // 6. Run Tab 3 [DISP] and Tab 2 [VAULT] concurrently until both finish cleanly.
+        let mut r2 = 0u32;
+        while (!Self::is_dying(d_disp as i64)? || !Self::is_dying(d_vault as i64)?) && r2 < 2500 {
+            let (_live, aa, ab) = Self::run_smp_dual_round([d_disp as i64, d_vault as i64])?;
+            if aa >= 0 && ab >= 0 && aa != ab {
+                distinct_rounds += 1;
+                last_apics = (aa, ab);
+            }
+            sess.pump_net()?;
+            r2 += 1;
+        }
+        if !Self::is_dying(d_disp as i64)? || !Self::is_dying(d_vault as i64)? {
+            return Err(CmdError::Msg("alpine-tabs: DISP or VAULT timed out"));
+        }
+        let px_w = Self::flushed_px(d_work as i64)?;
+        let px_v = Self::flushed_px(d_vault as i64)?;
+        let px_d = Self::flushed_px(d_disp as i64)?;
+        if px_w == 0 || px_v == 0 || px_d == 0 {
+            return Err(CmdError::Msg("alpine-tabs: a tab flushed 0 pixels"));
+        }
+        if distinct_rounds == 0 {
+            return Err(CmdError::Msg(
+                "alpine-tabs: domains never ran concurrently on distinct APICs",
+            ));
+        }
+
+        // 7. Close Tab 3 [DISP] via Ctrl+W -> zero NVMe writeback for DISP.
+        send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
+        if br.drain_tab_actions(sess)? != 1 || sess.tm.count() != 2 || sess.nvme_flushes != 0 {
+            return Err(CmdError::Msg(
+                "alpine-tabs: Ctrl+W close of DISP failed or flushed NVMe",
+            ));
+        }
+
+        // 8. Flush WORK (slot 0) and VAULT (slot 1) dirty sectors to NVMe.
+        let fl_w = Self::nvme_flush_domain_slot(d_work as i64, 0)?;
+        let fl_v = Self::nvme_flush_domain_slot(d_vault as i64, 1)?;
+        if fl_w == 0 || fl_v == 0 {
+            return Err(CmdError::Msg("alpine-tabs: expected dirty NVMe sectors"));
+        }
+
+        let _ = writeln!(
+            out,
+            "HVOS_ALPINE_TABS_OK cpus={online} apics=({},{}) work=d{d_work} vault=d{d_vault} disp=d{d_disp} audit={audit_n} nvme_flushed=({fl_w},{fl_v}) disp_nvme=0 px=({px_w},{px_v},{px_d})",
+            last_apics.0, last_apics.1
+        );
+        Ok(())
     }
 
     /// `vm-qrexec-test` (card 27.2): boot `domA` and `domB` with `CAP_NET_PEER` revoked, verify
@@ -8489,7 +8855,15 @@ impl DispVmPool {
     }
 
     fn spawn_ephemeral(lightweight: bool) -> Result<i64, CmdError> {
-        let use_alpine = !lightweight && {
+        Self::spawn_ephemeral_custom(lightweight, None, None)
+    }
+
+    fn spawn_ephemeral_custom(
+        lightweight: bool,
+        cmdline_override: Option<&'static [u8]>,
+        gpu_mode: Option<(u32, u32)>,
+    ) -> Result<i64, CmdError> {
+        let use_alpine = !lightweight && cmdline_override.is_none() && {
             let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
             if r >= 0 {
                 // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
@@ -8504,13 +8878,14 @@ impl DispVmPool {
         } else {
             (LINUX_DISK_TERM, TERM_DISK_MIB)
         };
+        let cmdline = cmdline_override.unwrap_or(LINUX_CMDLINE_TERM_DESKTOP);
         let id = Dom0Backend::spawn_linux_guest_sized(
             b"disp",
             disk,
             cap_mib,
-            LINUX_CMDLINE_TERM_DESKTOP,
+            cmdline,
             None,
-            None,
+            gpu_mode,
             ALPINE_DESK_PAGES,
         )?;
         let cap_r = hc3(
@@ -8607,14 +8982,36 @@ impl TabSession {
     /// pre-warmed domain from `DispVmPool` instantaneously when available, otherwise spawns one
     /// on demand. Never allocates a `PersistDisk` slot or writes to NVMe.
     fn dispvm_open(&mut self) -> Result<(usize, u32, u8, bool), CmdError> {
+        self.dispvm_open_custom(None, None)
+    }
+
+    fn dispvm_open_custom(
+        &mut self,
+        cmdline_override: Option<&'static [u8]>,
+        gpu_mode: Option<(u32, u32)>,
+    ) -> Result<(usize, u32, u8, bool), CmdError> {
         use super::tabs::TrustZone;
         let port = self
             .tm
             .alloc_free_net_port()
             .ok_or(CmdError::Msg("dispvm-open: max 4 tabs reached"))?;
-        let (id, was_prewarmed) = match self.disp_pool.take() {
-            Some(id) => (id, true),
-            None => (DispVmPool::spawn_ephemeral(self.lightweight_disk)?, false),
+        let (id, was_prewarmed) = if cmdline_override.is_none() && gpu_mode.is_none() {
+            match self.disp_pool.take() {
+                Some(id) => (id, true),
+                None => (
+                    DispVmPool::spawn_ephemeral_custom(self.lightweight_disk, None, None)?,
+                    false,
+                ),
+            }
+        } else {
+            (
+                DispVmPool::spawn_ephemeral_custom(
+                    self.lightweight_disk,
+                    cmdline_override,
+                    gpu_mode,
+                )?,
+                false,
+            )
         };
         if let Err(e) = self.net.bind(port as usize, id) {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
@@ -8635,8 +9032,11 @@ impl TabSession {
         };
         self.last_disp_prewarmed = was_prewarmed;
         let _ = Dom0Backend::apply_tab_layout(&self.tm)?;
-        // Replenish standby pool in background only when memory budget comfortably allows it.
-        if self.disp_pool.standby.is_none() && self.tm.count() < super::tabs::MAX_TABS {
+        // Replenish standby pool in background only when default interactive mode and memory allows.
+        if cmdline_override.is_none()
+            && self.disp_pool.standby.is_none()
+            && self.tm.count() < super::tabs::MAX_TABS
+        {
             let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
             if r >= 0 {
                 // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
@@ -8649,14 +9049,20 @@ impl TabSession {
         Ok((idx, id as u32, port, was_prewarmed))
     }
 
-    /// Dynamically opens a new AppVM tab in `zone` (up to `MAX_TABS = 4`), assigning the lowest
-    /// unused `NetSwitch` port (`0..4` -> `10.0.2.15..18`), applying `zone.default_caps()`,
-    /// optionally attaching a persistent disk slot, focusing the new tab, and redrawing the
-    /// tab bar and viewports.
     fn tab_open(
         &mut self,
         zone: super::tabs::TrustZone,
         persist: bool,
+    ) -> Result<(usize, u32, u8), CmdError> {
+        self.tab_open_custom(zone, persist, None, None)
+    }
+
+    fn tab_open_custom(
+        &mut self,
+        zone: super::tabs::TrustZone,
+        persist: bool,
+        cmdline_override: Option<&'static [u8]>,
+        gpu_mode: Option<(u32, u32)>,
     ) -> Result<(usize, u32, u8), CmdError> {
         let port = self
             .tm
@@ -8669,7 +9075,7 @@ impl TabSession {
         };
         // Pick Alpine (128 MiB disk) when interactive and >= 210 MiB free; otherwise use the
         // 16 MiB term-rootfs (same /sbin/init with udhcpc + hvos-fbterm) so 3-4 tabs fit in 512M.
-        let use_alpine = !self.lightweight_disk && {
+        let use_alpine = !self.lightweight_disk && cmdline_override.is_none() && {
             let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
             if r >= 0 {
                 // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
@@ -8684,18 +9090,18 @@ impl TabSession {
         } else {
             (LINUX_DISK_TERM, TERM_DISK_MIB)
         };
-        let cmdline = if persist {
+        let cmdline = cmdline_override.unwrap_or(if persist {
             LINUX_CMDLINE_TERM_NET_PERSIST
         } else {
             LINUX_CMDLINE_TERM_NET
-        };
+        });
         let id = Dom0Backend::spawn_linux_guest_sized(
             zone.label(),
             disk,
             cap_mib,
             cmdline,
             None,
-            None,
+            gpu_mode,
             ALPINE_DESK_PAGES,
         )?;
         let cap_r = hc3(
@@ -9285,6 +9691,7 @@ impl Backend for Dom0Backend {
             "vm-dispvm-test" => self.vm_dispvm_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
+            "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),
             "policy-list" => {
                 let mut count = 0usize;
                 // SAFETY: single-threaded dom0 exclusively accesses `RPC_POLICY`.
@@ -9293,8 +9700,15 @@ impl Backend for Dom0Backend {
                         if r.used {
                             let svc = core::str::from_utf8(r.svc()).unwrap_or("?");
                             let act = if r.allow { "allow" } else { "deny" };
-                            let _ =
-                                writeln!(out, "  dom{} -> dom{} {} : {}", r.src, r.dst, svc, act);
+                            if r.dst == DOM_DISPVM {
+                                let _ = writeln!(out, "  dom{} -> dispvm {} : {}", r.src, svc, act);
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "  dom{} -> dom{} {} : {}",
+                                    r.src, r.dst, svc, act
+                                );
+                            }
                             count += 1;
                         }
                     }
@@ -9309,18 +9723,26 @@ impl Backend for Dom0Backend {
                     return Err(CmdError::Usage);
                 }
                 let src: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
-                let dst: u32 = args[1].parse().map_err(|_| CmdError::Usage)?;
+                let dst: u32 = if args[1] == "dispvm" || args[1] == "@dispvm" {
+                    DOM_DISPVM
+                } else {
+                    args[1].parse().map_err(|_| CmdError::Usage)?
+                };
                 let allow = match args[3] {
                     "allow" => true,
                     "deny" => false,
                     _ => return Err(CmdError::Usage),
                 };
                 RpcPolicyTable::set(src, dst, args[2], allow)?;
-                let _ = writeln!(
-                    out,
-                    "policy: dom{src} -> dom{dst} {} = {}",
-                    args[2], args[3]
-                );
+                if dst == DOM_DISPVM {
+                    let _ = writeln!(out, "policy: dom{src} -> dispvm {} = {}", args[2], args[3]);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "policy: dom{src} -> dom{dst} {} = {}",
+                        args[2], args[3]
+                    );
+                }
                 Ok(())
             }
             "vm-copy" => {
