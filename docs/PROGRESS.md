@@ -218,3 +218,12 @@
 | 26.2 | Physical PCIe storage controller driver (AHCI SATA / NVMe) | done | gate-26.2 PASS (KVM NVMe, gate-22.2 virtio-blk fallback PASS); PCI 01:08:02 scan + uncached BAR0 MMIO + Admin/IO SQ/CQ phase-bit polling + Identify Ctrl/NS1 + 512B/4096B sector R/W/Flush wired into host_blk, host-nvme-probe -> HVOS_HOST_NVME_OK sectors=65536, free=111809 before/after | card: docs/cards/26.2.md |
 | 26.3 | Physical storage persistence + multi-core HiDPI Alpine desktop | done | gate-26.3 PASS (KVM -smp 4 + 280 MiB NVMe, gate-24.3 PASS); SMP_RUN_SUBMIT_SLICE=2 + DISK_WRITE_SECTOR=8 + IrqSpinLock on DISK/DISK_SLOT_TABLE, vm-alpine-desktop --smp-test -> 125 concurrent distinct-APIC rounds apics=(1,2), nvme_synced=(160,160) across RAM-slot release & NVMe reload, HVOS_ALPINE_SMP_OK, free=111776 before/after | card: docs/cards/26.3.md |
 | 26.4 | Batch 26 docs, architecture book (docs/BOOK.md) & parallel regression | done | gate-26.4 PASS (KVM, 39s): p250, p251, p252, p253, p260, p261, p262, p263 parallel pass with zero leaked frames; BOOK.md (Chapters 11-12), README, USAGE, ABI, STORAGE, RELEASE_v1.0.0 updated; Batch 26 complete | card: docs/cards/26.4.md |
+
+## Batch 27 - Qubes-Style Zero-Trust Policy & dom0-Mediated Inter-VM Isolation
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 27.0 | Per-domain capability masks (DomCaps) & security audit log | todo | card: docs/cards/27.0.md |
+| 27.1 | dom0-mediated secure clipboard (Ctrl+Shift+C / Ctrl+Shift+V) | todo | card: docs/cards/27.1.md |
+| 27.2 | Default-deny qrexec-style policy engine & vm-copy file transfer | todo | card: docs/cards/27.2.md |
+| 27.3 | End-to-end zero-trust workstation (vm-alpine-desktop --qubes-test) | todo | card: docs/cards/27.3.md |
+| 27.4 | Batch 27 docs, docs/BOOK.md Chapter 13 & parallel regression | todo | card: docs/cards/27.4.md |
