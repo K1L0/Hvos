@@ -334,12 +334,14 @@ mod tests {
 
     #[test]
     fn bitmap_covers_64_mib() {
-        // 64 MiB = 131072 sectors: the last sector of the largest disk is trackable.
-        assert_eq!(DIRTY_SECTORS, 131_072);
+        // 128 MiB = 262144 sectors (covers both 64 MiB and 128 MiB disks).
+        assert_eq!(DIRTY_SECTORS, 262_144);
         let mut d = DirtyBitmap::new();
         d.mark(131_071, 1);
         assert!(d.is_dirty(131_071) && !d.is_dirty(131_070));
-        assert_eq!(d.count(), 1);
+        d.mark(262_143, 1);
+        assert!(d.is_dirty(262_143) && !d.is_dirty(262_142));
+        assert_eq!(d.count(), 2);
     }
 
     #[test]

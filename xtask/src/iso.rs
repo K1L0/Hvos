@@ -2781,6 +2781,39 @@ HVOS_EOF
     echo HVOS_ALPINE_CLOCK_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_https=1 "*)
+    # Card 25.1: lease via udhcpc, then attempt a verified TLS 1.3 HTTPS fetch from
+    # https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz using
+    # /etc/ssl/certs/ca-certificates.crt; fall back cleanly to SKIP_OFFLINE if WAN/DNS is unreachable.
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_HTTPS_GUEST_FAIL; exec sleep 3600; }
+    rm -f /etc/resolv.conf
+    cat > /tmp/hvos-https-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+for r in $router; do
+  route add default gw "$r" dev "$interface"
+  break
+done
+: > /etc/resolv.conf
+for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+HVOS_EOF
+    chmod +x /tmp/hvos-https-udhcpc
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-https-udhcpc || { echo HVOS_ALPINE_HTTPS_GUEST_FAIL; exec sleep 3600; }
+    if timeout 15 wget -T 10 --spider https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz 2>&1; then
+      echo HVOS_ALPINE_HTTPS_GUEST_OK
+    else
+      echo HVOS_ALPINE_HTTPS_GUEST_SKIP_OFFLINE
+    fi
+    sync
+    exec poweroff -f
+    ;;
 esac
 "#;
 

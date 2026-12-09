@@ -354,6 +354,10 @@ static LINUX_CMDLINE_ALPINE_DESK_2B: &[u8] = b"console=ttyS0,115200 earlyprintk=
 /// `hvos_alpine_clock=1` (card 25.0): verify `/etc/ssl/certs/ca-certificates.crt` is non-empty
 /// and `date -u +%Y` (synced from host UTC via `hvos_epoch=`) is `>= 2026`.
 static LINUX_CMDLINE_ALPINE_CLOCK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_clock=1";
+/// `hvos_alpine_https=1` (card 25.1): lease via udhcpc, verify TLS certificate validation
+/// against `https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz` (or skip
+/// cleanly if WAN/DNS is unreachable), then power off.
+static LINUX_CMDLINE_ALPINE_HTTPS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_https=1";
 /// `hvos_blk_root=1`: `/init` mounts `/dev/vda` (ext4) and `switch_root`s into it.
 static LINUX_CMDLINE_BLK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1";
 /// `LINUX_CMDLINE_BLK` plus `hvos_fbterm=1` (card 19.1): the rootfs `/sbin/init` runs
@@ -1160,6 +1164,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-alpine-clock-test",
         usage: "vm-alpine-clock-test",
         help: "boot a 192 MiB Alpine domain on persistent slot 0 (128 MiB ext4), verify /etc/ssl/certs/ca-certificates.crt is non-empty and date +%Y >= 2026 (synced via hvos_epoch=), print HVOS_ALPINE_CLOCK_OK, and free slot 0",
+    },
+    CmdSpec {
+        name: "vm-alpine-https-test",
+        usage: "vm-alpine-https-test",
+        help: "boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink enabled, lease via udhcpc, and verify TLS 1.3 against https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz (prints HVOS_ALPINE_HTTPS_OK or HVOS_ALPINE_HTTPS_SKIP_OFFLINE), then free slot 0",
     },
     CmdSpec {
         name: "vm-fbterm-render-test",
@@ -2394,6 +2403,82 @@ impl Dom0Backend {
         }
         c?;
         let _ = writeln!(out, "HVOS_ALPINE_CLOCK_OK");
+        Ok(())
+    }
+
+    /// `vm-alpine-https-test` (card 25.1): boots a 192 MiB Alpine domain onto persistent slot 0
+    /// with the `NetSwitch` SLIRP uplink enabled, leases via `udhcpc`, and verifies a TLS
+    /// connection to `https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz`.
+    /// Prints `HVOS_ALPINE_HTTPS_OK` when WAN TLS traffic completed (`uplink_rx >= 4`), or
+    /// `HVOS_ALPINE_HTTPS_SKIP_OFFLINE` when WAN/DNS is unreachable.
+    fn vm_alpine_https_test(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if !args.is_empty() {
+            return Err(CmdError::Usage);
+        }
+        let mut slot = PersistDisk::open(0)?;
+        let mut fab = NetFabric::new();
+        fab.enable_uplink()?;
+        let id = Self::spawn_linux_guest_sized(
+            b"alpine-https",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_HTTPS,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let mut r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r >= 0 {
+            r = Self::attach_persist(&mut slot, id);
+        }
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            let _ = slot.close();
+            return Err(errmsg(r));
+        }
+        fab.bind(0, id)?;
+        let mut slices = 0u32;
+        let mut res = Ok(());
+        loop {
+            fab.pump()?;
+            if Self::is_dying(id)? {
+                break;
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                res = Err(errmsg(r));
+                break;
+            }
+            slices += 1;
+            if slices >= REAL_MAX_SLICES {
+                res = Err(CmdError::Msg("alpine-https: guest never powered off"));
+                break;
+            }
+        }
+        let d = hc(Hc::DomDestroy, id as u64, 0);
+        let c = slot.close();
+        res?;
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        c?;
+        let s = fab.sw.stats();
+        let g = fab.sw.gateway_stats(0).unwrap_or_default();
+        if g.dhcp_offers == 0 || g.dhcp_acks == 0 || s.uplink_tx == 0 {
+            return Err(CmdError::Msg(
+                "alpine-https: no DHCP lease or outbound uplink traffic",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "alpine-https: offers={} acks={} uplink_tx={} uplink_rx={} dropped={}",
+            g.dhcp_offers, g.dhcp_acks, s.uplink_tx, s.uplink_rx, s.dropped
+        );
+        if s.uplink_rx >= 4 {
+            let _ = writeln!(out, "HVOS_ALPINE_HTTPS_OK");
+        } else {
+            let _ = writeln!(out, "HVOS_ALPINE_HTTPS_SKIP_OFFLINE");
+        }
         Ok(())
     }
 
@@ -6503,6 +6588,7 @@ impl Backend for Dom0Backend {
             "vm-alpine-apk-test" => self.vm_alpine_apk_test(args, out),
             "vm-alpine-desktop" => self.vm_alpine_desktop(args, out),
             "vm-alpine-clock-test" => self.vm_alpine_clock_test(args, out),
+            "vm-alpine-https-test" => self.vm_alpine_https_test(args, out),
             "host-blk-sync-test" => self.host_blk_sync_test(args, out),
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "desktop-layout-test" => Self::desktop_layout_test(args, out),

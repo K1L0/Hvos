@@ -148,6 +148,7 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `vm-alpine-dns-test`: boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink, lease via `udhcpc` (`nameserver 10.0.2.3`), run an active DNS query against `10.0.2.3`, then destroy and free the slot.
 - `vm-alpine-apk-test`: boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink, run `apk update && apk add --allow-untrusted hvos-hello` from `10.0.2.100`, run `/usr/bin/hvos-hello`, reboot a second domain onto slot 0 to verify persistence, then destroy and free the slot.
 - `vm-alpine-clock-test`: boot a 192 MiB Alpine domain on slot 0 (128 MiB ext4), verify `/etc/ssl/certs/ca-certificates.crt` is non-empty and `date +%Y >= 2026` (synced from host UTC via `hvos_epoch=`), print `HVOS_ALPINE_CLOCK_OK`, and free the slot.
+- `vm-alpine-https-test`: boot a 192 MiB Alpine domain on slot 0 with SLIRP uplink, lease via `udhcpc`, and verify TLS 1.3 against `https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz` (prints `HVOS_ALPINE_HTTPS_OK` or `HVOS_ALPINE_HTTPS_SKIP_OFFLINE`), then free the slot.
 - `vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test]`: persistent networked HiDPI Alpine Linux desktop with two panes (`domA` `10.0.2.15` slot 0, `domB` `10.0.2.16` slot 1), `1:1` native-aspect scanouts, `NetSwitch` + SLIRP uplink, and 128 MiB ext4 disks.
 
 ### Graphics, Compositor & Framebuffer Terminals

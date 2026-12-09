@@ -2148,4 +2148,43 @@ mod switch_tests {
         let echo_back = ip_frame(UP, SLIRP, PROTO_ICMP, GW_IP, IPA, &[0u8; 16]);
         assert!(run(&mut sw, PORT_UPLINK, &echo_back).is_empty());
     }
+
+    #[test]
+    fn uplink_forwards_wan_tcp_tls_preserving_ip_and_tcp_headers() {
+        let mut sw = three();
+        assert!(sw.enable_uplink(UP, Some(SLIRP)));
+        let wan_ip = [151, 101, 2, 132];
+        // Guest (10.0.2.15) sends TCP SYN (20-byte header + TLS-like payload) to WAN IP:443.
+        let mut tcp_syn = [0u8; 32];
+        tcp_syn[0..2].copy_from_slice(&54321u16.to_be_bytes());
+        tcp_syn[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp_syn[12] = 0x50;
+        tcp_syn[13] = 0x02; // SYN
+        tcp_syn[16..18].copy_from_slice(&0xABCDu16.to_be_bytes()); // TCP checksum
+        let syn = ip_frame(GW_MAC, MA, PROTO_TCP, IPA, wan_ip, &tcp_syn);
+        let out = run(&mut sw, 0, &syn);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, PORT_UPLINK);
+        assert_eq!(out[0].1[0..6], SLIRP);
+        assert_eq!(out[0].1[6..12], UP);
+        assert_eq!(&out[0].1[12..], &syn[12..], "IPv4 + TCP bytes preserved");
+
+        // Multi-segment TLS 1.3 ServerHello + Cert burst returns from WAN IP:443 via SLIRP.
+        let mut seg1_pay = [0x16u8; 64];
+        seg1_pay[0..2].copy_from_slice(&443u16.to_be_bytes());
+        seg1_pay[2..4].copy_from_slice(&54321u16.to_be_bytes());
+        seg1_pay[12] = 0x50;
+        seg1_pay[13] = 0x18; // PSH|ACK
+        let seg1 = ip_frame(UP, SLIRP, PROTO_TCP, wan_ip, IPA, &seg1_pay);
+        let seg2 = ip_frame(UP, SLIRP, PROTO_TCP, wan_ip, IPA, &seg1_pay);
+        let d1 = run(&mut sw, PORT_UPLINK, &seg1);
+        let d2 = run(&mut sw, PORT_UPLINK, &seg2);
+        assert_eq!((d1.len(), d2.len()), (1, 1));
+        assert_eq!(d1[0].0, 0);
+        assert_eq!(d2[0].0, 0);
+        assert_eq!(d1[0].1[0..6], MA);
+        assert_eq!(d1[0].1[6..12], GW_MAC);
+        assert_eq!(&d1[0].1[12..], &seg1[12..]);
+        assert_eq!((sw.stats().uplink_tx, sw.stats().uplink_rx), (1, 2));
+    }
 }
