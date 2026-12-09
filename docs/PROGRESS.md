@@ -209,3 +209,12 @@
 | 25.2 | Live upstream apk add (curl, htop, tmux) & reboot persistence | done | gate-25.2 PASS (KVM, 22s); /etc/apk/repositories has 10.0.2.100 + dl-cdn main/community, vm-alpine-upstream-apk-test phase 1+2 reboot persistence verified (offline 10.0.2.100 fallback in sandbox), free=112096 before/after | card: docs/cards/25.2.md |
 | 25.3 | cargo xtask live-gui launcher & dual-pane tmux/htop workstation | done | gate-25.3 PASS (KVM, 24s); cargo xtask live-gui (--gtk/--vnc/--font-scale/--no-persist/--no-kvm/--dry-run) + 17/17 xtask tests, vm-alpine-desktop --workstation-test 600x700 HiDPI panes flushed px=(87520,87520), free=112090 before/after | card: docs/cards/25.3.md |
 | 25.4 | Batch 25 docs, v1.0.0 release guide & fast parallel Batch 24-25 regression | done | gate-25.4 PASS (KVM, 56s): p240-p243 + p250-p253 parallel pass with zero leaked frames; README, USAGE, ALPINE, NET, GUI_TERM, RELEASE_v1.0.0 updated; Batch 25 complete | card: docs/cards/25.4.md |
+
+## Batch 26 - Bare-Metal Hardware Bring-Up (SMP Multi-Core & NVMe Storage)
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 26.0 | ACPI MADT AP enumeration & per-CPU bring-up (INIT-SIPI-SIPI) | todo | card: docs/cards/26.0.md |
+| 26.1 | Per-CPU SVM enablement (HSAVE), ASID allocator & SMP scheduler | todo | card: docs/cards/26.1.md |
+| 26.2 | Physical PCIe storage controller driver (AHCI SATA / NVMe) | todo | card: docs/cards/26.2.md |
+| 26.3 | Physical storage persistence + multi-core HiDPI Alpine desktop | todo | card: docs/cards/26.3.md |
+| 26.4 | Batch 26 docs, architecture book (docs/BOOK.md) & parallel regression | todo | card: docs/cards/26.4.md |
