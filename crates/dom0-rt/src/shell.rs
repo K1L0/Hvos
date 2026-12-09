@@ -9110,7 +9110,7 @@ impl TabSession {
             if r >= 0 {
                 // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
                 let info = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
-                if info.pool_free_pages >= 36_000 {
+                if info.pool_free_pages >= 24_576 {
                     let _ = self.disp_pool.prewarm(self.lightweight_disk, 0);
                 }
             }
