@@ -227,3 +227,12 @@
 | 27.2 | Default-deny qrexec-style policy engine & vm-copy file transfer | done | gate-27.2 PASS (KVM, 19s); RpcPolicyTable (default-deny) + policy-list/policy-set/vm-copy + Hc::DomFileXfer=45 + vsock port 1236 + /bin/hvos-filexfer, vm-qrexec-test -> [sec-audit] deny dom=2 op=45 cap=0x10, HVOS_VMCOPY_OK bytes=31 fnv64=0x7d19a8b47eca08a6, HVOS_QREXEC_B_VERIFIED path=/home/user/QubesIncoming/dom2/secret.txt, HVOS_QREXEC_OK, free=111394 before/after | card: docs/cards/27.2.md |
 | 27.3 | End-to-end zero-trust workstation (vm-alpine-desktop --qubes-test) | done | gate-27.3 PASS (KVM -smp 4 + 280 MiB NVMe, gate-26.3 PASS); WORK vs air-gapped VAULT trust zones + [WORK]/[VAULT] status bar badges + SMP atomic Uart16550 line buffering, vm-alpine-desktop --qubes-test -> VAULT airgap ok (dropped=2), audited exfil + policy denies (audit=2), WORK->VAULT clipboard + vm-copy verified, nvme_flushed=(160,192), HVOS_ALPINE_QUBES_OK, free=111364 before/after | card: docs/cards/27.3.md |
 | 27.4 | Batch 27 docs, docs/BOOK.md Chapter 13 & parallel regression | done | gate-27.4 PASS (KVM, 38s): p260, p261, p262, p263, p270, p271, p272, p273 parallel pass with zero leaked frames; BOOK.md (Chapter 13), README, USAGE, ABI audited; Batch 27 complete | card: docs/cards/27.4.md |
+
+## Batch 28 - Browser-Style Tabbed VM Compositor & Instant Disposable Tabs
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 28.0 | Multi-tab session manager & top tab-bar compositor (Ctrl+1..4 / Ctrl+Tab) | todo | card: docs/cards/28.0.md |
+| 28.1 | Dynamic AppVM tab lifecycle (Ctrl+T open tab / Ctrl+W close tab) | todo | card: docs/cards/28.1.md |
+| 28.2 | Pre-warmed instant disposable tabs (@dispvm / Ctrl+Shift+T) | todo | card: docs/cards/28.2.md |
+| 28.3 | hvos.OpenInDispVM qrexec action & full tabbed workstation (--tabs-test) | todo | card: docs/cards/28.3.md |
+| 28.4 | Batch 28 docs, docs/BOOK.md Chapter 14 & parallel regression | todo | card: docs/cards/28.4.md |
