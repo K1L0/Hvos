@@ -2654,6 +2654,117 @@ HVOS_EOF
     echo HVOS_ALPINE_APK_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_desk=1a "*)
+    # Card 24.3 phase 1 (domA, left pane, 10.0.2.15): verify Alpine + 1:1 HiDPI scanout,
+    # acquire DHCP lease, persist pane A marker, fetch from uplink 10.0.2.100, then exchange
+    # inter-VM TCP (PING -> INTERVM_PONG) with domB (10.0.2.16:9000) and power off.
+    grep -qx 'ID=alpine' /etc/os-release || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    mount -o remount,rw / || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    while [ $i -lt 30 ] && [ ! -r /sys/class/graphics/fb0/virtual_size ]; do i=$((i+1)); sleep 1; done
+    echo "alpine-desk-1a: fb0=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo none)"
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    cat > /tmp/hvos-desk-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+for r in $router; do
+  route add default gw "$r" dev "$interface"
+  break
+done
+HVOS_EOF
+    chmod +x /tmp/hvos-desk-udhcpc
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-desk-udhcpc || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    ifconfig eth0 | grep -q 'inet addr:10\.0\.2\.15' || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    echo ALPINE_PANE_A_PERSIST_OK > /var/hvos-alpine-pane.txt && sync || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    body=$(wget -q -T 15 -O - http://10.0.2.100/ 2>/dev/null)
+    [ "$body" = "HVOS_HOST_HTTP_OK" ] || { echo "alpine-desk-1a: bad uplink body=$body"; echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    got=""
+    while [ $i -lt 90 ]; do
+      got=$(printf 'PING\n' | nc -w 5 10.0.2.16 9000 2>/dev/null)
+      [ "$got" = "INTERVM_PONG" ] && break
+      i=$((i+1))
+      sleep 1
+    done
+    if [ "$got" = "INTERVM_PONG" ]; then
+      echo HVOS_ALPINE_DESK_1A_OK
+      sync
+      exec poweroff -f
+    fi
+    echo "alpine-desk-1a: inter-vm failed got=$got"
+    echo HVOS_ALPINE_DESK_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_alpine_desk=1b "*)
+    # Card 24.3 phase 1 (domB, right pane, 10.0.2.16): verify Alpine + 1:1 HiDPI scanout,
+    # acquire DHCP lease, persist pane B marker, serve INTERVM_PONG on TCP 9000 to domA,
+    # then fetch from uplink 10.0.2.100 (serialized after domA's wget) and power off.
+    grep -qx 'ID=alpine' /etc/os-release || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    mount -o remount,rw / || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    while [ $i -lt 30 ] && [ ! -r /sys/class/graphics/fb0/virtual_size ]; do i=$((i+1)); sleep 1; done
+    echo "alpine-desk-1b: fb0=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo none)"
+    ifconfig lo up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    cat > /tmp/hvos-desk-udhcpc <<'HVOS_EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) exit 0 ;;
+esac
+[ -n "$ip" ] || exit 1
+ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+for r in $router; do
+  route add default gw "$r" dev "$interface"
+  break
+done
+HVOS_EOF
+    chmod +x /tmp/hvos-desk-udhcpc
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /tmp/hvos-desk-udhcpc || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    ifconfig eth0 | grep -q 'inet addr:10\.0\.2\.16' || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    echo ALPINE_PANE_B_PERSIST_OK > /var/hvos-alpine-pane.txt && sync || { echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    req=$(echo INTERVM_PONG | nc -l -p 9000 2>/dev/null)
+    [ "$req" = "PING" ] || { echo "alpine-desk-1b: bad inter-vm req=$req"; echo HVOS_ALPINE_DESK_GUEST_FAIL; exec sleep 3600; }
+    body=$(wget -q -T 15 -O - http://10.0.2.100/ 2>/dev/null)
+    if [ "$body" = "HVOS_HOST_HTTP_OK" ]; then
+      echo HVOS_ALPINE_DESK_1B_OK
+      sync
+      exec poweroff -f
+    fi
+    echo "alpine-desk-1b: bad uplink body=$body"
+    echo HVOS_ALPINE_DESK_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_alpine_desk=2a "*)
+    # Card 24.3 phase 2 (domA reboot on persisted slot 0): verify pane A marker survived.
+    if grep -qx 'ID=alpine' /etc/os-release \
+        && [ "$(cat /var/hvos-alpine-pane.txt 2>/dev/null)" = "ALPINE_PANE_A_PERSIST_OK" ]; then
+      echo HVOS_ALPINE_DESK_2A_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_ALPINE_DESK_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_alpine_desk=2b "*)
+    # Card 24.3 phase 2 (domB reboot on persisted slot 1): verify pane B marker survived.
+    if grep -qx 'ID=alpine' /etc/os-release \
+        && [ "$(cat /var/hvos-alpine-pane.txt 2>/dev/null)" = "ALPINE_PANE_B_PERSIST_OK" ]; then
+      echo HVOS_ALPINE_DESK_2B_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_ALPINE_DESK_GUEST_FAIL
+    exec sleep 3600
+    ;;
 esac
 "#;
 
