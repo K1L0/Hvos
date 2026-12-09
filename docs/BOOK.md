@@ -1,0 +1,210 @@
+# Building hvOS: A Bare-Metal Type-1 AMD SVM Hypervisor in Rust
+
+---
+
+## Preface
+
+hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 26 milestone batches (Batches 0–25) under strict verification gates, it boots via Limine, isolates a privileged `dom0` control domain (`crates/dom0-rt`), and runs full 128 MiB Alpine Linux containers with paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2 virtual switching with QEMU SLIRP WAN/TLS uplink, and persistent `ext4` block storage.
+
+```
++-------------------------------------------------------------------------+
+|                    Host Hardware / QEMU-KVM (-M q35)                    |
+|  AMD SVM (VMCB / VMRUN / NPT)  |  Limine FB  |  i8042  |  Legacy VirtIO |
++--------------------------------+-------------+---------+----------------+
+                                 |             |         | (host_net/blk)
++--------------------------------v-------------v---------v----------------+
+|                   hvOS Bare-Metal Kernel (Ring 0 / Host)                |
+|  GDT/IDT/IST | Bitmap PMM | Kernel Heap | LAPIC Timer | Sched | Grants  |
+|  Virtual PCI Bus (00:00..00:06) | vLAPIC | IOAPIC | 8259 PIC | ACPI     |
++------------------------------------+------------------------------------+
+                                     | VMMCALL (Hc 0..=40)
+        +----------------------------+----------------------------+
+        |                                                         |
++-------v-----------------------------------+     +---------------v-------+
+|         dom0 (Domain 1, 32 MiB)           |     |   domU Guests (d2+)   |
+|  hvsh Shell | NetSwitch + NetFabric       |     |  Linux + BusyBox /    |
+|  HidBridge  | PersistDisk (Slots 0..3)    |     |  Alpine 3.21.10       |
+|  DeskLayout | hvos_epoch= CMOS RTC Sync   |     |  hvos-fbterm (HiDPI)  |
++-------------------------------------------+     +-----------------------+
+```
+
+---
+
+## Chapter 1: Booting Bare-Metal x86_64 with Limine, GDT/IDT/IST, and Physical Frame Allocation
+
+### 1.1 Limine Handshake & Boot Stack
+hvOS boots via the **Limine v11.x** protocol (`limine` crate `0.6.5`, base revision 6). At entry (`0xffffffff80000000`), the kernel requests:
+- `HhdmRequest`: Higher-Half Direct Map offset (`0xffff800000000000`), allowing O(1) translation between host physical addresses (HPAs) and virtual addresses (`HPA + hhdm`).
+- `MemmapRequest`: E820-style physical memory map (`~112k` free 4 KiB frames under QEMU `-m 512M`).
+- `RsdpRequest`: ACPI RSDP pointer (normalized with `+ hhdm` when base revision returns a physical address).
+- `ModulesRequest` (`dom0` feature): loads `boot/dom0.elf` into memory.
+- `FramebufferRequest`: linear host framebuffer (`1280x800` or `1920x1080`) for the compositor.
+- `StackSizeRequest`: requests a **256 KiB** boot stack (the default 64 KiB overflowed once `Domain` gained the 16–32 KiB dirty-sector bitset).
+
+### 1.2 GDT, TSS, and IDT with IST
+`crates/arch-x86_64` configures a 64-bit GDT, Task State Segment (TSS), and Interrupt Descriptor Table (IDT):
+- `#BP` (opt-in `selftest-bp`), `#UD` (`selftest-ud`), and `#DF` (`selftest-df`) handlers are installed.
+- Double Fault (`#DF`) uses an **Interrupt Stack Table (IST)** entry so stack overflows in Ring 0 switch cleanly to a dedicated IST stack rather than triple-faulting.
+- Serial I/O (`COM1`, `0x3F8`) initializes with `FCR = 0x01` (enabling the FIFO without clearing pre-queued scripted QEMU `--input` bytes).
+
+### 1.3 Bitmap PMM & Kernel Heap
+Pure allocation logic lives in the host-testable `crates/mm` crate:
+- `BitmapFrameAllocator::new(&'a mut [u64])` manages 4 KiB physical frames using a static `[u64; 131072]` bitmap before heap initialization.
+- Supports both single-frame and **contiguous multi-frame** allocation (`alloc_contiguous` / `free_contiguous`), which is essential for DMA rings and guest RAM extents.
+- `mem3::Recorder` tracks every frame and contiguous block allocated on behalf of a domain so `Domain::destroy()` returns the exact `mem: free=` count to baseline with zero leaks.
+
+---
+
+## Chapter 2: AMD SVM (AMD-V), VMCB State, and Nested Page Tables (NPT)
+
+### 2.1 SVM Enablement & Host Save Area
+On AMD hosts, `crates/arch-x86_64/src/svm` probes `CPUID` for `SVM`, `NRIPs`, `NPT`, and `ASID` support, sets `EFER.SVME` (`0xD00 -> 0x1D00`), and programs `VM_HSAVE_PA` (`0x900000`) for host state save/restore across `VMRUN` / `#VMEXIT`.
+
+### 2.2 VMCB Layout (`crates/svm-defs`)
+The 4 KiB Virtual Machine Control Block (VMCB) is pinned by host layout tests (`crates/svm-defs/tests/layout.rs`):
+- **Control Area**: intercept vectors (`W3_CPUID`, `W3_VINTR = 1 << 4`, `EXIT_INTR = 0x60`, `EXIT_VINTR = 0x64`, `EXIT_CPUID = 0x72`, `EXIT_HLT = 0x78`, `EXIT_IOIO`, `EXIT_MSR`, `EXIT_NPF`, `EXIT_SHUTDOWN`), `ASID`, `N_CR3` (NPT root), `INT_CTL` (`0x60`, `V_INTR_MASKING`), `INT_VECTOR` (`0x64`), `INT_STATE` (`0x68`), and `EVENTINJ`.
+- **Save Area**: 64-bit flat guest segments (`CS`/`DS`/`ES`/`SS`), `CR0`/`CR3`/`CR4`/`EFER`, `RIP`/`RSP`/`RFLAGS`, and `STAR`/`LSTAR`/`CSTAR`/`SFMASK`/`FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE`.
+- **Host FPU/XSAVE**: `sched.rs` wraps each guest slice with `Domain::fpu_load` / `fpu_save` (`XSAVE` or `FXSAVE`) and validates guest `XSETBV` (`x87 | SSE | AVX`).
+
+### 2.3 Nested Page Tables (`crates/npt` & `crates/gmem`)
+- `crates/npt` builds 4-level AMD Nested Page Tables (PML4 -> PDPT -> PD -> PT) translating Guest Physical Addresses (GPAs) to HPAs (`N_CR3`).
+- `crates/gmem` provides `Extents` and bounds-checked `copy_to_guest` / `copy_from_guest`, rejecting host-address overflows and unmapped GPAs before touching memory.
+- MMIO windows (`0xFEE0_0000` vLAPIC, `0xFEC0_0000` IOAPIC, `0xFE00_0000+` VirtIO BAR4) are intentionally left unmapped in NPT so guest accesses trigger `EXIT_NPF`, which `sched.rs` decodes and emulates.
+
+---
+
+## Chapter 3: Privilege Separation (`dom0`), Hypercall ABI (`Hc`), Grant Tables, and Event Channels
+
+### 3.1 `dom0` Control Domain vs. `domU` Guests
+Domain 1 (`dom0`) is a privileged Ring-0/CPL-0 guest loaded from `boot/dom0.elf` (`crates/dom0-rt`) with 32 MiB RAM (`8192` frames). Unprivileged `domU` domains (`id >= 2`) cannot invoke privileged hypercalls (`Perm = -1`) or access host hardware.
+
+```
+dom0 GPA Map (32 MiB contiguous, 0x0000_0000 .. 0x0200_0000)
++-----------------------------------------------------------------------+
+| 0x0001_0000 | dom0-rt ELF (.text / .rodata with embedded guest imgs)  |
+| 0x0180_0000 | Staging buffers (SysInfo, DomCreate, LinuxLoadReq, ...) |
+| 0x0180_9000 | DIRTYMAP_GPA (32 KiB dirty-sector bitmap)               |
+| 0x0181_1000 | SECTOR_A_GPA / SECTOR_B_GPA (512-byte sector buffers)   |
+| 0x01FF_0000 | dom0 stack top                                          |
++-------------+---------------------------------------------------------+
+| 0x0200_0000 | FOREIGN_GPA (mapped grant pages from domU domains)      |
++-----------------------------------------------------------------------+
+```
+
+### 3.2 Hypercall ABI (`crates/hv-abi`)
+Guests invoke hypercalls via `VMMCALL` at CPL 0 (`RAX` = number; `RDI, RSI, RDX, R10, R8` = args; `RAX` = result or negative `Errno`). CPL != 0 injects `#GP(0)`.
+
+| Range | Hypercalls | Privilege | Purpose |
+|---|---|---|---|
+| `0..=4` | `Version`, `ConsoleWrite`, `ConsoleRead`, `SchedYield`, `SysInfo` | Any | Console I/O, yield, ABI/CPU/mem info |
+| `16..=21` | `DomCreate`, `DomBuild`, `DomUnpause`, `DomPause`, `DomDestroy`, `DomList` | `dom0` | Domain lifecycle & scheduling |
+| `22..=25` | `GrantOffer`, `GrantMap`, `GrantUnmap`, `GrantRevoke` | Any | Cross-domain shared memory pages |
+| `27..=29` | `EventBind`, `EventSend`, `VirqInject` | Bind/Send: Any; Inject: `dom0` | Inter-domain virtual IRQ signaling |
+| `30..=32` | `DomLoadLinux`, `Shutdown`, `DomConsoleInput` | Load/Input: `dom0`; Shutdown: Any | Linux boot & COM1 RX injection |
+| `33..=35` | `DomSetViewport`, `DomSetFocus`, `DomSendInput` | `dom0` | Compositor layout, focus, HID input |
+| `36..=37` | `DomNetIo`, `HostNetIo` | `dom0` | Guest `virtio-net` & host SLIRP NIC |
+| `38..=39` | `HostBlkIo`, `DomSetDisk` | `dom0` | Host `virtio-blk` & persistent disk slots |
+| `40` | `DomGpuMode` | `dom0` | Per-domain `virtio-gpu` scanout size |
+
+### 3.3 Grant Tables (`hvchan`) & Event Channels
+- `GrantOffer(gpa, flags)` publishes a 4 KiB page; `GrantMap` maps it into another domain's NPT outside its RAM (`FOREIGN_GPA`), tracked in `allocs` and reclaimed (`grant::reclaim_tables`) on unmap/destroy.
+- `crates/hvchan` implements a lock-free SPSC ring channel (`2 x 1984`-byte rings in one 4 KiB page) for `echo-svc` and `irq-echo`.
+- `EventBind(peer, vector)` creates a directed signaling port; `EventSend` sets the peer's pending vector and wakes it from `HLT`.
+
+---
+
+## Chapter 4: Virtual Interrupts (`vLAPIC`, `IOAPIC`, `8259A PIC`) and ACPI Table Synthesis
+
+### 4.1 Preemptive Scheduling & `V_IRQ` Delivery
+- The host LAPIC timer (vector `0x20`) preempts spinning guests via `EXIT_INTR` (`0x60`), keeping `IF=1` around `VMRUN` with `V_INTR_MASKING` enabled. `DomUnpause` grants a budget of `16` preempted slices per call.
+- `Domain::raise_virq` stores a single `pending_virq` plus an 8-entry `virq_backlog` (preventing lost block/timer completions on large reads). `sched::prepare_virq` injects via `EVENTINJ` when `RFLAGS.IF=1` and no interrupt shadow exists, or arms `V_IRQ` + `W3_VINTR` otherwise.
+
+### 4.2 Emulated `vLAPIC`, `IOAPIC`, `8259A PIC`, and Timers
+- **`crates/vlapic`**: Traps `0xFEE0_0000..=0xFEE0_0FFF` via `#NPF`, decoding 32-bit `mov` accesses (`ID`, `VERSION`, `TPR`, `EOI`, `SVR`, `LVT`, `ICR`, `CCR`, `DCR`, `ISR`, `IRR`).
+- **`crates/ioapic`**: Traps `0xFEC0_0000` (`IOREGSEL`/`IOWIN`, 24 pins) and routes PCI GSIs (`10`..`15`) and ISA IRQs (`0`, `4`) to guest vectors; `Pic8259` stubs `0x20-0x21`/`0xA0-0xA1`.
+- **TSC-Timed Clocks**: Host TSC frequency is calibrated at boot via PIT channel 2 (`HVOS_TSC_CAL_OK`) and exposed to Linux via `CPUID` leaf `0x4000_0010` (`EAX = TSC_KHZ`, `EBX = 1_000_000`). PIT ch0, `vLAPIC`, and ACPI PM timer (`0x608`) are all TSC-driven.
+
+### 4.3 Guest ACPI Table Synthesis (`crates/linux-boot/src/acpi.rs`)
+`linux_loader.rs` places synthesized ACPI tables at GPA `0xE_0000` (`BootParams.acpi_rsdp_addr`):
+- `RSDP`, `XSDT`, `FADT` (PM1a blocks `0x600`/`0x604`, PM timer `0x608`), `MADT` (LAPIC + IOAPIC + active-low level overrides for GSI 10–15), and `DSDT` AML (`Scope(\_SB){Device(PCI0){_HID PNP0A03, _PRT}}`).
+
+---
+
+## Chapter 5: Modern VirtIO 1.0 PCI Devices (`blk`, `console`, `vsock`, `gpu`, `input`, `net`)
+
+Every domain sees a virtual PCI Bus 0 (`0x0CF8`/`0x0CFC`) populated with 7 devices:
+
+| BDF | Vendor:Device | Device | Transport | GSI / Vector | Purpose |
+|---|---|---|---|---|---|
+| `00:00.0` | `8086:1237` | Host Bridge | Config #1 | — | Root bridge |
+| `00:01.0` | `1AF4:1003` | `virtio-console` | Legacy I/O `0xC000` | GSI 11 / `0x41` | Guest console TX |
+| `00:02.0` | `1AF4:1001` | `virtio-blk` | Legacy I/O `0xC040` | GSI 10 / `0x42` | Writable/persistent `ext4` disk |
+| `00:03.0` | `1AF4:1012` | `virtio-vsock` | Legacy I/O `0xC080` | GSI 12 / `0x43` | Guest CID 3 <-> Host echo CID 2:1234 |
+| `00:04.0` | `1AF4:1050` | `virtio-gpu` | Modern MMIO BAR4 `0xFE00_0000` | GSI 13 / `0x44` | 2D scanout & `RESOURCE_FLUSH` |
+| `00:05.0` | `1AF4:1052` | `virtio-input` | Modern MMIO BAR4 `0xFE00_4004` | GSI 14 / `0x45` | `KEY 1..=127`, `EV_ABS`, `BTN_LEFT/RIGHT` |
+| `00:06.0` | `1AF4:1041` | `virtio-net` | Modern MMIO BAR4 `0xFE00_8004` | GSI 15 / `0x46` | MAC `52:54:00:12:34:<id>` |
+
+- Modern VirtIO devices (`crates/virtio-modern`) use 16 KiB 64-bit BAR4 MMIO windows outside guest RAM (`common @0x0000`, `ISR @0x1000`, `device @0x2000`, `notify @0x3000`) decoded via `virtio_modern::mmio::decode` on `#NPF`.
+- `GuestRam` walks multi-extent guest RAM via `gmem::Extents` so virtqueues (`SplitVirtqueue`) never assume a single contiguous physical extent.
+
+---
+
+## Chapter 6: Booting Upstream Linux & Deterministic Alpine Linux Containers
+
+### 6.1 `DomLoadLinux = 30` & Guest Memory Layout
+`crates/linux-boot` constructs `BootParams` (`0x7000`), a flat GDT (`0x1000`), 2 MiB identity page tables (`0x2000`, covering up to 1 GiB), command line (`0x8000`), ACPI (`0xE_0000`), kernel (`0x10_0000` or `pref_address`), and initrd (`0x80_0000`). Guest RAM scales from 64 MiB up to 256 MiB (`MAX_MEM_PAGES = 65536`).
+
+### 6.2 Deterministic 128 MiB Alpine Linux Rootfs
+`cargo xtask build-alpine-guest` unpacks the pinned `alpine-minirootfs-3.21.10-x86_64.tar.gz` (SHA-256 verified), injects `/sbin/init`, `/bin/hvos-fbterm`, `/etc/resolv.conf` (`10.0.2.3`), `/etc/apk/repositories` (`10.0.2.100` + `dl-cdn.alpinelinux.org/alpine/v3.21/{main,community}`), and `/etc/ssl/certs/ca-certificates.crt`, and builds a byte-identical 128 MiB `ext4` image (`alpine-rootfs.img`) using `mke2fs` + `debugfs -w -f` with fixed UUID, hash seed, and `E2FSPROGS_FAKE_TIME`. Only the zero-trimmed prefix (`alpine-rootfs.head`, ~9.4 MiB) is embedded in `dom0-rt`.
+
+### 6.3 Host Wall-Clock Epoch Sync
+QEMU launches with `-rtc base=utc`. `sched.rs` forwards 1-byte `0x70`/`0x71` CMOS RTC I/O to the host for `dom0` (`d.id == 1`), `Dom0Backend::read_cmos_epoch()` converts it to UTC Unix seconds, and `spawn_linux_guest_sized()` appends `hvos_epoch=<unix_seconds>` to every Linux guest cmdline so `/sbin/init` runs `date -u -s "@$hvos_epoch"` before networking and TLS verification start.
+
+---
+
+## Chapter 7: Virtual L2 Switching (`NetSwitch`), L2 MAC-NAT, and Outbound HTTPS/TLS
+
+```
++---------+   virtio-net    +-----------+   PORT_UPLINK   +--------------+   SLIRP    +-----+
+|  domA   | <=============> | NetSwitch | <=============> | host_net.rs  | <========> | WAN |
+| .15:eth0|  Hc::DomNetIo   |  MAC-NAT  |  Hc::HostNetIo  | (1af4:1000)  |  10.0.2.2  | TLS |
++---------+                 | GW_MAC    |                 +--------------+   10.0.2.3 +-----+
+|  domB   | <=============> | .35:02    |                                       |
+| .16:eth0|                 +-----------+                                       v
++---------+                                                        guestfwd 10.0.2.100:80
+                                                                   (xtask HttpResponder)
+```
+
+- **`NetSwitch` (`crates/virtio-modern/src/net_gw.rs`)**: 4-port learning L2 switch + per-port `NetGateway` (`10.0.2.2`, `GW_MAC = 52:54:00:12:35:02`, DHCP leases `10.0.2.15`, `10.0.2.16`).
+- **Uplink L2 MAC-NAT**: Proxy-ARPs off-switch IPs with `GW_MAC`, rewrites Ethernet MACs while preserving IPv4/TCP headers and checksums, and tracks `guest_ip -> (port, mac)` in an 8-entry NAT table.
+- **Local `apk` Repository & Persistent HTTP/1.1**: `xtask/src/qemu.rs` `HttpResponder` serves RSA-SHA256 signed `APKINDEX.tar.gz` (`.SIGN.RSA256.hvos-test@local.rsa.pub`, `abuild-tar --cut`) and PAX-checksummed `hvos-hello-1.0.0-r0.apk`, keeping HTTP/1.1 connections open over QEMU SLIRP's single persistent `guestfwd` chardev.
+- **Outbound TLS 1.3**: Alpine `wget` invokes `/usr/bin/ssl_client` (`libssl.so.3`) against `/etc/ssl/certs/ca-certificates.crt` using the synced UTC clock.
+
+---
+
+## Chapter 8: Dirty-Sector `ext4` Block Persistence Across Domain Reboots
+
+- `crates/virtio-modern/src/blk.rs` tracks writes (`VIRTIO_BLK_T_OUT`) in an inline `DirtyBitmap` (`DIRTY_WORDS = 4096` = `262,144` sectors = **128 MiB**, `DISK_DIRTY_BITMAP_BYTES = 32768`).
+- `Hc::DomSetDisk = 39` provides `DISK_PERSIST` (4), `DISK_ATTACH` (5), and `DISK_RELEASE` (6) across `DISK_SLOTS = 4` kernel-side slots, wrapped in `dom0`'s RAII `PersistDisk`.
+- Rebooting a domain onto a persisted slot passes a 1-sector dummy slice (`disk_cap_mib = 0`) before `DISK_ATTACH` so no throwaway 128 MiB disk is allocated—allowing two 64 MiB Alpine panes + two 128 MiB persistent disks (`384 MiB` total) to run concurrently inside `-m 512M` (`~438 MiB` free).
+- `Hc::HostBlkIo = 38` (`crates/kernel/src/host_blk.rs`) allows `dom0` to flush dirty sectors to QEMU's `persist0` disk (`host-blk-sync-test`).
+
+---
+
+## Chapter 9: The 2D Framebuffer Compositor, HiDPI `hvos-fbterm`, and Focus-Routed Input
+
+- **1:1 Native-Aspect Scanouts**: `Hc::DomGpuMode = 40` sets per-domain `virtio-gpu` display dimensions (`600x700` on `1280x800`, `928x1012` on `1920x1080`) queried via `FOCUS_FB_INFO = 7`. `Gpu2d` blits guest scanouts into disjoint viewports (`Hc::DomSetViewport = 33`) with focus-highlighted 4 px trust borders and a top status bar (`FOCUS_DRAW_BAR = 4`).
+- **Non-Destructive Cursor**: `FOCUS_DRAW_CURSOR = 6` overlays a `12x19` sprite (`CursorOverlay`), lifted and recomposited automatically around every `with_host_fb` blit.
+- **PS/2 HID Bridge & Hotkeys**: `FOCUS_POLL_HID = 3` and `Hc::DomSendInput = 35` forward full US-QWERTY `KEY 1..=127` + `EV_ABS` + `BTN_LEFT/RIGHT` to the focused domain only. `F1`/`F2`/`Alt+Tab`/click switch focus; `Ctrl+Alt+Q` exits the desktop loop cleanly.
+- **HiDPI `hvos-fbterm`**: Freestanding static C terminal (`gcc -nostdlib`) using `/dev/dri/card0` dumb buffers, `/dev/ptmx`, and `/dev/input/event*`, supporting `8x16` (`1x`) and `16x32` (`2x`, `Ctrl+=`/`Ctrl+-`) Lat15-VGA16 glyphs.
+- **`cargo xtask live-gui`**: Launches QEMU (`-display gtk,gl=off` or `-vnc :0`), `HttpResponder`, and `livegui-persist.img`, auto-injecting `vm-alpine-desktop --persist --font-scale 2`.
+
+---
+
+## Chapter 10: Verification-Driven Systems Engineering with Automated KVM Gates
+
+Every hvOS batch is verified by deterministic, zero-leak regression gates:
+- **Host Unit Crates (`scripts/host-crates.txt`)**: `mm`, `svm-defs`, `npt`, `gmem`, `hv-abi`, `hvsh`, `elf64`, `linux-boot`, `vlapic`, `ioapic`, `virtio-modern`, `xtask` (including `every_dom0_command_is_documented_in_usage_md`).
+- **KVM QEMU Gates (`scripts/gate-*.sh`)**: `cargo xtask test-qemu --kvm` captures `ttyS0` output, asserts expected markers (`--expect`) and absence of panics/exceptions (`--not`), and checks `mem: free=` before and after every command to guarantee zero leaked 4 KiB frames.
+- **Fast Parallel Regressions**: `scripts/gate-25.4.sh` runs `p240`–`p243` and `p250`–`p253` concurrently (`xargs -P 3`) against a single ISO in under a minute.
+- **Baseline Integrity Guard (`scripts/guard.sh --clean`)**: Enforces that protected test harnesses, linker scripts, and `scripts/` remain unmodified relative to `handoff-baseline` and the working tree is clean with zero stray QEMU processes.
