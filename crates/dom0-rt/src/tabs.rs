@@ -33,17 +33,17 @@ pub enum TrustZone {
     Work,
     Vault,
     Dev,
-    Disp,
+    Disposable,
 }
 
 impl TrustZone {
     /// Bright accent RGB (`0x00RRGGBB`) used in the top tab bar and focused borders.
     pub const fn accent_rgb(self) -> u32 {
         match self {
-            Self::Work => 0x0038_BDF8,  // sky blue
-            Self::Vault => 0x00F4_3F5E, // crimson red
-            Self::Dev => 0x0010_B981,   // emerald green
-            Self::Disp => 0x00F5_9E0B,  // amber orange
+            Self::Work => 0x0038_BDF8,       // sky blue
+            Self::Vault => 0x00F4_3F5E,      // crimson red
+            Self::Dev => 0x0010_B981,        // emerald green
+            Self::Disposable => 0x00F5_9E0B, // amber orange
         }
     }
 
@@ -63,17 +63,17 @@ impl TrustZone {
             Self::Work => b"WORK",
             Self::Vault => b"VAULT",
             Self::Dev => b"DEV",
-            Self::Disp => b"DISP",
+            Self::Disposable => b"DISP",
         }
     }
 
-    /// Default `DomCaps` capability mask for this trust zone (card 27.3 / 28.1).
+    /// Default `DomCaps` capability mask for this trust zone (card 27.3 / 28.1 / 28.2).
     pub const fn default_caps(self) -> u64 {
         match self {
             Self::Work => CAP_ALL & !CAP_NET_PEER,
             Self::Vault => CAP_CLIPBOARD_IN | CAP_FILE_XFER,
             Self::Dev => CAP_ALL,
-            Self::Disp => CAP_NET_WAN | CAP_CLIPBOARD_IN,
+            Self::Disposable => CAP_NET_WAN | CAP_CLIPBOARD_IN | CAP_FILE_XFER,
         }
     }
 }

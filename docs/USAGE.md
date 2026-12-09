@@ -114,7 +114,8 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
   - `Ctrl+1..4`: switch focus to the Nth active browser-style tab (`[1: WORK]`, `[2: VAULT]`, `[3: DEV]`, ...).
   - `Ctrl+Tab`: toggle between `Tabbed` view (active tab maximized below the top bar; background tabs stay running with hidden viewports) and `Split` view (active tabs tiled side-by-side).
   - `Ctrl+T`: dynamically open a new `WORK` AppVM tab (up to 4 tabs, auto-assigning free IP `10.0.2.15..18` and `NetSwitch` port).
-  - `Ctrl+W`: cleanly close the currently focused AppVM tab, flushing dirty NVMe sectors if persistent and releasing its `NetSwitch` port and frames.
+  - `Ctrl+Shift+T`: instantaneously open a pre-warmed ephemeral disposable tab (`@dispvm` / `[DISP]`, amber border, `CAP_NET_PEER` revoked, zero NVMe persistence).
+  - `Ctrl+W`: cleanly close the currently focused AppVM tab, flushing dirty NVMe sectors if persistent (or destroying immediately with zero writeback for `[DISP]` tabs) and releasing its `NetSwitch` port and frames.
   - **Mouse click**: clicking inside a pane focuses it and forwards pointer coordinates.
 - **Secure Clipboard (`dom0`-mediated)**:
   - `Ctrl+Shift+C`: pull the focused domain's staged clipboard (`hvos-clip put`) into `dom0`'s 4 KiB `GlobalClipboard` (enforcing `CAP_CLIPBOARD_OUT` and displaying `[CLIP: dom<id> <len>B]` on the status bar).
@@ -147,6 +148,8 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `tab-open [work|vault|dev] [--persist]`: dynamically open a new AppVM tab (up to 4) with unique guest IP `10.0.2.15..18`, trust-zone `DomCaps`, optional NVMe-backed `PersistDisk` slot, and immediate focus.
 - `tab-close [tab_idx]`: cleanly close the targeted (1-based) or currently focused AppVM tab, flushing dirty NVMe sectors if persistent and reclaiming its `NetSwitch` port and 4 KiB frames.
 - `vm-tab-lifecycle-test`: start with 1 `WORK` tab (`10.0.2.15`), dynamically open `VAULT` (`10.0.2.16`, air-gapped) and `DEV` (`10.0.2.17`), verify distinct DHCP leases, `DomCaps` isolation, and non-zero pixels, close `VAULT` via `Ctrl+W`, verify `WORK`/`DEV` stay responsive, open a new tab via `Ctrl+T` reusing `10.0.2.16`, and close all tabs with zero leaked frames (`HVOS_TAB_LIFECYCLE_OK`).
+- `dispvm-open`: instantaneously promote a pre-warmed ephemeral disposable VM from `DispVmPool` (or spawn one on demand) into the next free tab (`[N: DISP]`) with `CAP_NET_PEER` revoked and zero NVMe writeback.
+- `vm-dispvm-test`: pre-warm a standby disposable VM via `DispVmPool`, open it via `Ctrl+Shift+T`, verify instant handoff + `CAP_NET_PEER` revocation, write `/tmp/disp_secret.txt`, close via `Ctrl+W` (zero NVMe flush), open a second disposable tab and verify `/tmp/disp_secret.txt` does not exist (`HVOS_DISP2_CLEAN`), and tear down with zero leaked frames (`HVOS_DISPVM_OK`).
 - `mem`: print free and total 4 KiB physical frames.
 - `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
 - `pci-ls`: list PCI bus 0 devices visible to `dom0`.

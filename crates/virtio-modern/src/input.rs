@@ -277,6 +277,8 @@ pub enum KeyAction {
     ToggleViewMode,
     /// `Ctrl+T`: open a new AppVM tab in `dom0`.
     TabNew,
+    /// `Ctrl+Shift+T`: open an instant pre-warmed disposable AppVM tab (`@dispvm`).
+    DispTabNew,
     /// `Ctrl+W`: close the currently focused AppVM tab in `dom0`.
     TabClose,
     /// The release of a hotkey that was handled by dom0; dropped.
@@ -337,6 +339,7 @@ impl Hotkeys {
             KEY_3 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(3),
             KEY_4 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(4),
             KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabNew,
+            KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DispTabNew,
             KEY_W if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabClose,
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
             KEY_C if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipCopy,
@@ -896,20 +899,20 @@ mod tests {
         assert_eq!(act(&mut h, KEY_T, false), KeyAction::Swallow);
         assert_eq!(act(&mut h, KEY_W, true), KeyAction::TabClose);
         assert_eq!(act(&mut h, KEY_W, false), KeyAction::Swallow);
-        // Ctrl+Shift+T does not trigger TabNew (reserved for 28.2 disposable tabs).
+        // Ctrl+Shift+T triggers DispTabNew (distinct from Ctrl+T -> TabNew) and swallows release.
         act(&mut h, 42, true); // KEY_LEFTSHIFT
-        let shift_t = KeyEvent {
-            code: KEY_T,
-            down: true,
-        };
-        assert_eq!(h.on_key(shift_t), KeyAction::Forward(shift_t));
-        act(&mut h, KEY_T, false);
+        assert_eq!(act(&mut h, KEY_T, true), KeyAction::DispTabNew);
+        assert_eq!(act(&mut h, KEY_T, false), KeyAction::Swallow);
         act(&mut h, 42, false);
         act(&mut h, KEY_LEFTCTRL, false);
-        // Right Ctrl also triggers TabNew / TabClose.
+        // Right Ctrl + Right Shift + T also triggers DispTabNew.
         act(&mut h, KEY_RIGHTCTRL, true);
         assert_eq!(act(&mut h, KEY_T, true), KeyAction::TabNew);
         assert_eq!(act(&mut h, KEY_T, false), KeyAction::Swallow);
+        act(&mut h, 54, true); // KEY_RIGHTSHIFT
+        assert_eq!(act(&mut h, KEY_T, true), KeyAction::DispTabNew);
+        assert_eq!(act(&mut h, KEY_T, false), KeyAction::Swallow);
+        act(&mut h, 54, false);
         assert_eq!(act(&mut h, KEY_W, true), KeyAction::TabClose);
         assert_eq!(act(&mut h, KEY_W, false), KeyAction::Swallow);
     }

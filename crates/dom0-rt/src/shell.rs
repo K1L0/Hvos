@@ -1283,6 +1283,16 @@ const COMMANDS: &[CmdSpec] = &[
         help: "verify dynamic tab-open/tab-close and Ctrl+T/Ctrl+W lifecycle, distinct DHCP IPs and trust-zone isolation, and zero leaked frames (HVOS_TAB_LIFECYCLE_OK)",
     },
     CmdSpec {
+        name: "dispvm-open",
+        usage: "dispvm-open",
+        help: "instantaneously open a pre-warmed ephemeral disposable tab (@dispvm / [DISP], zero NVMe persistence)",
+    },
+    CmdSpec {
+        name: "vm-dispvm-test",
+        usage: "vm-dispvm-test",
+        help: "pre-warm DispVmPool, open via Ctrl+Shift+T, write /tmp/disp_secret.txt, close via Ctrl+W (zero NVMe flush), open 2nd DispVM and verify zero persistence (HVOS_DISPVM_OK)",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -3983,6 +3993,13 @@ impl Dom0Backend {
             b'0' => Some((0x0B, false)),
             b'-' => Some((0x0C, false)),
             b'_' => Some((0x0C, true)),
+            b'/' => Some((0x35, false)),
+            b'.' => Some((0x34, false)),
+            b'>' => Some((0x34, true)),
+            b';' => Some((0x27, false)),
+            b'&' => Some((0x08, true)),
+            b'|' => Some((0x2B, true)),
+            b'!' => Some((0x02, true)),
             _ => None,
         }
     }
@@ -7765,6 +7782,177 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `dispvm-open` (card 28.2): promotes a pre-warmed standby disposable VM (or spawns one
+    /// on demand) into the shell's `TabSession` as an ephemeral `[DISP]` tab.
+    fn cmd_dispvm_open(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        let sess = Self::shell_tab_session_mut(ViewMode::Tabbed);
+        let (idx, dom_id, port, prewarmed) = sess.dispvm_open()?;
+        let _ = writeln!(
+            out,
+            "dispvm-open: tab={} dom={} zone=DISP ip=10.0.2.{} prewarmed={}",
+            idx + 1,
+            dom_id,
+            15 + port,
+            prewarmed
+        );
+        Ok(())
+    }
+
+    /// `vm-dispvm-test` (card 28.2):
+    /// 1. Pre-warms a standby disposable VM via `DispVmPool`.
+    /// 2. Opens DispVM 1 via `Ctrl+Shift+T` (`KeyAction::DispTabNew`), verifies instant promotion
+    ///    from the pool (`[1: DISP]`) and `CAP_NET_PEER` revocation, and writes `/tmp/disp_secret.txt`.
+    /// 3. Closes DispVM 1 via `Ctrl+W` (`KeyAction::TabClose`), verifies zero NVMe dirty flushes.
+    /// 4. Opens DispVM 2 via `Ctrl+Shift+T`, verifies `/tmp/disp_secret.txt` does NOT exist
+    ///    (zero persistence across disposables), and closes all tabs + standby pool with zero
+    ///    leaked frames (`HVOS_DISPVM_OK`).
+    fn vm_dispvm_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = Self::run_dispvm_test(&mut sess, out);
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        res?;
+        close_res?;
+        let _ = writeln!(out, "HVOS_DISPVM_OK");
+        Ok(())
+    }
+
+    fn run_dispvm_test(sess: &mut TabSession, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::TrustZone;
+
+        // 1. Pre-warm standby disposable VM in the background (hidden viewport, pure RAM).
+        let prewarmed_id = sess.prewarm_dispvm(150)?;
+
+        // 2. Drive HidBridge with Ctrl+Shift+T -> DispTabNew -> instant promotion from pool.
+        let mut br = HidBridge::new_tabbed(sess.tm);
+        let send_ctrl_shift = |br: &mut HidBridge, key_make: u8| -> Result<(), CmdError> {
+            for b in [0x1Du8, 0x2Au8, key_make, key_make | 0x80, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            Ok(())
+        };
+        let send_ctrl = |br: &mut HidBridge, key_make: u8| -> Result<(), CmdError> {
+            for b in [0x1Du8, key_make, key_make | 0x80, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            Ok(())
+        };
+
+        send_ctrl_shift(&mut br, 0x14)?; // Ctrl+Shift+T -> DispTabNew
+        if br.drain_tab_actions(sess)? != 1 || !sess.last_disp_prewarmed {
+            return Err(CmdError::Msg(
+                "vm-dispvm-test: Ctrl+Shift+T did not promote pre-warmed DispVM",
+            ));
+        }
+        let t1 = *sess
+            .tm
+            .active_tab()
+            .ok_or(CmdError::Msg("vm-dispvm-test: missing DispVM 1 tab"))?;
+        if t1.dom_id != prewarmed_id as u32
+            || !t1.is_disposable
+            || t1.slot_opt.is_some()
+            || t1.trust_zone != TrustZone::Disposable
+        {
+            return Err(CmdError::Msg("vm-dispvm-test: DispVM 1 metadata mismatch"));
+        }
+        let caps1 = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(t1.dom_id), 0);
+        if caps1 < 0
+            || (caps1 as u64) & hv_abi::CAP_NET_PEER != 0
+            || (caps1 as u64) != TrustZone::Disposable.default_caps()
+        {
+            return Err(CmdError::Msg(
+                "vm-dispvm-test: DispVM 1 CAP_NET_PEER must be revoked",
+            ));
+        }
+
+        // Wait until DispVM 1's fbterm has flushed a frame, then write /tmp/disp_secret.txt.
+        let mut s1 = 0u32;
+        while Self::flushed_px(t1.dom_id as i64)? == 0 && s1 < 600 {
+            if Self::is_dying(t1.dom_id as i64)? {
+                return Err(CmdError::Msg("vm-dispvm-test: DispVM 1 exited early"));
+            }
+            let r = hc(Hc::DomUnpause, u64::from(t1.dom_id), 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            s1 += 1;
+        }
+        if Self::flushed_px(t1.dom_id as i64)? == 0 {
+            return Err(CmdError::Msg("vm-dispvm-test: DispVM 1 flushed 0 pixels"));
+        }
+        Self::type_line(
+            &mut br,
+            t1.dom_id as i64,
+            b"echo ok>/tmp/disp_secret.txt;test -f /tmp/disp_secret.txt && echo HVOS_DISP1_SECRET >/dev/ttyS0",
+        )?;
+        Self::run_slices(t1.dom_id as i64, 40)?;
+
+        // 3. Close DispVM 1 via Ctrl+W -> immediate destroy, zero NVMe flush.
+        send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
+        if br.drain_tab_actions(sess)? != 1 {
+            return Err(CmdError::Msg(
+                "vm-dispvm-test: Ctrl+W did not close DispVM 1",
+            ));
+        }
+        if sess.tm.count() != 0 || sess.nvme_flushes != 0 {
+            return Err(CmdError::Msg(
+                "vm-dispvm-test: DispVM 1 close left tab or flushed NVMe",
+            ));
+        }
+
+        // 4. Open DispVM 2 via Ctrl+Shift+T and verify /tmp/disp_secret.txt does NOT exist.
+        send_ctrl_shift(&mut br, 0x14)?; // Ctrl+Shift+T -> DispTabNew
+        if br.drain_tab_actions(sess)? != 1 {
+            return Err(CmdError::Msg(
+                "vm-dispvm-test: Ctrl+Shift+T did not open DispVM 2",
+            ));
+        }
+        let t2 = *sess
+            .tm
+            .active_tab()
+            .ok_or(CmdError::Msg("vm-dispvm-test: missing DispVM 2 tab"))?;
+        if t2.dom_id == t1.dom_id || !t2.is_disposable || t2.slot_opt.is_some() {
+            return Err(CmdError::Msg("vm-dispvm-test: DispVM 2 metadata mismatch"));
+        }
+        let mut s2 = 0u32;
+        while Self::flushed_px(t2.dom_id as i64)? == 0 && s2 < 800 {
+            if Self::is_dying(t2.dom_id as i64)? {
+                return Err(CmdError::Msg("vm-dispvm-test: DispVM 2 exited early"));
+            }
+            let r = hc(Hc::DomUnpause, u64::from(t2.dom_id), 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            s2 += 1;
+        }
+        if Self::flushed_px(t2.dom_id as i64)? == 0 {
+            return Err(CmdError::Msg("vm-dispvm-test: DispVM 2 flushed 0 pixels"));
+        }
+        Self::type_line(
+            &mut br,
+            t2.dom_id as i64,
+            b"test -f /tmp/disp_secret.txt && echo HVOS_DISP_LEAK >/dev/ttyS0 || echo HVOS_DISP2_CLEAN >/dev/ttyS0",
+        )?;
+        Self::run_slices(t2.dom_id as i64, 40)?;
+
+        let _ = writeln!(
+            out,
+            "[dispvm] prewarmed=d{} instant_handoff=true disp2=d{} nvme_flushes={} (s1={s1}, s2={s2})",
+            t1.dom_id, t2.dom_id, sess.nvme_flushes
+        );
+        Ok(())
+    }
+
     /// Boots `app-gfx.img` (left pane, blue border) and `app-gfx-alt.img` (right pane, green
     /// border) as two concurrent containerized GUI apps, moves the focus (and the highlighted
     /// border) from the left window to the right one with key events routed to the focused
@@ -8288,12 +8476,108 @@ impl Dom0Backend {
     }
 }
 
-/// Dynamic multi-tab session state combining `TabManager`, `NetFabric`, and optional
-/// NVMe-backed `PersistDisk` slots (card 28.1).
+/// 1-slot standby pool of pre-warmed ephemeral disposable domains (`@dispvm`, card 28.2).
+/// Booted in RAM with a hidden viewport (`visible = false`), zero `PersistDisk`, and zero NVMe
+/// writeback so `Ctrl+Shift+T` / `dispvm-open` can promote it instantaneously.
+struct DispVmPool {
+    standby: Option<i64>,
+}
+
+impl DispVmPool {
+    const fn new() -> Self {
+        Self { standby: None }
+    }
+
+    fn spawn_ephemeral(lightweight: bool) -> Result<i64, CmdError> {
+        let use_alpine = !lightweight && {
+            let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
+            if r >= 0 {
+                // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
+                let info = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
+                info.pool_free_pages >= 54_000
+            } else {
+                false
+            }
+        };
+        let (disk, cap_mib) = if use_alpine {
+            (LINUX_DISK_ALPINE, ALPINE_DISK_MIB)
+        } else {
+            (LINUX_DISK_TERM, TERM_DISK_MIB)
+        };
+        let id = Dom0Backend::spawn_linux_guest_sized(
+            b"disp",
+            disk,
+            cap_mib,
+            LINUX_CMDLINE_TERM_DESKTOP,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        )?;
+        let cap_r = hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            id as u64,
+            super::tabs::TrustZone::Disposable.default_caps(),
+        );
+        if cap_r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(cap_r));
+        }
+        // Keep standby domain hidden until promoted into an active tab.
+        let _ = Dom0Backend::set_viewport_vis(
+            id,
+            (8, 40, 1264, 752),
+            super::tabs::TrustZone::Disposable.border_argb(false),
+            false,
+        );
+        Ok(id)
+    }
+
+    fn prewarm(&mut self, lightweight: bool, slices: u32) -> Result<i64, CmdError> {
+        let id = match self.standby {
+            Some(id) => id,
+            None => {
+                let id = Self::spawn_ephemeral(lightweight)?;
+                self.standby = Some(id);
+                id
+            }
+        };
+        for _ in 0..slices {
+            if Dom0Backend::is_dying(id)? {
+                break;
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        Ok(id)
+    }
+
+    fn take(&mut self) -> Option<i64> {
+        self.standby.take()
+    }
+
+    fn drop_standby(&mut self) -> Result<(), CmdError> {
+        if let Some(id) = self.standby.take() {
+            let r = hc(Hc::DomDestroy, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Dynamic multi-tab session state combining `TabManager`, `NetFabric`, `DispVmPool`, and optional
+/// NVMe-backed `PersistDisk` slots (cards 28.1 & 28.2).
 struct TabSession {
     tm: super::tabs::TabManager,
     net: NetFabric,
     persist: [Option<PersistDisk>; super::tabs::MAX_TABS],
+    disp_pool: DispVmPool,
+    nvme_flushes: u32,
+    last_disp_prewarmed: bool,
     /// When true, always use the compact 16 MiB `term-rootfs` disk so 3-4 concurrent tabs
     /// fit comfortably under QEMU `-m 512M`.
     lightweight_disk: bool,
@@ -8308,8 +8592,61 @@ impl TabSession {
             tm: super::tabs::TabManager::new(fb_w, fb_h, mode),
             net: NetFabric::new(),
             persist: [None, None, None, None],
+            disp_pool: DispVmPool::new(),
+            nvme_flushes: 0,
+            last_disp_prewarmed: false,
             lightweight_disk,
         }
+    }
+
+    fn prewarm_dispvm(&mut self, slices: u32) -> Result<i64, CmdError> {
+        self.disp_pool.prewarm(self.lightweight_disk, slices)
+    }
+
+    /// Opens an ephemeral disposable tab (`@dispvm` / `[DISP]`, card 28.2). Promotes the
+    /// pre-warmed domain from `DispVmPool` instantaneously when available, otherwise spawns one
+    /// on demand. Never allocates a `PersistDisk` slot or writes to NVMe.
+    fn dispvm_open(&mut self) -> Result<(usize, u32, u8, bool), CmdError> {
+        use super::tabs::TrustZone;
+        let port = self
+            .tm
+            .alloc_free_net_port()
+            .ok_or(CmdError::Msg("dispvm-open: max 4 tabs reached"))?;
+        let (id, was_prewarmed) = match self.disp_pool.take() {
+            Some(id) => (id, true),
+            None => (DispVmPool::spawn_ephemeral(self.lightweight_disk)?, false),
+        };
+        if let Err(e) = self.net.bind(port as usize, id) {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(e);
+        }
+        let Some(idx) = self.tm.add_tab_with_port(
+            id as u32,
+            TrustZone::Disposable.label(),
+            TrustZone::Disposable,
+            None,
+            port,
+            true,
+            true,
+        ) else {
+            self.net.unbind(port as usize);
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("dispvm-open: tab table full"));
+        };
+        self.last_disp_prewarmed = was_prewarmed;
+        let _ = Dom0Backend::apply_tab_layout(&self.tm)?;
+        // Replenish standby pool in background only when memory budget comfortably allows it.
+        if self.disp_pool.standby.is_none() && self.tm.count() < super::tabs::MAX_TABS {
+            let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
+            if r >= 0 {
+                // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
+                let info = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
+                if info.pool_free_pages >= 36_000 {
+                    let _ = self.disp_pool.prewarm(self.lightweight_disk, 0);
+                }
+            }
+        }
+        Ok((idx, id as u32, port, was_prewarmed))
     }
 
     /// Dynamically opens a new AppVM tab in `zone` (up to `MAX_TABS = 4`), assigning the lowest
@@ -8413,18 +8750,23 @@ impl TabSession {
             .tm
             .compact_remove(idx)
             .ok_or(CmdError::Msg("tab-close: no tab at that index"))?;
-        if let Some(slot) = entry.slot_opt {
+        if !entry.is_disposable
+            && let Some(slot) = entry.slot_opt
+        {
             // Best-effort NVMe/host-blk flush before destroying the domain.
             let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
             let need = (u64::from(slot) + 1) * NVME_SLOT_STRIDE_SECTORS;
             let dirty = hc3(Hc::DomSetDisk, u64::from(entry.dom_id), DISK_DIRTY_COUNT, 0);
             if host_cap >= 0 && (host_cap as u64) >= need && dirty > 0 {
-                let _ = Dom0Backend::nvme_flush_domain_slot(entry.dom_id as i64, slot as usize);
+                if Dom0Backend::nvme_flush_domain_slot(entry.dom_id as i64, slot as usize).is_ok() {
+                    self.nvme_flushes += 1;
+                }
             }
         }
         self.net.unbind(entry.net_port as usize);
         let dr = hc(Hc::DomDestroy, u64::from(entry.dom_id), 0);
-        if let Some(slot) = entry.slot_opt
+        if !entry.is_disposable
+            && let Some(slot) = entry.slot_opt
             && let Some(d) = self.persist[slot as usize].take()
         {
             let _ = d.close();
@@ -8444,6 +8786,11 @@ impl TabSession {
             {
                 first_err = Some(e);
             }
+        }
+        if let Err(e) = self.disp_pool.drop_standby()
+            && first_err.is_none()
+        {
+            first_err = Some(e);
         }
         match first_err {
             Some(e) => Err(e),
@@ -8480,6 +8827,8 @@ struct HidBridge {
     exit: bool,
     /// Set when `Ctrl+T` (`KeyAction::TabNew`) was seen; drained by `drain_tab_actions`.
     tab_new_req: bool,
+    /// Set when `Ctrl+Shift+T` (`KeyAction::DispTabNew`) was seen; drained by `drain_tab_actions`.
+    disp_tab_new_req: bool,
     /// Set when `Ctrl+W` (`KeyAction::TabClose`) was seen; drained by `drain_tab_actions`.
     tab_close_req: bool,
 }
@@ -8505,6 +8854,7 @@ impl HidBridge {
             ptr_fwd: 0,
             exit: false,
             tab_new_req: false,
+            disp_tab_new_req: false,
             tab_close_req: false,
         }
     }
@@ -8527,12 +8877,13 @@ impl HidBridge {
             ptr_fwd: 0,
             exit: false,
             tab_new_req: false,
+            disp_tab_new_req: false,
             tab_close_req: false,
         }
     }
 
-    /// Processes any pending `Ctrl+T` (`TabNew`) / `Ctrl+W` (`TabClose`) requests against `sess`,
-    /// keeping `HidBridge.tabs` and focus synchronized with `sess.tm`.
+    /// Processes any pending `Ctrl+T` (`TabNew`), `Ctrl+Shift+T` (`DispTabNew`), and `Ctrl+W`
+    /// (`TabClose`) requests against `sess`, keeping `HidBridge.tabs` and focus synchronized.
     fn drain_tab_actions(&mut self, sess: &mut TabSession) -> Result<u32, CmdError> {
         let mut handled = 0u32;
         if let Some(tm) = self.tabs {
@@ -8541,6 +8892,13 @@ impl HidBridge {
         if self.tab_new_req {
             self.tab_new_req = false;
             sess.tab_open(super::tabs::TrustZone::Work, false)?;
+            self.tabs = Some(sess.tm);
+            self.focus = sess.tm.active_slot();
+            handled += 1;
+        }
+        if self.disp_tab_new_req {
+            self.disp_tab_new_req = false;
+            sess.dispvm_open()?;
             self.tabs = Some(sess.tm);
             self.focus = sess.tm.active_slot();
             handled += 1;
@@ -8665,6 +9023,10 @@ impl HidBridge {
             KeyAction::TabNew => {
                 self.hotkeys += 1;
                 self.tab_new_req = true;
+            }
+            KeyAction::DispTabNew => {
+                self.hotkeys += 1;
+                self.disp_tab_new_req = true;
             }
             KeyAction::TabClose => {
                 self.hotkeys += 1;
@@ -8909,6 +9271,8 @@ impl Backend for Dom0Backend {
             | "vm-qrexec-test"
             | "vm-tabs-test"
             | "vm-tab-lifecycle-test"
+            | "dispvm-open"
+            | "vm-dispvm-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -8917,6 +9281,8 @@ impl Backend for Dom0Backend {
             "vm-qrexec-test" => self.vm_qrexec_test(out),
             "vm-tabs-test" => self.vm_tabs_test(out),
             "vm-tab-lifecycle-test" => self.vm_tab_lifecycle_test(out),
+            "dispvm-open" => self.cmd_dispvm_open(out),
+            "vm-dispvm-test" => self.vm_dispvm_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "policy-list" => {
