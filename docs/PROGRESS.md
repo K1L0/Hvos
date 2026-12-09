@@ -200,3 +200,12 @@
 | 24.2 | Deterministic local apk repository & persistent apk add across reboot (vm-alpine-apk-test) | done | gate-24.2 PASS (KVM, gate-21.2 re-run PASS); signed APKINDEX + PAX-checksummed hvos-hello.apk over persistent HTTP/1.1 guestfwd, phase 1 dirty=328, phase 2 survived reboot, free=112124 before/after | card: docs/cards/24.2.md |
 | 24.3 | Persistent networked HiDPI Alpine Linux desktop (vm-alpine-desktop) | done | gate-24.3 PASS (KVM, 32s); 128 MiB/pane (fits 2x128 MiB RAM + 2x64 MiB disks in 512M QEMU), fb0=600,700 1:1, DHCP .15/.16, inter-VM pong_rx=1, uplink=(10,8), dirty=(176,176), reboot markers verified, free=112107 before/after | card: docs/cards/24.3.md |
 | 24.4 | Docs + fast parallel Batch 23-24 regression | done | gate-24.4 PASS (KVM, 51s): p233, p240, p241, p242, p243 parallel pass with zero leaked frames; ALPINE/GUI_TERM/STORAGE/NET/DOM0/USAGE/README updated; Batch 24 complete | card: docs/cards/24.4.md |
+
+## Batch 25 - Real Outbound Internet, TLS & Workstation Apps
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 25.0 | Alpine CA trust store, wall-clock epoch sync & 128 MiB rootfs | todo | card: docs/cards/25.0.md |
+| 25.1 | Outbound WAN TCP/TLS forwarding & vm-alpine-https-test | todo | card: docs/cards/25.1.md |
+| 25.2 | Live upstream apk add (curl, htop, tmux) & reboot persistence | todo | card: docs/cards/25.2.md |
+| 25.3 | cargo xtask live-gui launcher & dual-pane tmux/htop workstation | todo | card: docs/cards/25.3.md |
+| 25.4 | Batch 25 docs, v1.0.0 release guide & fast parallel Batch 24-25 regression | todo | card: docs/cards/25.4.md |
