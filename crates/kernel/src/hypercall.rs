@@ -89,6 +89,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSmpRun) => dom_smp_run(hhdm, dom),
         Some(Hc::DomSetCaps) => dom_set_caps(hhdm, dom),
         Some(Hc::DomClipboard) => dom_clipboard(hhdm, dom),
+        Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
@@ -277,6 +278,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSmpRun
             | Hc::DomSetCaps
             | Hc::DomClipboard
+            | Hc::DomFileXfer
     )
 }
 
@@ -1129,6 +1131,63 @@ fn dom_load_linux(hhdm: u64, dom: &mut Domain) -> HvResult {
 
 /// Timer-preempted slices a child may use per `DomUnpause` before control returns to the caller.
 const UNPAUSE_PREEMPT_BUDGET: u32 = 16;
+
+/// `DomFileXfer` (card 27.2): `rdi = op` (`XFER_PULL`/`XFER_PUSH`/`XFER_AUDIT_POLICY`),
+/// `rsi = dom_id`, `rdx = dom0_buf_gpa`, `r10 = len`. Dom0-only.
+fn dom_file_xfer(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let id_raw = dom.vcpu.regs.rsi;
+    let arg = dom.vcpu.regs.rdx;
+    let len_arg = dom.vcpu.regs.r10;
+    match op {
+        hv_abi::XFER_PULL => {
+            let id = domid_arg(id_raw)?;
+            let data = {
+                let t = TABLE.lock();
+                let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+                if d.caps & hv_abi::CAP_FILE_XFER == 0 {
+                    drop(t);
+                    audit_deny(id, Hc::DomFileXfer as u32, hv_abi::CAP_FILE_XFER);
+                    return Err(Errno::Perm);
+                }
+                let n = d.virtio.vsock.xfer_out.len().min(hv_abi::FILE_XFER_MAX);
+                d.virtio.vsock.xfer_out[..n].to_vec()
+            };
+            if !data.is_empty() {
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, &data)
+                    .map_err(|_| Errno::Fault)?;
+            }
+            Ok(data.len() as u64)
+        }
+        hv_abi::XFER_PUSH => {
+            let id = domid_arg(id_raw)?;
+            let n = usize::try_from(len_arg).map_err(|_| Errno::Inval)?;
+            if n > hv_abi::FILE_XFER_MAX {
+                return Err(Errno::Inval);
+            }
+            let mut buf = alloc::vec![0u8; n];
+            if n > 0 {
+                gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, arg, &mut buf)
+                    .map_err(|_| Errno::Fault)?;
+            }
+            let mut t = TABLE.lock();
+            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            if d.caps & hv_abi::CAP_FILE_XFER == 0 {
+                drop(t);
+                audit_deny(id, Hc::DomFileXfer as u32, hv_abi::CAP_FILE_XFER);
+                return Err(Errno::Perm);
+            }
+            d.virtio.vsock.xfer_in = buf;
+            Ok(n as u64)
+        }
+        hv_abi::XFER_AUDIT_POLICY => {
+            let id = domid_arg(id_raw)?;
+            audit_deny(id, Hc::DomFileXfer as u32, hv_abi::CAP_FILE_XFER);
+            Ok(0)
+        }
+        _ => Err(Errno::Inval),
+    }
+}
 
 /// Status-bar clipboard indicator: `(source_dom_id << 32) | byte_len`, `0` when empty.
 static CLIP_BAR_INFO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

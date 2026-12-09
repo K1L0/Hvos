@@ -209,3 +209,7 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
   - `CLIP_PULL = 0`: checks `CAP_CLIPBOARD_OUT` on `dom_id` (denies with `-EPERM` + audit log if cleared); copies guest's `virtio-vsock` port `1235` `clip_out` buffer to `dom0` GPA `rdx` and returns byte count.
   - `CLIP_PUSH = 1`: checks `CAP_CLIPBOARD_IN` on `dom_id` (denies with `-EPERM` + audit log if cleared); copies `r10` bytes from `dom0` GPA `rdx` into guest's `clip_in` buffer and returns byte count.
   - `CLIP_BAR_SET = 2`: sets/clears the status-bar `[CLIP: dom<id> <len>B]` indicator rendered by `FOCUS_DRAW_BAR`.
+- `Hc::DomFileXfer = 45` (dom0-only, card 27.2): `rdi = op`, `rsi = dom_id`, `rdx = dom0_buf_gpa`, `r10 = len` (<= `FILE_XFER_MAX = 32768`):
+  - `XFER_PULL = 0`: checks `CAP_FILE_XFER` on `dom_id`; copies guest's `virtio-vsock` port `1236` `xfer_out` buffer (`<path>\n<bytes>`) into `dom0` GPA `rdx`.
+  - `XFER_PUSH = 1`: checks `CAP_FILE_XFER` on `dom_id`; copies `r10` bytes (`<dst_path>\n<bytes>`) into guest's `xfer_in` buffer.
+  - `XFER_AUDIT_POLICY = 2`: records a `qrexec` policy denial for `dom_id` in `SEC_AUDIT`.

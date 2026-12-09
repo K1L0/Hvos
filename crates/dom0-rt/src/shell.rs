@@ -357,6 +357,109 @@ static LINUX_CMDLINE_ALPINE_SMP_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 static LINUX_CMDLINE_ALPINE_SMP_1B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_smp=1b";
 static LINUX_CMDLINE_ALPINE_CLIP_A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_clip=a";
 static LINUX_CMDLINE_ALPINE_CLIP_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_clip=b";
+static LINUX_CMDLINE_ALPINE_QREXEC_A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qrexec=a";
+static LINUX_CMDLINE_ALPINE_QREXEC_B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_qrexec=b";
+
+/// Default-deny `qrexec`-style RPC policy rule (`(src, dst, service) -> allow`, card 27.2).
+#[derive(Clone, Copy)]
+struct PolicyRule {
+    used: bool,
+    src: u32,
+    dst: u32,
+    service: [u8; 32],
+    service_len: usize,
+    allow: bool,
+}
+
+impl PolicyRule {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            src: 0,
+            dst: 0,
+            service: [0u8; 32],
+            service_len: 0,
+            allow: false,
+        }
+    }
+
+    fn svc(&self) -> &[u8] {
+        &self.service[..self.service_len]
+    }
+}
+
+struct RpcPolicyTable {
+    rules: [PolicyRule; 32],
+}
+
+static mut RPC_POLICY: RpcPolicyTable = RpcPolicyTable {
+    rules: [PolicyRule::empty(); 32],
+};
+
+impl RpcPolicyTable {
+    fn clear() {
+        // SAFETY: single-threaded dom0 exclusively accesses `RPC_POLICY`.
+        unsafe {
+            for r in &mut (*(&raw mut RPC_POLICY)).rules {
+                *r = PolicyRule::empty();
+            }
+        }
+    }
+
+    fn set(src: u32, dst: u32, service: &str, allow: bool) -> Result<(), CmdError> {
+        let sb = service.as_bytes();
+        if sb.is_empty() || sb.len() > 32 {
+            return Err(CmdError::Usage);
+        }
+        // SAFETY: single-threaded dom0 exclusively accesses `RPC_POLICY`.
+        unsafe {
+            let tbl = &mut *(&raw mut RPC_POLICY);
+            for r in &mut tbl.rules {
+                if r.used && r.src == src && r.dst == dst && r.svc() == sb {
+                    r.allow = allow;
+                    return Ok(());
+                }
+            }
+            for r in &mut tbl.rules {
+                if !r.used {
+                    r.used = true;
+                    r.src = src;
+                    r.dst = dst;
+                    r.service = [0u8; 32];
+                    r.service[..sb.len()].copy_from_slice(sb);
+                    r.service_len = sb.len();
+                    r.allow = allow;
+                    return Ok(());
+                }
+            }
+        }
+        Err(CmdError::Msg("policy table full"))
+    }
+
+    /// Default-deny lookup: returns `true` only when an explicit `allow` rule matches.
+    fn check(src: u32, dst: u32, service: &str) -> bool {
+        let sb = service.as_bytes();
+        // SAFETY: single-threaded dom0 exclusively accesses `RPC_POLICY`.
+        unsafe {
+            let tbl = &*(&raw const RPC_POLICY);
+            for r in &tbl.rules {
+                if r.used && r.src == src && r.dst == dst && r.svc() == sb {
+                    return r.allow;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 /// Bounded 4 KiB `dom0` global staging clipboard (one-shot Qubes semantics, card 27.1).
 struct GlobalClipboard {
@@ -1135,6 +1238,26 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-clipboard-test",
         usage: "vm-clipboard-test",
         help: "verify dom0-mediated secure clipboard isolation, CAP_CLIPBOARD_IN denial/audit, and one-shot paste between Alpine domA and domB (HVOS_CLIPBOARD_OK)",
+    },
+    CmdSpec {
+        name: "policy-list",
+        usage: "policy-list",
+        help: "list qrexec-style (src, dst, service) -> allow|deny policy rules (default-deny)",
+    },
+    CmdSpec {
+        name: "policy-set",
+        usage: "policy-set <src_dom> <dst_dom> <service> <allow|deny>",
+        help: "add or update a qrexec-style RPC policy rule",
+    },
+    CmdSpec {
+        name: "vm-copy",
+        usage: "vm-copy <src_dom> <dst_dom> <src_path> [dst_path]",
+        help: "dom0-brokered file transfer (hvos.Filecopy) enforcing qrexec policy + CAP_FILE_XFER",
+    },
+    CmdSpec {
+        name: "vm-qrexec-test",
+        usage: "vm-qrexec-test",
+        help: "verify default-deny qrexec policy blocks vm-copy, then allow hvos.Filecopy between CAP_NET_PEER-isolated Alpine domains and verify contents (HVOS_QREXEC_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -5568,6 +5691,251 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-copy <src_dom> <dst_dom> <src_path> [dst_path]` (card 27.2): enforces `RpcPolicyTable`
+    /// (`hvos.Filecopy`) + `CAP_FILE_XFER` on both domains, streams the exported file from `src`
+    /// through `dom0` memory (`Hc::DomFileXfer`) into `dst`, and prints `HVOS_VMCOPY_OK`.
+    fn vm_copy_exec(
+        src: u32,
+        dst: u32,
+        src_path: &str,
+        dst_path: Option<&str>,
+        out: &mut dyn Write,
+    ) -> Result<usize, CmdError> {
+        if !RpcPolicyTable::check(src, dst, "hvos.Filecopy") {
+            let _ = hc4(
+                Hc::DomFileXfer,
+                hv_abi::XFER_AUDIT_POLICY,
+                u64::from(src),
+                0,
+                0,
+            );
+            return Err(CmdError::Msg("vm-copy: denied by qrexec policy"));
+        }
+        let c_src = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(src), 0);
+        let c_dst = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(dst), 0);
+        if c_src < 0 || c_dst < 0 {
+            return Err(CmdError::Msg("vm-copy: invalid domain id"));
+        }
+        if (c_src as u64) & hv_abi::CAP_FILE_XFER == 0
+            || (c_dst as u64) & hv_abi::CAP_FILE_XFER == 0
+        {
+            let _ = hc4(
+                Hc::DomFileXfer,
+                hv_abi::XFER_AUDIT_POLICY,
+                u64::from(src),
+                0,
+                0,
+            );
+            return Err(CmdError::Msg("vm-copy: denied by CAP_FILE_XFER"));
+        }
+        let n = hc4(
+            Hc::DomFileXfer,
+            hv_abi::XFER_PULL,
+            u64::from(src),
+            DIRTYMAP_GPA,
+            hv_abi::FILE_XFER_MAX as u64,
+        );
+        if n <= 0 {
+            return Err(CmdError::Msg(
+                "vm-copy: no exported file staged in source domain",
+            ));
+        }
+        let total = (n as usize).min(hv_abi::FILE_XFER_MAX);
+        let mut staged = [0u8; 4096];
+        let copy_len = total.min(staged.len());
+        // SAFETY: DIRTYMAP_GPA holds `total` bytes just written by `XFER_PULL`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                DIRTYMAP_GPA as *const u8,
+                staged.as_mut_ptr(),
+                copy_len,
+            );
+        }
+        let Some(nl) = staged[..copy_len].iter().position(|&b| b == b'\n') else {
+            return Err(CmdError::Msg("vm-copy: malformed exported header"));
+        };
+        if &staged[..nl] != src_path.as_bytes() {
+            return Err(CmdError::Msg(
+                "vm-copy: staged path does not match src_path",
+            ));
+        }
+        let body = &staged[nl + 1..copy_len];
+        let digest = fnv1a_64(body);
+
+        // Build `<resolved_dst_path>\n<body>` directly in `DIRTYMAP_GPA`.
+        let mut hdr = [0u8; 256];
+        let mut hlen = 0usize;
+        if let Some(dp) = dst_path {
+            let b = dp.as_bytes();
+            let l = b.len().min(hdr.len() - 1);
+            hdr[..l].copy_from_slice(&b[..l]);
+            hlen = l;
+        } else {
+            struct StrBuf<'a> {
+                buf: &'a mut [u8],
+                pos: usize,
+            }
+            impl core::fmt::Write for StrBuf<'_> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let b = s.as_bytes();
+                    let take = b.len().min(self.buf.len().saturating_sub(self.pos));
+                    self.buf[self.pos..self.pos + take].copy_from_slice(&b[..take]);
+                    self.pos += take;
+                    Ok(())
+                }
+            }
+            let base = src_path.rsplit('/').next().unwrap_or(src_path);
+            let mut tmp = [0u8; 255];
+            let mut w = StrBuf {
+                buf: &mut tmp,
+                pos: 0,
+            };
+            let _ = write!(w, "/home/user/QubesIncoming/dom{src}/{base}");
+            hlen = w.pos;
+            hdr[..hlen].copy_from_slice(&tmp[..hlen]);
+        }
+        hdr[hlen] = b'\n';
+        hlen += 1;
+        let out_total = hlen + body.len();
+        if out_total > hv_abi::FILE_XFER_MAX {
+            return Err(CmdError::Msg("vm-copy: payload exceeds FILE_XFER_MAX"));
+        }
+        // SAFETY: DIRTYMAP_GPA is identity-mapped 32 KiB dom0 scratch RAM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(hdr.as_ptr(), DIRTYMAP_GPA as *mut u8, hlen);
+            core::ptr::copy_nonoverlapping(
+                body.as_ptr(),
+                (DIRTYMAP_GPA as *mut u8).add(hlen),
+                body.len(),
+            );
+        }
+        let r = hc4(
+            Hc::DomFileXfer,
+            hv_abi::XFER_PUSH,
+            u64::from(dst),
+            DIRTYMAP_GPA,
+            out_total as u64,
+        );
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_VMCOPY_OK src={src} dst={dst} bytes={} fnv64={digest:#018x}",
+            body.len()
+        );
+        Ok(body.len())
+    }
+
+    /// `vm-qrexec-test` (card 27.2): boot `domA` and `domB` with `CAP_NET_PEER` revoked, verify
+    /// default-deny policy blocks `vm-copy`, add `Allow` rule for `(domA, domB, hvos.Filecopy)`,
+    /// transfer `/tmp/secret.txt` into `/home/user/QubesIncoming/dom<id_a>/secret.txt`, verify
+    /// contents in `domB`, and tear down cleanly (`HVOS_QREXEC_OK`).
+    fn vm_qrexec_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        RpcPolicyTable::clear();
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        let id_a = Self::spawn_linux_guest_sized(
+            b"qrexecA",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_QREXEC_A,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        )?;
+        let id_b = match Self::spawn_linux_guest_sized(
+            b"qrexecB",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_QREXEC_B,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                hc(Hc::DomDestroy, id_a as u64, 0);
+                return Err(e);
+            }
+        };
+
+        let run_res = (|| -> Result<usize, CmdError> {
+            // Revoke CAP_NET_PEER on both domains so zero direct L2 peer networking is possible.
+            let no_peer = hv_abi::CAP_ALL & !hv_abi::CAP_NET_PEER;
+            let r1 = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id_a as u64, no_peer);
+            let r2 = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id_b as u64, no_peer);
+            if r1 < 0 || r2 < 0 {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: failed to revoke CAP_NET_PEER",
+                ));
+            }
+
+            // Phase 1: run domA until it exports /tmp/secret.txt and halts.
+            let mut exported = false;
+            for _ in 0..4000u32 {
+                if Self::is_dying(id_a)? {
+                    exported = true;
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, id_a as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            if !exported {
+                return Err(CmdError::Msg("vm-qrexec-test: domA timed out"));
+            }
+
+            // Phase 2: attempt vm-copy under default-deny policy -> MUST fail and log audit.
+            if Self::vm_copy_exec(id_a as u32, id_b as u32, "/tmp/secret.txt", None, out).is_ok() {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: vm-copy succeeded under default-deny policy",
+                ));
+            }
+            let an = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+            if an < 1 {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: expected policy denial audit entry",
+                ));
+            }
+
+            // Phase 3: allow (domA, domB, hvos.Filecopy) and run vm-copy.
+            RpcPolicyTable::set(id_a as u32, id_b as u32, "hvos.Filecopy", true)?;
+            let bytes = Self::vm_copy_exec(id_a as u32, id_b as u32, "/tmp/secret.txt", None, out)?;
+
+            // Phase 4: run domB until it receives and verifies the transferred file.
+            let mut verified = false;
+            for _ in 0..4000u32 {
+                if Self::is_dying(id_b)? {
+                    verified = true;
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, id_b as u64, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            if !verified {
+                return Err(CmdError::Msg("vm-qrexec-test: domB timed out"));
+            }
+            Ok(bytes)
+        })();
+
+        RpcPolicyTable::clear();
+        let d1 = hc(Hc::DomDestroy, id_a as u64, 0);
+        let d2 = hc(Hc::DomDestroy, id_b as u64, 0);
+        let bytes = run_res?;
+        if d1 < 0 {
+            return Err(errmsg(d1));
+        }
+        if d2 < 0 {
+            return Err(errmsg(d2));
+        }
+        let _ = writeln!(out, "HVOS_QREXEC_OK src={id_a} dst={id_b} bytes={bytes}");
+        Ok(())
+    }
+
     fn run_alpine_workstation_test(
         ids: &mut [i64; 2],
         fab: &mut NetFabric,
@@ -7501,12 +7869,60 @@ impl Backend for Dom0Backend {
             "pci-ls" => self.pci_ls(args, out),
             "virtio-test" => self.virtio_test(args, out),
             "sys-info" | "mem" | "smp-probe" | "vm-smp-test" | "sec-audit" | "sec-cap-test"
-            | "vm-clipboard-test"
+            | "vm-clipboard-test" | "policy-list" | "vm-qrexec-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
             }
             "vm-clipboard-test" => self.vm_clipboard_test(out),
+            "vm-qrexec-test" => self.vm_qrexec_test(out),
+            "policy-list" => {
+                let mut count = 0usize;
+                // SAFETY: single-threaded dom0 exclusively accesses `RPC_POLICY`.
+                unsafe {
+                    for r in &(*(&raw const RPC_POLICY)).rules {
+                        if r.used {
+                            let svc = core::str::from_utf8(r.svc()).unwrap_or("?");
+                            let act = if r.allow { "allow" } else { "deny" };
+                            let _ =
+                                writeln!(out, "  dom{} -> dom{} {} : {}", r.src, r.dst, svc, act);
+                            count += 1;
+                        }
+                    }
+                }
+                if count == 0 {
+                    let _ = writeln!(out, "policy: default-deny (0 rules)");
+                }
+                Ok(())
+            }
+            "policy-set" => {
+                if args.len() != 4 {
+                    return Err(CmdError::Usage);
+                }
+                let src: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
+                let dst: u32 = args[1].parse().map_err(|_| CmdError::Usage)?;
+                let allow = match args[3] {
+                    "allow" => true,
+                    "deny" => false,
+                    _ => return Err(CmdError::Usage),
+                };
+                RpcPolicyTable::set(src, dst, args[2], allow)?;
+                let _ = writeln!(
+                    out,
+                    "policy: dom{src} -> dom{dst} {} = {}",
+                    args[2], args[3]
+                );
+                Ok(())
+            }
+            "vm-copy" => {
+                if args.len() != 3 && args.len() != 4 {
+                    return Err(CmdError::Usage);
+                }
+                let src: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
+                let dst: u32 = args[1].parse().map_err(|_| CmdError::Usage)?;
+                let _ = Self::vm_copy_exec(src, dst, args[2], args.get(3).copied(), out)?;
+                Ok(())
+            }
             "sec-audit" => {
                 let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
                 if n < 0 {

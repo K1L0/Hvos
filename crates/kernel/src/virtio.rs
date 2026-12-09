@@ -442,6 +442,8 @@ impl BlkMem for GuestRam<'_> {
 pub const VSOCK_HOST_CID: u64 = 2;
 /// Host vsock port for per-domain isolated clipboard staging (`PUT <bytes>` / `GET`, card 27.1).
 const VSOCK_PORT_CLIPBOARD: u32 = 1235;
+/// Host vsock port for per-domain `dom0`-brokered file transfer (`PUT <path>\n<bytes>` / `GET`, card 27.2).
+const VSOCK_PORT_FILEXFER: u32 = 1236;
 /// CID reported to the guest in the device config space.
 pub const VSOCK_GUEST_CID: u64 = 3;
 /// Receive buffer space advertised to the guest (`buf_alloc`).
@@ -487,6 +489,10 @@ pub struct VirtioVsock {
     pub clip_out: Vec<u8>,
     /// Per-domain paste buffer written exclusively by `dom0` (`Hc::DomClipboard` `CLIP_PUSH`).
     pub clip_in: Vec<u8>,
+    /// Per-domain exported file staging buffer (`PUT <path>\n<bytes>` on vsock port 1236).
+    pub xfer_out: Vec<u8>,
+    /// Per-domain incoming file buffer written exclusively by `dom0` (`Hc::DomFileXfer` `XFER_PUSH`).
+    pub xfer_in: Vec<u8>,
 }
 
 impl VirtioVsock {
@@ -497,6 +503,8 @@ impl VirtioVsock {
             fwd_cnt: 0,
             clip_out: Vec::new(),
             clip_in: Vec::new(),
+            xfer_out: Vec::new(),
+            xfer_in: Vec::new(),
         }
     }
 
@@ -624,6 +632,23 @@ impl VirtioVsock {
                         resp.extend_from_slice(&len.to_le_bytes());
                         resp.extend_from_slice(&self.clip_in[..usize::from(len)]);
                         self.clip_in.clear();
+                        self.queue_reply(hdr, VSOCK_OP_RW, &resp);
+                    } else {
+                        self.queue_reply(hdr, VSOCK_OP_RW, b"ERR\n");
+                    }
+                } else if dst_port == VSOCK_PORT_FILEXFER {
+                    if data.starts_with(b"PUT ") {
+                        let body = &data[4..];
+                        let take = body.len().min(hv_abi::FILE_XFER_MAX);
+                        self.xfer_out.clear();
+                        self.xfer_out.extend_from_slice(&body[..take]);
+                        self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
+                    } else if data.starts_with(b"GET") {
+                        let len = self.xfer_in.len().min(VSOCK_MAX_PAYLOAD - 4);
+                        let mut resp = Vec::with_capacity(4 + len);
+                        resp.extend_from_slice(&(len as u32).to_le_bytes());
+                        resp.extend_from_slice(&self.xfer_in[..len]);
+                        self.xfer_in.clear();
                         self.queue_reply(hdr, VSOCK_OP_RW, &resp);
                     } else {
                         self.queue_reply(hdr, VSOCK_OP_RW, b"ERR\n");

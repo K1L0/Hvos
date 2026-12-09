@@ -1924,6 +1924,104 @@ int main(int argc, char **argv) {
 }
 "#;
 
+/// Guest-side vsock file transfer helper (`/bin/hvos-filexfer`, card 27.2): connects to host
+/// CID 2, port 1236 (`VSOCK_PORT_FILEXFER`). `hvos-filexfer export <path>` stages `<path>\n<bytes>`
+/// for `dom0`; `hvos-filexfer recv` pulls any `dom0`-pushed file, creates parent directories, and
+/// writes the payload to `<dst_path>`.
+const HVOS_FILEXFER_C: &str = r#"#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <linux/vm_sockets.h>
+static int read_exact(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+static void mkdir_parents(const char *path) {
+    char tmp[256];
+    size_t len = strlen(path);
+    if (len >= sizeof tmp) return;
+    memcpy(tmp, path, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+}
+int main(int argc, char **argv) {
+    struct sockaddr_vm a;
+    int fd;
+    if (argc < 2) return 2;
+    alarm(20);
+    fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    memset(&a, 0, sizeof a);
+    a.svm_family = AF_VSOCK;
+    a.svm_cid = VMADDR_CID_HOST;
+    a.svm_port = 1236;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) return 1;
+    if (strcmp(argv[1], "export") == 0 && argc >= 3) {
+        FILE *f = fopen(argv[2], "rb");
+        if (!f) return 1;
+        char req[4096];
+        size_t plen = strlen(argv[2]);
+        if (plen > 200) { fclose(f); return 1; }
+        memcpy(req, "PUT ", 4);
+        memcpy(req + 4, argv[2], plen);
+        req[4 + plen] = '\n';
+        size_t off = 5 + plen;
+        size_t n = fread(req + off, 1, sizeof(req) - off, f);
+        fclose(f);
+        if (write(fd, req, off + n) != (ssize_t)(off + n)) return 1;
+        char ack[3];
+        if (read_exact(fd, ack, 3) < 0) return 1;
+        return memcmp(ack, "OK\n", 3) == 0 ? 0 : 1;
+    } else if (strcmp(argv[1], "recv") == 0) {
+        uint8_t hdr[4];
+        char buf[4096];
+        if (write(fd, "GET", 3) != 3) return 1;
+        if (read_exact(fd, hdr, 4) < 0) return 1;
+        uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8)
+            | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+        if (len == 0 || len > sizeof(buf)) return 1;
+        if (read_exact(fd, buf, len) < 0) return 1;
+        char *nl = memchr(buf, '\n', len);
+        if (!nl) return 1;
+        *nl = 0;
+        const char *dst = buf;
+        const char *body = nl + 1;
+        size_t blen = (size_t)((buf + len) - body);
+        mkdir_parents(dst);
+        FILE *f = fopen(dst, "wb");
+        if (!f) return 1;
+        if (blen > 0 && fwrite(body, 1, blen, f) != blen) { fclose(f); return 1; }
+        fclose(f);
+        puts(dst);
+        return 0;
+    }
+    return 2;
+}
+"#;
+
+/// Compile [`HVOS_FILEXFER_C`] into `target/linux-guest/hvos-filexfer` and return the ELF bytes.
+fn build_hvos_filexfer() -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/hvos-filexfer.c");
+    let bin = format!("{LINUX_GUEST_DIR}/hvos-filexfer");
+    fs::write(&src, HVOS_FILEXFER_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    run_cmd("gcc", &["-static", "-Os", "-s", "-o", &bin, &src])?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
+
 /// Compile [`HVOS_CLIP_C`] into `target/linux-guest/hvos-clip` and return the ELF bytes.
 fn build_hvos_clip() -> Result<Vec<u8>, String> {
     let src = format!("{LINUX_GUEST_DIR}/hvos-clip.c");
@@ -2924,6 +3022,38 @@ HVOS_EOF
     echo HVOS_CLIP_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_alpine_qrexec=a "*)
+    # Card 27.2 (domA): write /tmp/secret.txt and export it to dom0 via vsock port 1236.
+    printf 'HVOS_QREXEC_SECRET_PAYLOAD_272\n' > /tmp/secret.txt
+    if /bin/hvos-filexfer export /tmp/secret.txt; then
+      echo HVOS_QREXEC_A_EXPORTED
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_QREXEC_GUEST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_alpine_qrexec=b "*)
+    # Card 27.2 (domB): wait for dom0-brokered vm-copy file and verify exact contents.
+    i=0
+    while [ $i -lt 45 ]; do
+      dst=$(/bin/hvos-filexfer recv 2>/dev/null)
+      if [ -n "$dst" ] && [ -r "$dst" ]; then
+        if [ "$(cat "$dst")" = "HVOS_QREXEC_SECRET_PAYLOAD_272" ]; then
+          echo "HVOS_QREXEC_B_VERIFIED path=$dst"
+          sync
+          exec poweroff -f
+        fi
+        echo "qrexec-b: payload mismatch at $dst"
+        echo HVOS_QREXEC_GUEST_FAIL
+        exec sleep 3600
+      fi
+      i=$((i + 1))
+      sleep 1
+    done
+    echo HVOS_QREXEC_GUEST_FAIL
+    exec sleep 3600
+    ;;
   *" hvos_alpine_clock=1 "*)
     # Card 25.0: verify /etc/ssl/certs/ca-certificates.crt is non-empty and wall-clock
     # year (synced from host UTC via hvos_epoch=) is >= 2026.
@@ -3314,6 +3444,8 @@ fn build_alpine_rootfs_in(
     inject("bin/hvos-fbterm", &fbterm, 0o755)?;
     let clip = build_hvos_clip()?;
     inject("bin/hvos-clip", &clip, 0o755)?;
+    let xfer = build_hvos_filexfer()?;
+    inject("bin/hvos-filexfer", &xfer, 0o755)?;
     inject("sbin/init", alpine_init()?.as_bytes(), 0o755)?;
     inject("etc/resolv.conf", ALPINE_RESOLV_CONF.as_bytes(), 0o644)?;
     inject(

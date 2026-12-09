@@ -135,6 +135,10 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `sec-audit`: display denied capability/policy events from the kernel security audit ring buffer (`Hc::DomSetCaps` `CAPS_AUDIT_READ`).
 - `sec-cap-test`: revoke `CAP_GRANT_OFFER` on a guest domain, verify `GrantOffer` returns `-EPERM` and emits a `sec-audit` entry, restore `CAP_ALL` and verify `GrantOffer` succeeds (`HVOS_SEC_CAP_OK`).
 - `vm-clipboard-test`: boot Alpine `domA` and `domB`, verify `domB` cannot read `domA`'s clipboard directly, verify `CAP_CLIPBOARD_IN` denial + `sec-audit`, restore capability, paste one-shot via `dom0` `GlobalClipboard`, and tear down cleanly (`HVOS_CLIPBOARD_OK`).
+- `policy-list`: display `qrexec`-style `(src, dst, service) -> allow|deny` policy rules (default-deny).
+- `policy-set <src_dom> <dst_dom> <service> <allow|deny>`: add or update a `qrexec` policy rule in `dom0`.
+- `vm-copy <src_dom> <dst_dom> <src_path> [dst_path]`: `dom0`-brokered file transfer (`hvos.Filecopy`) over `virtio-vsock` port `1236` enforcing `RpcPolicyTable` + `CAP_FILE_XFER` (`HVOS_VMCOPY_OK`).
+- `vm-qrexec-test`: boot `CAP_NET_PEER`-isolated Alpine `domA` and `domB`, verify default-deny blocks `vm-copy`, allow `(domA, domB, hvos.Filecopy)`, transfer `/tmp/secret.txt` into `/home/user/QubesIncoming/dom<src>/secret.txt`, verify contents, and tear down cleanly (`HVOS_QREXEC_OK`).
 - `mem`: print free and total 4 KiB physical frames.
 - `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
 - `pci-ls`: list PCI bus 0 devices visible to `dom0`.

@@ -47,6 +47,7 @@ pub enum Hc {
     DomSmpRun = 42,
     DomSetCaps = 43,
     DomClipboard = 44,
+    DomFileXfer = 45,
 }
 
 impl Hc {
@@ -85,6 +86,7 @@ impl Hc {
             42 => Self::DomSmpRun,
             43 => Self::DomSetCaps,
             44 => Self::DomClipboard,
+            45 => Self::DomFileXfer,
             _ => return None,
         })
     }
@@ -501,6 +503,18 @@ pub const CLIP_PUSH: u64 = 1;
 /// (`rdx = 0` clears the indicator).
 pub const CLIP_BAR_SET: u64 = 2;
 
+/// Maximum `dom0`-brokered file transfer payload size (32 KiB, fits in `DIRTYMAP_GPA`).
+pub const FILE_XFER_MAX: usize = 32768;
+/// `Hc::DomFileXfer` (`rdi`) op: pull domain `rsi`'s staged `xfer_out` buffer into `dom0` GPA `rdx`
+/// (checking `CAP_FILE_XFER`). Returns byte count copied.
+pub const XFER_PULL: u64 = 0;
+/// `Hc::DomFileXfer` (`rdi`) op: push `r10` bytes from `dom0` GPA `rdx` into domain `rsi`'s
+/// `xfer_in` buffer (checking `CAP_FILE_XFER`). Returns byte count pushed.
+pub const XFER_PUSH: u64 = 1;
+/// `Hc::DomFileXfer` (`rdi`) op: record a `qrexec` policy denial for source domain `rsi` in
+/// the kernel security audit ring.
+pub const XFER_AUDIT_POLICY: u64 = 2;
+
 #[cfg(test)]
 mod linux_abi_tests {
     use super::*;
@@ -535,7 +549,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomSetCaps as u64, 43);
         assert_eq!(Hc::from_u64(44), Some(Hc::DomClipboard));
         assert_eq!(Hc::DomClipboard as u64, 44);
-        assert_eq!(Hc::from_u64(45), None);
+        assert_eq!(Hc::from_u64(45), Some(Hc::DomFileXfer));
+        assert_eq!(Hc::DomFileXfer as u64, 45);
+        assert_eq!(Hc::from_u64(46), None);
         assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
     }
@@ -556,7 +572,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostNetIo as u64, 37);
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
-        assert_eq!(Hc::from_u64(45), None);
+        assert_eq!(Hc::from_u64(46), None);
     }
 
     #[test]
