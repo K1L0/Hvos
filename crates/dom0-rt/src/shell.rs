@@ -365,6 +365,7 @@ static LINUX_CMDLINE_ALPINE_QUBES_VAULT: &[u8] = b"console=ttyS0,115200 earlypri
 static LINUX_CMDLINE_TABS_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=work";
 static LINUX_CMDLINE_TABS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=vault";
 static LINUX_CMDLINE_TABS_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=disp";
+static LINUX_CMDLINE_SYSNET_DHCP_URL: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_url=http://192.168.76.100/";
 
 /// Sentinel destination ID in `RpcPolicyTable` representing a fresh Disposable VM (`dispvm`)
 /// for `hvos.OpenInDispVM` (card 28.3).
@@ -1313,6 +1314,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "host-e1000e-probe",
         usage: "host-e1000e-probe",
         help: "probe bare-metal Intel e1000e (8086:10D3) NIC via Hc::HostNetIo, transmit ARP probe and verify TX/RX round-trip (HVOS_HOST_E1000E_OK)",
+    },
+    CmdSpec {
+        name: "sys-net-dhcp-test",
+        usage: "sys-net-dhcp-test",
+        help: "run RFC 2131 DHCPv4 client + ARP router discovery in sys-net over e1000e on a non-default subnet, route WORK HTTP via dynamic L3 NAT, and tear down cleanly (HVOS_SYSNET_DHCP_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -6339,6 +6345,125 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `sys-net-dhcp-test` (card 29.2): acquires a dynamic IPv4 lease (`DHCPDISCOVER -> OFFER ->
+    /// REQUEST -> ACK`), resolves the upstream gateway MAC via ARP, configures `NetSwitch` L3
+    /// SNAT/DNAT + upstream DNS propagation, routes a `WORK` tab's HTTP request to the upstream
+    /// subnet through `sys-net`, and tears down cleanly (`HVOS_SYSNET_DHCP_OK`).
+    fn sys_net_dhcp_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::dhcp_client::DhcpClient;
+        use super::sys_net::NetVmSession;
+
+        let grant_ref = self.next_ref;
+        self.next_ref += 1;
+        let sys_net = NetVmSession::start(grant_ref)?;
+
+        let res = (|| -> Result<(super::dhcp_client::DhcpLease, u64, u64), CmdError> {
+            let dhcp = DhcpClient::new(sys_net.mac, 0x2902_BEEF);
+            let lease = dhcp.acquire(&sys_net)?;
+            if lease.ip != [192, 168, 76, 50]
+                || lease.gateway != [192, 168, 76, 2]
+                || lease.dns != [192, 168, 76, 3]
+                || lease.lease_secs == 0
+                || lease.gateway_mac == [0; 6]
+            {
+                return Err(CmdError::Msg(
+                    "sys-net-dhcp-test: unexpected DHCP lease parameters",
+                ));
+            }
+
+            let mut sw = net_gw::NetSwitch::new();
+            sw.enable_uplink(sys_net.mac, Some(lease.gateway_mac));
+            sw.configure_uplink_l3(lease.ip, lease.dns);
+
+            let work_id = Self::spawn_linux_guest_sized(
+                b"work",
+                LINUX_DISK_TERM,
+                TERM_DISK_MIB,
+                LINUX_CMDLINE_SYSNET_DHCP_URL,
+                None,
+                None,
+                ALPINE_DESK_PAGES,
+            )?;
+            let work_mac = [0x52, 0x54, 0x00, 0x12, 0x34, work_id as u8];
+            sw.attach(0, work_mac);
+            sw.set_port_caps(0, hv_abi::CAP_ALL & !hv_abi::CAP_NET_PEER);
+
+            let mut rx = [0u8; NET_FRAME_MAX];
+            let mut slices = 0u32;
+            let mut done = false;
+            while slices < 1400 {
+                if Self::is_dying(work_id)? {
+                    done = true;
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, work_id as u64, 0);
+                if r < 0 {
+                    let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+                    return Err(errmsg(r));
+                }
+                while let Some(n) = Self::net_pop(work_id, &mut rx)? {
+                    sw.ingress(0, &rx[..n], &mut |to, frame| {
+                        if to == net_gw::PORT_UPLINK {
+                            let _ = sys_net.tx_frame(frame);
+                        } else if to == 0 {
+                            let _ = Self::net_push(work_id, frame);
+                        }
+                        Ok(())
+                    })?;
+                }
+                sys_net.step()?;
+                while let Some(n) = sys_net.rx_frame(&mut rx) {
+                    sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                        if to == 0 {
+                            let _ = Self::net_push(work_id, frame);
+                        }
+                        Ok(())
+                    })?;
+                }
+                slices += 1;
+            }
+            let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+            if !done {
+                return Err(CmdError::Msg("sys-net-dhcp-test: WORK guest timed out"));
+            }
+            let st = sw.stats();
+            if st.uplink_tx == 0 || st.uplink_rx == 0 {
+                return Err(CmdError::Msg(
+                    "sys-net-dhcp-test: zero uplink frames via sys-net",
+                ));
+            }
+            Ok((lease, u64::from(st.uplink_tx), u64::from(st.uplink_rx)))
+        })();
+
+        let stop_res = sys_net.stop();
+        let (l, tx, rx) = res?;
+        stop_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_SYSNET_DHCP_OK ip={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} gw_mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} lease={}s uplink_tx={tx} uplink_rx={rx}",
+            l.ip[0],
+            l.ip[1],
+            l.ip[2],
+            l.ip[3],
+            l.gateway[0],
+            l.gateway[1],
+            l.gateway[2],
+            l.gateway[3],
+            l.dns[0],
+            l.dns[1],
+            l.dns[2],
+            l.dns[3],
+            l.gateway_mac[0],
+            l.gateway_mac[1],
+            l.gateway_mac[2],
+            l.gateway_mac[3],
+            l.gateway_mac[4],
+            l.gateway_mac[5],
+            l.lease_secs
+        );
+        Ok(())
+    }
+
     /// `vm-alpine-desktop --tabs-test` (card 28.3): end-to-end tabbed workstation integration test
     /// on `-smp 4 -m 512M` + 280 MiB NVMe:
     /// 1. Boots Tab 1 `[WORK]` (NVMe slot 0, `10.0.2.15`) and Tab 2 `[VAULT]` (NVMe slot 1,
@@ -10007,6 +10132,7 @@ impl Backend for Dom0Backend {
             | "vm-dispvm-test"
             | "sys-net-test"
             | "host-e1000e-probe"
+            | "sys-net-dhcp-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -10019,6 +10145,7 @@ impl Backend for Dom0Backend {
             "vm-dispvm-test" => self.vm_dispvm_test(out),
             "sys-net-test" => self.sys_net_test(out),
             "host-e1000e-probe" => self.host_e1000e_probe(out),
+            "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),

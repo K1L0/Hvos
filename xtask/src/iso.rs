@@ -1299,6 +1299,25 @@ case " $(cat /proc/cmdline) " in
     ;;
 esac
 case " $(cat /proc/cmdline) " in
+  *" hvos_uplink_url="*)
+    # Card 29.2: dynamic real-LAN uplink URL fetch through sys-net L3 NAT + dynamic DNS.
+    url=
+    for t in $(cat /proc/cmdline); do
+      case "$t" in hvos_uplink_url=*) url=${t#hvos_uplink_url=} ;; esac
+    done
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_SYSNET_DHCP_GUEST_FAIL; exec sleep 3600; }
+    body=$(wget -T 10 -q -O - "$url" 2>/dev/null)
+    if [ "$body" = "HVOS_HOST_HTTP_OK" ]; then
+      echo "HVOS_SYSNET_DHCP_GUEST_OK $(cat /etc/resolv.conf)"
+      exec poweroff -f
+    fi
+    echo "HVOS_SYSNET_DHCP_GUEST_FAIL body=$body"
+    exec sleep 3600
+    ;;
   *" hvos_tabs_test=work "*)
     # Card 28.3: Tab 1 [WORK] — persistent ext4 write, DHCP lease, HiDPI render, export untrusted doc.
     mount -o remount,rw / || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }

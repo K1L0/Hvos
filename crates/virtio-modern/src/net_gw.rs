@@ -83,6 +83,7 @@ pub struct GwStats {
 #[derive(Clone, Copy, Debug)]
 pub struct NetGateway {
     lease: [u8; 4],
+    dns_ip: [u8; 4],
     stats: GwStats,
     conn: TcpConn,
 }
@@ -131,6 +132,7 @@ impl NetGateway {
         let slot = if slot > MAX_SLOT { MAX_SLOT } else { slot };
         NetGateway {
             lease: [10, 0, 2, 14 + slot],
+            dns_ip: DNS_IP,
             stats: GwStats {
                 arp_replies: 0,
                 dhcp_offers: 0,
@@ -526,11 +528,12 @@ impl NetGateway {
         };
         put(53, &[reply]);
         put(54, &GW_IP);
+        let dns = self.dns_ip;
         if ack {
             put(51, &LEASE_SECS.to_be_bytes());
             put(1, &NETMASK);
             put(3, &GW_IP);
-            put(6, &DNS_IP);
+            put(6, &dns);
             put(28, &BROADCAST_IP);
         }
         opt[n] = 255;
@@ -657,6 +660,13 @@ pub struct NetSwitch {
     pub uplink_mac: Option<[u8; 6]>,
     /// MAC of the next hop behind the uplink (QEMU SLIRP's `GW_IP`); frames are dropped until known.
     pub uplink_gw_mac: Option<[u8; 6]>,
+    /// Optional L3 uplink IPv4 address leased via DHCP (card 29.2). When `Some`, egress frames are
+    /// SNAT'd to this address and ingress replies are DNAT'd back to the guest's internal lease.
+    pub uplink_ip: Option<[u8; 4]>,
+    /// Upstream DNS IPv4 propagated to downstream guests in DHCP Option 6 (default `DNS_IP`).
+    pub uplink_dns: [u8; 4],
+    /// Most recent `(guest_ip, port, guest_mac)` SNAT'd through `uplink_ip`.
+    last_snat: Option<([u8; 4], usize, [u8; 6])>,
     nat: [Option<([u8; 4], u8, [u8; 6])>; NAT_TABLE],
     next_nat: usize,
     stats: SwitchStats,
@@ -678,6 +688,9 @@ impl NetSwitch {
             next_evict: 0,
             uplink_mac: None,
             uplink_gw_mac: None,
+            uplink_ip: None,
+            uplink_dns: DNS_IP,
+            last_snat: None,
             nat: [None; NAT_TABLE],
             next_nat: 0,
             stats: SwitchStats {
@@ -702,10 +715,9 @@ impl NetSwitch {
             return false;
         }
         self.detach(port);
-        self.ports[port] = Some(SwitchPort {
-            mac,
-            gw: NetGateway::new(port as u8 + 1),
-        });
+        let mut gw = NetGateway::new(port as u8 + 1);
+        gw.dns_ip = self.uplink_dns;
+        self.ports[port] = Some(SwitchPort { mac, gw });
         true
     }
 
@@ -754,7 +766,19 @@ impl NetSwitch {
     pub fn disable_uplink(&mut self) {
         self.uplink_mac = None;
         self.uplink_gw_mac = None;
+        self.uplink_ip = None;
+        self.uplink_dns = DNS_IP;
+        self.last_snat = None;
         self.nat = [None; NAT_TABLE];
+    }
+
+    /// Configures dynamic L3 uplink SNAT/DNAT and upstream DNS propagation (card 29.2).
+    pub fn configure_uplink_l3(&mut self, uplink_ip: [u8; 4], dns_ip: [u8; 4]) {
+        self.uplink_ip = Some(uplink_ip);
+        self.uplink_dns = dns_ip;
+        for p in self.ports.iter_mut().flatten() {
+            p.gw.dns_ip = dns_ip;
+        }
     }
 
     /// `(port, MAC)` the uplink NAT table maps guest `ip` to.
@@ -882,6 +906,10 @@ impl NetSwitch {
         self.scratch[..n].copy_from_slice(frame);
         self.scratch[0..6].copy_from_slice(&gw);
         self.scratch[6..12].copy_from_slice(&uplink);
+        if let Some(up_ip) = self.uplink_ip {
+            self.last_snat = Some((src, port, mymac));
+            rewrite_ipv4_addr(&mut self.scratch[..n], true, up_ip);
+        }
         self.stats.uplink_tx += 1;
         Some(deliver(PORT_UPLINK, &self.scratch[..n]))
     }
@@ -909,7 +937,8 @@ impl NetSwitch {
         if ty == ETHERTYPE_ARP
             && p.len() >= 28
             && p[..8] == [0, 1, 8, 0, 6, 4, 0, 1]
-            && self.nat_lookup([p[24], p[25], p[26], p[27]]).is_some()
+            && (self.nat_lookup([p[24], p[25], p[26], p[27]]).is_some()
+                || self.uplink_ip == Some([p[24], p[25], p[26], p[27]]))
         {
             let mut sha = [0u8; 6];
             sha.copy_from_slice(&p[8..14]);
@@ -929,6 +958,19 @@ impl NetSwitch {
         }
         if ty == ETHERTYPE_IPV4 && p.len() >= IP_HLEN && p[0] >> 4 == 4 {
             let dst = [p[16], p[17], p[18], p[19]];
+            if self.uplink_ip == Some(dst)
+                && let Some((guest_ip, port, mac)) = self.last_snat
+                && self.ports[port].is_some()
+                && self.port_caps[port] & PORT_CAP_NET_WAN != 0
+            {
+                let n = frame.len();
+                self.scratch[..n].copy_from_slice(frame);
+                self.scratch[0..6].copy_from_slice(&mac);
+                self.scratch[6..12].copy_from_slice(&GW_MAC);
+                rewrite_ipv4_addr(&mut self.scratch[..n], false, guest_ip);
+                self.stats.uplink_rx += 1;
+                return deliver(port, &self.scratch[..n]);
+            }
             if let Some((port, mac)) = self.nat_lookup(dst)
                 && self.ports[port].is_some()
                 && self.port_caps[port] & PORT_CAP_NET_WAN != 0
@@ -2277,5 +2319,83 @@ mod switch_tests {
         assert_eq!(out3.len(), 1);
         assert_eq!(out3[0].0, 1);
         assert_eq!(sw.stats().routed, 1);
+    }
+
+    #[test]
+    fn uplink_l3_snat_dnat_on_custom_subnet() {
+        let mut sw = NetSwitch::new();
+        sw.enable_uplink(UP, Some(SLIRP));
+        let up_ip = [192, 168, 76, 50];
+        let up_dns = [192, 168, 76, 3];
+        let remote = [192, 168, 76, 100];
+        sw.configure_uplink_l3(up_ip, up_dns);
+        sw.attach(0, MA);
+
+        // Egress from guest 10.0.2.15 -> 192.168.76.100 is SNAT'd to 192.168.76.50.
+        let syn = ip_frame(GW_MAC, MA, PROTO_TCP, IPA, remote, &[0u8; 20]);
+        let out = run(&mut sw, 0, &syn);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, PORT_UPLINK);
+        assert_eq!(&out[0].1[ETH_HLEN + 12..ETH_HLEN + 16], &up_ip);
+        assert_eq!(&out[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &remote);
+        assert_eq!(checksum(&out[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
+
+        // Ingress reply 192.168.76.100 -> 192.168.76.50 is DNAT'd back to 10.0.2.15.
+        let reply = ip_frame(UP, SLIRP, PROTO_TCP, remote, up_ip, &[0u8; 20]);
+        let back = run(&mut sw, PORT_UPLINK, &reply);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].0, 0);
+        assert_eq!(&back[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &IPA);
+        assert_eq!(checksum(&back[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
+    }
+}
+
+/// Rewrites IPv4 source (`is_src = true`) or destination (`is_src = false`) address in `frame`
+/// and recomputes the IPv4 header checksum plus TCP/UDP transport checksums (card 29.2).
+fn rewrite_ipv4_addr(frame: &mut [u8], is_src: bool, new_ip: [u8; 4]) {
+    if frame.len() < ETH_HLEN + IP_HLEN {
+        return;
+    }
+    let ip = &mut frame[ETH_HLEN..];
+    let ihl = usize::from(ip[0] & 0x0F) * 4;
+    if ihl < IP_HLEN || ip.len() < ihl {
+        return;
+    }
+    let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]])).min(ip.len());
+    if total_len < ihl {
+        return;
+    }
+    let off = if is_src { 12 } else { 16 };
+    ip[off..off + 4].copy_from_slice(&new_ip);
+    ip[10] = 0;
+    ip[11] = 0;
+    let ip_sum = checksum(&ip[..ihl], 0);
+    ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+
+    let proto = ip[9];
+    let l4_len = total_len - ihl;
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&ip[12..16]);
+    pseudo[4..8].copy_from_slice(&ip[16..20]);
+    pseudo[9] = proto;
+    pseudo[10..12].copy_from_slice(&(l4_len as u16).to_be_bytes());
+    let mut pseudo_sum = 0u32;
+    for c in pseudo.chunks_exact(2) {
+        pseudo_sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+
+    if proto == PROTO_TCP && l4_len >= 20 {
+        ip[ihl + 16] = 0;
+        ip[ihl + 17] = 0;
+        let sum = checksum(&ip[ihl..total_len], pseudo_sum);
+        ip[ihl + 16..ihl + 18].copy_from_slice(&sum.to_be_bytes());
+    } else if proto == PROTO_UDP && l4_len >= 8 {
+        if ip[ihl + 6] != 0 || ip[ihl + 7] != 0 {
+            ip[ihl + 6] = 0;
+            ip[ihl + 7] = 0;
+            let sum = checksum(&ip[ihl..total_len], pseudo_sum);
+            let sum = if sum == 0 { 0xFFFF } else { sum };
+            ip[ihl + 6..ihl + 8].copy_from_slice(&sum.to_be_bytes());
+        }
     }
 }

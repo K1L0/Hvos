@@ -1,0 +1,338 @@
+//! RFC 2131 DHCPv4 client & dynamic ARP gateway resolution for `sys-net` (card 29.2).
+//!
+//! Executes `DHCPDISCOVER -> DHCPOFFER -> DHCPREQUEST -> DHCPACK` over `sys-net`'s
+//! `hvchan`-backed uplink NIC (`e1000e` or `virtio-net`), parses Options 1 (subnet mask),
+//! 3 (router), 6 (DNS), 51 (lease time), and 54 (server ID), and resolves the upstream
+//! router's Ethernet MAC via ARP.
+#![allow(dead_code)]
+
+use hv_abi::NET_FRAME_MAX;
+use hvsh::CmdError;
+
+use super::sys_net::NetVmSession;
+
+const ETH_HLEN: usize = 14;
+const IP_HLEN: usize = 20;
+const UDP_HLEN: usize = 8;
+const BOOTP_FIXED: usize = 236;
+const DHCP_COOKIE: [u8; 4] = [99, 130, 83, 99];
+
+const DHCP_DISCOVER: u8 = 1;
+const DHCP_OFFER: u8 = 2;
+const DHCP_REQUEST: u8 = 3;
+const DHCP_ACK: u8 = 5;
+
+/// Dynamic IPv4 lease and resolved router MAC acquired by [`DhcpClient`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DhcpLease {
+    pub ip: [u8; 4],
+    pub mask: [u8; 4],
+    pub gateway: [u8; 4],
+    pub dns: [u8; 4],
+    pub server_id: [u8; 4],
+    pub lease_secs: u32,
+    pub gateway_mac: [u8; 6],
+}
+
+/// Stateless/bounded RFC 2131 DHCPv4 client for `sys-net`.
+pub struct DhcpClient {
+    mac: [u8; 6],
+    xid: u32,
+}
+
+impl DhcpClient {
+    pub const fn new(mac: [u8; 6], xid: u32) -> Self {
+        Self { mac, xid }
+    }
+
+    /// Runs `DHCPDISCOVER -> DHCPOFFER -> DHCPREQUEST -> DHCPACK` and resolves `lease.gateway`
+    /// to `lease.gateway_mac` via ARP over `sys_net`.
+    pub fn acquire(&self, sys_net: &NetVmSession) -> Result<DhcpLease, CmdError> {
+        let mut tx = [0u8; 512];
+        let mut rx = [0u8; NET_FRAME_MAX];
+
+        // 1. DHCPDISCOVER -> DHCPOFFER
+        let dlen = self.build_discover(&mut tx);
+        let mut offer = None;
+        for _ in 0..8 {
+            let _ = sys_net.tx_frame(&tx[..dlen]);
+            for _ in 0..16 {
+                sys_net.step()?;
+                while let Some(n) = sys_net.rx_frame(&mut rx) {
+                    if let Some(o) = self.parse_reply(&rx[..n], DHCP_OFFER) {
+                        offer = Some(o);
+                        break;
+                    }
+                }
+                if offer.is_some() {
+                    break;
+                }
+            }
+            if offer.is_some() {
+                break;
+            }
+        }
+        let offer = offer.ok_or(CmdError::Msg("dhcp-client: no DHCPOFFER received"))?;
+
+        // 2. DHCPREQUEST -> DHCPACK
+        let rlen = self.build_request(&offer, &mut tx);
+        let mut ack = None;
+        for _ in 0..8 {
+            let _ = sys_net.tx_frame(&tx[..rlen]);
+            for _ in 0..16 {
+                sys_net.step()?;
+                while let Some(n) = sys_net.rx_frame(&mut rx) {
+                    if let Some(a) = self.parse_reply(&rx[..n], DHCP_ACK) {
+                        ack = Some(a);
+                        break;
+                    }
+                }
+                if ack.is_some() {
+                    break;
+                }
+            }
+            if ack.is_some() {
+                break;
+            }
+        }
+        let mut lease = ack.ok_or(CmdError::Msg("dhcp-client: no DHCPACK received"))?;
+        if lease.gateway == [0; 4] {
+            lease.gateway = offer.gateway;
+        }
+        if lease.dns == [0; 4] {
+            lease.dns = offer.dns;
+        }
+        if lease.mask == [0; 4] {
+            lease.mask = offer.mask;
+        }
+        if lease.lease_secs == 0 {
+            lease.lease_secs = offer.lease_secs;
+        }
+
+        // 3. Dynamically resolve upstream router MAC via ARP.
+        let alen = self.build_arp_request(lease.ip, lease.gateway, &mut tx);
+        let mut gw_mac = None;
+        for _ in 0..8 {
+            let _ = sys_net.tx_frame(&tx[..alen]);
+            for _ in 0..16 {
+                sys_net.step()?;
+                while let Some(n) = sys_net.rx_frame(&mut rx) {
+                    if let Some(m) = Self::parse_arp_reply(&rx[..n], lease.gateway) {
+                        gw_mac = Some(m);
+                        break;
+                    }
+                }
+                if gw_mac.is_some() {
+                    break;
+                }
+            }
+            if gw_mac.is_some() {
+                break;
+            }
+        }
+        lease.gateway_mac = gw_mac.ok_or(CmdError::Msg(
+            "dhcp-client: failed to resolve gateway MAC via ARP",
+        ))?;
+        Ok(lease)
+    }
+
+    fn build_discover(&self, out: &mut [u8]) -> usize {
+        let mut opts = [0u8; 32];
+        let mut n = 0;
+        // Option 53: DHCP Message Type = DISCOVER (1)
+        opts[n..n + 3].copy_from_slice(&[53, 1, DHCP_DISCOVER]);
+        n += 3;
+        // Option 55: Parameter Request List (1=mask, 3=router, 6=dns, 51=lease)
+        opts[n..n + 6].copy_from_slice(&[55, 4, 1, 3, 6, 51]);
+        n += 6;
+        opts[n] = 255;
+        n += 1;
+        self.build_dhcp_frame(&opts[..n], out)
+    }
+
+    fn build_request(&self, offer: &DhcpLease, out: &mut [u8]) -> usize {
+        let mut opts = [0u8; 48];
+        let mut n = 0;
+        // Option 53: DHCP Message Type = REQUEST (3)
+        opts[n..n + 3].copy_from_slice(&[53, 1, DHCP_REQUEST]);
+        n += 3;
+        // Option 50: Requested IP Address
+        opts[n..n + 2].copy_from_slice(&[50, 4]);
+        opts[n + 2..n + 6].copy_from_slice(&offer.ip);
+        n += 6;
+        // Option 54: Server Identifier
+        if offer.server_id != [0; 4] {
+            opts[n..n + 2].copy_from_slice(&[54, 4]);
+            opts[n + 2..n + 6].copy_from_slice(&offer.server_id);
+            n += 6;
+        }
+        // Option 55: Parameter Request List
+        opts[n..n + 6].copy_from_slice(&[55, 4, 1, 3, 6, 51]);
+        n += 6;
+        opts[n] = 255;
+        n += 1;
+        self.build_dhcp_frame(&opts[..n], out)
+    }
+
+    fn build_dhcp_frame(&self, opts: &[u8], out: &mut [u8]) -> usize {
+        let dhcp_len = BOOTP_FIXED + 4 + opts.len();
+        let udp_len = UDP_HLEN + dhcp_len;
+        let ip_len = IP_HLEN + udp_len;
+        let total = ETH_HLEN + ip_len;
+        out[..total].fill(0);
+
+        // Ethernet header: broadcast dst, our mac src, IPv4 ethertype.
+        out[0..6].copy_from_slice(&[0xFF; 6]);
+        out[6..12].copy_from_slice(&self.mac);
+        out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+        // IPv4 header: 0.0.0.0 -> 255.255.255.255, UDP (17).
+        let ip = &mut out[ETH_HLEN..ETH_HLEN + IP_HLEN];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[16..20].copy_from_slice(&[255; 4]);
+        let csum = ipv4_checksum(ip);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+
+        // UDP header: sport 68 -> dport 67, checksum 0 (optional in IPv4).
+        let udp = &mut out[ETH_HLEN + IP_HLEN..ETH_HLEN + IP_HLEN + UDP_HLEN];
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
+        udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+
+        // BOOTP + DHCP options.
+        let b = &mut out[ETH_HLEN + IP_HLEN + UDP_HLEN..total];
+        b[0] = 1; // BOOTREQUEST
+        b[1] = 1; // Ethernet
+        b[2] = 6; // MAC len
+        b[4..8].copy_from_slice(&self.xid.to_be_bytes());
+        b[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
+        b[28..34].copy_from_slice(&self.mac);
+        b[BOOTP_FIXED..BOOTP_FIXED + 4].copy_from_slice(&DHCP_COOKIE);
+        b[BOOTP_FIXED + 4..BOOTP_FIXED + 4 + opts.len()].copy_from_slice(opts);
+
+        total
+    }
+
+    fn parse_reply(&self, frame: &[u8], expect_type: u8) -> Option<DhcpLease> {
+        if frame.len() < ETH_HLEN + IP_HLEN + UDP_HLEN + BOOTP_FIXED + 4 {
+            return None;
+        }
+        if u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
+            return None;
+        }
+        let ip = &frame[ETH_HLEN..];
+        let ihl = usize::from(ip[0] & 0x0F) * 4;
+        if ip[0] >> 4 != 4
+            || ihl < IP_HLEN
+            || ip[9] != 17
+            || ip.len() < ihl + UDP_HLEN + BOOTP_FIXED + 4
+        {
+            return None;
+        }
+        let udp = &ip[ihl..];
+        let sport = u16::from_be_bytes([udp[0], udp[1]]);
+        let dport = u16::from_be_bytes([udp[2], udp[3]]);
+        if sport != 67 || dport != 68 {
+            return None;
+        }
+        let b = &udp[UDP_HLEN..];
+        if b[0] != 2
+            || u32::from_be_bytes([b[4], b[5], b[6], b[7]]) != self.xid
+            || b[28..34] != self.mac
+            || b[BOOTP_FIXED..BOOTP_FIXED + 4] != DHCP_COOKIE
+        {
+            return None;
+        }
+        let yiaddr = [b[16], b[17], b[18], b[19]];
+        let siaddr = [b[20], b[21], b[22], b[23]];
+        let mut msg_type = 0u8;
+        let mut mask = [0u8; 4];
+        let mut gateway = [0u8; 4];
+        let mut dns = [0u8; 4];
+        let mut server_id = siaddr;
+        let mut lease_secs = 0u32;
+
+        let mut i = BOOTP_FIXED + 4;
+        while i < b.len() {
+            let code = b[i];
+            i += 1;
+            if code == 0 {
+                continue;
+            }
+            if code == 255 {
+                break;
+            }
+            if i >= b.len() {
+                break;
+            }
+            let len = usize::from(b[i]);
+            i += 1;
+            if i + len > b.len() {
+                break;
+            }
+            let val = &b[i..i + len];
+            match code {
+                53 if len == 1 => msg_type = val[0],
+                1 if len >= 4 => mask.copy_from_slice(&val[..4]),
+                3 if len >= 4 => gateway.copy_from_slice(&val[..4]),
+                6 if len >= 4 => dns.copy_from_slice(&val[..4]),
+                51 if len >= 4 => lease_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]),
+                54 if len >= 4 => server_id.copy_from_slice(&val[..4]),
+                _ => {}
+            }
+            i += len;
+        }
+        if msg_type != expect_type || yiaddr == [0; 4] {
+            return None;
+        }
+        Some(DhcpLease {
+            ip: yiaddr,
+            mask,
+            gateway,
+            dns,
+            server_id,
+            lease_secs,
+            gateway_mac: [0; 6],
+        })
+    }
+
+    fn build_arp_request(&self, src_ip: [u8; 4], target_ip: [u8; 4], out: &mut [u8]) -> usize {
+        out[..60].fill(0);
+        out[0..6].copy_from_slice(&[0xFF; 6]);
+        out[6..12].copy_from_slice(&self.mac);
+        out[12..14].copy_from_slice(&[0x08, 0x06]);
+        out[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+        out[22..28].copy_from_slice(&self.mac);
+        out[28..32].copy_from_slice(&src_ip);
+        out[38..42].copy_from_slice(&target_ip);
+        60
+    }
+
+    fn parse_arp_reply(frame: &[u8], target_ip: [u8; 4]) -> Option<[u8; 6]> {
+        if frame.len() >= 42
+            && frame[12..14] == [0x08, 0x06]
+            && frame[20..22] == [0, 2]
+            && frame[28..32] == target_ip
+        {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&frame[22..28]);
+            Some(m)
+        } else {
+            None
+        }
+    }
+}
+
+fn ipv4_checksum(hdr: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for c in hdr.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
