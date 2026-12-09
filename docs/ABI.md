@@ -213,3 +213,7 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
   - `XFER_PULL = 0`: checks `CAP_FILE_XFER` on `dom_id`; copies guest's `virtio-vsock` port `1236` `xfer_out` buffer (`<path>\n<bytes>`) into `dom0` GPA `rdx`.
   - `XFER_PUSH = 1`: checks `CAP_FILE_XFER` on `dom_id`; copies `r10` bytes (`<dst_path>\n<bytes>`) into guest's `xfer_in` buffer.
   - `XFER_AUDIT_POLICY = 2`: records a `qrexec` policy denial for `dom_id` in `SEC_AUDIT`.
+
+## Batch 29 (card 29.0): Delegated `CAP_NET_DRV` & `sys-net`
+- `CAP_NET_DRV = 1 << 6` (`0x40`) added to `DomCaps` (excluded from default `CAP_ALL = 0x3F`; must be explicitly granted by `dom0` via `Hc::DomSetCaps(CAPS_SET, dom_id, mask)` where `mask` allows `CAP_ALL | CAP_NET_DRV`).
+- `Hc::HostNetIo = 37` is now callable by any domain holding `CAP_NET_DRV` (as well as `dom0` for legacy gates). Unprivileged domains without `CAP_NET_DRV` receive `-EPERM` and emit a `SEC_AUDIT` entry (`op_code = 37`, `missing_cap = 0x40`).

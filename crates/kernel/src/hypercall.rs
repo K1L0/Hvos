@@ -270,7 +270,6 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSetFocus
             | Hc::DomSendInput
             | Hc::DomNetIo
-            | Hc::HostNetIo
             | Hc::HostBlkIo
             | Hc::DomSetDisk
             | Hc::DomGpuMode
@@ -801,6 +800,10 @@ fn dom_send_input(hhdm: u64, dom: &mut Domain) -> HvResult {
 /// (`TX`). Dom0-only. Drives the host uplink `virtio-net` NIC (`host_net.rs`); `NoSys` when no
 /// such NIC was found at boot.
 fn host_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
+    if !dom.privileged && (dom.caps & hv_abi::CAP_NET_DRV == 0) {
+        audit_deny(dom.id, Hc::HostNetIo as u32, hv_abi::CAP_NET_DRV);
+        return Err(Errno::Perm);
+    }
     let (op, buf_gpa, len) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi, dom.vcpu.regs.rdx);
     if !crate::host_net::present() {
         return Err(Errno::NoSys);
@@ -1375,7 +1378,7 @@ fn dom_set_caps(hhdm: u64, dom: &mut Domain) -> HvResult {
             if id == dom.id {
                 return Err(Errno::Inval);
             }
-            let mask = arg & hv_abi::CAP_ALL;
+            let mask = arg & (hv_abi::CAP_ALL | hv_abi::CAP_NET_DRV);
             let mut t = TABLE.lock();
             let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
             d.caps = mask;

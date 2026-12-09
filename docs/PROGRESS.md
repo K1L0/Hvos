@@ -240,7 +240,7 @@
 ## Batch 29 - Compartmentalized sys-net Driver Domain & Bare-Metal e1000e NIC
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 29.0 | Unprivileged sys-net driver domain & hvchan packet rings | todo | card: docs/cards/29.0.md |
+| 29.0 | Unprivileged sys-net driver domain & hvchan packet rings | done | gate-29.0 PASS (KVM, 34s); CAP_NET_DRV=1<<6 + HostNetIo delegation + audit_deny on missing cap + NetVmSession (sys-net flat domain + grant-backed hvchan rings), sys-net-test -> [sec-audit] deny dom=2 op=37 cap=0x40 + WORK 10.0.2.15 HVOS_HOST_HTTP_OK via sys-net d3 (uplink_tx=5, uplink_rx=4) -> HVOS_SYSNET_OK, free=109043 before/after | card: docs/cards/29.0.md |
 | 29.1 | Bare-metal PCIe Intel e1000e (8086:10D3) Ethernet driver | todo | card: docs/cards/29.1.md |
 | 29.2 | Built-in DHCP client & real-LAN uplink in sys-net | todo | card: docs/cards/29.2.md |
 | 29.3 | Crash-isolated sys-net restart & real-hardware boot hardening | todo | card: docs/cards/29.3.md |

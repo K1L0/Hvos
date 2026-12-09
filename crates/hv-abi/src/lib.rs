@@ -507,6 +507,9 @@ pub const CAP_CLIPBOARD_OUT: u64 = 1 << 2;
 pub const CAP_CLIPBOARD_IN: u64 = 1 << 3;
 pub const CAP_FILE_XFER: u64 = 1 << 4;
 pub const CAP_GRANT_OFFER: u64 = 1 << 5;
+/// Delegated host NIC driver capability (`Hc::HostNetIo`, card 29.0); excluded from `CAP_ALL`
+/// and granted explicitly by `dom0` to `sys-net`.
+pub const CAP_NET_DRV: u64 = 1 << 6;
 pub const CAP_ALL: u64 = 0x3F;
 
 /// `Hc::DomSetCaps` (`rdi`) op: set domain `rsi`'s capability mask to `rdx & CAP_ALL`.

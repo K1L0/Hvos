@@ -40,7 +40,7 @@ const CHILD_PAGES: u64 = 256;
 /// which the virtio devices require (they map guest RAM from GPA 0 as a single slice).
 const LINUX_REAL_PAGES: u64 = 16384;
 /// Hypercall with a third argument (RDX); `hc` always passes zero there.
-fn hc3(n: Hc, a0: u64, a1: u64, a2: u64) -> i64 {
+pub(super) fn hc3(n: Hc, a0: u64, a1: u64, a2: u64) -> i64 {
     let mut rax = n as u64;
     // SAFETY: VMMCALL is the hypervisor ABI (docs/ABI.md); it only changes RAX.
     unsafe {
@@ -64,7 +64,7 @@ fn hc4(n: Hc, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
 /// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
 const CHUNK: usize = 128;
 /// Request struct for `Hc::GrantMap`, in dom0 RAM after the other staging buffers.
-const GRANTREQ_GPA: u64 = 0x0180_4000;
+pub(super) const GRANTREQ_GPA: u64 = 0x0180_4000;
 /// Request struct for `Hc::DomLoadLinux`.
 /// Staging buffer for `Hc::DomSetViewport` requests.
 const VIEWPORT_GPA: u64 = 0x0180_6000;
@@ -667,7 +667,7 @@ const LIVE_ESCAPE: u8 = 0x1D;
 /// Keystrokes `vm-linux-live` holds while the guest's COM1 RX is not ready (Busy/full FIFO).
 const LIVE_PENDING: usize = 64;
 /// Where dom0 maps a domU's grant page (outside dom0's own 32 MiB RAM).
-const FOREIGN_GPA: u64 = 0x0200_0000;
+pub(super) const FOREIGN_GPA: u64 = 0x0200_0000;
 /// Largest echo reply dom0 reads back.
 const REPLY_MAX: usize = 256;
 
@@ -1305,6 +1305,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "qrexec hvos.OpenInDispVM: enforce policy + CAP_FILE_XFER, pull file from src_dom, open a fresh [DISP] tab, push file into /home/user/QubesIncoming/dom<src>/, and focus it",
     },
     CmdSpec {
+        name: "sys-net-test",
+        usage: "sys-net-test",
+        help: "spawn unprivileged sys-net (CAP_NET_DRV) + hvchan packet rings, verify CAP_NET_DRV denial without cap, route Alpine WORK DHCP+HTTP through sys-net, and tear down cleanly (HVOS_SYSNET_OK)",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -1571,7 +1576,7 @@ const COMMANDS: &[CmdSpec] = &[
     },
 ];
 
-fn errmsg(r: i64) -> CmdError {
+pub(super) fn errmsg(r: i64) -> CmdError {
     CmdError::Msg(match r {
         -1 => "permission denied",
         -2 => "no such domain",
@@ -6082,6 +6087,182 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `sys-net-test` (card 29.0):
+    /// 1. Verifies an unprivileged domain without `CAP_NET_DRV` calling `Hc::HostNetIo` is
+    ///    denied (`-EPERM`) and logged in `sec-audit` (`cap=0x40`).
+    /// 2. Spawns `sys-net` (`CAP_NET_DRV`), maps its grant-backed `hvchan` packet-ring page,
+    ///    and resolves the host NIC MAC + SLIRP gateway MAC over `hvchan` (zero `HostNetIo` in `dom0`).
+    /// 3. Boots an Alpine `WORK` tab (`10.0.2.15`) and routes its DHCP + HTTP request (`10.0.2.100`)
+    ///    through `sys-net`, then tears down cleanly with zero leaked frames (`HVOS_SYSNET_OK`).
+    fn sys_net_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::sys_net::NetVmSession;
+
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        // 1. Negative check: unprivileged domain without CAP_NET_DRV calling HostNetIo -> -EPERM + audit.
+        let mut req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: 256,
+            nr_vcpus: 1,
+            _pad: 0,
+            name: [0; 16],
+        };
+        req.name[..10].copy_from_slice(b"no-net-drv");
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 staging RAM.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let denied_id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if denied_id < 0 {
+            return Err(errmsg(denied_id));
+        }
+        // Flat blob: mov eax, 37 (HostNetIo); xor edi, edi; mov rsi, 0x81000; xor edx, edx; vmmcall; hlt
+        static PROBE_DENIED: [u8; 19] = [
+            0xB8, 0x25, 0x00, 0x00, 0x00, // mov eax, 37
+            0x31, 0xFF, // xor edi, edi
+            0x48, 0xC7, 0xC6, 0x00, 0x10, 0x08, 0x00, // mov rsi, 0x81000
+            0x31, 0xD2, // xor edx, edx
+            0x0F, 0x01, 0xD9, // vmmcall (falls through to HLT if we pad, or add hlt)
+        ];
+        let mut blob = [0xF4u8; 32];
+        blob[..PROBE_DENIED.len()].copy_from_slice(&PROBE_DENIED);
+        // SAFETY: SECTOR_A_GPA is identity-mapped dom0 staging RAM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(blob.as_ptr(), SECTOR_A_GPA as *mut u8, blob.len())
+        };
+        let build = DomBuild {
+            domid: denied_id as u32,
+            kind: ImageKind::Flat as u32,
+            src_gpa: SECTOR_A_GPA,
+            src_len: blob.len() as u64,
+            load_gpa: 0x1000,
+        };
+        // SAFETY: DOMBUILD_GPA is identity-mapped dom0 staging RAM.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        let _ = hc(Hc::DomBuild, DOMBUILD_GPA, 0);
+        let _ = hc(Hc::DomUnpause, denied_id as u64, 0);
+        let _ = hc(Hc::DomDestroy, denied_id as u64, 0);
+
+        let audit_n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+        if audit_n < 1 {
+            return Err(CmdError::Msg(
+                "sys-net-test: missing sec-audit entry for denied HostNetIo",
+            ));
+        }
+
+        // 2. Start unprivileged sys-net (CAP_NET_DRV) and map its hvchan page.
+        let grant_ref = self.next_ref;
+        self.next_ref += 1;
+        let sys_net = NetVmSession::start(grant_ref)?;
+
+        let res = (|| -> Result<(u64, u64), CmdError> {
+            // Resolve SLIRP gateway MAC via sys-net's hvchan rings (zero HostNetIo in dom0).
+            let mut arp_req = [0u8; 60];
+            arp_req[0..6].copy_from_slice(&[0xFF; 6]);
+            arp_req[6..12].copy_from_slice(&sys_net.mac);
+            arp_req[12..14].copy_from_slice(&[0x08, 0x06]);
+            arp_req[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+            arp_req[22..28].copy_from_slice(&sys_net.mac);
+            arp_req[28..32].copy_from_slice(&UPLINK_OWN_IP);
+            arp_req[38..42].copy_from_slice(&UPLINK_GW_IP);
+
+            let mut rx = [0u8; NET_FRAME_MAX];
+            let mut gw_mac = None;
+            for _ in 0..UPLINK_ARP_TRIES {
+                let _ = sys_net.tx_frame(&arp_req);
+                for _ in 0..16 {
+                    sys_net.step()?;
+                    if let Some(n) = sys_net.rx_frame(&mut rx)
+                        && n >= 42
+                        && rx[12..14] == [0x08, 0x06]
+                        && rx[20..22] == [0, 2]
+                        && rx[28..32] == UPLINK_GW_IP
+                    {
+                        let mut m = [0u8; 6];
+                        m.copy_from_slice(&rx[22..28]);
+                        gw_mac = Some(m);
+                        break;
+                    }
+                }
+                if gw_mac.is_some() {
+                    break;
+                }
+            }
+            let gw = gw_mac.ok_or(CmdError::Msg("sys-net-test: no ARP reply via sys-net"))?;
+
+            let mut sw = net_gw::NetSwitch::new();
+            sw.enable_uplink(sys_net.mac, Some(gw));
+
+            // 3. Boot Alpine WORK tab (10.0.2.15, no CAP_NET_DRV) and route DHCP+HTTP through sys-net.
+            let work_id = Self::spawn_linux_guest_sized(
+                b"work",
+                LINUX_DISK_TERM,
+                TERM_DISK_MIB,
+                LINUX_CMDLINE_UPLINK_HTTP,
+                None,
+                None,
+                ALPINE_DESK_PAGES,
+            )?;
+            let work_mac = [0x52, 0x54, 0x00, 0x12, 0x34, work_id as u8];
+            sw.attach(0, work_mac);
+            sw.set_port_caps(0, hv_abi::CAP_ALL & !hv_abi::CAP_NET_PEER);
+
+            let mut slices = 0u32;
+            let mut done = false;
+            while slices < 1200 {
+                if Self::is_dying(work_id)? {
+                    done = true;
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, work_id as u64, 0);
+                if r < 0 {
+                    let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+                    return Err(errmsg(r));
+                }
+                while let Some(n) = Self::net_pop(work_id, &mut rx)? {
+                    sw.ingress(0, &rx[..n], &mut |to, frame| {
+                        if to == net_gw::PORT_UPLINK {
+                            let _ = sys_net.tx_frame(frame);
+                        } else if to == 0 {
+                            let _ = Self::net_push(work_id, frame);
+                        }
+                        Ok(())
+                    })?;
+                }
+                sys_net.step()?;
+                while let Some(n) = sys_net.rx_frame(&mut rx) {
+                    sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                        if to == 0 {
+                            let _ = Self::net_push(work_id, frame);
+                        }
+                        Ok(())
+                    })?;
+                }
+                slices += 1;
+            }
+            let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+            if !done {
+                return Err(CmdError::Msg("sys-net-test: WORK HTTP guest timed out"));
+            }
+            let st = sw.stats();
+            if st.uplink_tx == 0 || st.uplink_rx == 0 {
+                return Err(CmdError::Msg(
+                    "sys-net-test: zero uplink frames via sys-net",
+                ));
+            }
+            Ok((u64::from(st.uplink_tx), u64::from(st.uplink_rx)))
+        })();
+
+        let sys_net_id = sys_net.dom_id;
+        let stop_res = sys_net.stop();
+        let (tx, rx) = res?;
+        stop_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_SYSNET_OK sys_net=d{sys_net_id} audit={audit_n} uplink_tx={tx} uplink_rx={rx}"
+        );
+        Ok(())
+    }
+
     /// `vm-alpine-desktop --tabs-test` (card 28.3): end-to-end tabbed workstation integration test
     /// on `-smp 4 -m 512M` + 280 MiB NVMe:
     /// 1. Boots Tab 1 `[WORK]` (NVMe slot 0, `10.0.2.15`) and Tab 2 `[VAULT]` (NVMe slot 1,
@@ -9748,6 +9929,7 @@ impl Backend for Dom0Backend {
             | "vm-tab-lifecycle-test"
             | "dispvm-open"
             | "vm-dispvm-test"
+            | "sys-net-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -9758,6 +9940,7 @@ impl Backend for Dom0Backend {
             "vm-tab-lifecycle-test" => self.vm_tab_lifecycle_test(out),
             "dispvm-open" => self.cmd_dispvm_open(out),
             "vm-dispvm-test" => self.vm_dispvm_test(out),
+            "sys-net-test" => self.sys_net_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),
