@@ -12,8 +12,9 @@ cargo xtask build-linux-guest
 cargo xtask build-alpine-guest
 cargo xtask build-alpine-gui
 
-# 2. Launch the interactive tabbed Alpine workstation (GTK by default, or --vnc; -m 1536M)
+# 2. Launch the interactive tabbed Alpine workstation (GTK by default, --vnc, or --gui for 256 MiB Xorg/Openbox)
 cargo xtask live-gui
+cargo xtask live-gui --gui
 
 # 3. Boot the interactive dom0> serial shell under QEMU/KVM
 cargo xtask dom0-shell

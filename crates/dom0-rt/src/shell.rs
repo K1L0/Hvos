@@ -1515,8 +1515,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-alpine-desktop",
-        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--tabs | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot; --workstation-test verifies dual 600x700 HiDPI hvos-fbterm panes; --smp-test runs both panes concurrently on -smp 4 APs with NVMe persistence; --qubes-test enforces WORK vs air-gapped VAULT trust zones, dom0-mediated clipboard + policy-gated vm-copy, and NVMe persistence on -smp 4 (HVOS_ALPINE_QUBES_OK); --tabs-test exercises tabbed WORK/VAULT/DISP lifecycle; --sysnet-test kills and hot-restarts sys-net mid-session while WORK and air-gapped VAULT keep running (HVOS_SYSNET_RECOVERY_OK)",
+        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--tabs | --gui | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test | --gui-test]",
+        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --tabs launches 1264x752 1:1 WORK+VAULT; --gui launches 256 MiB Xorg/Openbox [GUI] + air-gapped [VAULT]; --self-test/--workstation-test/--smp-test/--qubes-test/--tabs-test/--sysnet-test/--gui-test run automated KVM gates",
     },
     CmdSpec {
         name: "vm-alpine-clock-test",

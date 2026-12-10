@@ -50,10 +50,10 @@ cargo xtask iso --dom0-shell
 ### Interactive Graphical Desktop (`cargo xtask live-gui`)
 
 ```bash
-cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]
+cargo xtask live-gui [--gtk | --vnc] [--gui] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]
 ```
 
-Builds `target/hvos.iso` if missing (or when `--build` is passed), starts the SLIRP `HttpResponder` + `target/qemu-test/livegui-persist.img`, launches QEMU with `-display gtk,gl=off` (or `-vnc :0` with `--vnc`) and `-serial mon:stdio`, and automatically injects `vm-alpine-desktop --persist --font-scale <N>` (omitting `--persist` when `--no-persist` is passed).
+Builds `target/hvos.iso` if missing (or when `--build` is passed or `target/alpine-gui/gui-rootfs.ext4` is newer than the ISO), starts the SLIRP `HttpResponder` + `target/qemu-test/livegui-persist.img`, launches QEMU (`-smp 4 -m 1536M`) with `-display gtk,gl=off` (or `-vnc :0` with `--vnc`) and `-serial mon:stdio`, and automatically injects `vm-alpine-desktop --tabs --font-scale <N>` (or `vm-alpine-desktop --gui --font-scale <N>` when `--gui` is passed).
 
 ### Interactive Serial Shell (`cargo xtask dom0-shell`)
 

@@ -594,6 +594,7 @@ fn read_log(path: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub struct LiveGuiOpts {
     pub vnc: bool,
+    pub gui: bool,
     pub font_scale: u8,
     pub persist: bool,
     pub kvm: bool,
@@ -604,6 +605,7 @@ pub struct LiveGuiOpts {
 
 pub fn parse_live_gui_args(args: &[String]) -> Result2<LiveGuiOpts, String> {
     let mut vnc = false;
+    let mut gui = false;
     let mut font_scale = 1u8;
     let mut persist = true;
     let mut no_kvm = false;
@@ -616,6 +618,7 @@ pub fn parse_live_gui_args(args: &[String]) -> Result2<LiveGuiOpts, String> {
             "--help" | "-h" => help = true,
             "--gtk" => vnc = false,
             "--vnc" => vnc = true,
+            "--gui" => gui = true,
             "--persist" => persist = true,
             "--no-persist" => persist = false,
             "--no-kvm" => no_kvm = true,
@@ -646,6 +649,7 @@ pub fn parse_live_gui_args(args: &[String]) -> Result2<LiveGuiOpts, String> {
             .is_ok();
     Ok(LiveGuiOpts {
         vnc,
+        gui,
         font_scale,
         persist,
         kvm,
@@ -694,8 +698,9 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
     args
 }
 
-/// `cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]`:
-/// launch the interactive dual-pane HiDPI Alpine Linux desktop with SLIRP uplink and persistent storage.
+/// `cargo xtask live-gui [--gtk | --vnc] [--gui] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]`:
+/// launch the interactive tabbed Alpine Linux desktop (`--tabs` by default, or `--gui` for the
+/// 256 MiB Xorg/Openbox `[GUI]` + air-gapped `[VAULT]` workstation) with SLIRP uplink and NVMe.
 pub fn run_live_gui(args: &[String]) -> i32 {
     let opts = match parse_live_gui_args(args) {
         Ok(o) => o,
@@ -706,19 +711,31 @@ pub fn run_live_gui(args: &[String]) -> i32 {
     };
     if opts.help {
         println!(
-            "usage: cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]"
+            "usage: cargo xtask live-gui [--gtk | --vnc] [--gui] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]"
         );
         return 0;
     }
     let _persist_flag = if opts.persist { " --persist" } else { "" };
-    let cmd_line = format!("vm-alpine-desktop --tabs --font-scale {}", opts.font_scale);
+    let mode_flag = if opts.gui { "--gui" } else { "--tabs" };
+    let cmd_line = format!(
+        "vm-alpine-desktop {mode_flag} --font-scale {}",
+        opts.font_scale
+    );
     if opts.dry_run {
         let qargs = live_gui_qemu_args(&opts, 0, "target/qemu-test/livegui-persist.img");
         println!("qemu-system-x86_64 {}", qargs.join(" "));
         println!("auto-cmd: {cmd_line}");
         return 0;
     }
-    if opts.build || !std::path::Path::new("target/hvos.iso").exists() {
+    let iso_path = std::path::Path::new("target/hvos.iso");
+    let gui_rootfs_newer = match (
+        fs::metadata(crate::alpine_gui::GUI_ROOTFS_OUT).and_then(|m| m.modified()),
+        fs::metadata(iso_path).and_then(|m| m.modified()),
+    ) {
+        (Ok(gui_mtime), Ok(iso_mtime)) => gui_mtime > iso_mtime,
+        _ => false,
+    };
+    if opts.build || !iso_path.exists() || gui_rootfs_newer {
         let iso_code = crate::iso::run(&["--dom0-shell".to_string()]);
         if iso_code != 0 {
             return iso_code;
@@ -967,12 +984,14 @@ mod tests {
     fn live_gui_parses_defaults_and_flags() {
         let def = super::parse_live_gui_args(&[]).unwrap();
         assert!(!def.vnc);
+        assert!(!def.gui);
         assert_eq!(def.font_scale, 1);
         assert!(def.persist);
         assert!(!def.dry_run);
 
         let vnc = super::parse_live_gui_args(&[
             "--vnc".into(),
+            "--gui".into(),
             "--font-scale".into(),
             "2".into(),
             "--no-persist".into(),
@@ -981,6 +1000,7 @@ mod tests {
         ])
         .unwrap();
         assert!(vnc.vnc);
+        assert!(vnc.gui);
         assert_eq!(vnc.font_scale, 2);
         assert!(!vnc.persist);
         assert!(!vnc.kvm);
