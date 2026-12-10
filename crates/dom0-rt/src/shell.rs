@@ -5562,6 +5562,23 @@ impl Dom0Backend {
             let lay = DeskLayout::native(true)?;
             return Self::run_alpine_gui_test(lay, out);
         }
+        if args == ["--gui-smp-test"] {
+            let lay = DeskLayout::native(true)?;
+            return Self::run_alpine_gui_smp_test(lay, out);
+        }
+        if args == ["--smp-test"] {
+            // Card 31.3: under >= 1 GiB host RAM (`-m 1536M`), run the 2-vCPU [GUI] + [VAULT] + [DISP]
+            // tabbed GUI workstation test (`HVOS_GUI_SMP_WORKSTATION_OK`); under `-m 512M` (gate 26.3),
+            // fall through to the legacy two-pane SMP + NVMe test (`HVOS_ALPINE_SMP_OK`).
+            if hc(Hc::SysInfo, SYSINFO_GPA, 0) >= 0 {
+                // SAFETY: `SYSINFO_GPA` holds the `SysInfo` just written by `Hc::SysInfo`.
+                let info = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
+                if info.pool_free_pages >= 200_000 {
+                    let lay = DeskLayout::native(true)?;
+                    return Self::run_alpine_gui_smp_test(lay, out);
+                }
+            }
+        }
         if args == ["--tabs"] {
             let lay = DeskLayout::native(font2)?;
             return Self::run_alpine_tabs_live(lay, out);
@@ -7415,6 +7432,159 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_ALPINE_GUI_WORKSTATION_OK gui=d{d_gui}(256MiB) vault=d{d_vault}(64MiB) disp=d{d_doom} px=({px_gui},{px_doom}) dropped={dropped} disp_nvme=0 nvme_flushed={flushes}"
+        );
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --smp-test` (card 31.3, `-m 1536M`): boots `Tab 1 [GUI]` (`2 vCPUs`,
+    /// `256 MiB` RAM, Openbox desktop, NVMe slot 0), `Tab 2 [VAULT]` (`1 vCPU`, `64 MiB` RAM,
+    /// air-gapped, NVMe slot 1), and `Tab 3 [DISP]` (`1 vCPU`, `64 MiB` RAM, `fbDOOM`, ephemeral)
+    /// concurrently under `-smp 4 -m 1536M`, verifies `nproc == 2` + Openbox + airgap + `fbDOOM`
+    /// input + `Ctrl+W` zero-NVMe close + NVMe dirty-sector flush, and tears down cleanly.
+    fn run_alpine_gui_smp_test(_lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        const CMDLINE_GUI_SMP_WS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_smp_ws=gui";
+
+        let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+        if online < 4 {
+            return Err(CmdError::Msg("gui-smp-test: requires -smp >= 4"));
+        }
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 || (host_cap as u64) < 2 * NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "gui-smp-test: requires >= 256 MiB host NVMe disk",
+            ));
+        }
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let _ = sess.net.enable_uplink();
+
+        let res = (|| -> Result<(u32, u32, u32, u64, u64, u32), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                true,
+                Some(CMDLINE_GUI_SMP_WS),
+                Some((tw, th)),
+            )?;
+            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                true,
+                Some(LINUX_CMDLINE_GUI_WS_VAULT),
+                Some((tw, th)),
+            )?;
+            let (_i3, d_doom, _p3) = sess.doom_tab_open()?;
+
+            // Verify vCPU profiles: [GUI] = 2 vCPUs, [VAULT] = 1 vCPU, [DISP] = 1 vCPU.
+            let mut list: [Option<DomInfo>; 8] = [None; 8];
+            let n = dom_list(&mut list)?;
+            let vcpus_of = |did: u32| -> u32 {
+                list[..n]
+                    .iter()
+                    .flatten()
+                    .find(|d| d.id == did)
+                    .map_or(0, |d| d.nr_vcpus)
+            };
+            if vcpus_of(d_gui) != 2 || vcpus_of(d_vault) != 1 || vcpus_of(d_doom) != 1 {
+                return Err(CmdError::Msg("gui-smp-test: unexpected tab vCPU profile"));
+            }
+
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let send_ctrl = |br: &mut HidBridge, make: u8| -> Result<(), CmdError> {
+                for b in [0x1Du8, make, make | 0x80, 0x9Du8] {
+                    br.feed(b, false)?;
+                }
+                Ok(())
+            };
+            // Enter Split so GUI, VAULT, and DISP have visible=true viewports concurrently.
+            send_ctrl(&mut br, 0x0F)?; // Ctrl+Tab -> Split
+            send_ctrl(&mut br, 0x02)?; // Ctrl+1 -> GUI
+            sess.tm = br.tabs.unwrap();
+
+            // Run 2-vCPU [GUI] + 1-vCPU [VAULT] on host APs alongside [DISP] (fbDOOM).
+            let mut rounds = 0u32;
+            while (!Self::is_dying(d_gui as i64)?
+                || !Self::is_dying(d_vault as i64)?
+                || !Self::is_dying(d_doom as i64)?)
+                && rounds < 2500
+            {
+                let _ = Self::run_smp_dual_round([d_gui as i64, d_vault as i64])?;
+                if !Self::is_dying(d_doom as i64)? {
+                    let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                sess.pump_net()?;
+
+                if !Self::is_dying(d_doom as i64)?
+                    && rounds % 10 == 5
+                    && Self::flushed_px(d_doom as i64)? > 0
+                {
+                    if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_doom) {
+                        send_ctrl(&mut br, 0x04)?; // focus DISP
+                    }
+                    for b in [0x1Cu8, 0x9Cu8, 0x39u8, 0xB9u8] {
+                        br.feed(b, false)?;
+                    }
+                }
+                rounds += 1;
+            }
+            if !Self::is_dying(d_gui as i64)?
+                || !Self::is_dying(d_vault as i64)?
+                || !Self::is_dying(d_doom as i64)?
+            {
+                return Err(CmdError::Msg("gui-smp-test: one or more tabs timed out"));
+            }
+            let px_gui = Self::flushed_px(d_gui as i64)?;
+            let px_doom = Self::flushed_px(d_doom as i64)?;
+            if px_gui == 0 || px_doom == 0 {
+                return Err(CmdError::Msg(
+                    "gui-smp-test: expected non-zero framebuffer output on GUI and DISP",
+                ));
+            }
+            let dropped = sess.net.sw.stats().dropped;
+            if dropped == 0 {
+                return Err(CmdError::Msg(
+                    "gui-smp-test: expected VAULT outbound WAN packets to be dropped",
+                ));
+            }
+
+            // Close Tab 3 [DISP] via Ctrl+W and verify zero NVMe writeback for DISP.
+            send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> DISP
+            send_ctrl(&mut br, 0x11)?; // Ctrl+W -> close DISP
+            let closed = br.drain_tab_actions(&mut sess)?;
+            if closed == 0 || sess.tm.count() != 2 {
+                return Err(CmdError::Msg(
+                    "gui-smp-test: Ctrl+W did not close Tab 3 [DISP]",
+                ));
+            }
+            if sess.nvme_flushes != 0 {
+                return Err(CmdError::Msg(
+                    "gui-smp-test: disposable tab unexpectedly flushed to NVMe",
+                ));
+            }
+            Ok((d_gui, d_vault, d_doom, px_gui, px_doom, dropped))
+        })();
+
+        let close_res = sess.close_all();
+        let flushes = sess.nvme_flushes;
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, d_vault, d_doom, px_gui, px_doom, dropped) = res?;
+        close_res?;
+        if flushes < 2 {
+            return Err(CmdError::Msg(
+                "gui-smp-test: expected NVMe flushes for both GUI and VAULT slots",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_GUI_SMP_WORKSTATION_OK gui=d{d_gui}(2vcpu,256MiB) vault=d{d_vault}(1vcpu,64MiB) disp=d{d_doom}(1vcpu) px=({px_gui},{px_doom}) dropped={dropped} disp_nvme=0 nvme_flushed={flushes}"
         );
         Ok(())
     }
@@ -11062,7 +11232,7 @@ impl TabSession {
         let (_, _, tw, th) = self.tm.tabbed_rect();
         let eff_gpu_mode = gpu_mode.or(Some((tw, th)));
         let ram_pages = u64::from(zone.guest_ram_mib()) * 256;
-        let id = Dom0Backend::spawn_linux_guest_sized(
+        let id = Dom0Backend::spawn_linux_guest_vcpus(
             zone.label(),
             disk,
             cap_mib,
@@ -11070,6 +11240,7 @@ impl TabSession {
             None,
             eff_gpu_mode,
             ram_pages,
+            zone.guest_vcpus(),
         )?;
         let cap_r = hc3(
             Hc::DomSetCaps,

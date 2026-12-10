@@ -1891,6 +1891,21 @@ case " $(cat /proc/cmdline) " in
     sync
     exec poweroff -f
     ;;
+  *" hvos_gui_smp_ws=gui "*)
+    # Card 31.3: Tab 1 [GUI] (2 vCPUs, 256 MiB, NVMe slot 0) — verify nproc == 2, ext4 write, Openbox desktop render.
+    ncpu=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 0)
+    if command -v nproc >/dev/null 2>&1; then
+      ncpu=$(nproc)
+    fi
+    online=$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "?")
+    [ "$ncpu" -eq 2 ] || { echo "HVOS_GUI_SMP_WS_FAIL nproc=$ncpu online=$online"; exec sleep 3600; }
+    mount -o remount,rw / || { echo HVOS_GUI_SMP_WS_FAIL; exec sleep 3600; }
+    echo HVOS_GUI_SMP_NVME_31_3 >/gui-smp-ws.txt && sync
+    /bin/hvos-openbox-fb || { echo HVOS_GUI_SMP_WS_FAIL; exec sleep 3600; }
+    echo "HVOS_GUI_SMP_NPROC_OK nproc=$ncpu online=$online"
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_gui_ws=vault "*)
     # Card 30.3: Tab 2 [VAULT] (64 MiB, NVMe slot 1) — ext4 write + air-gap check.
     mount -o remount,rw / || { echo HVOS_GUI_WS_FAIL; exec sleep 3600; }

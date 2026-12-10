@@ -88,6 +88,14 @@ impl TrustZone {
             Self::Work | Self::Vault | Self::Dev | Self::Disposable => 64,
         }
     }
+
+    /// Default guest vCPU count for this tab profile (card 31.3).
+    pub const fn guest_vcpus(self) -> u32 {
+        match self {
+            Self::GuiWork => 2,
+            Self::Work | Self::Vault | Self::Dev | Self::Disposable => 1,
+        }
+    }
 }
 
 /// One active tab in the session table.
@@ -102,6 +110,7 @@ pub struct TabEntry {
     pub net_port: u8,
     pub is_disposable: bool,
     pub guest_ram_mib: u32,
+    pub vcpus: u32,
 }
 
 impl TabEntry {
@@ -197,6 +206,7 @@ impl TabManager {
             net_port,
             is_disposable,
             guest_ram_mib: trust_zone.guest_ram_mib(),
+            vcpus: trust_zone.guest_vcpus(),
         });
         if focus_new || self.active.is_none() {
             self.active = Some(idx);
