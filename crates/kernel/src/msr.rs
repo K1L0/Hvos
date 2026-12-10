@@ -122,6 +122,10 @@ pub fn handle_msr(d: &mut Domain, info1: u64) -> Outcome {
                 unsafe { core::arch::x86_64::_rdtsc() }
             }
             0xC000_0080 => d.vcpu.view().u64_at(svm_defs::OFF_EFER),
+            vlapic::MSR_X2APIC_ICR => {
+                ((d.vlapic.icr_high as u64) << 32)
+                    | ((d.vlapic.icr_low & !vlapic::ICR_DELIVERY_STATUS) as u64)
+            }
             _ => {
                 // The VMCB is authoritative: SYSCALL/SWAPGS may have changed these.
                 if let Some(off) = vmcb_off(msr) {
@@ -165,6 +169,10 @@ pub fn handle_msr(d: &mut Domain, info1: u64) -> Outcome {
                     svm_defs::OFF_EFER,
                     (val & (SCE | LME | NXE | FFXSR)) | SVME | (old & LMA),
                 );
+            }
+            vlapic::MSR_X2APIC_ICR => {
+                let req = d.vlapic.x2apic_write_icr(val);
+                d.deliver_ipi(req);
             }
             _ => {
                 d.msrs.write_msr(msr, val);

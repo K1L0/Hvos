@@ -99,25 +99,80 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
     let cpu = crate::smp::current_cpu();
     let finished = loop {
         cpu.preempted.store(false, Relaxed);
-        match run_until_switch(hhdm, d) {
-            Outcome::Yield | Outcome::Resume => {
-                if cpu.preempted.swap(false, Relaxed) {
-                    preempts += 1;
-                    if max_preempts.is_some_and(|m| preempts >= m) {
-                        break false;
+        if d.nr_vcpus <= 1 {
+            match run_until_switch(hhdm, d) {
+                Outcome::Yield | Outcome::Resume => {
+                    if cpu.preempted.swap(false, Relaxed) {
+                        preempts += 1;
+                        if max_preempts.is_some_and(|m| preempts >= m) {
+                            break false;
+                        }
+                    }
+                }
+                Outcome::Halt => {
+                    d.state = hv_abi::DomState::Dying;
+                    d.status = Status::Halted;
+                    break true;
+                }
+                Outcome::Fatal => {
+                    arch_x86_64::serial_println!("[sched] d{} died: fatal exit", d.id);
+                    d.state = hv_abi::DomState::Dying;
+                    d.status = Status::Died;
+                    break true;
+                }
+            }
+        } else {
+            // Multi-vCPU round-robin across BSP (`vcpu 0`) and runnable APs (`vcpu 1..N-1`).
+            let mut any_ran = false;
+            let mut fatal = false;
+            if d.bsp_state == crate::domain::VcpuState::Runnable {
+                any_ran = true;
+                match run_until_switch(hhdm, d) {
+                    Outcome::Yield | Outcome::Resume => {}
+                    Outcome::Halt => d.bsp_state = crate::domain::VcpuState::Halted,
+                    Outcome::Fatal => fatal = true,
+                }
+            }
+            if !fatal {
+                let ap_count = d.ap_vcpus.len();
+                for ap_idx in 0..ap_count {
+                    if d.ap_vcpus[ap_idx].state != crate::domain::VcpuState::Runnable {
+                        continue;
+                    }
+                    any_ran = true;
+                    d.swap_active_vcpu(ap_idx);
+                    let o = run_until_switch(hhdm, d);
+                    if matches!(o, Outcome::Halt) {
+                        d.bsp_state = crate::domain::VcpuState::Halted;
+                    } else if matches!(o, Outcome::Fatal) {
+                        fatal = true;
+                    }
+                    d.swap_active_vcpu(ap_idx);
+                    if fatal {
+                        break;
                     }
                 }
             }
-            Outcome::Halt => {
-                d.state = hv_abi::DomState::Dying;
-                d.status = Status::Halted;
-                break true;
-            }
-            Outcome::Fatal => {
+            if fatal {
                 arch_x86_64::serial_println!("[sched] d{} died: fatal exit", d.id);
                 d.state = hv_abi::DomState::Dying;
                 d.status = Status::Died;
                 break true;
+            }
+            let any_runnable = d.bsp_state == crate::domain::VcpuState::Runnable
+                || d.ap_vcpus
+                    .iter()
+                    .any(|ap| ap.state == crate::domain::VcpuState::Runnable);
+            if !any_runnable || !any_ran {
+                d.state = hv_abi::DomState::Dying;
+                d.status = Status::Halted;
+                break true;
+            }
+            if cpu.preempted.swap(false, Relaxed) {
+                preempts += 1;
+                if max_preempts.is_some_and(|m| preempts >= m) {
+                    break false;
+                }
             }
         }
     };
@@ -205,6 +260,11 @@ pub(crate) fn prepare_virq(d: &mut Domain) {
     use svm_defs::*;
     if d.pending_virq.is_none() && !d.virq_backlog.is_empty() {
         d.pending_virq = Some(d.virq_backlog.remove(0));
+    }
+    if d.pending_virq.is_none() {
+        if let Some(vec) = d.vlapic.pop_irr() {
+            d.pending_virq = Some(vec);
+        }
     }
     if d.pending_virq.is_none() && d.uart.irq_pending() {
         d.pending_virq = Some(d.ioapic.route_gsi(COM1_GSI).unwrap_or(COM1_LEGACY_VECTOR));
@@ -715,6 +775,11 @@ fn guest_va_to_gpa(hhdm: u64, d: &Domain, va: u64) -> Option<u64> {
 /// paging is on (CR0.PG). Bytes beyond an unmapped page stay zero.
 fn fetch_insn(hhdm: u64, d: &Domain, rip: u64) -> Option<[u8; 15]> {
     let paging = d.vcpu.view().u64_at(svm_defs::OFF_CR0) & (1 << 31) != 0;
+    let cs_base = if paging {
+        0
+    } else {
+        d.vcpu.view().seg(svm_defs::OFF_CS).3
+    };
     let mut buf = [0u8; 15];
     let mut done = 0usize;
     while done < buf.len() {
@@ -722,7 +787,7 @@ fn fetch_insn(hhdm: u64, d: &Domain, rip: u64) -> Option<[u8; 15]> {
         let gpa = if paging {
             guest_va_to_gpa(hhdm, d, va)
         } else {
-            Some(va)
+            Some(cs_base.wrapping_add(va))
         };
         let Some(gpa) = gpa else {
             break;
@@ -783,6 +848,7 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
         return false;
     };
     let off = (gpa - vlapic::VLAPIC_BASE_GPA) as u32;
+    let mut ipi = None;
     match op {
         MovOp::Load { reg } => {
             let v = d.vlapic.mmio_read(off);
@@ -790,11 +856,16 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
         }
         MovOp::Store { reg } => {
             let v = gpr_get(d, reg) as u32;
-            d.vlapic.mmio_write(off, v);
+            ipi = d.vlapic.mmio_write_icr(off, v);
         }
-        MovOp::StoreImm { imm } => d.vlapic.mmio_write(off, imm),
+        MovOp::StoreImm { imm } => {
+            ipi = d.vlapic.mmio_write_icr(off, imm);
+        }
     }
     d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
+    if let Some(req) = ipi {
+        d.deliver_ipi(req);
+    }
     true
 }
 

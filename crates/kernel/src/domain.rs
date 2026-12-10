@@ -100,6 +100,8 @@ pub struct Domain {
     pub bsp_state: VcpuState,
     /// Secondary vCPUs (`vcpu 1..nr_vcpus-1`), initialized in `VcpuState::WaitSipi`.
     pub ap_vcpus: alloc::vec::Vec<ApVcpu>,
+    /// Logical vCPU currently loaded into the primary `Domain` fields (`0` = BSP, `1..N-1` = AP).
+    pub active_vcpu: u32,
 }
 
 // SAFETY: a `Domain` is exclusively owned by one CPU at a time (either in `TABLE`, in
@@ -234,6 +236,7 @@ impl Domain {
             nr_vcpus: 1,
             bsp_state: VcpuState::Runnable,
             ap_vcpus: alloc::vec::Vec::new(),
+            active_vcpu: 0,
         }
     }
 
@@ -284,6 +287,7 @@ impl Domain {
             nr_vcpus: 1,
             bsp_state: VcpuState::Runnable,
             ap_vcpus: alloc::vec::Vec::new(),
+            active_vcpu: 0,
         })
     }
 
@@ -369,6 +373,120 @@ impl Domain {
                 vmcb_pa: ap.vcpu.vmcb.pa,
                 rip: ap.vcpu.view().u64_at(svm_defs::OFF_RIP),
             })
+        }
+    }
+
+    /// Swap the active vCPU fields on `self` with `self.ap_vcpus[ap_idx]`.
+    /// Call once before running AP `ap_idx + 1` and once after to restore BSP (`active_vcpu == 0`).
+    pub fn swap_active_vcpu(&mut self, ap_idx: usize) {
+        let ap = &mut self.ap_vcpus[ap_idx];
+        core::mem::swap(&mut self.vcpu, &mut ap.vcpu);
+        core::mem::swap(&mut self.bsp_state, &mut ap.state);
+        core::mem::swap(&mut self.vlapic, &mut ap.vlapic);
+        core::mem::swap(&mut self.vlapic_tsc, &mut ap.vlapic_tsc);
+        core::mem::swap(&mut self.msrs, &mut ap.msrs);
+        core::mem::swap(&mut self.pending_virq, &mut ap.pending_virq);
+        core::mem::swap(&mut self.virq_backlog, &mut ap.virq_backlog);
+        core::mem::swap(&mut self.halted, &mut ap.halted);
+        core::mem::swap(&mut self.xcr0, &mut ap.xcr0);
+        core::mem::swap(&mut self.fpu, &mut ap.fpu);
+        self.active_vcpu = if self.active_vcpu == 0 {
+            (ap_idx as u32) + 1
+        } else {
+            0
+        };
+    }
+
+    /// Reset an AP VMCB to x86 real-mode INIT or SIPI entry state (AMD SVM requires EFER.SVME=1).
+    fn reset_ap_vmcb_real_mode(vcpu: &mut SvmVcpu, cs_sel: u16, cs_base: u64, rip: u64) {
+        use svm_defs as d;
+        vcpu.regs = arch_x86_64::svm::vmcb::GuestRegs::default();
+        let mut v = vcpu.view();
+        // 16-bit real-mode code/data segment attributes: P=1, DPL=0, S=1, accessed.
+        const ATTR_REAL_CODE: u16 = 0x009B;
+        const ATTR_REAL_DATA: u16 = 0x0093;
+        v.set_seg(d::OFF_CS, cs_sel, ATTR_REAL_CODE, 0xFFFF, cs_base);
+        v.set_seg(d::OFF_DS, 0, ATTR_REAL_DATA, 0xFFFF, 0);
+        v.set_seg(d::OFF_ES, 0, ATTR_REAL_DATA, 0xFFFF, 0);
+        v.set_seg(d::OFF_SS, 0, ATTR_REAL_DATA, 0xFFFF, 0);
+        v.set_seg(d::OFF_FS, 0, ATTR_REAL_DATA, 0xFFFF, 0);
+        v.set_seg(d::OFF_GS, 0, ATTR_REAL_DATA, 0xFFFF, 0);
+        v.set_seg(d::OFF_GDTR, 0, 0, 0xFFFF, 0);
+        v.set_seg(d::OFF_IDTR, 0, 0, 0xFFFF, 0);
+        v.set_u64(d::OFF_CR0, 0x6000_0010);
+        v.set_u64(d::OFF_CR3, 0);
+        v.set_u64(d::OFF_CR4, 0);
+        v.set_u64(d::OFF_EFER, 0x1000); // SVME must remain set for VMRUN
+        v.set_u64(d::OFF_RFLAGS, 0x2);
+        v.set_u64(d::OFF_RIP, rip);
+        v.set_u64(d::OFF_RSP, 0);
+        v.set_u64(d::OFF_RAX, 0);
+        v.set_u64(d::OFF_EVENT_INJ, 0);
+        v.set_u32(d::OFF_TLB_CTL, 1);
+    }
+
+    /// Deliver a decoded vLAPIC IPI (`INIT`, `SIPI`, or `FIXED`) from `self.active_vcpu` to
+    /// matching target vCPUs in `0..self.nr_vcpus` (card 31.1).
+    pub fn deliver_ipi(&mut self, req: vlapic::IpiRequest) {
+        let src = self.active_vcpu;
+        let nr = self.nr_vcpus;
+        for target in 0..nr {
+            let matched = match req.shorthand {
+                vlapic::SHORTHAND_NONE => target == req.dest_apic_id,
+                vlapic::SHORTHAND_SELF => target == src,
+                vlapic::SHORTHAND_ALL_INCL_SELF => true,
+                vlapic::SHORTHAND_ALL_EXCL_SELF => target != src,
+                _ => false,
+            };
+            if !matched {
+                continue;
+            }
+            match req.delivery_mode {
+                vlapic::DELIVERY_INIT => {
+                    // Only APs (`target >= 1`) reset on INIT.
+                    if target == 0 || target == src {
+                        continue;
+                    }
+                    let ap = &mut self.ap_vcpus[(target - 1) as usize];
+                    Self::reset_ap_vmcb_real_mode(&mut ap.vcpu, 0xF000, 0xFFFF_0000, 0xFFF0);
+                    ap.state = VcpuState::WaitSipi;
+                    ap.halted = false;
+                    ap.pending_virq = None;
+                    ap.virq_backlog.clear();
+                    ap.vlapic = vlapic::Vlapic::new(target);
+                }
+                vlapic::DELIVERY_STARTUP => {
+                    // SIPI wakes an AP currently in `WAIT_SIPI` into real-mode `(VV<<8):0`.
+                    if target == 0 || target == src {
+                        continue;
+                    }
+                    let ap = &mut self.ap_vcpus[(target - 1) as usize];
+                    if ap.state != VcpuState::WaitSipi {
+                        continue;
+                    }
+                    let cs_sel = (req.vector as u16) << 8;
+                    let cs_base = (req.vector as u64) << 12;
+                    Self::reset_ap_vmcb_real_mode(&mut ap.vcpu, cs_sel, cs_base, 0);
+                    ap.state = VcpuState::Runnable;
+                    ap.halted = false;
+                }
+                vlapic::DELIVERY_FIXED => {
+                    // Map `target` to its live slot (accounting for `swap_active_vcpu`).
+                    if target == self.active_vcpu {
+                        self.vlapic.set_irr(req.vector);
+                        self.halted = false;
+                    } else if target == 0 {
+                        let parked = &mut self.ap_vcpus[(self.active_vcpu - 1) as usize];
+                        parked.vlapic.set_irr(req.vector);
+                        parked.halted = false;
+                    } else {
+                        let ap = &mut self.ap_vcpus[(target - 1) as usize];
+                        ap.vlapic.set_irr(req.vector);
+                        ap.halted = false;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 

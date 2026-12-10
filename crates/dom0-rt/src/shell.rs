@@ -1176,6 +1176,116 @@ virtio_start:
 92: .ascii "hvos-virtio-blk\0"
 93: .ascii "hello-from-virtio"
 virtio_end:
+
+    .balign 16
+    .global ipi_guest_start
+    .global ipi_guest_end
+ipi_guest_start:
+    mov rsp, 0xF0000
+    cld
+    # Zero IDT/GDT/PD (0x84000..0x86000), shared counters (0x9000..0x9010), result page (0x80000..0x80010)
+    mov edi, 0x84000
+    mov ecx, 1024
+    xor eax, eax
+    rep stosq
+    mov qword ptr [0x9000], 0
+    mov qword ptr [0x80000], 0
+    mov qword ptr [0x80008], 0
+    # GDT at 0x84800: null, code64 (0x08), data (0x10); GDTR at 0x84f00
+    movabs rax, 0x00AF9A000000FFFF
+    mov qword ptr [0x84808], rax
+    movabs rax, 0x00CF92000000FFFF
+    mov qword ptr [0x84810], rax
+    mov word ptr [0x84f00], 23
+    mov qword ptr [0x84f02], 0x84800
+    lgdt [0x84f00]
+    # IDT at 0x84000; 64-bit interrupt gate for vector 0x41 at +0x410; IDTR at 0x84f10
+    lea rax, [rip + 40f]
+    mov word ptr [0x84410], ax
+    mov word ptr [0x84412], 0x08
+    mov byte ptr [0x84415], 0x8e
+    shr rax, 16
+    mov word ptr [0x84416], ax
+    shr rax, 16
+    mov dword ptr [0x84418], eax
+    mov word ptr [0x84f10], 0x41f
+    mov qword ptr [0x84f12], 0x84000
+    lidt [0x84f10]
+    # Map 0xFEE0_0000 via PDPT[3] -> PD at 0x85000, PD[503] = 0xFEE0_009B (2 MiB UC)
+    movabs rax, 0xFEE0009B
+    mov qword ptr [0x85FB8], rax
+    mov qword ptr [0x3018], 0x85003
+    mov rax, cr3
+    mov cr3, rax
+    # Copy 16-bit real-mode AP trampoline to 0x8000 (vector 0x08)
+    lea rsi, [rip + 50f]
+    lea rcx, [rip + 51f]
+    sub rcx, rsi
+    mov edi, 0x8000
+    rep movsb
+    # Enable BSP vLAPIC SVR
+    mov eax, 0xFEE000F0
+    mov dword ptr [rax], 0x000001FF
+    # Send INIT to APIC ID 1 via xAPIC MMIO (ICR_HIGH=0x310, ICR_LOW=0x300)
+    mov eax, 0xFEE00310
+    mov dword ptr [rax], 0x01000000
+    mov eax, 0xFEE00300
+    mov dword ptr [rax], 0x00004500
+    # Send SIPI #1 (vector 0x08 -> 0x8000) to APIC ID 1
+    mov eax, 0xFEE00310
+    mov dword ptr [rax], 0x01000000
+    mov eax, 0xFEE00300
+    mov dword ptr [rax], 0x00004608
+    # Send SIPI #2 (idempotent once AP is RUNNABLE)
+    mov eax, 0xFEE00310
+    mov dword ptr [rax], 0x01000000
+    mov eax, 0xFEE00300
+    mov dword ptr [rax], 0x00004608
+1:
+    cmp dword ptr [0x9004], 0
+    jne 2f
+    sti
+    hlt
+    jmp 1b
+2:
+    cli
+    # Publish results at 0x80000: magic "IPI1" (0x49504931), ap_cnt, ipi_cnt
+    mov eax, dword ptr [0x9000]
+    mov dword ptr [0x80004], eax
+    mov eax, dword ptr [0x9004]
+    mov dword ptr [0x80008], eax
+    mov dword ptr [0x80000], 0x49504931
+    # GrantOffer(gpa = 0x80000, flags = 0)
+    mov eax, 22
+    mov edi, 0x80000
+    xor esi, esi
+    vmmcall
+3:
+    cli
+    hlt
+    jmp 3b
+    # BSP vector 0x41 ISR: increment [0x9004], send LAPIC EOI, iretq
+    .balign 16
+40:
+    push rax
+    lock inc dword ptr [0x9004]
+    mov eax, 0xFEE000B0
+    mov dword ptr [rax], 0
+    pop rax
+    iretq
+    # AP 16-bit real-mode trampoline (copied to 0x8000, entered at CS=0x0800 IP=0x0000 DS=0)
+    .code16
+50:
+    lock inc dword ptr [0x9000]
+    mov ecx, 0x830
+    mov eax, 0x00004041
+    xor edx, edx
+    wrmsr
+    cli
+    hlt
+51:
+    .code64
+ipi_guest_end:
 "#
 );
 
@@ -1190,6 +1300,8 @@ unsafe extern "C" {
     static irq_end: u8;
     static virtio_start: u8;
     static virtio_end: u8;
+    static ipi_guest_start: u8;
+    static ipi_guest_end: u8;
 }
 
 /// Line-buffered console writer over `Hc::ConsoleWrite`.
@@ -1361,6 +1473,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-madt-smp-test",
         usage: "vm-madt-smp-test",
         help: "create a 2-vCPU domain, verify BSP RUNNABLE + AP WAIT_SIPI dedicated VMCBs and 2 enabled LAPIC entries in guest ACPI MADT, then destroy with zero leaked frames (HVOS_GUEST_MADT_SMP_OK)",
+    },
+    CmdSpec {
+        name: "vm-guest-ipi-test",
+        usage: "vm-guest-ipi-test",
+        help: "boot a 2-vCPU bare-metal guest where vcpu 0 sends INIT-SIPI-SIPI (0x8000) to wake vcpu 1, vcpu 1 increments a shared counter and sends fixed IPI 0x41 back to vcpu 0, and both halt cleanly (HVOS_GUEST_IPI_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -1689,6 +1806,7 @@ fn payload(kind: &str) -> Option<(u64, u64)> {
         "echo-svc" => (&raw const echo_start, &raw const echo_end),
         "irq-echo" => (&raw const irq_start, &raw const irq_end),
         "virtio-test" => (&raw const virtio_start, &raw const virtio_end),
+        "ipi-guest" => (&raw const ipi_guest_start, &raw const ipi_guest_end),
         _ => return None,
     };
     Some((s as u64, e as u64 - s as u64))
@@ -9578,6 +9696,102 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-guest-ipi-test` (card 31.1): boots a 2-vCPU bare-metal guest where `vcpu 0` sends
+    /// `INIT-SIPI-SIPI` (vector `0x08` -> `0x8000`) to wake `vcpu 1`, `vcpu 1` increments a
+    /// shared atomic counter and sends fixed IPI `0x41` back to `vcpu 0` via x2APIC MSR `0x830`,
+    /// `vcpu 0`'s IDT handler records the IPI receipt, and both vCPUs halt cleanly.
+    fn vm_guest_ipi_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let (src, len) = payload("ipi-guest").ok_or(CmdError::Usage)?;
+        let mut name = [0u8; 16];
+        name[..9].copy_from_slice(b"guest-ipi");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 2,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: `DOMCREATE_GPA` is a dedicated staging page in dom0 RAM.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(CmdError::Msg("vm-guest-ipi-test: DomCreate failed"));
+        }
+        let dom_id = id as u32;
+
+        let build = DomBuild {
+            domid: dom_id,
+            kind: ImageKind::Flat as u32,
+            src_gpa: src,
+            src_len: len,
+            load_gpa: CHILD_LOAD_GPA,
+        };
+        // SAFETY: `DOMBUILD_GPA` is a dedicated staging page in dom0 RAM.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        if hc(Hc::DomBuild, DOMBUILD_GPA, 0) < 0 {
+            hc(Hc::DomDestroy, dom_id as u64, 0);
+            return Err(CmdError::Msg("vm-guest-ipi-test: DomBuild failed"));
+        }
+
+        let grant_ref = self.next_ref;
+        self.next_ref += 1;
+
+        let res: Result<(u32, u32, i64, i64), CmdError> = (|| {
+            for _ in 0..32 {
+                if hc(Hc::DomUnpause, dom_id as u64, 0) < 0 {
+                    break;
+                }
+                let s0 = hc4(Hc::DomSetVcpus, hv_abi::VCPU_OP_QUERY, dom_id as u64, 0, 0);
+                let s1 = hc4(Hc::DomSetVcpus, hv_abi::VCPU_OP_QUERY, dom_id as u64, 1, 0);
+                if s0 == hv_abi::VCPU_STATE_HALTED as i64 && s1 == hv_abi::VCPU_STATE_HALTED as i64
+                {
+                    break;
+                }
+            }
+            let s0 = hc4(Hc::DomSetVcpus, hv_abi::VCPU_OP_QUERY, dom_id as u64, 0, 0);
+            let s1 = hc4(Hc::DomSetVcpus, hv_abi::VCPU_OP_QUERY, dom_id as u64, 1, 0);
+            if s0 != hv_abi::VCPU_STATE_HALTED as i64 || s1 != hv_abi::VCPU_STATE_HALTED as i64 {
+                return Err(CmdError::Msg("vm-guest-ipi-test: vCPUs did not both halt"));
+            }
+
+            let greq = GrantMapReq {
+                owner_domid: dom_id,
+                grant_ref,
+                local_gpa: FOREIGN_GPA,
+            };
+            // SAFETY: `GRANTREQ_GPA` is a dedicated staging page in dom0 RAM.
+            unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, greq) };
+            if hc(Hc::GrantMap, GRANTREQ_GPA, 0) < 0 {
+                return Err(CmdError::Msg("vm-guest-ipi-test: GrantMap failed"));
+            }
+            let rd_u32 = |off: u64| {
+                // SAFETY: `FOREIGN_GPA` is mapped by `GrantMap` for 4 KiB.
+                unsafe { core::ptr::read_volatile((FOREIGN_GPA + off) as *const u32) }
+            };
+            let magic = rd_u32(0);
+            let ap_cnt = rd_u32(4);
+            let ipi_cnt = rd_u32(8);
+            hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
+            if magic != 0x4950_4931 || ap_cnt != 1 || ipi_cnt != 1 {
+                return Err(CmdError::Msg("vm-guest-ipi-test: bad IPI counters/magic"));
+            }
+            Ok((ap_cnt, ipi_cnt, s0, s1))
+        })();
+
+        let destroy_rc = hc(Hc::DomDestroy, dom_id as u64, 0);
+        let (ap_cnt, ipi_cnt, s0, s1) = res?;
+        if destroy_rc < 0 {
+            return Err(CmdError::Msg("vm-guest-ipi-test: DomDestroy failed"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_GUEST_IPI_OK dom=d{} ap_cnt={} ipi_cnt={} vec=0x41 bsp_state={} ap_state={}",
+            dom_id, ap_cnt, ipi_cnt, s0, s1
+        );
+        Ok(())
+    }
+
     /// `tab-close [tab_idx]` (card 28.1): closes the targeted (1-based) or currently focused
     /// AppVM tab, flushing dirty sectors to NVMe if persistent and reclaiming its `NetSwitch`
     /// port and all 4 KiB frames.
@@ -11389,6 +11603,7 @@ impl Backend for Dom0Backend {
             | "doom-tab"
             | "vm-doom-test"
             | "vm-madt-smp-test"
+            | "vm-guest-ipi-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -11408,6 +11623,7 @@ impl Backend for Dom0Backend {
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
             "vm-madt-smp-test" => self.vm_madt_smp_test(out),
+            "vm-guest-ipi-test" => self.vm_guest_ipi_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),

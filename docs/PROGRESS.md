@@ -259,7 +259,7 @@
 | ID | Task | Status | Notes |
 |---|---|---|---|
 | 31.0 | Multi-processor ACPI MADT & per-domain vCPU table (vcpus = 1..4) | done | gate-31.0 PASS (KVM, hv-abi + linux-boot tests PASS) + gate-26.1 PASS; MAX_VCPUS_PER_DOM=4, Hc::DomSetVcpus=46 (SET_COUNT/QUERY/READ_MADT), ApVcpu per-vCPU VMCB/Vlapic/Msrs, dynamic ACPI MADT build_tables_for_vcpus, vm-madt-smp-test -> HVOS_GUEST_MADT_SMP_OK dom=d2 vcpus=2 bsp_state=1 ap_state=2 madt_len=142 madt_lapics=2, free=108725 before/after | card: docs/cards/31.0.md |
-| 31.1 | Virtual LAPIC INIT-SIPI-SIPI & inter-vCPU IPI delivery | todo | card: docs/cards/31.1.md |
+| 31.1 | Virtual LAPIC INIT-SIPI-SIPI & inter-vCPU IPI delivery | done | gate-31.1 PASS (KVM -smp 4, vlapic 7/7 + hv-abi + linux-boot tests PASS) + gate-31.0 PASS; vlapic ICR_LOW/ICR_HIGH (0x300/0x310) + x2APIC MSR 0x830 + IRR->ISR->EVENTINJ, Domain::deliver_ipi (INIT/SIPI real-mode CS:IP + FIXED) & swap_active_vcpu multi-vCPU round-robin, vm-guest-ipi-test -> HVOS_GUEST_IPI_OK dom=d2 ap_cnt=1 ipi_cnt=1 vec=0x41 bsp_state=3 ap_state=3, free=108713 before/after | card: docs/cards/31.1.md |
 | 31.2 | Multi-vCPU Linux guest boot (nproc == 2) & parallel host scheduling | todo | card: docs/cards/31.2.md |
 | 31.3 | Multi-vCPU tabbed GUI workstation (vm-alpine-desktop --smp-test) | todo | card: docs/cards/31.3.md |
 | 31.4 | Batch 31 docs, docs/BOOK.md Chapter 17 & parallel regression | todo | card: docs/cards/31.4.md |

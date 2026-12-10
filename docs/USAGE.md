@@ -140,6 +140,7 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `smp-probe`: query online CPU count and APIC IDs via `Hc::SmpInfo` (`HVOS_SMP_OK`).
 - `vm-smp-test`: spawn two CPU-bound flat domains concurrently across distinct AP cores via `Hc::DomSmpRun`, verify distinct host APIC IDs, and tear down cleanly (`HVOS_VM_SMP_OK`).
 - `vm-madt-smp-test`: create a `2-vCPU` domain via `Hc::DomSetVcpus`, verify dedicated 4 KiB VMCBs (`vcpu 0` `RUNNABLE`, `vcpu 1` `WAIT_SIPI`) and `2` enabled LAPIC entries in the guest ACPI MADT, then destroy with zero leaked frames (`HVOS_GUEST_MADT_SMP_OK`).
+- `vm-guest-ipi-test`: boot a `2-vCPU` bare-metal guest where `vcpu 0` sends `INIT-SIPI-SIPI` (`0x8000`, vector `0x08`) to wake `vcpu 1`, `vcpu 1` increments a shared atomic counter and sends fixed IPI `0x41` back to `vcpu 0`, and both halt cleanly with zero leaked frames (`HVOS_GUEST_IPI_OK`).
 - `sec-audit`: display denied capability/policy events from the kernel security audit ring buffer (`Hc::DomSetCaps` `CAPS_AUDIT_READ`).
 - `sec-cap-test`: revoke `CAP_GRANT_OFFER` on a guest domain, verify `GrantOffer` returns `-EPERM` and emits a `sec-audit` entry, restore `CAP_ALL` and verify `GrantOffer` succeeds (`HVOS_SEC_CAP_OK`).
 - `vm-clipboard-test`: boot Alpine `domA` and `domB`, verify `domB` cannot read `domA`'s clipboard directly, verify `CAP_CLIPBOARD_IN` denial + `sec-audit`, restore capability, paste one-shot via `dom0` `GlobalClipboard`, and tear down cleanly (`HVOS_CLIPBOARD_OK`).
