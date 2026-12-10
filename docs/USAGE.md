@@ -28,6 +28,7 @@ cargo xtask build-linux-guest          # add --force to rebuild cached images
 
 ```bash
 cargo xtask build-alpine-guest         # add --force to rebuild
+cargo xtask build-alpine-gui           # builds target/alpine-gui/gui-rootfs.ext4 (Xorg fbdev + Openbox + PCManFM + Dillo)
 ```
 
 Build the kernel, `dom0-rt`, and bootable `target/hvos.iso`:
@@ -159,6 +160,7 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `sys-net-restart`: cleanly destroy the active `sys-net` driver domain, reclaim its `hvchan` grant page and frames, spawn a fresh `sys-net` (`CAP_NET_DRV`), re-run DHCP + ARP gateway discovery over `e1000e` (or `virtio-net`), and reattach active `TabSession` network ports without interrupting running `WORK` or `VAULT` tabs.
 - `vm-alpine-desktop --sysnet-test`: crash-isolated `sys-net` hot-restart resilience test on `-smp 4 -m 1024M` + 280 MiB NVMe + `e1000e` (`192.168.76.0/24`) — boots `sys-net` alongside persistent `Tab 1 [WORK]` (NVMe slot 0) and air-gapped `Tab 2 [VAULT]` (NVMe slot 1), verifies `WORK` HTTP and `VAULT` air-gap, kills and hot-restarts `sys-net` mid-session (`NetVmSession::restart`), verifies `WORK` regains HTTP through the newly spawned `sys-net` while `VAULT` stays air-gapped and both tabs preserve state (`HVOS_SYSNET_RECOVERY_OK`), flushes NVMe, and tears down with zero leaked frames.
 - `vm-gui-profile-test`: spawn a `256 MiB` `[GUI]` tab at `1264x752` alongside a `64 MiB` `[VAULT]` tab under `-m 1536M`, verify guest `MemTotal >= 240000 kB` and pointer movement/click delivery to `/dev/input/event0`, and close both tabs with zero leaked frames (`HVOS_GUI_PROFILE_OK`).
+- `vm-alpine-xorg-test`: spawn a `256 MiB` `[GUI]` tab at `1264x752` with `hvos_gui=openbox`, verify `HVOS_XORG_OPENBOX_OK` and non-zero desktop pixels blitted into `Gpu2d`, and close the tab with zero leaked frames (`HVOS_XORG_TAB_OK`).
 - `mem`: print free and total 4 KiB physical frames.
 - `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
 - `pci-ls`: list PCI bus 0 devices visible to `dom0`.

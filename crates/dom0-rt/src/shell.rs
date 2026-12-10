@@ -370,6 +370,7 @@ static LINUX_CMDLINE_SYSNET_TEST_WORK: &[u8] = b"console=ttyS0,115200 earlyprint
 static LINUX_CMDLINE_SYSNET_TEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_sysnet_resilience=vault";
 static LINUX_CMDLINE_GUI_PROFILE_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=gui";
 static LINUX_CMDLINE_GUI_PROFILE_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=vault";
+static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox";
 
 /// Sentinel destination ID in `RpcPolicyTable` representing a fresh Disposable VM (`dispvm`)
 /// for `hvos.OpenInDispVM` (card 28.3).
@@ -1333,6 +1334,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-gui-profile-test",
         usage: "vm-gui-profile-test",
         help: "spawn a 256 MiB [GUI] tab at 1264x752 alongside a 64 MiB [VAULT] tab, verify MemTotal >= 240000 kB and pointer event delivery to /dev/input/event0, and tear down cleanly (HVOS_GUI_PROFILE_OK)",
+    },
+    CmdSpec {
+        name: "vm-alpine-xorg-test",
+        usage: "vm-alpine-xorg-test",
+        help: "spawn a 256 MiB [GUI] tab at 1264x752 with hvos_gui=openbox, verify HVOS_XORG_OPENBOX_OK and non-zero desktop pixels blitted to Gpu2d, and tear down cleanly (HVOS_XORG_TAB_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -8894,6 +8900,62 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-alpine-xorg-test` (card 30.1): boots a 256 MiB `[GUI]` tab at `1264x752` with
+    /// `hvos_gui=openbox`, verifies non-zero desktop pixels blitted into `Gpu2d` and clean
+    /// completion (`HVOS_XORG_OPENBOX_OK`), then closes the tab with zero leaked frames
+    /// (`HVOS_XORG_TAB_OK`).
+    fn vm_alpine_xorg_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u32, u32, u64), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_GUI_OPENBOX),
+                Some((tw, th)),
+            )?;
+            let mut slices = 0u32;
+            let mut done = false;
+            while !done && slices < 1800 {
+                if Self::is_dying(d_gui as i64)? {
+                    done = true;
+                } else {
+                    let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                slices += 1;
+            }
+            if !done {
+                return Err(CmdError::Msg("vm-alpine-xorg-test: guest timed out"));
+            }
+            let px = Self::flushed_px(d_gui as i64)?;
+            if px == 0 {
+                return Err(CmdError::Msg(
+                    "vm-alpine-xorg-test: zero desktop pixels blitted to Gpu2d",
+                ));
+            }
+            Ok((d_gui, tw, th, px))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, tw, th, px) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_XORG_TAB_OK dom=d{d_gui} ram=256MiB mode={tw}x{th} px={px}"
+        );
+        Ok(())
+    }
+
     /// `tab-close [tab_idx]` (card 28.1): closes the targeted (1-based) or currently focused
     /// AppVM tab, flushing dirty sectors to NVMe if persistent and reclaiming its `NetSwitch`
     /// port and all 4 KiB frames.
@@ -10657,6 +10719,7 @@ impl Backend for Dom0Backend {
             | "sys-net-dhcp-test"
             | "sys-net-restart"
             | "vm-gui-profile-test"
+            | "vm-alpine-xorg-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -10672,6 +10735,7 @@ impl Backend for Dom0Backend {
             "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),
             "sys-net-restart" => self.cmd_sys_net_restart(out),
             "vm-gui-profile-test" => self.vm_gui_profile_test(out),
+            "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),

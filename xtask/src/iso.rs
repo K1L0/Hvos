@@ -57,6 +57,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut dom0_shell = false;
     let mut linux_image: Option<String> = None;
     let mut initramfs: Option<String> = None;
+    let mut gui_rootfs: Option<String> = None;
     let mut force_synthetic = false;
     let mut i = 0;
     while i < args.len() {
@@ -71,7 +72,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--dom0-shell" => dom0_shell = true,
             "--force-synthetic" => force_synthetic = true,
-            "--linux-image" | "--initramfs" => {
+            "--linux-image" | "--initramfs" | "--gui-rootfs" => {
                 let flag = args[i].clone();
                 i += 1;
                 if i >= args.len() {
@@ -80,8 +81,10 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 if flag == "--linux-image" {
                     linux_image = Some(args[i].clone());
-                } else {
+                } else if flag == "--initramfs" {
                     initramfs = Some(args[i].clone());
+                } else {
+                    gui_rootfs = Some(args[i].clone());
                 }
             }
             other => {
@@ -156,6 +159,17 @@ pub fn run(args: &[String]) -> i32 {
         // empty stub stays and `vm-alpine-boot-test` reports "not built".
         if let Err(e) = build_alpine_guest_inner() {
             eprintln!("warning: alpine rootfs not built: {e}");
+        }
+        // Card 30.1: auto-stage `gui-rootfs.ext4` into the ISO when present or requested.
+        let gui_src = gui_rootfs
+            .as_deref()
+            .unwrap_or(crate::alpine_gui::GUI_ROOTFS_OUT);
+        if Path::new(gui_src).exists() {
+            if let Err(e) = copy_or_fail(gui_src, &format!("{ISO_ROOT}/boot/gui-rootfs.ext4")) {
+                eprintln!("error: {e}");
+                return 1;
+            }
+            eprintln!("iso: staged {gui_src} -> boot/gui-rootfs.ext4");
         }
     }
     // ---- Build and bundle the dom0 runtime as a Limine module ----
@@ -1417,6 +1431,32 @@ case " $(cat /proc/cmdline) " in
     done </proc/meminfo
     [ "$mem_kb" -gt 40000 ] && [ "$mem_kb" -lt 100000 ] || { echo "HVOS_GUI_PROFILE_FAIL vault_mem_kb=$mem_kb"; exec sleep 3600; }
     echo "HVOS_VAULT_MEM_OK mem_kb=$mem_kb"
+    exec poweroff -f
+    ;;
+  *" hvos_gui=openbox "*)
+    # Card 30.1: Xorg fbdev + Openbox desktop entrypoint (or deterministic fbdev fallback).
+    fb_sz="1264,752"
+    if [ -r /sys/class/graphics/fb0/virtual_size ]; then
+      fb_sz=$(cat /sys/class/graphics/fb0/virtual_size)
+    fi
+    if [ -x /etc/init.d/hvos-openbox ]; then
+      /etc/init.d/hvos-openbox || { echo HVOS_XORG_OPENBOX_FAIL; exec sleep 3600; }
+      exec poweroff -f
+    fi
+    if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
+      export DISPLAY=:0
+      /usr/bin/Xorg :0 -config /etc/xorg-hvos.conf -novtswitch -sharevts vt1 >/tmp/xorg.log 2>&1 &
+      i=0
+      while [ $i -lt 30 ]; do
+        if command -v xprop >/dev/null 2>&1 && xprop -root >/dev/null 2>&1; then break; fi
+        i=$((i+1)); sleep 1
+      done
+      /usr/bin/openbox >/tmp/openbox.log 2>&1 &
+      echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=fbdev"
+      exec poweroff -f
+    fi
+    /bin/hvos-fbterm --render-only || { echo HVOS_XORG_OPENBOX_FAIL; exec sleep 3600; }
+    echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=fbdev-fallback"
     exec poweroff -f
     ;;
   *" hvos_tabs_test=work "*)

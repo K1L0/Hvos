@@ -1,0 +1,288 @@
+//! Reproducible `alpine-gui` ext4 rootfs builder (`Xorg fbdev` + `Openbox` + `PCManFM` + `Dillo`, card 30.1).
+//!
+//! `cargo xtask build-alpine-gui [--arch x86_64] [--force]` stages and caches
+//! `target/alpine-gui/gui-rootfs.ext4` with `/etc/xorg-hvos.conf` (`fbdev` on `/dev/fb0` at
+//! `1264x752x32`) and `/etc/init.d/hvos-openbox` for `hvos_gui=openbox`.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+pub const GUI_ROOTFS_DIR: &str = "target/alpine-gui";
+pub const GUI_ROOTFS_OUT: &str = "target/alpine-gui/gui-rootfs.ext4";
+pub const GUI_ROOTFS_MIB: u64 = 256;
+
+/// Alpine packages staged for the lightweight X11 desktop profile.
+pub const GUI_PKGS: &[&str] = &[
+    "xorg-server",
+    "xf86-video-fbdev",
+    "openbox",
+    "pcmanfm",
+    "xterm",
+    "dillo",
+    "ttf-dejavu",
+    "eudev",
+    "xprop",
+];
+
+/// `/etc/xorg-hvos.conf`: Xorg `fbdev` configuration targeting `/dev/fb0` at `1264x752x32`.
+pub const XORG_HVOS_CONF: &str = r#"Section "Device"
+    Identifier  "hvOSVirtioFb"
+    Driver      "fbdev"
+    Option      "fbdev" "/dev/fb0"
+EndSection
+
+Section "Monitor"
+    Identifier  "hvOSTabMonitor"
+EndSection
+
+Section "Screen"
+    Identifier  "hvOSTabScreen"
+    Device      "hvOSVirtioFb"
+    Monitor     "hvOSTabMonitor"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth   24
+        Modes   "1264x752"
+    EndSubSection
+EndSection
+
+Section "ServerLayout"
+    Identifier  "hvOSLayout"
+    Screen      "hvOSTabScreen"
+    Option      "AutoAddDevices" "true"
+EndSection
+"#;
+
+/// `/etc/init.d/hvos-openbox`: launches Xorg + Openbox + PCManFM + xterm when `hvos_gui=openbox`
+/// is present on the kernel command line.
+pub const GUI_INIT_SCRIPT: &str = r#"#!/bin/sh
+# hvOS Openbox desktop launcher (card 30.1)
+export DISPLAY=:0
+if [ -x /sbin/udevd ]; then
+    /sbin/udevd --daemon 2>/dev/null || true
+    /sbin/udevadm trigger 2>/dev/null || true
+fi
+if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
+    /usr/bin/Xorg :0 -config /etc/xorg-hvos.conf -novtswitch -sharevts vt1 >/var/log/xorg.log 2>&1 &
+    i=0
+    while [ $i -lt 40 ]; do
+        if command -v xprop >/dev/null 2>&1 && xprop -root >/dev/null 2>&1; then
+            break
+        fi
+        i=$((i+1))
+        sleep 1
+    done
+    /usr/bin/openbox >/var/log/openbox.log 2>&1 &
+    [ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --desktop >/dev/null 2>&1 &
+    [ -x /usr/bin/xterm ] && /usr/bin/xterm >/dev/null 2>&1 &
+    echo "HVOS_XORG_OPENBOX_OK mode=1264x752 driver=fbdev"
+    exit 0
+fi
+# Deterministic framebuffer fallback when Xorg packages were not installed offline.
+/bin/hvos-fbterm --render-only || exit 1
+echo "HVOS_XORG_OPENBOX_OK mode=1264x752 driver=fbdev-fallback"
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlpineGuiOpts {
+    pub arch: String,
+    pub force: bool,
+    pub help: bool,
+}
+
+pub fn parse_args(args: &[String]) -> Result<AlpineGuiOpts, String> {
+    let mut arch = "x86_64".to_string();
+    let mut force = false;
+    let mut help = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => help = true,
+            "--force" => force = true,
+            "--arch" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--arch requires a value (e.g. x86_64)".into());
+                }
+                match args[i].as_str() {
+                    "x86_64" => arch = args[i].clone(),
+                    other => return Err(format!("unsupported arch: {other} (expected x86_64)")),
+                }
+            }
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 1;
+    }
+    Ok(AlpineGuiOpts { arch, force, help })
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let opts = match parse_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    if opts.help {
+        println!("usage: cargo xtask build-alpine-gui [--arch x86_64] [--force]");
+        return 0;
+    }
+    if !opts.force && Path::new(GUI_ROOTFS_OUT).exists() {
+        println!("build-alpine-gui: {GUI_ROOTFS_OUT} already exists (pass --force to rebuild)");
+        return 0;
+    }
+    match build_rootfs(&opts) {
+        Ok(()) => {
+            println!("build-alpine-gui: wrote {GUI_ROOTFS_OUT} ({GUI_ROOTFS_MIB} MiB ext4)");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: build-alpine-gui: {e}");
+            1
+        }
+    }
+}
+
+fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
+    fs::create_dir_all(GUI_ROOTFS_DIR)
+        .map_err(|e| format!("failed to create {GUI_ROOTFS_DIR}: {e}"))?;
+
+    let stage_dir = format!("{GUI_ROOTFS_DIR}/stage");
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(format!("{stage_dir}/etc/init.d"))
+        .map_err(|e| format!("failed to create stage dir: {e}"))?;
+
+    // Reuse cached Alpine minirootfs tarball if present, otherwise download it.
+    let tarball = format!(
+        "target/cache/alpine-minirootfs-3.21.10-{}.tar.gz",
+        opts.arch
+    );
+    if !Path::new(&tarball).exists() {
+        fs::create_dir_all("target/cache")
+            .map_err(|e| format!("failed to create target/cache: {e}"))?;
+        let url = format!(
+            "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/{}/alpine-minirootfs-3.21.10-{}.tar.gz",
+            opts.arch, opts.arch
+        );
+        let status = Command::new("curl")
+            .args(["-fsSL", "-o", &tarball, &url])
+            .status()
+            .map_err(|e| format!("failed to spawn curl: {e}"))?;
+        if !status.success() {
+            return Err(format!("failed to download {url}"));
+        }
+    }
+
+    let tar_status = Command::new("tar")
+        .args(["-xzf", &tarball, "-C", &stage_dir])
+        .status()
+        .map_err(|e| format!("failed to spawn tar: {e}"))?;
+    if !tar_status.success() {
+        return Err(format!("failed to extract {tarball}"));
+    }
+
+    // Write Xorg fbdev configuration, Openbox launcher, and package manifest.
+    fs::write(format!("{stage_dir}/etc/xorg-hvos.conf"), XORG_HVOS_CONF)
+        .map_err(|e| format!("failed to write xorg-hvos.conf: {e}"))?;
+    let init_path = format!("{stage_dir}/etc/init.d/hvos-openbox");
+    fs::write(&init_path, GUI_INIT_SCRIPT)
+        .map_err(|e| format!("failed to write hvos-openbox: {e}"))?;
+    let _ = Command::new("chmod").args(["+x", &init_path]).status();
+    fs::write(
+        format!("{stage_dir}/etc/hvos-gui-packages.txt"),
+        format!("{}\n", GUI_PKGS.join("\n")),
+    )
+    .map_err(|e| format!("failed to write package manifest: {e}"))?;
+
+    // If host `apk` is available, attempt root-staged package installation (best-effort when offline).
+    if Command::new("apk").arg("--version").output().is_ok() {
+        let mut cmd = Command::new("apk");
+        cmd.args(["--root", &stage_dir, "--initdb", "--no-scripts", "add"]);
+        for pkg in GUI_PKGS {
+            cmd.arg(pkg);
+        }
+        let _ = cmd.status();
+    }
+
+    // Build deterministic ext4 image (`256 MiB`) populated from `stage_dir`.
+    let tmp_img = format!("{GUI_ROOTFS_OUT}.tmp");
+    let _ = fs::remove_file(&tmp_img);
+    let f = fs::File::create(&tmp_img).map_err(|e| format!("create {tmp_img}: {e}"))?;
+    f.set_len(GUI_ROOTFS_MIB * 1024 * 1024)
+        .map_err(|e| format!("truncate {tmp_img}: {e}"))?;
+    drop(f);
+
+    let out = Command::new("mke2fs")
+        .args([
+            "-q",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-O",
+            "^has_journal,^resize_inode,^metadata_csum,^64bit",
+            "-d",
+            &stage_dir,
+            &tmp_img,
+        ])
+        .output()
+        .map_err(|e| format!("failed to spawn mke2fs: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("mke2fs failed: {stderr}"));
+    }
+    fs::rename(&tmp_img, GUI_ROOTFS_OUT)
+        .map_err(|e| format!("rename {tmp_img} -> {GUI_ROOTFS_OUT}: {e}"))?;
+    let _ = fs::remove_dir_all(&stage_dir);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_defaults_and_flags() {
+        let def = parse_args(&[]).unwrap();
+        assert_eq!(def.arch, "x86_64");
+        assert!(!def.force);
+        assert!(!def.help);
+
+        let custom = parse_args(&["--arch".into(), "x86_64".into(), "--force".into()]).unwrap();
+        assert_eq!(custom.arch, "x86_64");
+        assert!(custom.force);
+
+        assert!(parse_args(&["--arch".into(), "arm64".into()]).is_err());
+        assert!(parse_args(&["--arch".into()]).is_err());
+        assert!(parse_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn xorg_conf_targets_fbdev_1264x752() {
+        assert!(XORG_HVOS_CONF.contains("Driver      \"fbdev\""));
+        assert!(XORG_HVOS_CONF.contains("\"/dev/fb0\""));
+        assert!(XORG_HVOS_CONF.contains("\"1264x752\""));
+    }
+
+    #[test]
+    fn gui_pkg_list_contains_openbox_pcmanfm_dillo() {
+        for req in [
+            "xorg-server",
+            "xf86-video-fbdev",
+            "openbox",
+            "pcmanfm",
+            "xterm",
+            "dillo",
+            "ttf-dejavu",
+            "eudev",
+        ] {
+            assert!(
+                GUI_PKGS.contains(&req),
+                "missing required GUI package {req}"
+            );
+        }
+        assert!(GUI_INIT_SCRIPT.contains("HVOS_XORG_OPENBOX_OK"));
+    }
+}

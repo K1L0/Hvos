@@ -1,3 +1,4 @@
+mod alpine_gui;
 mod iso;
 mod qemu;
 mod selftest;
@@ -9,7 +10,7 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("--help") | Some("help") => {
             println!(
-                "usage: cargo xtask <iso|build-linux-guest|build-alpine-guest|test-qemu|shell|dom0-shell|live-gui>"
+                "usage: cargo xtask <iso|build-linux-guest|build-alpine-guest|build-alpine-gui|test-qemu|shell|dom0-shell|live-gui>"
             );
         }
         Some("test-qemu") => {
@@ -34,6 +35,10 @@ fn main() {
         }
         Some("build-alpine-guest") => {
             let code = iso::build_alpine_guest(&args[1..]);
+            std::process::exit(code);
+        }
+        Some("build-alpine-gui") => {
+            let code = alpine_gui::run(&args[1..]);
             std::process::exit(code);
         }
         Some("iso") => {
