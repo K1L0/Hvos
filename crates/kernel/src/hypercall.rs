@@ -607,7 +607,10 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             if id != hv_abi::FOCUS_NONE && !exists(&crate::domain::TABLE.lock(), id) {
                 return Err(Errno::NoEnt);
             }
-            crate::virtio::FOCUSED_DOM.store(id, Ordering::Relaxed);
+            let prev = crate::virtio::FOCUSED_DOM.swap(id, Ordering::Relaxed);
+            if prev != id {
+                crate::host_audio::stop();
+            }
             Ok(0)
         }
         hv_abi::FOCUS_INJECT => {
@@ -1701,13 +1704,15 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
         t.doms.remove(pos)
     };
     victim.destroy();
-    // A destroyed domain cannot keep the compositor focus.
-    let _ = crate::virtio::FOCUSED_DOM.compare_exchange(
-        id,
-        hv_abi::FOCUS_NONE,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
+    // A destroyed domain cannot keep the compositor focus or active AC97 DMA stream.
+    let was_focused = crate::virtio::FOCUSED_DOM
+        .compare_exchange(id, hv_abi::FOCUS_NONE, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok();
+    if was_focused {
+        crate::host_audio::stop();
+    } else {
+        crate::host_audio::stop_for_dom(id);
+    }
     Ok(0)
 }
 

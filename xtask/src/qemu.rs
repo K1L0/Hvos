@@ -730,8 +730,13 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
     } else {
         "none"
     };
+    let audiodev = if audio_driver == "pa" {
+        "pa,id=snd0,out.buffer-length=40000".to_string()
+    } else {
+        format!("{audio_driver},id=snd0")
+    };
     args.push("-audiodev".into());
-    args.push(format!("{audio_driver},id=snd0"));
+    args.push(audiodev);
     args.push("-device".into());
     args.push("AC97,audiodev=snd0".into());
     if opts.vnc {

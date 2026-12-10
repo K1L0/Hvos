@@ -156,6 +156,20 @@ impl VirtioSnd {
         self.enabled && self.state == PcmState::Running
     }
 
+    /// Negotiated period duration in host TSC ticks: `(period_frames * 1_000_000 / rate_hz)` us.
+    /// Falls back to 15 ms if stream parameters have not been negotiated yet.
+    fn period_gap_tsc(&self) -> u64 {
+        let tsc_khz = crate::cpuid::tsc_khz() as u64;
+        let frame_bytes = (self.channels.max(1) as u64) * 2;
+        let period_frames = (self.period_bytes as u64) / frame_bytes;
+        if period_frames > 0 && self.rate_hz > 0 {
+            let period_us = period_frames.saturating_mul(1_000_000) / (self.rate_hz as u64);
+            period_us.saturating_mul(tsc_khz) / 1000
+        } else {
+            tsc_khz.saturating_mul(15)
+        }
+    }
+
     /// Complete at most one queued TX period on a scheduler timer/HLT tick so ALSA's `hw_ptr`
     /// advances one period at a time without wrapping modulo `buffer_bytes` in a single IRQ.
     pub fn tick(&mut self, ram: &GuestRam) -> bool {
@@ -163,10 +177,10 @@ impl VirtioSnd {
             return false;
         }
         let now = rdtsc();
-        // Pace period completions by >= 15 ms (matching real 21.3 ms 48 kHz 1024-frame period
-        // cadence) so Linux's `elapsed_period` workqueue always observes each period before
-        // `hw_ptr` can wrap modulo `buffer_bytes`.
-        let min_gap = (crate::cpuid::tsc_khz() as u64).saturating_mul(15);
+        // Pace period completions to match the negotiated `period_bytes` duration
+        // (`(period_frames * 1_000_000) / rate_hz` us) so Linux's `elapsed_period` workqueue
+        // tracks real-time audio cadence without starving or wrapping `hw_ptr`.
+        let min_gap = self.period_gap_tsc();
         if self.last_tx_tsc != 0 && now.saturating_sub(self.last_tx_tsc) < min_gap {
             return false;
         }
@@ -265,6 +279,7 @@ impl VirtioSnd {
         self.queues = [const { None }; SND_QUEUES];
         self.legacy_regs.reset();
         self.state = PcmState::Idle;
+        self.last_tx_tsc = 0;
     }
 
     /// Modern BAR4 MMIO read (`size` bytes at BAR offset `off`).
@@ -345,7 +360,7 @@ impl VirtioSnd {
                             && let Some(mut vq) = self.queues[VQ_TX].take()
                         {
                             let now = rdtsc();
-                            let min_gap = (crate::cpuid::tsc_khz() as u64).saturating_mul(15);
+                            let min_gap = self.period_gap_tsc();
                             let d = if self.last_tx_tsc == 0
                                 || now.saturating_sub(self.last_tx_tsc) >= min_gap
                             {
@@ -642,6 +657,9 @@ impl VirtioSnd {
             return VIRTIO_SND_S_BAD_MSG;
         }
         self.state = target;
+        if matches!(target, PcmState::Stopped | PcmState::Idle) {
+            self.last_tx_tsc = 0;
+        }
         VIRTIO_SND_S_OK
     }
 

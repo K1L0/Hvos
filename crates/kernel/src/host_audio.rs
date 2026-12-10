@@ -27,17 +27,21 @@ const AC97_FRONT_DAC_RATE: u16 = 0x2C;
 
 // AC97 Bus Master (NABMBAR / BAR1) PCM Out (PO) registers.
 const AC97_PO_BDBAR: u16 = 0x10;
+const AC97_PO_CIV: u16 = 0x14;
 const AC97_PO_LVI: u16 = 0x15;
 const AC97_PO_SR: u16 = 0x16;
 const AC97_PO_CR: u16 = 0x1B;
 const AC97_GLOB_CNT: u16 = 0x2C;
 
+const AC97_SR_DCH: u16 = 1 << 0; // DMA Controller Halted
 const AC97_CR_RPBM: u8 = 1 << 0; // Run/Pause Bus Master
 const AC97_CR_RR: u8 = 1 << 1; // Reset Registers
 
 const BDL_ENTRIES: usize = 32;
-const SLOT_BYTES: usize = 2048; // 1024 i16 samples = 512 stereo frames per BDL entry
+const SLOT_BYTES: usize = 2048; // 1024 i16 samples = 512 stereo frames per BDL entry (~10.67 ms)
 const DMA_PAGES: usize = (BDL_ENTRIES * SLOT_BYTES) / 4096; // 16 pages = 64 KiB
+/// Minimum PCM pre-roll (~21.3 ms = 2 BDL slots) before asserting AC97 `RUN` (`AC97_CR_RPBM`).
+const PREROLL_BYTES: usize = SLOT_BYTES * 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -51,9 +55,89 @@ struct Ac97Hw {
     nambar: u16,
     nabmbar: u16,
     bdl_va: *mut Ac97BdlEntry,
+    bdl_pa: u32,
     dma_va: *mut u8,
     dma_pa: u32,
     next_slot: usize,
+    running: bool,
+    preroll_bytes: usize,
+    active_dom: u32,
+}
+
+impl Ac97Hw {
+    /// Zero-fill a single BDL slot, optionally copy `pcm` (up to `SLOT_BYTES`) into it,
+    /// publish a full `SLOT_BYTES` descriptor, and advance `LVI` + `next_slot`.
+    fn push_slot(&mut self, pcm: &[u8]) {
+        let copy_len = pcm.len().min(SLOT_BYTES);
+        let slot = self.next_slot;
+        let slot_off = slot * SLOT_BYTES;
+        // SAFETY: `slot < BDL_ENTRIES` and `copy_len <= SLOT_BYTES`, so `dma_va + slot_off`
+        // and `bdl_va + slot` are strictly inside the boot-allocated AC97 DMA buffers.
+        unsafe {
+            core::ptr::write_bytes(self.dma_va.add(slot_off), 0, SLOT_BYTES);
+            if copy_len > 0 {
+                core::ptr::copy_nonoverlapping(pcm.as_ptr(), self.dma_va.add(slot_off), copy_len);
+            }
+            core::ptr::write_volatile(
+                self.bdl_va.add(slot),
+                Ac97BdlEntry {
+                    addr: self.dma_pa + slot_off as u32,
+                    samples: (SLOT_BYTES / 2) as u16,
+                    flags: 0,
+                },
+            );
+        }
+        fence(Ordering::SeqCst);
+        outb(self.nabmbar + AC97_PO_LVI, slot as u8);
+        self.next_slot = (slot + 1) % BDL_ENTRIES;
+    }
+
+    /// Immediately clear AC97 `RUN`, reset PCM Out DMA state, and zero all BDL DMA buffers so no
+    /// stale PCM tail can play after stream stop, focus change, or domain teardown.
+    fn stop_and_zero(&mut self) {
+        if !self.running && self.preroll_bytes == 0 && self.next_slot == 0 {
+            return;
+        }
+        outb(self.nabmbar + AC97_PO_CR, 0x00);
+        outb(self.nabmbar + AC97_PO_CR, AC97_CR_RR);
+        for _ in 0..10_000 {
+            if (inb(self.nabmbar + AC97_PO_CR) & AC97_CR_RR) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        outw(self.nabmbar + AC97_PO_SR, 0x1C);
+        // SAFETY: `bdl_va` (4 KiB) and `dma_va` (64 KiB) are boot-allocated, HHDM-mapped
+        // host buffers owned exclusively by `HOST_AUDIO`.
+        unsafe {
+            core::ptr::write_bytes(self.dma_va, 0, BDL_ENTRIES * SLOT_BYTES);
+            core::ptr::write_bytes(
+                self.bdl_va as *mut u8,
+                0,
+                BDL_ENTRIES * core::mem::size_of::<Ac97BdlEntry>(),
+            );
+        }
+        fence(Ordering::SeqCst);
+        outl(self.nabmbar + AC97_PO_BDBAR, self.bdl_pa);
+        self.next_slot = 0;
+        self.running = false;
+        self.preroll_bytes = 0;
+    }
+
+    /// If AC97 is actively running and has caught up to `LVI` (or halted on underrun) while the
+    /// focused stream is still open, push a zero-filled silence slot so hardware never starves.
+    fn pad_silence_if_underrun(&mut self) {
+        if !self.running {
+            return;
+        }
+        let sr = inw(self.nabmbar + AC97_PO_SR);
+        let civ = (inb(self.nabmbar + AC97_PO_CIV) as usize) % BDL_ENTRIES;
+        let last_valid = (self.next_slot + BDL_ENTRIES - 1) % BDL_ENTRIES;
+        if (sr & AC97_SR_DCH) != 0 || civ == last_valid {
+            self.push_slot(&[]);
+            outb(self.nabmbar + AC97_PO_CR, AC97_CR_RPBM);
+        }
+    }
 }
 
 // SAFETY: `Ac97Hw` is only accessed while holding `HOST_AUDIO`'s `IrqSpinLock`.
@@ -137,6 +221,16 @@ fn outw(port: u16, val: u16) {
     unsafe {
         asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack));
     }
+}
+
+#[inline]
+fn inw(port: u16) -> u16 {
+    let val: u16;
+    // SAFETY: CPL 0 host PCI I/O port read on the probed AC97 BAR.
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") val, options(nomem, nostack));
+    }
+    val
 }
 
 #[inline]
@@ -224,9 +318,13 @@ pub fn init(hhdm: u64) {
                 nambar,
                 nabmbar,
                 bdl_va,
+                bdl_pa: bdl_pa as u32,
                 dma_va,
                 dma_pa: dma_pa as u32,
                 next_slot: 0,
+                running: false,
+                preroll_bytes: 0,
+                active_dom: hv_abi::FOCUS_NONE,
             });
             drop(st);
             arch_x86_64::serial_println!(
@@ -261,6 +359,26 @@ pub fn reset_stats() {
     st.dma_submits = 0;
 }
 
+/// Immediately halt AC97 DMA (`PO_CR = 0x00`) and zero all BDL DMA buffers.
+pub fn stop() {
+    let mut st = HOST_AUDIO.lock();
+    if let Some(hw) = st.ac97.as_mut() {
+        hw.stop_and_zero();
+        hw.active_dom = hv_abi::FOCUS_NONE;
+    }
+}
+
+/// Halt AC97 DMA and zero all BDL DMA buffers if `dom_id` currently owns host audio playback.
+pub fn stop_for_dom(dom_id: u32) {
+    let mut st = HOST_AUDIO.lock();
+    if let Some(hw) = st.ac97.as_mut()
+        && hw.active_dom == dom_id
+    {
+        hw.stop_and_zero();
+        hw.active_dom = hv_abi::FOCUS_NONE;
+    }
+}
+
 /// Submit S16_LE stereo 48 kHz PCM bytes from the focused domain to the host audio sink.
 pub fn submit_pcm(data: &[u8]) {
     if data.is_empty() {
@@ -283,35 +401,21 @@ pub fn submit_pcm(data: &[u8]) {
         let mut off = 0usize;
         while off < data.len() {
             let chunk = (data.len() - off).min(SLOT_BYTES);
-            // Align sample count down to 16-bit sample boundary.
-            let samples = (chunk / 2) as u16;
-            if samples == 0 {
+            // Align to 4-byte stereo S16_LE frame boundary (fall back to 2-byte sample if < 4).
+            let copy_len = if chunk >= 4 { chunk & !3 } else { chunk & !1 };
+            if copy_len == 0 {
                 break;
             }
-            let copy_len = (samples as usize) * 2;
-            let slot = hw.next_slot;
-            let slot_off = slot * SLOT_BYTES;
-            // SAFETY: `slot < BDL_ENTRIES` and `copy_len <= SLOT_BYTES`, so `dma_va + slot_off`
-            // and `bdl_va + slot` are strictly inside the boot-allocated AC97 DMA buffers.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    data.as_ptr().add(off),
-                    hw.dma_va.add(slot_off),
-                    copy_len,
-                );
-                core::ptr::write_volatile(
-                    hw.bdl_va.add(slot),
-                    Ac97BdlEntry {
-                        addr: hw.dma_pa + slot_off as u32,
-                        samples,
-                        flags: 0,
-                    },
-                );
+            hw.push_slot(&data[off..off + copy_len]);
+            if hw.running {
+                outb(hw.nabmbar + AC97_PO_CR, AC97_CR_RPBM);
+            } else {
+                hw.preroll_bytes += copy_len;
+                if hw.preroll_bytes >= PREROLL_BYTES {
+                    hw.running = true;
+                    outb(hw.nabmbar + AC97_PO_CR, AC97_CR_RPBM);
+                }
             }
-            fence(Ordering::SeqCst);
-            outb(hw.nabmbar + AC97_PO_LVI, slot as u8);
-            outb(hw.nabmbar + AC97_PO_CR, AC97_CR_RPBM);
-            hw.next_slot = (slot + 1) % BDL_ENTRIES;
             submits += 1;
             off += copy_len;
         }
@@ -348,20 +452,45 @@ pub fn stats(focused_dom: u32) -> hv_abi::HostAudioStats {
 
 /// Focus-gated audio pump: drains `VirtioSnd` PCM ring buffers across all domains in `doms`,
 /// routing **only** `focused_dom_id` to the host audio sink and silently discarding all other
-/// domains' PCM samples.
+/// domains' PCM samples. Stops and zero-fills AC97 immediately when the focused domain changes
+/// or has no active stream, and pads silence if an active stream briefly underruns.
 pub fn host_audio_pump(doms: &mut [crate::domain::Domain], focused_dom_id: u32) {
+    {
+        let mut st = HOST_AUDIO.lock();
+        if let Some(hw) = st.ac97.as_mut()
+            && hw.active_dom != focused_dom_id
+        {
+            hw.stop_and_zero();
+            hw.active_dom = focused_dom_id;
+        }
+    }
     let mut buf = [0u8; 4096];
+    let mut focused_active = false;
+    let mut focused_drained = 0usize;
     for d in doms.iter_mut() {
+        let is_focused = d.id == focused_dom_id;
+        if is_focused && d.virtio.snd.is_running() {
+            focused_active = true;
+        }
         loop {
             let n = d.virtio.snd.drain_pcm(&mut buf);
             if n == 0 {
                 break;
             }
-            if d.id == focused_dom_id {
+            if is_focused {
+                focused_drained += n;
                 submit_pcm(&buf[..n]);
             } else {
                 discard_bg_pcm(&buf[..n]);
             }
+        }
+    }
+    let mut st = HOST_AUDIO.lock();
+    if let Some(hw) = st.ac97.as_mut() {
+        if !focused_active && focused_drained == 0 {
+            hw.stop_and_zero();
+        } else if focused_active && focused_drained == 0 {
+            hw.pad_silence_if_underrun();
         }
     }
 }

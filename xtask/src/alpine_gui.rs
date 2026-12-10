@@ -578,6 +578,8 @@ const FBDOOM_ALSA_SOUND_C: &str = r#"#include <errno.h>
 
 #define HV_MAX_CH 16
 #define HV_PERIOD_FRAMES 1024
+#define HV_PERIODS 4
+#define HV_TARGET_QUEUED (HV_PERIOD_FRAMES * 3)
 #define HV_OUT_RATE 48000
 
 typedef struct {
@@ -591,6 +593,7 @@ typedef struct {
 } hv_ch_t;
 
 static int alsa_fd = -1;
+static int alsa_playing = 0;
 static boolean alsa_use_prefix = true;
 static hv_ch_t hv_ch[HV_MAX_CH];
 static int16_t mix_buf[HV_PERIOD_FRAMES * 2];
@@ -634,7 +637,7 @@ static boolean I_ALSA_InitSound(boolean _use_sfx_prefix) {
     set_interval(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
     set_interval(&hw, SNDRV_PCM_HW_PARAM_RATE, HV_OUT_RATE);
     set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, HV_PERIOD_FRAMES);
-    set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIODS, 4);
+    set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIODS, HV_PERIODS);
     if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) {
         close(alsa_fd);
         alsa_fd = -1;
@@ -645,7 +648,7 @@ static boolean I_ALSA_InitSound(boolean _use_sfx_prefix) {
     sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
     sw.period_step = 1;
     sw.avail_min = HV_PERIOD_FRAMES;
-    sw.start_threshold = HV_PERIOD_FRAMES;
+    sw.start_threshold = HV_PERIOD_FRAMES * 2;
     sw.boundary = 4096UL * 1024UL;
     sw.stop_threshold = sw.boundary;
     if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0 ||
@@ -654,6 +657,7 @@ static boolean I_ALSA_InitSound(boolean _use_sfx_prefix) {
         alsa_fd = -1;
         return false;
     }
+    alsa_playing = 0;
     return true;
 }
 
@@ -663,6 +667,7 @@ static void I_ALSA_ShutdownSound(void) {
         close(alsa_fd);
         alsa_fd = -1;
     }
+    alsa_playing = 0;
 }
 
 static int I_ALSA_GetSfxLumpNum(sfxinfo_t *sfx) {
@@ -730,13 +735,7 @@ static boolean I_ALSA_SoundIsPlaying(int channel) {
     return false;
 }
 
-static void I_ALSA_UpdateSound(void) {
-    if (alsa_fd < 0) return;
-    int any = 0;
-    for (int c = 0; c < HV_MAX_CH; c++) {
-        if (hv_ch[c].active) { any = 1; break; }
-    }
-    if (!any) return;
+static void mix_period(void) {
     for (int f = 0; f < HV_PERIOD_FRAMES; f++) {
         int32_t acc_l = 0, acc_r = 0;
         for (int c = 0; c < HV_MAX_CH; c++) {
@@ -766,13 +765,51 @@ static void I_ALSA_UpdateSound(void) {
         mix_buf[f * 2] = (int16_t)acc_l;
         mix_buf[f * 2 + 1] = (int16_t)acc_r;
     }
-    struct snd_xferi xf;
-    xf.result = 0;
-    xf.buf = mix_buf;
-    xf.frames = HV_PERIOD_FRAMES;
-    if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) < 0 && errno == EPIPE) {
-        ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
-        ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf);
+}
+
+static void I_ALSA_UpdateSound(void) {
+    if (alsa_fd < 0) return;
+    int any = 0;
+    for (int c = 0; c < HV_MAX_CH; c++) {
+        if (hv_ch[c].active) { any = 1; break; }
+    }
+    snd_pcm_sframes_t delay = 0;
+    if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_DELAY, &delay) < 0) {
+        if (errno == EPIPE) {
+            ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
+        }
+        delay = 0;
+    }
+    if (delay < 0) delay = 0;
+    if (!any) {
+        if (alsa_playing && delay == 0) {
+            ioctl(alsa_fd, SNDRV_PCM_IOCTL_DROP, 0);
+            ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
+            alsa_playing = 0;
+        }
+        return;
+    }
+    /* Keep 2-3 periods (~42-64 ms) queued in /dev/snd/pcmC0D0p on every 35 Hz Doom tic. */
+    for (int p = 0; p < HV_PERIODS && delay < HV_TARGET_QUEUED; p++) {
+        mix_period();
+        struct snd_xferi xf;
+        xf.result = 0;
+        xf.buf = mix_buf;
+        xf.frames = HV_PERIOD_FRAMES;
+        if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) < 0) {
+            if (errno == EPIPE) {
+                ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
+                if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) < 0) {
+                    break;
+                }
+                delay = HV_PERIOD_FRAMES;
+                alsa_playing = 1;
+                continue;
+            }
+            break;
+        }
+        alsa_playing = 1;
+        delay += (xf.result > 0) ? xf.result : HV_PERIOD_FRAMES;
     }
 }
 
