@@ -4,18 +4,19 @@
 
 ## Preface
 
-hvOS `v2.2.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 32 milestone batches (Batches 0–31) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), `Xorg`/`Openbox` (`2 vCPUs`, `256 MiB` `[GUI]`), `fbDOOM`, and `term-rootfs` containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor (`Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
+hvOS `v2.3.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 33 milestone batches (Batches 0–32) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]`), real playable `fbDOOM` (`freedoom1.wad`), and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor with per-tab workload profiles (`tab-open <zone> [cli|xorg|doom]`, `Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
 |              Host Hardware / QEMU-KVM (-M q35 -smp 4 -m 1536M)          |
 | AMD SVM (BSP+APs, HSAVE, ASIDs) | Limine FB | i8042 | NVMe | e1000e NIC |
+| + Read-Only gui-rootfs.ext4 (512 MiB virtio-blk, VIRTIO_BLK_F_RO)       |
 +---------------------------------+-----------+-------+------+------------+
                                   |           |       |      | (host_blk/net)
 +---------------------------------v-----------v-------v------v------------+
 |                   hvOS Bare-Metal Kernel (Ring 0 / Host)                |
 |  GDT/TSS/IST | Bitmap PMM | Kernel Heap | DOM_DEV_LOCKS | SMP_VCPU_QUEUE|
-|  DomCaps (incl. CAP_NET_DRV) + SecAudit | vPCI (00:00..06) | vLAPIC/ACPI|
+|  DomCaps (incl. CAP_NET_DRV) + SecAudit | vPCI (00:00..07) | vLAPIC/ACPI|
 +------------------------------------+------------------------------------+
                                      | VMMCALL (Hc 0..=46)
      +-------------------------------+-------------------------------+
@@ -23,9 +24,9 @@ hvOS `v2.2.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no
 +----v------------------------+ +----v------------------+ +----------v----+
 |     dom0 (Domain 1, 32 MiB) | | sys-net (CAP_NET_DRV) | | domU Tabs d2+ |
 | hvsh | NetSwitch L2/L3 NAT  | | Grant-backed hvchan   | | GUI (2vCPU,   |
-| TabManager (1264x752 1:1)   | | SPSC RX/TX Rings      | |   256 MiB)    |
+| TabManager (cli|xorg|doom)  | | SPSC RX/TX Rings      | |   256M, Xorg) |
 | HidBridge | GlobalClipboard | | RFC 2131 DhcpClient   | | VAULT (64 MiB)|
-| RpcPolicy | PersistDisk     | | Crash-Isolated Restart| | DISP / fbDOOM |
+| RpcPolicy | PersistDisk     | | Crash-Isolated Restart| | DISP (fbDOOM) |
 +-----------------------------+ +-----------------------+ +---------------+
 ```
 
@@ -359,3 +360,26 @@ Earlier batches gave every guest domain a single `SvmVcpu` (`vcpu 0`). Batch 31 
 ### 17.4 Parallel Physical-AP Scheduling & `2-vCPU` `[GUI]` Tabs
 - Under `-smp >= 2`, `sched::run_to_end` dispatches runnable `ApVcpu`s onto spare physical host APs via `SMP_VCPU_QUEUE` (`run_ap_vcpu_parallel` in `crates/kernel/src/sched.rs`), while `DOM_DEV_LOCKS` (`lock_dev`) serializes shared `uart`/`virtio`/`pci`/`ioapic`/`pit`/`pic` accesses and `Ioapic::route_gsi_target` + `Domain::raise_gsi` route device interrupts to the programmed destination vCPU (`CONFIG_SMP=y` Linux boots cleanly with `nproc == 2` in `vm-alpine-smp-test` -> `HVOS_LINUX_SMP_OK nproc=2`).
 - `TrustZone::GuiWork` (`[GUI]`) defaults to `guest_vcpus = 2` (`256 MiB` RAM) in `crates/dom0-rt/src/tabs.rs`, and `vm-alpine-desktop --smp-test` under `-smp 4 -m 1536M` verifies concurrent `2-vCPU` `[GUI]` Openbox (`nproc == 2`), `1-vCPU` air-gapped `[VAULT]`, and `1-vCPU` `[DISP]` `fbDOOM` with NVMe persistence and zero leaked frames (`HVOS_GUI_SMP_WORKSTATION_OK`).
+
+---
+
+## Chapter 18: Real Alpine X11 Apps, Playable Freedoom & Per-Tab Workload Profiles
+
+### 18.1 Zero-RAM-Overhead `/dev/vdb` `gui-rootfs.ext4` Overlay (`DISK_ATTACH_GUI_RO = 9`)
+Staging 152 Alpine X11/Openbox/Mesa packages (`512 MiB` `target/alpine-gui/gui-rootfs.ext4`) inside `dom0` or guest RAM would exhaust physical memory. Instead, Batch 32 attaches `gui-rootfs.ext4` as a secondary read-only host `virtio-blk-pci` drive (`readonly=on`) and exposes it selectively to `[GUI]` and `[DISP]` domains:
+- **Host Probing (`crates/kernel/src/host_blk.rs`)**: `host_blk::init` probes both the writable persistence disk (`DISK` or bare-metal NVMe) and the secondary read-only `VIRTIO_BLK_F_RO` device (`GUI_DISK`, `gui_sectors`, `gui_read`).
+- **Guest `00:07.0` (`VirtioBlkRo`)**: `Hc::DomSetDisk` op `DISK_ATTACH_GUI_RO = 9` enables PCI slot `00:07.0` (`BAR0 = 0xC0C1`, `BLK2_GSI = 11`) in `crates/kernel/src/pci.rs` and `VirtioBlkRo` (`crates/kernel/src/virtio.rs`), serving guest sector reads directly from `GUI_DISK` while refusing writes. `sched::reassert_level_irqs` re-asserts pending level-triggered `virtio-blk` IRQs on IOAPIC pin unmask so concurrent SMP completions are never lost.
+- **Guest `/init` Overlay (`xtask/src/iso.rs`)**: when `/dev/vdb` is present, `/sbin/init` mounts `mount -t ext4 -o ro /dev/vdb /mnt/gui`, appends `/mnt/gui/usr/bin:/mnt/gui/bin` to `PATH`, exports `LD_LIBRARY_PATH`, and symlinks `/lib/ld-musl-x86_64.so.1`, `/usr/lib`, `/usr/libexec`, `/usr/sbin`, `/etc/{xdg,fonts,X11,xorg-hvos.conf}`, `/root/.config/{openbox,pcmanfm}`, `/usr/share/{doom,X11,fonts,openbox,...}`, and `/etc/init.d/hvos-{openbox,doom}` (`vm-gui-disk-test` -> `HVOS_GUI_ROOTFS_MOUNT_OK`).
+
+### 18.2 Real `Xorg :0` + `Openbox` + `xterm` + `PCManFM` Session
+`xtask/src/alpine_gui.rs` packages real Alpine v3.21 X11 binaries (`xorg-server`, `xf86-video-fbdev`, `xf86-input-evdev`, `openbox`, `pcmanfm`, `xterm`, `dillo`, `ttf-dejavu`, `font-misc-misc`, `eudev`, `xprop`, `xsetroot`) with:
+- **`/etc/xorg-hvos.conf`**: disables `AutoAddDevices` (no `systemd-logind` needed), binds `evdev` keyboard (`/dev/input/event0`) and pointer (`/dev/input/event1`), and drives `/dev/dri/card0` at `1264x752x32` via `modesetting` (`AccelMethod "none"`, `SWcursor "true"`, keeping `fbdev` as fallback).
+- **Autostart & Desktop Wallpaper**: `/root/.config/openbox/autostart` and `/root/.config/pcmanfm/default/desktop-items-0.conf` paint a dark slate `#162436` root background (`xsetroot` + `pcmanfm --desktop`) and launch `xterm -geometry 90x28+40+40` after polling `/tmp/.X11-unix/X0` (`vm-real-xorg-test` -> `HVOS_REAL_XORG_SESSION_OK display=:0 ob=1 xterm=1 pcmanfm=1`, `px=1901002`, zero leaked frames).
+
+### 18.3 Real Playable `fbDOOM` (`freedoom1.wad`) Engine & Input
+`xtask/src/alpine_gui.rs` (`ensure_freedoom_wad` + `ensure_fbdoom_bin`) downloads Freedoom Phase 1 (`freedoom1.wad`, `28.8 MiB`) and compiles a static x86_64 `fbdoom` ELF from `maximevince/fbDOOM` (`NOSDL=1`) with:
+- **Non-Blocking Linux `evdev` Input (`FBDOOM_EVDEV_INPUT_C`)**: reads `/dev/input/event0` directly for `WASD`/arrows, `Ctrl` (fire), `Space` (use), `Enter` (menu), `Esc` (pause), `Shift` (run), `Tab` (map), and `1-7`/`Y`/`N`.
+- **Immediate Scanout Flush**: patches `i_video_fbdev.c` with `ioctl(fd_fb, FBIOPAN_DISPLAY, &fb)` after each frame `write()` so `virtio_gpudrmfb` blits `960x600` (`Auto-scaling factor: 3`) continuously into the `1264x752` viewport (`vm-real-doom-test` -> `HVOS_REAL_DOOM_WAD_OK`, `Ctrl+W` clean close, zero leaked frames).
+
+### 18.4 Per-Tab Workload Profiles (`tab-open <zone> [cli|xorg|doom]`)
+`crates/dom0-rt/src/tabs.rs` defines `TabProfile` (`Cli`, `Xorg`, `Doom`) with `TrustZone::default_profile()` (`GuiWork -> Xorg`, `Disposable -> Doom`, `Work | Vault | Dev -> Cli`), and `tab-open [work|vault|dev|gui|disp] [cli|xorg|doom] [--persist]` attaches `/dev/vdb` automatically for `Xorg` and `Doom`. `vm-alpine-desktop --apps-test` verifies `Tab 1 [GUI]` (`2 vCPUs`, `256 MiB`, `Xorg`, NVMe slot 0), `Tab 2 [VAULT]` (`1 vCPU`, `64 MiB`, `Cli`, air-gapped, NVMe slot 1), and `Tab 3 [DISP]` (`1 vCPU`, `64 MiB`, `Doom`, pure RAM) running concurrently under `-smp 4 -m 1536M` with `qrexec` clipboard isolation, `Ctrl+W` disposable teardown, NVMe flushes, and zero leaked frames (`HVOS_REAL_APPS_WORKSTATION_OK`).
