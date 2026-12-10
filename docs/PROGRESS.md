@@ -263,3 +263,12 @@
 | 31.2 | Multi-vCPU Linux guest boot (nproc == 2) & parallel host scheduling | done | gate-31.2 PASS (KVM -smp 4 -m 1536M, 16s) + gate-31.1 PASS; CONFIG_SMP=y/NR_CPUS=4, vlapic LDR/DFR + logical flat IPI, CPUID per-vCPU APIC ID/core count, IOAPIC route_gsi_target + Domain::raise_gsi, DOM_DEV_LOCKS + SMP_VCPU_QUEUE parallel host AP execution (run_ap_vcpu_parallel), vm-alpine-smp-test -> smp: Brought up 1 node, 2 CPUs + HVOS_LINUX_SMP_OK nproc=2 online=0-1 w1=19900 w2=19900 + HVOS_ALPINE_SMP_TAB_OK dom=d2 vcpus=2 host_apic=1 slices=159, free=370741 before/after | card: docs/cards/31.2.md |
 | 31.3 | Multi-vCPU tabbed GUI workstation (vm-alpine-desktop --smp-test) | done | gate-31.3 PASS (KVM -smp 4 -m 1536M + 280 MiB NVMe, 28s) + gate-31.2 PASS; TrustZone::GuiWork default guest_vcpus=2 + TabEntry.vcpus + TabSession::tab_open_custom vCPU wiring + hvos_gui_smp_ws=gui + vm-alpine-desktop --smp-test (under >= 1 GiB RAM) -> Tab 1 [GUI] (2vcpu, 256MiB) HVOS_XORG_OPENBOX_OK + HVOS_GUI_SMP_NPROC_OK nproc=2 online=0-1, Tab 2 [VAULT] (1vcpu, 64MiB) HVOS_GUI_WS_VAULT_AIRGAP_OK (dropped=2), Tab 3 [DISP] (1vcpu) HVOS_FBDOOM_OK + HVOS_FBDOOM_INPUT_OK + Ctrl+W disp_nvme=0, nvme_flushed=2, HVOS_GUI_SMP_WORKSTATION_OK px=(301920,603840), free=370714 before/after | card: docs/cards/31.3.md |
 | 31.4 | Batch 31 docs, docs/BOOK.md Chapter 17 & parallel regression | done | gate-31.4 PASS (KVM, 65s): p300, p301, p302, p303, p310, p311, p312, p313 parallel pass with zero leaked frames; fixed -smp 1 round-robin IOAPIC destination routing (vcpu_ldr/set_vcpu_irr/prepare_virq hhdm); BOOK.md Chapter 17 (v2.2.0), README, USAGE, ABI updated; Batch 31 complete | card: docs/cards/31.4.md |
+
+## Batch 32 - Real Interactive Alpine X11 Apps & Playable freedoom1.wad
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 32.0 | Attach gui-rootfs.ext4 as /dev/vdb & mount /mnt/gui in guest /init | todo | card: docs/cards/32.0.md |
+| 32.1 | Real interactive Xorg :0 + Openbox + xterm + PCManFM session | todo | card: docs/cards/32.1.md |
+| 32.2 | Real playable fbDOOM (freedoom1.wad) engine & input | todo | card: docs/cards/32.2.md |
+| 32.3 | Per-tab profile selector (tab-open <zone> [cli\|xorg\|doom]) & multi-app gate | todo | card: docs/cards/32.3.md |
+| 32.4 | Batch 32 docs, docs/BOOK.md Chapter 18 & parallel regression | todo | card: docs/cards/32.4.md |
