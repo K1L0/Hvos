@@ -32,6 +32,7 @@ pub const GUI_PKGS: &[&str] = &[
     "font-misc-misc",
     "eudev",
     "xprop",
+    "xsetroot",
 ];
 
 /// `/etc/xorg-hvos.conf`: Xorg `fbdev` + `evdev` configuration targeting `/dev/fb0` at
@@ -93,13 +94,27 @@ Section "ServerLayout"
 EndSection
 "#;
 
-/// `/root/.config/openbox/autostart`: launches `pcmanfm --desktop` and `xterm` inside `DISPLAY=:0`
-/// when `openbox-session` starts (card 32.1).
+/// `/root/.config/openbox/autostart`: sets a visible dark slate root background (`#162436`)
+/// and launches `pcmanfm --desktop` and `xterm` inside `DISPLAY=:0` (cards 32.1 / 32.1b).
 pub const OPENBOX_AUTOSTART: &str = r#"#!/bin/sh
-# hvOS Openbox autostart (card 32.1)
+# hvOS Openbox autostart (cards 32.1 / 32.1b)
 export DISPLAY=:0
-[ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --desktop >/var/log/pcmanfm.log 2>&1 &
-[ -x /usr/bin/xterm ] && /usr/bin/xterm -geometry 90x28+40+40 >/var/log/xterm.log 2>&1 &
+export HOME=/root
+export XDG_CONFIG_HOME=/root/.config
+export XDG_RUNTIME_DIR=/tmp
+[ -x /usr/bin/xsetroot ] && /usr/bin/xsetroot -display :0 -solid '#162436' >>/tmp/xorg-apps.log 2>&1 || true
+[ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --display=:0 --desktop >>/tmp/xorg-apps.log 2>&1 &
+[ -x /usr/bin/xterm ] && /usr/bin/xterm -display :0 -fa 'DejaVu Sans Mono' -fs 11 -bg '#0f172a' -fg '#e2e8f0' -geometry 90x28+40+40 >>/tmp/xorg-apps.log 2>&1 &
+"#;
+
+/// `/root/.config/pcmanfm/default/desktop-items-0.conf`: visible dark slate `#162436` desktop
+/// background so PCManFM never paints a pure-black root window (card 32.1b).
+pub const PCMANFM_DESKTOP_CONF: &str = r#"[*]
+wallpaper_mode=color
+desktop_bg=#162436
+desktop_fg=#e2e8f0
+desktop_shadow=#0b1220
+show_wm_menu=0
 "#;
 
 /// `/etc/init.d/hvos-openbox`: launches real `Xorg :0` + `openbox-session` + `pcmanfm` + `xterm`
@@ -272,6 +287,13 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     fs::write(&ob_auto, OPENBOX_AUTOSTART)
         .map_err(|e| format!("failed to write openbox autostart: {e}"))?;
     let _ = Command::new("chmod").args(["+x", &ob_auto]).status();
+    let fm_dir = format!("{stage_dir}/root/.config/pcmanfm/default");
+    fs::create_dir_all(&fm_dir).map_err(|e| format!("failed to create {fm_dir}: {e}"))?;
+    fs::write(
+        format!("{fm_dir}/desktop-items-0.conf"),
+        PCMANFM_DESKTOP_CONF,
+    )
+    .map_err(|e| format!("failed to write pcmanfm desktop-items-0.conf: {e}"))?;
     let init_path = format!("{stage_dir}/etc/init.d/hvos-openbox");
     fs::write(&init_path, GUI_INIT_SCRIPT)
         .map_err(|e| format!("failed to write hvos-openbox: {e}"))?;
@@ -341,6 +363,12 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
                 "build-alpine-gui: offline or apk fetch skipped; fbdev desktop fallback active"
             );
         }
+    }
+    // Stage `/root/.config/openbox/rc.xml` from `/etc/xdg/openbox/rc.xml` when present.
+    let xdg_rc = format!("{stage_dir}/etc/xdg/openbox/rc.xml");
+    let root_rc = format!("{stage_dir}/root/.config/openbox/rc.xml");
+    if Path::new(&xdg_rc).exists() && !Path::new(&root_rc).exists() {
+        let _ = fs::copy(&xdg_rc, &root_rc);
     }
 
     // Build deterministic ext4 image (`256 MiB`) populated from `stage_dir`.
@@ -457,8 +485,10 @@ mod tests {
         assert!(XORG_HVOS_CONF.contains("\"/dev/input/event0\""));
         assert!(XORG_HVOS_CONF.contains("\"/dev/input/event1\""));
         assert!(XORG_HVOS_CONF.contains("\"AutoAddDevices\" \"false\""));
-        assert!(OPENBOX_AUTOSTART.contains("pcmanfm --desktop"));
-        assert!(OPENBOX_AUTOSTART.contains("xterm -geometry 90x28+40+40"));
+        assert!(OPENBOX_AUTOSTART.contains("pcmanfm --display=:0 --desktop"));
+        assert!(OPENBOX_AUTOSTART.contains("xterm -display :0"));
+        assert!(OPENBOX_AUTOSTART.contains("#162436"));
+        assert!(PCMANFM_DESKTOP_CONF.contains("desktop_bg=#162436"));
     }
 
     #[test]

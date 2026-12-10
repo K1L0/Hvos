@@ -9770,9 +9770,9 @@ impl Dom0Backend {
                 return Err(CmdError::Msg("vm-real-xorg-test: guest timed out"));
             }
             let px = Self::flushed_px(d_gui as i64)?;
-            if px == 0 {
+            if px <= 50_000 {
                 return Err(CmdError::Msg(
-                    "vm-real-xorg-test: zero scanout pixels blitted to Gpu2d",
+                    "vm-real-xorg-test: expected >50000 painted desktop pixels in Gpu2d",
                 ));
             }
             Ok((d_gui, tw, th, px, input_sent))

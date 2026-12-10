@@ -1639,7 +1639,7 @@ if [ -b /dev/vdb ]; then
     [ -d /mnt/gui/usr/lib ] && [ ! -e /usr/lib ] && ln -sf /mnt/gui/usr/lib /usr/lib 2>/dev/null || true
     [ -d /mnt/gui/usr/libexec ] && [ ! -e /usr/libexec ] && ln -sf /mnt/gui/usr/libexec /usr/libexec 2>/dev/null || true
     [ -d /mnt/gui/usr/sbin ] && [ ! -e /usr/sbin ] && ln -sf /mnt/gui/usr/sbin /usr/sbin 2>/dev/null || true
-    for b in Xorg openbox openbox-session xterm pcmanfm dillo fbdoom xprop xkbcomp; do
+    for b in Xorg openbox openbox-session xterm pcmanfm dillo fbdoom xprop xkbcomp xsetroot; do
       [ -e "/mnt/gui/usr/bin/$b" ] && [ ! -e "/usr/bin/$b" ] && ln -sf "/mnt/gui/usr/bin/$b" "/usr/bin/$b" 2>/dev/null || true
     done
     for d in doom X11 fonts openbox glib-2.0 icons mime pixmaps terminfo; do
@@ -1649,6 +1649,7 @@ if [ -b /dev/vdb ]; then
       [ -e "/mnt/gui/etc/$e" ] && [ ! -e "/etc/$e" ] && ln -sf "/mnt/gui/etc/$e" "/etc/$e" 2>/dev/null || true
     done
     [ -d /mnt/gui/root/.config/openbox ] && [ ! -e /root/.config/openbox ] && ln -sf /mnt/gui/root/.config/openbox /root/.config/openbox 2>/dev/null || true
+    [ -d /mnt/gui/root/.config/pcmanfm ] && [ ! -e /root/.config/pcmanfm ] && ln -sf /mnt/gui/root/.config/pcmanfm /root/.config/pcmanfm 2>/dev/null || true
     for s in hvos-openbox hvos-doom; do
       [ -e "/mnt/gui/etc/init.d/$s" ] && [ ! -e "/etc/init.d/$s" ] && ln -sf "/mnt/gui/etc/init.d/$s" "/etc/init.d/$s" 2>/dev/null || true
     done
@@ -1880,19 +1881,20 @@ case " $(cat /proc/cmdline) " in
       *" hvos_real_xorg_test=1 "*) gui_xorg_test=1 ;;
     esac
     if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
-      export DISPLAY=:0
       export HOME=/root
+      export DISPLAY=:0
       export XDG_CONFIG_HOME=/root/.config
       export XDG_RUNTIME_DIR=/tmp
       mkdir -p /tmp/.X11-unix /var/log
       chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
-      /usr/bin/Xorg :0 -config /etc/xorg-hvos.conf -noreset -novtswitch -sharevts -logverbose 6 vt1 >/var/log/xorg.log 2>&1 &
+      : >/tmp/xorg-apps.log
+      /usr/bin/Xorg :0 -config /etc/xorg-hvos.conf -noreset -novtswitch -sharevts vt1 >/var/log/xorg.log 2>&1 &
       xorg_pid=$!
       i=0
       ready=0
-      while [ $i -lt 20 ]; do
+      while [ $i -lt 5 ]; do
         if [ -S /tmp/.X11-unix/X0 ]; then
-          if ! command -v xprop >/dev/null 2>&1 || xprop -root >/dev/null 2>&1; then
+          if ! command -v xprop >/dev/null 2>&1 || xprop -display :0 -root >/dev/null 2>&1; then
             ready=1
             break
           fi
@@ -1904,53 +1906,50 @@ case " $(cat /proc/cmdline) " in
       done
       if [ $ready -ne 1 ]; then
         echo HVOS_REAL_XORG_FAIL
-        ls -la /dev/fb0 /dev/dri/card0 /dev/tty0 /dev/tty1 /dev/input/event* 2>&1 || true
-        tail -40 /var/log/Xorg.0.log 2>/dev/null || true
+        tail -30 /var/log/Xorg.0.log 2>/dev/null || true
         exec poweroff -f
       fi
-      if [ -x /usr/bin/openbox-session ]; then
-        /usr/bin/openbox-session >/var/log/openbox.log 2>&1 &
-      else
-        /usr/bin/openbox >/var/log/openbox.log 2>&1 &
-      fi
-      if [ $gui_xorg_test -eq 1 ]; then
-        # Wait up to 15s for Openbox + autostart (xterm, pcmanfm) to launch and paint on DISPLAY=:0.
+      # Paint a dark slate root background immediately so the display is visibly active.
+      [ -x /usr/bin/xsetroot ] && /usr/bin/xsetroot -display :0 -solid '#162436' >>/tmp/xorg-apps.log 2>&1 || true
+      ob_rc="/root/.config/openbox/rc.xml"
+      [ -r "$ob_rc" ] || ob_rc="/etc/xdg/openbox/rc.xml"
+      /usr/bin/openbox --config-file "$ob_rc" --startup /root/.config/openbox/autostart >/var/log/openbox.log 2>&1 &
+      # Ensure pcmanfm and xterm are running even if openbox does not execute autostart.
+      ob_ok=0; xterm_ok=0; fm_ok=0
+      j=0
+      while [ $j -lt 12 ]; do
         ob_ok=0; xterm_ok=0; fm_ok=0
-        j=0
-        while [ $j -lt 15 ]; do
-          for p in /proc/[0-9]*/comm; do
-            c=$(cat "$p" 2>/dev/null || true)
-            case "$c" in
-              openbox) ob_ok=1 ;;
-              xterm) xterm_ok=1 ;;
-              pcmanfm) fm_ok=1 ;;
-            esac
-          done
-          if [ $ob_ok -eq 1 ] && [ $xterm_ok -eq 1 ] && [ $fm_ok -eq 1 ]; then
-            break
-          fi
-          if [ $j -eq 2 ] && [ $xterm_ok -eq 0 ] && [ -x /root/.config/openbox/autostart ]; then
-            /root/.config/openbox/autostart >/var/log/autostart.log 2>&1 &
-          fi
-          j=$((j+1)); sleep 1
+        for p in /proc/[0-9]*/comm; do
+          c=$(cat "$p" 2>/dev/null || true)
+          case "$c" in
+            openbox) ob_ok=1 ;;
+            xterm) xterm_ok=1 ;;
+            pcmanfm) fm_ok=1 ;;
+          esac
         done
-        if [ $ob_ok -ne 1 ] || [ $xterm_ok -ne 1 ] || [ $fm_ok -ne 1 ]; then
-          echo "HVOS_REAL_XORG_FAIL ob=$ob_ok xterm=$xterm_ok pcmanfm=$fm_ok"
-          tail -15 /var/log/openbox.log /var/log/autostart.log /var/log/xterm.log /var/log/pcmanfm.log 2>/dev/null || true
-          exec poweroff -f
+        if [ $ob_ok -eq 1 ] && [ $xterm_ok -eq 1 ] && [ $fm_ok -eq 1 ]; then
+          break
         fi
-        echo "HVOS_REAL_XORG_SESSION_OK display=:0 ob=$ob_ok xterm=$xterm_ok pcmanfm=$fm_ok"
-        echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=modesetting"
-        # Stay up briefly so dom0 HidBridge can inject pointer + keystroke events into Xorg.
-        sleep 2
-        kill "$xorg_pid" 2>/dev/null || true
-        sync
+        if [ $j -eq 2 ]; then
+          [ $fm_ok -eq 0 ] && [ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --display=:0 --desktop >>/tmp/xorg-apps.log 2>&1 &
+          [ $xterm_ok -eq 0 ] && [ -x /usr/bin/xterm ] && /usr/bin/xterm -display :0 -fa 'DejaVu Sans Mono' -fs 11 -bg '#0f172a' -fg '#e2e8f0' -geometry 90x28+40+40 >>/tmp/xorg-apps.log 2>&1 &
+        fi
+        j=$((j+1)); sleep 1
+      done
+      if [ $ob_ok -ne 1 ] || [ $xterm_ok -ne 1 ] || [ $fm_ok -ne 1 ]; then
+        echo "HVOS_REAL_XORG_FAIL ob=$ob_ok xterm=$xterm_ok pcmanfm=$fm_ok"
+        tail -20 /var/log/openbox.log /tmp/xorg-apps.log 2>/dev/null || true
+        [ $gui_live -eq 1 ] && wait "$xorg_pid"
         exec poweroff -f
       fi
-      echo "HVOS_REAL_XORG_SESSION_OK display=:0"
-      echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=fbdev"
-      [ $gui_live -eq 1 ] && wait
-      sleep 1
+      echo "HVOS_REAL_XORG_SESSION_OK display=:0 ob=$ob_ok xterm=$xterm_ok pcmanfm=$fm_ok"
+      echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=modesetting"
+      if [ $gui_live -eq 1 ]; then
+        wait "$xorg_pid"
+        exec poweroff -f
+      fi
+      # Allow Xorg/xterm/pcmanfm to flush painted frames and receive HidBridge input.
+      sleep 2
       kill "$xorg_pid" 2>/dev/null || true
       sync
       exec poweroff -f
