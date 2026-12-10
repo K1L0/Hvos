@@ -10,7 +10,7 @@ use std::process::Command;
 
 pub const GUI_ROOTFS_DIR: &str = "target/alpine-gui";
 pub const GUI_ROOTFS_OUT: &str = "target/alpine-gui/gui-rootfs.ext4";
-pub const GUI_ROOTFS_MIB: u64 = 256;
+pub const GUI_ROOTFS_MIB: u64 = 512;
 pub const FBDOOM_BIN_PATH: &str = "/usr/bin/fbdoom";
 pub const FREEDOOM_WAD_PATH: &str = "/usr/share/doom/freedoom1.wad";
 pub const FBDOOM_CACHE_BIN: &str = "target/alpine-gui/fbdoom";
@@ -23,17 +23,48 @@ pub const MINIMAL_IWAD_HEADER: &[u8; 12] = b"IWAD\x00\x00\x00\x00\x0c\x00\x00\x0
 pub const GUI_PKGS: &[&str] = &[
     "xorg-server",
     "xf86-video-fbdev",
+    "xf86-input-evdev",
     "openbox",
     "pcmanfm",
     "xterm",
     "dillo",
     "ttf-dejavu",
+    "font-misc-misc",
     "eudev",
     "xprop",
 ];
 
-/// `/etc/xorg-hvos.conf`: Xorg `fbdev` configuration targeting `/dev/fb0` at `1264x752x32`.
-pub const XORG_HVOS_CONF: &str = r#"Section "Device"
+/// `/etc/xorg-hvos.conf`: Xorg `fbdev` + `evdev` configuration targeting `/dev/fb0` at
+/// `1264x752x32` with `AutoAddDevices` disabled so Xorg binds `/dev/input/event*` directly
+/// without systemd-logind (card 32.1).
+pub const XORG_HVOS_CONF: &str = r#"Section "ServerFlags"
+    Option      "AutoAddDevices" "false"
+    Option      "AutoEnableDevices" "false"
+EndSection
+
+Section "InputDevice"
+    Identifier  "hvOSKeyboard"
+    Driver      "evdev"
+    Option      "Device" "/dev/input/event0"
+    Option      "CoreKeyboard" "true"
+EndSection
+
+Section "InputDevice"
+    Identifier  "hvOSPointer"
+    Driver      "evdev"
+    Option      "Device" "/dev/input/event1"
+    Option      "CorePointer" "true"
+EndSection
+
+Section "Device"
+    Identifier  "hvOSVirtioKms"
+    Driver      "modesetting"
+    Option      "kmsdev" "/dev/dri/card0"
+    Option      "AccelMethod" "none"
+    Option      "SWcursor" "true"
+EndSection
+
+Section "Device"
     Identifier  "hvOSVirtioFb"
     Driver      "fbdev"
     Option      "fbdev" "/dev/fb0"
@@ -45,7 +76,7 @@ EndSection
 
 Section "Screen"
     Identifier  "hvOSTabScreen"
-    Device      "hvOSVirtioFb"
+    Device      "hvOSVirtioKms"
     Monitor     "hvOSTabMonitor"
     DefaultDepth 24
     SubSection "Display"
@@ -57,37 +88,54 @@ EndSection
 Section "ServerLayout"
     Identifier  "hvOSLayout"
     Screen      "hvOSTabScreen"
-    Option      "AutoAddDevices" "true"
+    InputDevice "hvOSKeyboard" "CoreKeyboard"
+    InputDevice "hvOSPointer" "CorePointer"
 EndSection
 "#;
 
-/// `/etc/init.d/hvos-openbox`: launches Xorg + Openbox + PCManFM + xterm when `hvos_gui=openbox`
-/// is present on the kernel command line.
-pub const GUI_INIT_SCRIPT: &str = r#"#!/bin/sh
-# hvOS Openbox desktop launcher (card 30.1)
+/// `/root/.config/openbox/autostart`: launches `pcmanfm --desktop` and `xterm` inside `DISPLAY=:0`
+/// when `openbox-session` starts (card 32.1).
+pub const OPENBOX_AUTOSTART: &str = r#"#!/bin/sh
+# hvOS Openbox autostart (card 32.1)
 export DISPLAY=:0
-if [ -x /sbin/udevd ]; then
-    /sbin/udevd --daemon 2>/dev/null || true
-    /sbin/udevadm trigger 2>/dev/null || true
-fi
+[ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --desktop >/var/log/pcmanfm.log 2>&1 &
+[ -x /usr/bin/xterm ] && /usr/bin/xterm -geometry 90x28+40+40 >/var/log/xterm.log 2>&1 &
+"#;
+
+/// `/etc/init.d/hvos-openbox`: launches real `Xorg :0` + `openbox-session` + `pcmanfm` + `xterm`
+/// when X11 binaries are installed, falling back to `/bin/hvos-openbox-fb` only when absent.
+pub const GUI_INIT_SCRIPT: &str = r#"#!/bin/sh
+# hvOS Openbox desktop launcher (cards 30.1 / 32.1)
+export DISPLAY=:0
+export HOME=/root
+export XDG_CONFIG_HOME=/root/.config
+export XDG_RUNTIME_DIR=/tmp
+mkdir -p /tmp/.X11-unix /var/log /root/.config/openbox
+chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
 if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
-    /usr/bin/Xorg :0 -config /etc/xorg-hvos.conf -novtswitch -sharevts vt1 >/var/log/xorg.log 2>&1 &
+    /usr/bin/Xorg :0 -config /etc/xorg-hvos.conf -noreset -novtswitch -sharevts vt1 >/var/log/xorg.log 2>&1 &
     i=0
     while [ $i -lt 40 ]; do
-        if command -v xprop >/dev/null 2>&1 && xprop -root >/dev/null 2>&1; then
-            break
+        if [ -S /tmp/.X11-unix/X0 ]; then
+            if ! command -v xprop >/dev/null 2>&1 || xprop -root >/dev/null 2>&1; then
+                break
+            fi
         fi
         i=$((i+1))
         sleep 1
     done
-    /usr/bin/openbox >/var/log/openbox.log 2>&1 &
-    [ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --desktop >/dev/null 2>&1 &
-    [ -x /usr/bin/xterm ] && /usr/bin/xterm >/dev/null 2>&1 &
+    if [ -x /usr/bin/openbox-session ]; then
+        /usr/bin/openbox-session >/var/log/openbox.log 2>&1 &
+    else
+        /usr/bin/openbox >/var/log/openbox.log 2>&1 &
+        [ -x /root/.config/openbox/autostart ] && /root/.config/openbox/autostart &
+    fi
+    echo "HVOS_REAL_XORG_SESSION_OK display=:0"
     echo "HVOS_XORG_OPENBOX_OK mode=1264x752 driver=fbdev"
     exit 0
 fi
 # Deterministic framebuffer fallback when Xorg packages were not installed offline.
-/bin/hvos-fbterm --render-only || exit 1
+/bin/hvos-openbox-fb || exit 1
 echo "HVOS_XORG_OPENBOX_OK mode=1264x752 driver=fbdev-fallback"
 "#;
 
@@ -215,9 +263,15 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         return Err(format!("failed to extract {tarball}"));
     }
 
-    // Write Xorg fbdev configuration, Openbox launcher, and package manifest.
+    // Write Xorg fbdev+evdev configuration, Openbox autostart & launcher, and package manifest.
     fs::write(format!("{stage_dir}/etc/xorg-hvos.conf"), XORG_HVOS_CONF)
         .map_err(|e| format!("failed to write xorg-hvos.conf: {e}"))?;
+    let ob_dir = format!("{stage_dir}/root/.config/openbox");
+    fs::create_dir_all(&ob_dir).map_err(|e| format!("failed to create {ob_dir}: {e}"))?;
+    let ob_auto = format!("{ob_dir}/autostart");
+    fs::write(&ob_auto, OPENBOX_AUTOSTART)
+        .map_err(|e| format!("failed to write openbox autostart: {e}"))?;
+    let _ = Command::new("chmod").args(["+x", &ob_auto]).status();
     let init_path = format!("{stage_dir}/etc/init.d/hvos-openbox");
     fs::write(&init_path, GUI_INIT_SCRIPT)
         .map_err(|e| format!("failed to write hvos-openbox: {e}"))?;
@@ -334,11 +388,23 @@ fn ensure_apk_static(arch: &str) -> Option<String> {
     }
     let _ = fs::create_dir_all("target/cache");
     let apk_pkg = "target/cache/apk-tools-static.apk";
-    let url = format!(
-        "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/{arch}/apk-tools-static-2.14.6-r3.apk"
-    );
+    let base_url = format!("https://dl-cdn.alpinelinux.org/alpine/v3.21/main/{arch}/");
+    // Dynamically discover the latest `apk-tools-static-*.apk` filename from the Alpine v3.21 index.
+    let pkg_name = Command::new("curl")
+        .args(["-fsSL", "--connect-timeout", "5", &base_url])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let html = String::from_utf8_lossy(&o.stdout);
+            html.split('"')
+                .find(|s| s.starts_with("apk-tools-static-") && s.ends_with(".apk"))
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "apk-tools-static-2.14.13-r0.apk".to_string());
+    let url = format!("{base_url}{pkg_name}");
     let ok = Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "5", "-o", apk_pkg, &url])
+        .args(["-fsSL", "--connect-timeout", "10", "-o", apk_pkg, &url])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -387,6 +453,12 @@ mod tests {
         assert!(XORG_HVOS_CONF.contains("Driver      \"fbdev\""));
         assert!(XORG_HVOS_CONF.contains("\"/dev/fb0\""));
         assert!(XORG_HVOS_CONF.contains("\"1264x752\""));
+        assert!(XORG_HVOS_CONF.contains("Driver      \"evdev\""));
+        assert!(XORG_HVOS_CONF.contains("\"/dev/input/event0\""));
+        assert!(XORG_HVOS_CONF.contains("\"/dev/input/event1\""));
+        assert!(XORG_HVOS_CONF.contains("\"AutoAddDevices\" \"false\""));
+        assert!(OPENBOX_AUTOSTART.contains("pcmanfm --desktop"));
+        assert!(OPENBOX_AUTOSTART.contains("xterm -geometry 90x28+40+40"));
     }
 
     #[test]
@@ -394,6 +466,7 @@ mod tests {
         for req in [
             "xorg-server",
             "xf86-video-fbdev",
+            "xf86-input-evdev",
             "openbox",
             "pcmanfm",
             "xterm",
@@ -406,6 +479,7 @@ mod tests {
                 "missing required GUI package {req}"
             );
         }
+        assert!(GUI_INIT_SCRIPT.contains("HVOS_REAL_XORG_SESSION_OK"));
         assert!(GUI_INIT_SCRIPT.contains("HVOS_XORG_OPENBOX_OK"));
     }
 

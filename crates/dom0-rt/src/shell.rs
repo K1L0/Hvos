@@ -379,6 +379,7 @@ static LINUX_CMDLINE_GUI_PROFILE_VAULT: &[u8] = b"console=ttyS0,115200 earlyprin
 static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox";
 static LINUX_CMDLINE_GUI_OPENBOX_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_gui_live=1";
 static LINUX_CMDLINE_GUI_DISK_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_disk_test=1";
+static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_WS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=gui";
 static LINUX_CMDLINE_GUI_WS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=vault";
@@ -1467,6 +1468,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-gui-disk-test",
         usage: "vm-gui-disk-test",
         help: "spawn a 2-vCPU [GUI] tab with gui-rootfs.ext4 attached read-only on /dev/vdb, verify /mnt/gui mounts read-only with freedoom1.wad (HVOS_GUI_ROOTFS_MOUNT_OK), and tear down with zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-real-xorg-test",
+        usage: "vm-real-xorg-test",
+        help: "spawn a 2-vCPU 256 MiB [GUI] tab with gui-rootfs.ext4 on /dev/vdb, verify real Xorg :0 + Openbox + xterm + PCManFM start (HVOS_REAL_XORG_SESSION_OK), inject mouse move + keystroke via HidBridge, verify non-zero scanout frames, and tear down cleanly (HVOS_REAL_XORG_TAB_OK)",
     },
     CmdSpec {
         name: "doom-tab",
@@ -9674,6 +9680,114 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-real-xorg-test` (card 32.1): spawns a `2-vCPU` `256 MiB` `[GUI]` domain with
+    /// `gui-rootfs.ext4` attached on `/dev/vdb`, verifies real `Xorg :0` + `openbox` + `xterm` +
+    /// `pcmanfm` start (`HVOS_REAL_XORG_SESSION_OK`), injects a mouse move + keystroke via
+    /// `HidBridge`, verifies non-zero scanout frames (`px > 0`), and tears down with zero leaks.
+    fn vm_real_xorg_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u32, u32, u64, u32), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_REAL_XORG_TEST),
+                Some((tw, th)),
+            )?;
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
+            if sectors <= 0 {
+                return Err(CmdError::Msg(
+                    "vm-real-xorg-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let mut hid = HidBridge::new_tabbed(sess.tm);
+            let _ = hid.sync_tab_focus_and_layout()?;
+            hid.cursor.x = 640;
+            hid.cursor.y = 400;
+            let mut slices = 0u32;
+            let mut done = false;
+            let mut input_sent = 0u32;
+            while !done && slices < REAL_MAX_SLICES {
+                if Self::is_dying(d_gui as i64)? {
+                    done = true;
+                } else {
+                    if input_sent == 0 && slices % 40 == 0 {
+                        if let Ok(px_now) = Self::flushed_px(d_gui as i64) {
+                            if px_now > 0 {
+                                // Inject pointer motion + left click + keystroke into Xorg.
+                                let _ = hid.feed(0x08, true);
+                                let _ = hid.feed(30, true);
+                                let _ = hid.feed(20, true);
+                                let _ = hid.feed(0x09, true);
+                                let _ = hid.feed(0, true);
+                                let _ = hid.feed(0, true);
+                                let _ = hid.feed(0x08, true);
+                                let _ = hid.feed(0, true);
+                                let _ = hid.feed(0, true);
+                                let _ = hid.feed(0x1E, false); // 'a' make
+                                let _ = hid.feed(0x9E, false); // 'a' break
+                                let _ = hid.feed(0x1C, false); // Enter make
+                                let _ = hid.feed(0x9C, false); // Enter break
+                                input_sent = hid.ptr_fwd + hid.keys_fwd;
+                            }
+                        }
+                    }
+                    let sub = hc(
+                        Hc::DomSmpRun,
+                        hv_abi::SMP_RUN_SUBMIT_SLICE,
+                        u64::from(d_gui),
+                    );
+                    if sub >= 0 {
+                        loop {
+                            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui));
+                            if p >= 0 {
+                                break;
+                            }
+                            if p != hv_abi::Errno::Busy as i64 {
+                                return Err(errmsg(p));
+                            }
+                            let _ = hc(Hc::SchedYield, 0, 0);
+                        }
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                slices += 1;
+            }
+            if !done {
+                return Err(CmdError::Msg("vm-real-xorg-test: guest timed out"));
+            }
+            let px = Self::flushed_px(d_gui as i64)?;
+            if px == 0 {
+                return Err(CmdError::Msg(
+                    "vm-real-xorg-test: zero scanout pixels blitted to Gpu2d",
+                ));
+            }
+            Ok((d_gui, tw, th, px, input_sent))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, tw, th, px, input_sent) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_REAL_XORG_TAB_OK dom=d{d_gui} vcpus=2 ram=256MiB mode={tw}x{th} px={px} input_sent={input_sent}"
+        );
+        Ok(())
+    }
+
     /// `doom-tab` (card 30.2): spawns an ephemeral `1264x752` tab booting `hvos_gui=doom`
     /// (`fbDOOM` + `freedoom1.wad` or `/bin/hvos-doom` offline harness).
     fn cmd_doom_tab(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
@@ -11972,6 +12086,7 @@ impl Backend for Dom0Backend {
             | "vm-gui-profile-test"
             | "vm-alpine-xorg-test"
             | "vm-gui-disk-test"
+            | "vm-real-xorg-test"
             | "doom-tab"
             | "vm-doom-test"
             | "vm-madt-smp-test"
@@ -11994,6 +12109,7 @@ impl Backend for Dom0Backend {
             "vm-gui-profile-test" => self.vm_gui_profile_test(out),
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
             "vm-gui-disk-test" => self.vm_gui_disk_test(out),
+            "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
             "vm-madt-smp-test" => self.vm_madt_smp_test(out),

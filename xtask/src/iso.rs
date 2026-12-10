@@ -160,21 +160,21 @@ pub fn run(args: &[String]) -> i32 {
         if let Err(e) = build_alpine_guest_inner() {
             eprintln!("warning: alpine rootfs not built: {e}");
         }
-        // Card 30.1 / 32.0: auto-build `gui-rootfs.ext4` if missing and stage it into the ISO.
+        // Card 30.1 / 32.0: auto-build `gui-rootfs.ext4` if missing (attached by QEMU as read-only
+        // secondary `virtio-blk` `/dev/vdb`); only copy into ISO when `--gui-rootfs` is explicit.
         if gui_rootfs.is_none() && !Path::new(crate::alpine_gui::GUI_ROOTFS_OUT).exists() {
             if let Err(e) = crate::alpine_gui::ensure_gui_rootfs() {
                 eprintln!("warning: gui-rootfs.ext4 not built: {e}");
             }
         }
-        let gui_src = gui_rootfs
-            .as_deref()
-            .unwrap_or(crate::alpine_gui::GUI_ROOTFS_OUT);
-        if Path::new(gui_src).exists() {
-            if let Err(e) = copy_or_fail(gui_src, &format!("{ISO_ROOT}/boot/gui-rootfs.ext4")) {
-                eprintln!("error: {e}");
-                return 1;
+        if let Some(gui_src) = gui_rootfs.as_deref() {
+            if Path::new(gui_src).exists() {
+                if let Err(e) = copy_or_fail(gui_src, &format!("{ISO_ROOT}/boot/gui-rootfs.ext4")) {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+                eprintln!("iso: staged {gui_src} -> boot/gui-rootfs.ext4");
             }
-            eprintln!("iso: staged {gui_src} -> boot/gui-rootfs.ext4");
         }
     }
     // ---- Build and bundle the dom0 runtime as a Limine module ----
@@ -1621,19 +1621,34 @@ mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 # Card 32.0: when read-only gui-rootfs.ext4 (/dev/vdb) is attached, mount it at /mnt/gui and
 # expose binaries, libraries, /usr/share, and /etc entries seamlessly inside the guest.
 if [ -b /dev/vdb ]; then
-  mkdir -p /mnt/gui
+  mkdir -p /mnt/gui /var /run 2>/dev/null || true
+  mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+  mount -t tmpfs tmpfs /var 2>/dev/null || true
+  mount -t tmpfs tmpfs /run 2>/dev/null || true
   if mount -t ext4 -o ro /dev/vdb /mnt/gui 2>/dev/null; then
     export PATH="$PATH:/mnt/gui/usr/bin:/mnt/gui/bin"
     export LD_LIBRARY_PATH="/mnt/gui/usr/lib:/mnt/gui/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    mkdir -p /lib /usr/bin /usr/share /etc/init.d 2>/dev/null || true
+    export HOME=/root
+    export XDG_CONFIG_HOME=/root/.config
+    export XDG_RUNTIME_DIR=/tmp
+    mkdir -p /lib /usr/bin /usr/share /etc/init.d /root/.config /var/log /tmp/.X11-unix /run 2>/dev/null || true
+    chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
+    [ -e /etc/passwd ] || echo "root:x:0:0:root:/root:/bin/sh" >/etc/passwd 2>/dev/null || true
+    [ -e /etc/group ] || echo "root:x:0:root" >/etc/group 2>/dev/null || true
     [ -e /mnt/gui/lib/ld-musl-x86_64.so.1 ] && [ ! -e /lib/ld-musl-x86_64.so.1 ] && ln -sf /mnt/gui/lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1 2>/dev/null || true
-    for b in Xorg openbox xterm pcmanfm dillo fbdoom xprop; do
+    [ -d /mnt/gui/usr/lib ] && [ ! -e /usr/lib ] && ln -sf /mnt/gui/usr/lib /usr/lib 2>/dev/null || true
+    [ -d /mnt/gui/usr/libexec ] && [ ! -e /usr/libexec ] && ln -sf /mnt/gui/usr/libexec /usr/libexec 2>/dev/null || true
+    [ -d /mnt/gui/usr/sbin ] && [ ! -e /usr/sbin ] && ln -sf /mnt/gui/usr/sbin /usr/sbin 2>/dev/null || true
+    for b in Xorg openbox openbox-session xterm pcmanfm dillo fbdoom xprop xkbcomp; do
       [ -e "/mnt/gui/usr/bin/$b" ] && [ ! -e "/usr/bin/$b" ] && ln -sf "/mnt/gui/usr/bin/$b" "/usr/bin/$b" 2>/dev/null || true
     done
-    for d in doom X11 fonts openbox; do
+    for d in doom X11 fonts openbox glib-2.0 icons mime pixmaps terminfo; do
       [ -d "/mnt/gui/usr/share/$d" ] && [ ! -e "/usr/share/$d" ] && ln -sf "/mnt/gui/usr/share/$d" "/usr/share/$d" 2>/dev/null || true
     done
-    [ -e /mnt/gui/etc/xorg-hvos.conf ] && [ ! -e /etc/xorg-hvos.conf ] && ln -sf /mnt/gui/etc/xorg-hvos.conf /etc/xorg-hvos.conf 2>/dev/null || true
+    for e in xorg-hvos.conf xdg fonts X11; do
+      [ -e "/mnt/gui/etc/$e" ] && [ ! -e "/etc/$e" ] && ln -sf "/mnt/gui/etc/$e" "/etc/$e" 2>/dev/null || true
+    done
+    [ -d /mnt/gui/root/.config/openbox ] && [ ! -e /root/.config/openbox ] && ln -sf /mnt/gui/root/.config/openbox /root/.config/openbox 2>/dev/null || true
     for s in hvos-openbox hvos-doom; do
       [ -e "/mnt/gui/etc/init.d/$s" ] && [ ! -e "/etc/init.d/$s" ] && ln -sf "/mnt/gui/etc/init.d/$s" "/etc/init.d/$s" 2>/dev/null || true
     done
@@ -1850,34 +1865,99 @@ case " $(cat /proc/cmdline) " in
     exec poweroff -f
     ;;
   *" hvos_gui=openbox "*)
-    # Card 30.1 / 30.4b: Xorg fbdev + Openbox desktop entrypoint (or graphical fbdev desktop).
+    # Card 30.1 / 32.1: real Xorg :0 + Openbox + xterm + PCManFM session via /mnt/gui,
+    # keeping /bin/hvos-openbox-fb only as an offline fallback when X11 binaries are absent.
     fb_sz="1264,752"
     if [ -r /sys/class/graphics/fb0/virtual_size ]; then
       fb_sz=$(cat /sys/class/graphics/fb0/virtual_size)
     fi
     gui_live=0
+    gui_xorg_test=0
     case " $(cat /proc/cmdline) " in
       *" hvos_gui_live=1 "*) gui_live=1 ;;
     esac
-    if [ -x /etc/init.d/hvos-openbox ]; then
-      /etc/init.d/hvos-openbox || { echo HVOS_XORG_OPENBOX_FAIL; exec sleep 3600; }
-      [ $gui_live -eq 1 ] && exec sleep 3600
-      exec poweroff -f
-    fi
+    case " $(cat /proc/cmdline) " in
+      *" hvos_real_xorg_test=1 "*) gui_xorg_test=1 ;;
+    esac
     if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
       export DISPLAY=:0
-      /usr/bin/Xorg :0 -config /etc/xorg-hvos.conf -novtswitch -sharevts vt1 >/tmp/xorg.log 2>&1 &
+      export HOME=/root
+      export XDG_CONFIG_HOME=/root/.config
+      export XDG_RUNTIME_DIR=/tmp
+      mkdir -p /tmp/.X11-unix /var/log
+      chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
+      /usr/bin/Xorg :0 -config /etc/xorg-hvos.conf -noreset -novtswitch -sharevts -logverbose 6 vt1 >/var/log/xorg.log 2>&1 &
+      xorg_pid=$!
       i=0
-      while [ $i -lt 30 ]; do
-        if command -v xprop >/dev/null 2>&1 && xprop -root >/dev/null 2>&1; then break; fi
+      ready=0
+      while [ $i -lt 20 ]; do
+        if [ -S /tmp/.X11-unix/X0 ]; then
+          if ! command -v xprop >/dev/null 2>&1 || xprop -root >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+        fi
+        if ! kill -0 "$xorg_pid" 2>/dev/null; then
+          break
+        fi
         i=$((i+1)); sleep 1
       done
-      /usr/bin/openbox >/tmp/openbox.log 2>&1 &
-      [ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --desktop >/dev/null 2>&1 &
-      [ -x /usr/bin/xterm ] && /usr/bin/xterm >/dev/null 2>&1 &
+      if [ $ready -ne 1 ]; then
+        echo HVOS_REAL_XORG_FAIL
+        ls -la /dev/fb0 /dev/dri/card0 /dev/tty0 /dev/tty1 /dev/input/event* 2>&1 || true
+        tail -40 /var/log/Xorg.0.log 2>/dev/null || true
+        exec poweroff -f
+      fi
+      if [ -x /usr/bin/openbox-session ]; then
+        /usr/bin/openbox-session >/var/log/openbox.log 2>&1 &
+      else
+        /usr/bin/openbox >/var/log/openbox.log 2>&1 &
+      fi
+      if [ $gui_xorg_test -eq 1 ]; then
+        # Wait up to 15s for Openbox + autostart (xterm, pcmanfm) to launch and paint on DISPLAY=:0.
+        ob_ok=0; xterm_ok=0; fm_ok=0
+        j=0
+        while [ $j -lt 15 ]; do
+          for p in /proc/[0-9]*/comm; do
+            c=$(cat "$p" 2>/dev/null || true)
+            case "$c" in
+              openbox) ob_ok=1 ;;
+              xterm) xterm_ok=1 ;;
+              pcmanfm) fm_ok=1 ;;
+            esac
+          done
+          if [ $ob_ok -eq 1 ] && [ $xterm_ok -eq 1 ] && [ $fm_ok -eq 1 ]; then
+            break
+          fi
+          if [ $j -eq 2 ] && [ $xterm_ok -eq 0 ] && [ -x /root/.config/openbox/autostart ]; then
+            /root/.config/openbox/autostart >/var/log/autostart.log 2>&1 &
+          fi
+          j=$((j+1)); sleep 1
+        done
+        if [ $ob_ok -ne 1 ] || [ $xterm_ok -ne 1 ] || [ $fm_ok -ne 1 ]; then
+          echo "HVOS_REAL_XORG_FAIL ob=$ob_ok xterm=$xterm_ok pcmanfm=$fm_ok"
+          tail -15 /var/log/openbox.log /var/log/autostart.log /var/log/xterm.log /var/log/pcmanfm.log 2>/dev/null || true
+          exec poweroff -f
+        fi
+        echo "HVOS_REAL_XORG_SESSION_OK display=:0 ob=$ob_ok xterm=$xterm_ok pcmanfm=$fm_ok"
+        echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=modesetting"
+        # Stay up briefly so dom0 HidBridge can inject pointer + keystroke events into Xorg.
+        sleep 2
+        kill "$xorg_pid" 2>/dev/null || true
+        sync
+        exec poweroff -f
+      fi
+      echo "HVOS_REAL_XORG_SESSION_OK display=:0"
       echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=fbdev"
       [ $gui_live -eq 1 ] && wait
+      sleep 1
+      kill "$xorg_pid" 2>/dev/null || true
+      sync
       exec poweroff -f
+    fi
+    if [ $gui_xorg_test -eq 1 ]; then
+      echo "HVOS_REAL_XORG_FAIL missing=/usr/bin/Xorg"
+      exec sleep 3600
     fi
     if [ $gui_live -eq 1 ]; then
       exec /bin/hvos-openbox-fb --live
@@ -2283,6 +2363,16 @@ CONFIG_64BIT=y
 CONFIG_PRINTK=y
 CONFIG_EARLY_PRINTK=y\nCONFIG_X86_VERBOSE_BOOTUP=y
 CONFIG_TTY=y
+CONFIG_VT=y
+CONFIG_VT_CONSOLE=y
+CONFIG_UNIX=y
+CONFIG_SYSVIPC=y
+CONFIG_EPOLL=y
+CONFIG_EVENTFD=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_INOTIFY_USER=y
+CONFIG_FUTEX=y
 CONFIG_SERIAL_8250=y
 CONFIG_SERIAL_8250_CONSOLE=y
 CONFIG_ACPI=y
@@ -3361,7 +3451,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
             "-b",
             "4096",
             "-N",
-            "64",
+            "256",
             "-m",
             "0",
             "-L",
