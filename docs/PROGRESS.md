@@ -272,3 +272,12 @@
 | 32.2 | Real playable fbDOOM (freedoom1.wad) engine & input | done | gate-32.2 PASS (KVM -smp 4 -m 1536M, 26s) + gate-32.1 PASS (38s); static fbDOOM ELF (Linux evdev /dev/input/event0 WASD/arrows/Ctrl/Space/Enter/Esc + FBIOPAN_DISPLAY flush) + real 28 MiB Freedoom Phase 1 IWAD (/usr/share/doom/freedoom1.wad) staged in 512 MiB gui-rootfs.ext4, Ctrl+Shift+D/doom-tab + vm-real-doom-test -> HVOS_REAL_DOOM_WAD_OK bytes=28795076 + Auto-scaling 3 (960x600) + HVOS_REAL_DOOM_TAB_OK dom=d2 px_before=576000 px_after=40896000 input_sent=10 nvme_flushes=0, Ctrl+W close, free=370673 before/after | card: docs/cards/32.2.md |
 | 32.3 | Per-tab profile selector (tab-open <zone> [cli\|xorg\|doom]) & multi-app gate | done | gate-32.3 PASS (KVM -smp 4 -m 1536M + 280 MiB NVMe, 51s) + gate-32.2 PASS (27s); TabProfile (Cli/Xorg/Doom) + TrustZone::default_profile + tab-open <zone> [cli\|xorg\|doom] + TabSession::tab_open_profile + vm-alpine-desktop --apps-test -> [sec-audit] deny dom=3 op=44 cap=0x4, HVOS_GUI_WS_VAULT_AIRGAP_OK (dropped=2), HVOS_REAL_DOOM_WAD_OK (28.8 MiB), HVOS_REAL_XORG_SESSION_OK (ob=1 xterm=1 pcmanfm=1), Ctrl+W disp_nvme=0, nvme_flushed=2, HVOS_REAL_APPS_WORKSTATION_OK px=(603786,29248000) clip_bytes=19, free=370647 before/after | card: docs/cards/32.3.md |
 | 32.4 | Batch 32 docs, docs/BOOK.md Chapter 18 & parallel regression | done | gate-32.4 PASS (KVM, 125s): p310, p311, p312, p313, p320, p321, p322, p323 parallel pass with zero leaked frames; BOOK.md Chapter 18 (v2.3.0), README, USAGE, ABI updated; Batch 32 complete | card: docs/cards/32.4.md |
+
+## Batch 33 - VirtIO-Sound PCM Audio (virtio-snd)
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 33.0 | virtio-snd PCI device (00:08.0, 1AF4:1019) & control/event/tx virtqueues | todo | card: docs/cards/33.0.md |
+| 33.1 | PCM stream negotiation (48 kHz S16LE stereo) & zero-copy TX ring drain | todo | card: docs/cards/33.1.md |
+| 33.2 | Host audio sink bridge (Intel HDA/AC97 + QEMU audiodev) & guest ALSA config | todo | card: docs/cards/33.2.md |
+| 33.3 | aplay + fbDOOM live audio playback gate (vm-audio-test, removing -nosound) | todo | card: docs/cards/33.3.md |
+| 33.4 | Batch 33 docs, docs/BOOK.md Chapter 19 & parallel regression | todo | card: docs/cards/33.4.md |
