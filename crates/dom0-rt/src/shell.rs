@@ -371,6 +371,7 @@ static LINUX_CMDLINE_SYSNET_TEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprin
 static LINUX_CMDLINE_GUI_PROFILE_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=gui";
 static LINUX_CMDLINE_GUI_PROFILE_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=vault";
 static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox";
+static LINUX_CMDLINE_GUI_OPENBOX_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_gui_live=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_WS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=gui";
 static LINUX_CMDLINE_GUI_WS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=vault";
@@ -4885,18 +4886,22 @@ impl Dom0Backend {
         } else {
             Self::set_focus(u64::from(FOCUS_NONE))?;
         }
+        let (_, _, full_w, full_h) = tm.tabbed_rect();
         for slot in 0..super::tabs::MAX_TABS {
             if let (Some(tab), Some((rect, border, visible))) =
                 (tm.tab(slot), tm.compute_viewport(slot))
             {
-                if visible {
-                    let _ = hc3(
-                        Hc::DomGpuMode,
-                        u64::from(tab.dom_id),
-                        u64::from(rect.2),
-                        u64::from(rect.3),
-                    );
-                }
+                let (gw, gh) = if visible {
+                    (rect.2, rect.3)
+                } else {
+                    (full_w, full_h)
+                };
+                let _ = hc3(
+                    Hc::DomGpuMode,
+                    u64::from(tab.dom_id),
+                    u64::from(gw),
+                    u64::from(gh),
+                );
                 Self::set_viewport_vis(tab.dom_id as i64, rect, border, visible)?;
             }
         }
@@ -7026,7 +7031,7 @@ impl Dom0Backend {
             let (_i1, d1, _p1) = sess.tab_open_custom(
                 TrustZone::GuiWork,
                 true,
-                Some(LINUX_CMDLINE_GUI_OPENBOX),
+                Some(LINUX_CMDLINE_GUI_OPENBOX_LIVE),
                 tab_mode,
             )?;
             let (_i2, d2, _p2) =

@@ -231,14 +231,37 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     )
     .map_err(|e| format!("failed to write package manifest: {e}"))?;
 
-    // If host `apk` is available, attempt root-staged package installation (best-effort when offline).
-    if Command::new("apk").arg("--version").output().is_ok() {
-        let mut cmd = Command::new("apk");
-        cmd.args(["--root", &stage_dir, "--initdb", "--no-scripts", "add"]);
+    // Acquire or reuse `apk.static` (or host `apk`) to fetch & extract real Alpine x86_64 APKs
+    // (`xorg-server`, `xf86-video-fbdev`, `openbox`, `pcmanfm`, `xterm`, `dillo`, `ttf-dejavu`,
+    // `eudev`, `xprop`) when running on a networked host (e.g. WSL2 Ubuntu without system `apk`).
+    if let Some(apk) = ensure_apk_static(&opts.arch) {
+        let mut cmd = Command::new(&apk);
+        cmd.args([
+            "--root",
+            &stage_dir,
+            "--arch",
+            &opts.arch,
+            "--initdb",
+            "--allow-untrusted",
+            "--no-scripts",
+            "--repository",
+            "https://dl-cdn.alpinelinux.org/alpine/v3.21/main",
+            "--repository",
+            "https://dl-cdn.alpinelinux.org/alpine/v3.21/community",
+            "add",
+        ]);
         for pkg in GUI_PKGS {
             cmd.arg(pkg);
         }
-        let _ = cmd.status();
+        if let Ok(s) = cmd.status()
+            && s.success()
+        {
+            println!("build-alpine-gui: installed Alpine X11/Openbox packages via {apk}");
+        } else {
+            eprintln!(
+                "build-alpine-gui: offline or apk fetch skipped; fbdev desktop fallback active"
+            );
+        }
     }
 
     // Build deterministic ext4 image (`256 MiB`) populated from `stage_dir`.
@@ -272,6 +295,46 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         .map_err(|e| format!("rename {tmp_img} -> {GUI_ROOTFS_OUT}: {e}"))?;
     let _ = fs::remove_dir_all(&stage_dir);
     Ok(())
+}
+
+/// Returns a path to a runnable `apk` / `apk.static` binary (preferring host `apk`, then cached
+/// `target/cache/apk.static`, then downloading `apk-tools-static` from Alpine v3.21 when online).
+fn ensure_apk_static(arch: &str) -> Option<String> {
+    if Command::new("apk").arg("--version").output().is_ok() {
+        return Some("apk".to_string());
+    }
+    let cached = "target/cache/apk.static";
+    if Path::new(cached).exists() {
+        return Some(cached.to_string());
+    }
+    let _ = fs::create_dir_all("target/cache");
+    let apk_pkg = "target/cache/apk-tools-static.apk";
+    let url = format!(
+        "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/{arch}/apk-tools-static-2.14.6-r3.apk"
+    );
+    let ok = Command::new("curl")
+        .args(["-fsSL", "--connect-timeout", "5", "-o", apk_pkg, &url])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    let tmp = "target/cache/apk-static-extract";
+    let _ = fs::remove_dir_all(tmp);
+    let _ = fs::create_dir_all(tmp);
+    let extracted = Command::new("tar")
+        .args(["-xzf", apk_pkg, "-C", tmp, "sbin/apk.static"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if extracted && fs::copy(format!("{tmp}/sbin/apk.static"), cached).is_ok() {
+        let _ = Command::new("chmod").args(["+x", cached]).status();
+        let _ = fs::remove_dir_all(tmp);
+        return Some(cached.to_string());
+    }
+    let _ = fs::remove_dir_all(tmp);
+    None
 }
 
 #[cfg(test)]

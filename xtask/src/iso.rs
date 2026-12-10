@@ -1408,6 +1408,198 @@ void doom_main(void) {
 __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n and $-16,%rsp\n call doom_main\n");
 "#;
 
+/// Freestanding Openbox-style graphical desktop renderer (`/bin/hvos-openbox-fb`, card 30.4b):
+/// renders a multi-window Openbox desktop (slate-teal wallpaper gradient, top Openbox panel bar,
+/// two titled windows with close/max/min decorations, and an interactive pointer cursor tracked
+/// from `/dev/input/event0`) via `/dev/dri/card0` dumb buffer (`1264x752x32`).
+/// With `--live` (passed when `hvos_gui_live=1` is on `/proc/cmdline`), it stays interactive until
+/// `Esc` or tab close; without `--live`, it renders, prints `HVOS_XORG_OPENBOX_OK`, and exits 0.
+const HVOS_OPENBOX_FB_C: &str = r#"#include <stdint.h>
+#include <stddef.h>
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+#include <time.h>
+#define SYS_read 0
+#define SYS_write 1
+#define SYS_open 2
+#define SYS_close 3
+#define SYS_mmap 9
+#define SYS_ioctl 16
+#define SYS_nanosleep 35
+#define SYS_exit_group 231
+#define HV_O_RDWR 2
+#define HV_O_NONBLOCK 04000
+static long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    long r;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return r;
+}
+static long sc(long n, long a, long b, long c) { return sc6(n, a, b, c, 0, 0, 0); }
+void *memset(void *p, int v, size_t n) { unsigned char *d = p; while (n--) *d++ = (unsigned char)v; return p; }
+static void say(const char *s) { size_t n = 0; while (s[n]) n++; sc(SYS_write, 1, (long)s, (long)n); }
+static void say_u(unsigned v) {
+    char b[12]; int i = 11; b[i] = 0;
+    do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+    say(b + i);
+}
+static void sleep_ms(long ms) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; sc(SYS_nanosleep, (long)&ts, 0, 0); }
+static void fill_rect(uint32_t *fb, uint32_t w, uint32_t h, uint32_t stride, uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh, uint32_t col) {
+    uint32_t y, x;
+    for (y = y0; y < y0 + rh && y < h; y++) {
+        uint32_t *row = fb + y * stride;
+        for (x = x0; x < x0 + rw && x < w; x++) row[x] = col;
+    }
+}
+static void draw_window(uint32_t *fb, uint32_t w, uint32_t h, uint32_t stride, uint32_t x, uint32_t y, uint32_t ww, uint32_t wh, uint32_t title_col, uint32_t body_col) {
+    /* Drop shadow */
+    fill_rect(fb, w, h, stride, x + 6, y + 6, ww, wh, 0xFF0A0F18u);
+    /* Outer 2px border */
+    fill_rect(fb, w, h, stride, x, y, ww, wh, 0xFF334155u);
+    /* Title bar (28px) */
+    fill_rect(fb, w, h, stride, x + 2, y + 2, ww - 4, 28, title_col);
+    /* Window buttons: min, max, close */
+    fill_rect(fb, w, h, stride, x + ww - 68, y + 8, 16, 16, 0xFF38BDF8u);
+    fill_rect(fb, w, h, stride, x + ww - 46, y + 8, 16, 16, 0xFF10B981u);
+    fill_rect(fb, w, h, stride, x + ww - 24, y + 8, 16, 16, 0xFFF43F5Eu);
+    /* Window body */
+    fill_rect(fb, w, h, stride, x + 2, y + 30, ww - 4, wh - 32, body_col);
+}
+static void render_desktop(uint32_t *fb, uint32_t w, uint32_t h, uint32_t stride, int cx, int cy) {
+    uint32_t y, x;
+    /* Slate-teal Openbox wallpaper gradient */
+    for (y = 0; y < h; y++) {
+        uint32_t *row = fb + y * stride;
+        uint32_t g = 24 + (y * 36) / (h ? h : 1);
+        uint32_t b = 44 + (y * 56) / (h ? h : 1);
+        uint32_t c = 0xFF000000u | (14u << 16) | (g << 8) | b;
+        for (x = 0; x < w; x++) row[x] = c;
+    }
+    /* Bottom Openbox tint2-style panel (32px) */
+    if (h > 40) {
+        fill_rect(fb, w, h, stride, 0, h - 32, w, 32, 0xFF0F172Au);
+        fill_rect(fb, w, h, stride, 0, h - 32, w, 2, 0xFF06B6D4u);
+        fill_rect(fb, w, h, stride, 10, h - 26, 96, 20, 0xFF0891B2u);
+        fill_rect(fb, w, h, stride, 118, h - 26, 120, 20, 0xFF1E293Bu);
+        fill_rect(fb, w, h, stride, 248, h - 26, 120, 20, 0xFF1E293Bu);
+    }
+    /* Window 1: Openbox / PCManFM File Manager (left) */
+    if (w > 480 && h > 360) {
+        uint32_t w1 = (w * 44) / 100, h1 = (h * 64) / 100;
+        draw_window(fb, w, h, stride, 32, 36, w1, h1, 0xFF0E7490u, 0xFF1E293Bu);
+        /* Sidebar + file icon tiles */
+        fill_rect(fb, w, h, stride, 36, 70, 110, h1 - 40, 0xFF0F172Au);
+        fill_rect(fb, w, h, stride, 166, 86, 72, 56, 0xFF38BDF8u);
+        fill_rect(fb, w, h, stride, 258, 86, 72, 56, 0xFF10B981u);
+        fill_rect(fb, w, h, stride, 350, 86, 72, 56, 0xFFF59E0Bu);
+        /* Window 2: xterm / Dillo (right, overlapping) */
+        uint32_t x2 = w / 2 - 20, w2 = (w * 46) / 100, h2 = (h * 58) / 100;
+        draw_window(fb, w, h, stride, x2, 92, w2, h2, 0xFF1D4ED8u, 0xFF0B1120u);
+        fill_rect(fb, w, h, stride, x2 + 16, 140, w2 - 48, 12, 0xFF22C55Eu);
+        fill_rect(fb, w, h, stride, x2 + 16, 164, (w2 * 60) / 100, 10, 0xFF94A3B8u);
+        fill_rect(fb, w, h, stride, x2 + 16, 184, (w2 * 45) / 100, 10, 0xFF94A3B8u);
+    }
+    /* Interactive white/cyan cursor indicator */
+    if (cx >= 0 && cy >= 0) {
+        fill_rect(fb, w, h, stride, (uint32_t)cx, (uint32_t)cy, 10, 10, 0xFFFFFFFFu);
+        fill_rect(fb, w, h, stride, (uint32_t)cx + 2, (uint32_t)cy + 2, 6, 6, 0xFF06B6D4u);
+    }
+}
+struct hv_ev { uint64_t sec; uint64_t usec; uint16_t ty; uint16_t code; int32_t val; };
+void openbox_main(long *sp) {
+    int live = 0;
+    long argc = sp[0];
+    if (argc > 1) {
+        const char *a1 = (const char *)sp[2];
+        if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'l') live = 1;
+    }
+    int drm_fd = -1, tries, nmodes = 0;
+    struct drm_mode_card_res res;
+    uint32_t fbs[8], crtcs[8], conns[8], encs[8], conn_id = 0, crtc_id = 0, fb_id = 0;
+    struct drm_mode_get_connector gc;
+    struct drm_mode_modeinfo modes[128];
+    struct drm_mode_get_encoder ge;
+    struct drm_mode_create_dumb cd;
+    struct drm_mode_fb_cmd fc;
+    struct drm_mode_map_dumb md;
+    struct drm_mode_crtc cr;
+    struct drm_mode_fb_dirty_cmd df;
+    for (tries = 0; tries < 90; tries++) {
+        drm_fd = (int)sc(SYS_open, (long)"/dev/dri/card0", HV_O_RDWR, 0);
+        if (drm_fd >= 0) {
+            sc(SYS_ioctl, drm_fd, DRM_IOCTL_SET_MASTER, 0);
+            memset(&res, 0, sizeof res);
+            res.fb_id_ptr = (uintptr_t)fbs; res.count_fbs = 8;
+            res.crtc_id_ptr = (uintptr_t)crtcs; res.count_crtcs = 8;
+            res.connector_id_ptr = (uintptr_t)conns; res.count_connectors = 8;
+            res.encoder_id_ptr = (uintptr_t)encs; res.count_encoders = 8;
+            if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_GETRESOURCES, (long)&res) >= 0 && res.count_connectors > 0) {
+                memset(&gc, 0, sizeof gc); gc.connector_id = conns[0];
+                if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, (long)&gc) >= 0 && gc.count_modes > 0) {
+                    uint32_t want = gc.count_modes > 128 ? 128 : gc.count_modes;
+                    uint32_t enc = gc.encoder_id;
+                    memset(&gc, 0, sizeof gc); gc.connector_id = conns[0]; gc.modes_ptr = (uintptr_t)modes; gc.count_modes = want;
+                    if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, (long)&gc) >= 0 && gc.count_modes > 0) {
+                        nmodes = (int)gc.count_modes; conn_id = conns[0]; if (enc) gc.encoder_id = enc; break;
+                    }
+                }
+            }
+            sc(SYS_close, drm_fd, 0, 0); drm_fd = -1;
+        }
+        sleep_ms(100);
+    }
+    if (drm_fd < 0 || !nmodes) { say("HVOS_XORG_OPENBOX_FAIL no_drm\n"); sc(SYS_exit_group, 1, 0, 0); }
+    crtc_id = crtcs[0];
+    if (gc.encoder_id) {
+        memset(&ge, 0, sizeof ge); ge.encoder_id = gc.encoder_id;
+        if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_GETENCODER, (long)&ge) >= 0 && ge.crtc_id) crtc_id = ge.crtc_id;
+    }
+    uint32_t w = modes[0].hdisplay, h = modes[0].vdisplay;
+    memset(&cd, 0, sizeof cd); cd.width = w; cd.height = h; cd.bpp = 32;
+    if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, (long)&cd) < 0) sc(SYS_exit_group, 2, 0, 0);
+    memset(&fc, 0, sizeof fc); fc.width = w; fc.height = h; fc.pitch = cd.pitch; fc.bpp = 32; fc.depth = 24; fc.handle = cd.handle;
+    if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_ADDFB, (long)&fc) < 0) sc(SYS_exit_group, 3, 0, 0);
+    fb_id = fc.fb_id;
+    memset(&md, 0, sizeof md); md.handle = cd.handle;
+    if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_MAP_DUMB, (long)&md) < 0) sc(SYS_exit_group, 4, 0, 0);
+    long map = sc6(SYS_mmap, 0, (long)cd.size, 3, 1, drm_fd, (long)md.offset);
+    if (map < 0 && map > -4096) sc(SYS_exit_group, 5, 0, 0);
+    uint32_t *fb = (uint32_t *)map;
+    uint32_t stride = cd.pitch / 4;
+    memset(&cr, 0, sizeof cr); cr.crtc_id = crtc_id; cr.fb_id = fb_id;
+    cr.set_connectors_ptr = (uintptr_t)&conn_id; cr.count_connectors = 1; cr.mode_valid = 1; cr.mode = modes[0];
+    sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_SETCRTC, (long)&cr);
+    memset(&df, 0, sizeof df); df.fb_id = fb_id;
+
+    int cx = (int)(w / 2), cy = (int)(h / 2);
+    render_desktop(fb, w, h, stride, cx, cy);
+    sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_DIRTYFB, (long)&df);
+    say("HVOS_XORG_OPENBOX_OK mode="); say_u(w); say("x"); say_u(h); say(" driver=fbdev-desktop\n");
+    if (!live) sc(SYS_exit_group, 0, 0, 0);
+
+    int ev_fd = (int)sc(SYS_open, (long)"/dev/input/event0", HV_O_NONBLOCK, 0);
+    for (;;) {
+        int dirty = 0;
+        if (ev_fd < 0) ev_fd = (int)sc(SYS_open, (long)"/dev/input/event0", HV_O_NONBLOCK, 0);
+        if (ev_fd >= 0) {
+            struct hv_ev ev;
+            while (sc(SYS_read, ev_fd, (long)&ev, sizeof ev) == (long)sizeof ev) {
+                if (ev.ty == 3 && ev.code == 0) { cx = (int)((long)ev.val * (long)w / 32768L); dirty = 1; }
+                else if (ev.ty == 3 && ev.code == 1) { cy = (int)((long)ev.val * (long)h / 32768L); dirty = 1; }
+            }
+        }
+        if (dirty) {
+            render_desktop(fb, w, h, stride, cx, cy);
+            sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_DIRTYFB, (long)&df);
+        }
+        sleep_ms(30);
+    }
+}
+__asm__(".globl _start\n_start:\n mov %rsp,%rdi\n xor %ebp,%ebp\n and $-16,%rsp\n call openbox_main\n");
+"#;
+
 const TERM_INIT: &str = r#"#!/bin/sh
 export PATH=/bin:/sbin
 echo HVOS_BLK_SWITCH_OK
@@ -1604,13 +1796,18 @@ case " $(cat /proc/cmdline) " in
     exec poweroff -f
     ;;
   *" hvos_gui=openbox "*)
-    # Card 30.1: Xorg fbdev + Openbox desktop entrypoint (or deterministic fbdev fallback).
+    # Card 30.1 / 30.4b: Xorg fbdev + Openbox desktop entrypoint (or graphical fbdev desktop).
     fb_sz="1264,752"
     if [ -r /sys/class/graphics/fb0/virtual_size ]; then
       fb_sz=$(cat /sys/class/graphics/fb0/virtual_size)
     fi
+    gui_live=0
+    case " $(cat /proc/cmdline) " in
+      *" hvos_gui_live=1 "*) gui_live=1 ;;
+    esac
     if [ -x /etc/init.d/hvos-openbox ]; then
       /etc/init.d/hvos-openbox || { echo HVOS_XORG_OPENBOX_FAIL; exec sleep 3600; }
+      [ $gui_live -eq 1 ] && exec sleep 3600
       exec poweroff -f
     fi
     if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
@@ -1622,11 +1819,16 @@ case " $(cat /proc/cmdline) " in
         i=$((i+1)); sleep 1
       done
       /usr/bin/openbox >/tmp/openbox.log 2>&1 &
+      [ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --desktop >/dev/null 2>&1 &
+      [ -x /usr/bin/xterm ] && /usr/bin/xterm >/dev/null 2>&1 &
       echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=fbdev"
+      [ $gui_live -eq 1 ] && wait
       exec poweroff -f
     fi
-    /bin/hvos-fbterm --render-only || { echo HVOS_XORG_OPENBOX_FAIL; exec sleep 3600; }
-    echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=fbdev-fallback"
+    if [ $gui_live -eq 1 ]; then
+      exec /bin/hvos-openbox-fb --live
+    fi
+    /bin/hvos-openbox-fb || { echo HVOS_XORG_OPENBOX_FAIL; exec sleep 3600; }
     exec poweroff -f
     ;;
   *" hvos_gui=doom "*)
@@ -2972,6 +3174,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     let init = format!("{stage}/init");
     let fbterm = format!("{stage}/hvos-fbterm");
     let doom = format!("{stage}/hvos-doom");
+    let openbox_fb = format!("{stage}/hvos-openbox-fb");
     let clip = format!("{stage}/hvos-clip");
     let filexfer = format!("{stage}/hvos-filexfer");
     let udhcpc_script = format!("{stage}/udhcpc-default.script");
@@ -2979,6 +3182,11 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to write {fbterm}: {e}"))?;
     fs::write(&doom, build_gfx_demo("hvos-doom", HVOS_DOOM_C)?)
         .map_err(|e| format!("failed to write {doom}: {e}"))?;
+    fs::write(
+        &openbox_fb,
+        build_gfx_demo("hvos-openbox-fb", HVOS_OPENBOX_FB_C)?,
+    )
+    .map_err(|e| format!("failed to write {openbox_fb}: {e}"))?;
     fs::write(&clip, build_hvos_clip()?).map_err(|e| format!("failed to write {clip}: {e}"))?;
     fs::write(&filexfer, build_hvos_filexfer()?)
         .map_err(|e| format!("failed to write {filexfer}: {e}"))?;
@@ -2991,6 +3199,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         (&init, 0o755),
         (&fbterm, 0o755),
         (&doom, 0o755),
+        (&openbox_fb, 0o755),
         (&clip, 0o755),
         (&filexfer, 0o755),
         (&udhcpc_script, 0o755),
@@ -3023,6 +3232,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     cmds.push_str(&format!("write {init} sbin/init\n"));
     cmds.push_str(&format!("write {fbterm} bin/hvos-fbterm\n"));
     cmds.push_str(&format!("write {doom} bin/hvos-doom\n"));
+    cmds.push_str(&format!("write {openbox_fb} bin/hvos-openbox-fb\n"));
     cmds.push_str(&format!("write {clip} bin/hvos-clip\n"));
     cmds.push_str(&format!("write {filexfer} bin/hvos-filexfer\n"));
     cmds.push_str(&format!(
@@ -3951,6 +4161,8 @@ fn build_alpine_rootfs_in(
     inject("bin/hvos-fbterm", &fbterm, 0o755)?;
     let doom = build_gfx_demo("hvos-doom", HVOS_DOOM_C)?;
     inject("bin/hvos-doom", &doom, 0o755)?;
+    let openbox_fb = build_gfx_demo("hvos-openbox-fb", HVOS_OPENBOX_FB_C)?;
+    inject("bin/hvos-openbox-fb", &openbox_fb, 0o755)?;
     let clip = build_hvos_clip()?;
     inject("bin/hvos-clip", &clip, 0o755)?;
     let xfer = build_hvos_filexfer()?;

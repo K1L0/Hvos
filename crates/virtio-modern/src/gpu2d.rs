@@ -505,6 +505,14 @@ fn blit_tiled(
     if let Some(f) = fb.as_deref_mut() {
         draw_border(f, vp);
     }
+    // Preserve aspect ratio when a wide scanout (e.g. 1264x752) is blitted into a narrower
+    // Split pane (e.g. 600x700) so text and windows never squish horizontally.
+    let (fit_y, fit_h) = if sw * vh > sh * vw && sw > 0 {
+        let fh = (vw * sh / sw).max(1).min(vh);
+        ((vh - fh) / 2, fh)
+    } else {
+        (0, vh)
+    };
     let mut row = [0u8; ROW_PX * 4];
     let buf = &mut row[..sw as usize * 4];
     for dy in 0..vh {
@@ -512,7 +520,23 @@ fn blit_tiled(
         if hy >= max_h {
             break;
         }
-        let sy = scanout.y as u64 + dy * sh / vh;
+        if dy < fit_y || dy >= fit_y + fit_h {
+            if let Some(f) = fb.as_deref_mut() {
+                let bg = 0x000F_172Au32.to_le_bytes();
+                for dx in 0..vw {
+                    let hx = vp.x as u64 + dx;
+                    if hx >= max_w {
+                        break;
+                    }
+                    let dst = hy as usize * f.pitch as usize + hx as usize * 4;
+                    if let Some(d) = f.pixels.get_mut(dst..dst + 4) {
+                        d.copy_from_slice(&bg);
+                    }
+                }
+            }
+            continue;
+        }
+        let sy = scanout.y as u64 + (dy - fit_y) * sh / fit_h;
         if sy < vis.y as u64 || sy >= vis.y as u64 + vis.h as u64 {
             continue;
         }
