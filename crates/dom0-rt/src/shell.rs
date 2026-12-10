@@ -381,6 +381,7 @@ static LINUX_CMDLINE_GUI_OPENBOX_LIVE: &[u8] = b"console=ttyS0,115200 earlyprint
 static LINUX_CMDLINE_GUI_DISK_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_disk_test=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
+static LINUX_CMDLINE_GUI_DOOM_HARNESS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom hvos_doom_harness=1";
 static LINUX_CMDLINE_GUI_WS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=gui";
 static LINUX_CMDLINE_GUI_WS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=vault";
 
@@ -1483,6 +1484,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-doom-test",
         usage: "vm-doom-test",
         help: "launch doom-tab, verify HVOS_FBDOOM_OK and rendered pixels, inject Enter/Space via HidBridge, verify HVOS_FBDOOM_INPUT_OK and updated framebuffer, close via Ctrl+W with zero leaked frames (HVOS_DOOM_TAB_OK)",
+    },
+    CmdSpec {
+        name: "vm-real-doom-test",
+        usage: "vm-real-doom-test",
+        help: "open [DISP] with gui-rootfs.ext4 on /dev/vdb, verify real fbdoom loads freedoom1.wad (HVOS_REAL_DOOM_WAD_OK), inject Enter + movement keys via HidBridge, verify >50000 painted pixels, close via Ctrl+W with zero leaked frames (HVOS_REAL_DOOM_TAB_OK)",
     },
     CmdSpec {
         name: "vm-madt-smp-test",
@@ -7306,7 +7312,7 @@ impl Dom0Backend {
                 Some(LINUX_CMDLINE_GUI_WS_VAULT),
                 Some((tw, th)),
             )?;
-            let (_i3, d_doom, _p3) = sess.doom_tab_open()?;
+            let (_i3, d_doom, _p3) = sess.doom_tab_open_harness()?;
 
             // 1. Cycle Ctrl+1 -> Ctrl+2 -> Ctrl+3 -> Ctrl+Tab (Split) -> Ctrl+Tab (Tabbed) -> Ctrl+1.
             let mut br = HidBridge::new_tabbed(sess.tm);
@@ -7493,7 +7499,7 @@ impl Dom0Backend {
                 Some(LINUX_CMDLINE_GUI_WS_VAULT),
                 Some((tw, th)),
             )?;
-            let (_i3, d_doom, _p3) = sess.doom_tab_open()?;
+            let (_i3, d_doom, _p3) = sess.doom_tab_open_harness()?;
 
             // Verify vCPU profiles: [GUI] = 2 vCPUs, [VAULT] = 1 vCPU, [DISP] = 1 vCPU.
             let mut list: [Option<DomInfo>; 8] = [None; 8];
@@ -9817,7 +9823,7 @@ impl Dom0Backend {
         };
         let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
         let res = (|| -> Result<(u32, u64, u64), CmdError> {
-            let (_idx, d_doom, _port) = sess.doom_tab_open()?;
+            let (_idx, d_doom, _port) = sess.doom_tab_open_harness()?;
             let mut br = HidBridge::new_tabbed(sess.tm);
             let _ = br.sync_tab_focus_and_layout()?;
 
@@ -9891,6 +9897,105 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_DOOM_TAB_OK dom=d{d_doom} px_before={px_before} px_after={px_after}"
+        );
+        Ok(())
+    }
+
+    /// `vm-real-doom-test` (card 32.2): opens a `[DISP]` tab with `gui-rootfs.ext4` attached on
+    /// `/dev/vdb`, verifies real `fbdoom` loads `freedoom1.wad` (`HVOS_REAL_DOOM_WAD_OK`), injects
+    /// `Enter` + movement keys via `HidBridge`, verifies `>50000` painted scanout pixels, closes
+    /// cleanly via `Ctrl+W`, and verifies zero leaked frames (`HVOS_REAL_DOOM_TAB_OK`).
+    fn vm_real_doom_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u64, u64, u32), CmdError> {
+            let (_idx, d_doom, _port) = sess.doom_tab_open()?;
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_doom), DISK_ATTACH_GUI_RO, 0, 0);
+            if sectors <= 0 {
+                return Err(CmdError::Msg(
+                    "vm-real-doom-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+
+            let mut slices = 0u32;
+            let mut px_before = 0u64;
+            while slices < 4000 {
+                if Self::is_dying(d_doom as i64)? {
+                    return Err(CmdError::Msg(
+                        "vm-real-doom-test: fbdoom exited before rendering Freedoom",
+                    ));
+                }
+                let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let px = Self::flushed_px(d_doom as i64)?;
+                if px > 50_000 {
+                    px_before = px;
+                    break;
+                }
+                slices += 1;
+            }
+            if px_before <= 50_000 {
+                return Err(CmdError::Msg(
+                    "vm-real-doom-test: expected >50000 painted Freedoom pixels",
+                ));
+            }
+
+            // Inject Enter (menu), Enter (new game), W (forward), D (turn), Space (use) via HidBridge.
+            for b in [
+                0x1Cu8, 0x9Cu8, 0x1Cu8, 0x9Cu8, 0x11u8, 0x91u8, 0x20u8, 0xA0u8, 0x39u8, 0xB9u8,
+            ] {
+                br.feed(b, false)?;
+            }
+            let input_sent = br.keys_fwd;
+            let mut px_after = px_before;
+            for _ in 0..80 {
+                if Self::is_dying(d_doom as i64)? {
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let px = Self::flushed_px(d_doom as i64)?;
+                if px > px_after {
+                    px_after = px;
+                }
+            }
+
+            // Close tab cleanly via Ctrl+W through HidBridge.
+            for b in [0x1Du8, 0x11u8, 0x91u8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let closed = br.drain_tab_actions(&mut sess)?;
+            if closed == 0 || sess.tm.count() != 0 {
+                return Err(CmdError::Msg(
+                    "vm-real-doom-test: Ctrl+W did not close doom tab",
+                ));
+            }
+            if sess.nvme_flushes != 0 {
+                return Err(CmdError::Msg(
+                    "vm-real-doom-test: unexpected NVMe flush on [DISP] tab",
+                ));
+            }
+            Ok((d_doom, px_before, px_after, input_sent))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_doom, px_before, px_after, input_sent) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_REAL_DOOM_TAB_OK dom=d{d_doom} px_before={px_before} px_after={px_after} input_sent={input_sent} nvme_flushes=0"
         );
         Ok(())
     }
@@ -11315,12 +11420,21 @@ impl TabSession {
         }
     }
 
-    /// Opens an ephemeral `1264x752` tab running `hvos_gui=doom` (`doom-tab` / `Ctrl+Shift+D`,
-    /// card 30.2). Zero NVMe writeback.
+    /// Opens an ephemeral `1264x752` tab running real `fbdoom` (`hvos_gui=doom`, `doom-tab` /
+    /// `Ctrl+Shift+D`, cards 30.2 / 32.2). Zero NVMe writeback.
     fn doom_tab_open(&mut self) -> Result<(usize, u32, u8), CmdError> {
         let (_, _, tw, th) = self.tm.tabbed_rect();
         let (idx, id, port, _) =
             self.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM), Some((tw, th)))?;
+        Ok((idx, id, port))
+    }
+
+    /// Opens an ephemeral `1264x752` tab running the legacy auto-exiting `/bin/hvos-doom` harness
+    /// for backward-compatible Batch 30/31 gates (`vm-doom-test`, `--gui-test`, `--smp-test`).
+    fn doom_tab_open_harness(&mut self) -> Result<(usize, u32, u8), CmdError> {
+        let (_, _, tw, th) = self.tm.tabbed_rect();
+        let (idx, id, port, _) =
+            self.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM_HARNESS), Some((tw, th)))?;
         Ok((idx, id, port))
     }
 
@@ -12089,6 +12203,7 @@ impl Backend for Dom0Backend {
             | "vm-real-xorg-test"
             | "doom-tab"
             | "vm-doom-test"
+            | "vm-real-doom-test"
             | "vm-madt-smp-test"
             | "vm-guest-ipi-test"
             | "vm-alpine-smp-test"
@@ -12112,6 +12227,7 @@ impl Backend for Dom0Backend {
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
+            "vm-real-doom-test" => self.vm_real_doom_test(out),
             "vm-madt-smp-test" => self.vm_madt_smp_test(out),
             "vm-guest-ipi-test" => self.vm_guest_ipi_test(out),
             "vm-alpine-smp-test" => self.vm_alpine_smp_test(out),

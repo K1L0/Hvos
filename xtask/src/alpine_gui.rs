@@ -9,12 +9,17 @@ use std::path::Path;
 use std::process::Command;
 
 pub const GUI_ROOTFS_DIR: &str = "target/alpine-gui";
+pub const GUI_CACHE_DIR: &str = "target/alpine-gui/cache";
 pub const GUI_ROOTFS_OUT: &str = "target/alpine-gui/gui-rootfs.ext4";
 pub const GUI_ROOTFS_MIB: u64 = 512;
 pub const FBDOOM_BIN_PATH: &str = "/usr/bin/fbdoom";
 pub const FREEDOOM_WAD_PATH: &str = "/usr/share/doom/freedoom1.wad";
-pub const FBDOOM_CACHE_BIN: &str = "target/alpine-gui/fbdoom";
-pub const FREEDOOM_CACHE_WAD: &str = "target/cache/freedoom1.wad";
+pub const FBDOOM_CACHE_BIN: &str = "target/alpine-gui/cache/fbdoom";
+pub const FREEDOOM_CACHE_WAD: &str = "target/alpine-gui/cache/freedoom1.wad";
+const FREEDOOM_LEGACY_WAD: &str = "target/cache/freedoom1.wad";
+const FREEDOOM_ZIP_URL: &str =
+    "https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip";
+const FBDOOM_GIT_URL: &str = "https://github.com/maximevince/fbDOOM.git";
 /// Minimal valid Doom IWAD header (`"IWAD"`, 0 lumps, directory at offset 12) used when
 /// `target/cache/freedoom1.wad` is not cached on an offline host (card 32.0).
 pub const MINIMAL_IWAD_HEADER: &[u8; 12] = b"IWAD\x00\x00\x00\x00\x0c\x00\x00\x00";
@@ -154,15 +159,97 @@ fi
 echo "HVOS_XORG_OPENBOX_OK mode=1264x752 driver=fbdev-fallback"
 "#;
 
-/// `/etc/init.d/hvos-doom`: launches `fbdoom -iwad /usr/share/doom/freedoom1.wad` on `/dev/fb0`
-/// + `/dev/input/event0` when present, falling back to `/bin/hvos-doom` offline.
+/// `/etc/init.d/hvos-doom`: launches real `fbdoom -iwad /usr/share/doom/freedoom1.wad` on
+/// `/dev/fb0` + `/dev/input/event0` when present, falling back to `/bin/hvos-doom` offline.
 pub const DOOM_INIT_SCRIPT: &str = r#"#!/bin/sh
-# hvOS fbDOOM + Freedoom launcher (card 30.2)
+# hvOS fbDOOM + Freedoom launcher (cards 30.2 / 32.2)
 if [ -x /usr/bin/fbdoom ] && [ -r /usr/share/doom/freedoom1.wad ]; then
+    echo "HVOS_REAL_DOOM_WAD_OK wad=/usr/share/doom/freedoom1.wad"
     echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
     exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
 fi
 exec /bin/hvos-doom
+"#;
+
+/// Linux evdev keyboard backend for `fbDOOM` (`fbdoom/i_input_tty.c` replacement, card 32.2):
+/// reads `/dev/input/event0` non-blocking and maps `WASD`/arrows, `Ctrl` (fire), `Space` (use),
+/// `Enter` (menu), `Esc` (pause), `Shift` (run), `Tab` (map), and `1-7`/`Y`/`N` to Doom keys.
+const FBDOOM_EVDEV_INPUT_C: &str = r#"#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+#include "d_event.h"
+#include "doomkeys.h"
+#include "doomtype.h"
+
+int vanilla_keyboard_mapping = 1;
+static int evdev_fd = -1;
+
+struct hvos_input_event {
+    long tv_sec;
+    long tv_usec;
+    unsigned short type;
+    unsigned short code;
+    int value;
+};
+
+static int map_evdev_key(unsigned short code) {
+    switch (code) {
+        case 1: return KEY_ESCAPE;
+        case 28: case 96: return KEY_ENTER;
+        case 57: return KEY_USE;
+        case 29: case 97: return KEY_FIRE;
+        case 103: case 17: return KEY_UPARROW;
+        case 108: case 31: return KEY_DOWNARROW;
+        case 105: case 30: return KEY_LEFTARROW;
+        case 106: case 32: return KEY_RIGHTARROW;
+        case 42: case 54: return KEY_RSHIFT;
+        case 56: case 100: return KEY_LALT;
+        case 15: return KEY_TAB;
+        case 14: return KEY_BACKSPACE;
+        case 12: return KEY_MINUS;
+        case 13: return KEY_EQUALS;
+        case 2: return '1';
+        case 3: return '2';
+        case 4: return '3';
+        case 5: return '4';
+        case 6: return '5';
+        case 7: return '6';
+        case 8: return '7';
+        case 21: return 'y';
+        case 49: return 'n';
+        default: return 0;
+    }
+}
+
+void kbd_shutdown(void) {
+    if (evdev_fd >= 0) {
+        close(evdev_fd);
+        evdev_fd = -1;
+    }
+}
+
+void I_InitInput(void) {
+    evdev_fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+    if (evdev_fd < 0) {
+        evdev_fd = open("/dev/input/event1", O_RDONLY | O_NONBLOCK);
+    }
+}
+
+void I_GetEvent(void) {
+    struct hvos_input_event ev;
+    if (evdev_fd < 0) return;
+    while (read(evdev_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+        if (ev.type != 1 || ev.value == 2) continue;
+        int key = map_evdev_key(ev.code);
+        if (key == 0) continue;
+        event_t de;
+        de.type = ev.value ? ev_keydown : ev_keyup;
+        de.data1 = key;
+        de.data2 = ev.value ? key : 0;
+        de.data3 = 0;
+        D_PostEvent(&de);
+    }
+}
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,17 +389,20 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     fs::write(&doom_init_path, DOOM_INIT_SCRIPT)
         .map_err(|e| format!("failed to write hvos-doom: {e}"))?;
     let _ = Command::new("chmod").args(["+x", &doom_init_path]).status();
-    // Card 30.2: bundle cached `/usr/bin/fbdoom` and `/usr/share/doom/freedoom1.wad` when present.
+    // Card 30.2 / 32.2: build/cache static `fbdoom` ELF and real `freedoom1.wad` (Phase 1)
+    // into `target/alpine-gui/cache/` and stage them into `/usr/bin/fbdoom` and
+    // `/usr/share/doom/freedoom1.wad` inside `gui-rootfs.ext4`.
+    ensure_fbdoom_bin();
+    ensure_freedoom_wad();
     if Path::new(FBDOOM_CACHE_BIN).exists() {
         let dst = format!("{stage_dir}{FBDOOM_BIN_PATH}");
         if let Some(p) = Path::new(&dst).parent() {
             let _ = fs::create_dir_all(p);
         }
-        let _ = fs::copy(FBDOOM_CACHE_BIN, &dst);
+        fs::copy(FBDOOM_CACHE_BIN, &dst)
+            .map_err(|e| format!("failed to copy {FBDOOM_CACHE_BIN}: {e}"))?;
         let _ = Command::new("chmod").args(["+x", &dst]).status();
     }
-    // Card 30.2 / 32.0: stage `/usr/share/doom/freedoom1.wad` from cache when present, or emit a
-    // valid minimal IWAD placeholder offline so `/mnt/gui/usr/share/doom/freedoom1.wad` always exists.
     let wad_dst = format!("{stage_dir}{FREEDOOM_WAD_PATH}");
     if let Some(p) = Path::new(&wad_dst).parent() {
         fs::create_dir_all(p).map_err(|e| format!("failed to create doom dir: {e}"))?;
@@ -320,6 +410,9 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     if Path::new(FREEDOOM_CACHE_WAD).exists() {
         fs::copy(FREEDOOM_CACHE_WAD, &wad_dst)
             .map_err(|e| format!("failed to copy {FREEDOOM_CACHE_WAD}: {e}"))?;
+    } else if Path::new(FREEDOOM_LEGACY_WAD).exists() {
+        fs::copy(FREEDOOM_LEGACY_WAD, &wad_dst)
+            .map_err(|e| format!("failed to copy {FREEDOOM_LEGACY_WAD}: {e}"))?;
     } else {
         let mut wad = vec![0u8; 4096];
         wad[..MINIMAL_IWAD_HEADER.len()].copy_from_slice(MINIMAL_IWAD_HEADER);
@@ -402,6 +495,103 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         .map_err(|e| format!("rename {tmp_img} -> {GUI_ROOTFS_OUT}: {e}"))?;
     let _ = fs::remove_dir_all(&stage_dir);
     Ok(())
+}
+
+/// Download and extract real Freedoom Phase 1 (`freedoom1.wad`) into `target/alpine-gui/cache/`
+/// when online and not yet cached (card 32.2).
+fn ensure_freedoom_wad() {
+    if Path::new(FREEDOOM_CACHE_WAD).exists() {
+        return;
+    }
+    let _ = fs::create_dir_all(GUI_CACHE_DIR);
+    if Path::new(FREEDOOM_LEGACY_WAD).exists() {
+        let _ = fs::copy(FREEDOOM_LEGACY_WAD, FREEDOOM_CACHE_WAD);
+        return;
+    }
+    let zip_path = format!("{GUI_CACHE_DIR}/freedoom-0.13.0.zip");
+    let ok = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "-o",
+            &zip_path,
+            FREEDOOM_ZIP_URL,
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+    let py = format!(
+        "import zipfile; z=zipfile.ZipFile('{zip_path}'); \
+         open('{FREEDOOM_CACHE_WAD}','wb').write(z.read('freedoom-0.13.0/freedoom1.wad'))"
+    );
+    if Command::new("python3")
+        .args(["-c", &py])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        println!("build-alpine-gui: cached real {FREEDOOM_CACHE_WAD}");
+    }
+    let _ = fs::remove_file(&zip_path);
+}
+
+/// Build and cache a static x86_64 `fbdoom` binary targeting `/dev/fb0` and `/dev/input/event0`
+/// from `maximevince/fbDOOM` (card 32.2).
+fn ensure_fbdoom_bin() {
+    if Path::new(FBDOOM_CACHE_BIN).exists() {
+        return;
+    }
+    let _ = fs::create_dir_all(GUI_CACHE_DIR);
+    let src_dir = format!("{GUI_CACHE_DIR}/fbDOOM");
+    if !Path::new(&src_dir).exists() {
+        let ok = Command::new("git")
+            .args(["clone", "--depth", "1", FBDOOM_GIT_URL, &src_dir])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+    }
+    let fbdoom_dir = format!("{src_dir}/fbdoom");
+    let input_c = format!("{fbdoom_dir}/i_input_tty.c");
+    if fs::write(&input_c, FBDOOM_EVDEV_INPUT_C).is_err() {
+        return;
+    }
+    // Ensure `i_video_fbdev.c` invokes `FBIOPAN_DISPLAY` after each frame `write()` so Linux
+    // `virtio_gpudrmfb` flushes `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` immediately (card 32.2).
+    let video_c = format!("{fbdoom_dir}/i_video_fbdev.c");
+    if let Ok(src) = fs::read_to_string(&video_c) {
+        if !src.contains("FBIOPAN_DISPLAY") {
+            let needle = "write(fd_fb, I_VideoBuffer_FB, (SCREENHEIGHT * fb_scaling * (fb.bits_per_pixel/8)) * fb.xres);";
+            let patched = src.replace(
+                needle,
+                &format!("{needle} ioctl(fd_fb, FBIOPAN_DISPLAY, &fb);"),
+            );
+            let _ = fs::write(&video_c, patched);
+        }
+    }
+    let built = Command::new("make")
+        .args([
+            "-C",
+            &fbdoom_dir,
+            "-j4",
+            "NOSDL=1",
+            "LDFLAGS=-static -Wl,--gc-sections",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if built && fs::copy(format!("{fbdoom_dir}/fbdoom"), FBDOOM_CACHE_BIN).is_ok() {
+        let _ = Command::new("chmod")
+            .args(["+x", FBDOOM_CACHE_BIN])
+            .status();
+        println!("build-alpine-gui: built static {FBDOOM_CACHE_BIN}");
+    }
 }
 
 /// Returns a path to a runnable `apk` / `apk.static` binary (preferring host `apk`, then cached

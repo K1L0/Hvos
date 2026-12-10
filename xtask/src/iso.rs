@@ -1965,10 +1965,21 @@ case " $(cat /proc/cmdline) " in
     exec poweroff -f
     ;;
   *" hvos_gui=doom "*)
-    # Card 30.2: fbDOOM + freedoom1.wad launcher (or deterministic DRM/evdev Doom harness).
-    if [ -x /usr/bin/fbdoom ] && [ -r /usr/share/doom/freedoom1.wad ]; then
-      echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
-      exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
+    # Card 30.2 / 32.2: real playable fbDOOM + freedoom1.wad on /dev/fb0 + /dev/input/event0
+    # (continuous interactive loop until Ctrl+W), with /bin/hvos-doom as offline/harness fallback.
+    doom_harness=0
+    case " $(cat /proc/cmdline) " in
+      *" hvos_doom_harness=1 "*) doom_harness=1 ;;
+    esac
+    if [ $doom_harness -eq 0 ] && [ -x /usr/bin/fbdoom ] && [ -r /usr/share/doom/freedoom1.wad ]; then
+      wad_sz=$(wc -c </usr/share/doom/freedoom1.wad 2>/dev/null || echo 0)
+      if [ "$wad_sz" -gt 65536 ]; then
+        export HOME=/root
+        mkdir -p /root/.local/share /root/.chocolate-doom /tmp/doom 2>/dev/null || true
+        echo "HVOS_REAL_DOOM_WAD_OK wad=/usr/share/doom/freedoom1.wad bytes=$wad_sz"
+        echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
+        exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad -nosound
+      fi
     fi
     /bin/hvos-doom || { echo HVOS_FBDOOM_FAIL; exec sleep 3600; }
     exec poweroff -f
