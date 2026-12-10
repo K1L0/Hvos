@@ -628,7 +628,9 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     if let Some(raised) = irq {
                         // PCI INTx: blk on GSI 10, console on GSI 11, vsock on GSI 12. A masked pin is not
                         // delivered; the guest finds the work via ISR/used ring.
-                        let gsi = if raised == crate::virtio::BLK2_IRQ {
+                        let gsi = if raised == crate::virtio::SND_IRQ {
+                            crate::pci::SND_GSI
+                        } else if raised == crate::virtio::BLK2_IRQ {
                             crate::pci::BLK2_GSI
                         } else if raised == crate::virtio::VSOCK_IRQ {
                             crate::pci::VSOCK_GSI
@@ -755,6 +757,18 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                             None
                         };
                         handle_modern_mmio(hhdm, d, ModernDev::Net, off)
+                    }
+                {
+                    continue;
+                }
+                if let Some(off) = d.pci.snd_bar4_offset(n.gpa)
+                    && {
+                        let _g = if d.nr_vcpus > 1 {
+                            Some(crate::domain::lock_dev(d.id))
+                        } else {
+                            None
+                        };
+                        handle_modern_mmio(hhdm, d, ModernDev::Snd, off)
                     }
                 {
                     continue;
@@ -1040,6 +1054,7 @@ enum ModernDev {
     Gpu,
     Input,
     Net,
+    Snd,
 }
 
 /// Emulate the guest instruction at RIP that faulted on a modern virtio device's BAR4 window
@@ -1059,6 +1074,7 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
                 ModernDev::Gpu => d.virtio.gpu.mmio_read(off, insn.size),
                 ModernDev::Input => d.virtio.input.mmio_read(off, insn.size),
                 ModernDev::Net => d.virtio.net.mmio_read(off, insn.size),
+                ModernDev::Snd => d.virtio.snd.mmio_read(off, insn.size),
             };
             let new = insn.apply_load(gpr_get(d, reg), v);
             gpr_set(d, reg, new);
@@ -1086,6 +1102,10 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
                     d.virtio.net.mmio_write(off, insn.size, val, &ram),
                     crate::pci::NET_GSI,
                 ),
+                ModernDev::Snd => (
+                    d.virtio.snd.mmio_write(off, insn.size, val, &ram),
+                    crate::pci::SND_GSI,
+                ),
             };
             if raised.is_some() {
                 // PCI INTx on GSI 13/14/15; a masked pin is not delivered (the guest sees ISR/used ring).
@@ -1108,6 +1128,9 @@ fn reassert_level_irqs(hhdm: u64, d: &mut Domain, off: u32, val: u32) {
         }
         if d.virtio.blk2.isr_pending() {
             d.raise_gsi(hhdm, crate::pci::BLK2_GSI);
+        }
+        if d.virtio.snd.isr_pending() {
+            d.raise_gsi(hhdm, crate::pci::SND_GSI);
         }
     }
 }
@@ -1618,7 +1641,9 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         &ram,
                     );
                     if let Some(raised) = irq {
-                        let gsi = if raised == crate::virtio::BLK2_IRQ {
+                        let gsi = if raised == crate::virtio::SND_IRQ {
+                            crate::pci::SND_GSI
+                        } else if raised == crate::virtio::BLK2_IRQ {
                             crate::pci::BLK2_GSI
                         } else if raised == crate::virtio::VSOCK_IRQ {
                             crate::pci::VSOCK_GSI
@@ -1724,10 +1749,12 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                     Some((ModernDev::Gpu, off))
                 } else if let Some(off) = dom.pci.input_bar4_offset(n.gpa) {
                     Some((ModernDev::Input, off))
+                } else if let Some(off) = dom.pci.net_bar4_offset(n.gpa) {
+                    Some((ModernDev::Net, off))
                 } else {
                     dom.pci
-                        .net_bar4_offset(n.gpa)
-                        .map(|off| (ModernDev::Net, off))
+                        .snd_bar4_offset(n.gpa)
+                        .map(|off| (ModernDev::Snd, off))
                 };
                 if let Some((dev, off)) = modern_dev {
                     let Some(buf) = ap_fetch_insn(hhdm, &dom.extents, &ap.vcpu, rip) else {
@@ -1747,6 +1774,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                                 ModernDev::Gpu => dom.virtio.gpu.mmio_read(off, insn.size),
                                 ModernDev::Input => dom.virtio.input.mmio_read(off, insn.size),
                                 ModernDev::Net => dom.virtio.net.mmio_read(off, insn.size),
+                                ModernDev::Snd => dom.virtio.snd.mmio_read(off, insn.size),
                             };
                             let new = insn.apply_load(ap_gpr_get(&ap.vcpu, reg), v);
                             ap_gpr_set(&mut ap.vcpu, reg, new);
@@ -1776,6 +1804,10 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                                 ModernDev::Net => (
                                     dom.virtio.net.mmio_write(off, insn.size, val, &ram),
                                     crate::pci::NET_GSI,
+                                ),
+                                ModernDev::Snd => (
+                                    dom.virtio.snd.mmio_write(off, insn.size, val, &ram),
+                                    crate::pci::SND_GSI,
                                 ),
                             };
                             if raised.is_some() {

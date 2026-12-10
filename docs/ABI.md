@@ -232,3 +232,7 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 
 ## Batch 32 (card 32.0): Read-Only `/dev/vdb` `gui-rootfs.ext4` (`DISK_ATTACH_GUI_RO = 9`)
 - `Hc::DomSetDisk = 39` op `DISK_ATTACH_GUI_RO = 9` (dom0-only): exposes PCI slot `00:07.0` (`1AF4:1001`, BAR0 `0xC0C1`, `BLK2_GSI = 11`) backed by `VirtioBlkRo` (`crates/kernel/src/virtio.rs`) and `host_blk::GUI_DISK` (`VIRTIO_BLK_F_RO`), returning the 512-byte sector count (`1048576` for `512 MiB` `gui-rootfs.ext4`) or `NoEnt` if no host `VIRTIO_BLK_F_RO` disk is attached. Guest `/init` mounts `/dev/vdb` read-only at `/mnt/gui` with zero guest RAM overhead.
+
+## Batch 33 (card 33.0): VirtIO-Sound PCI Audio Device (`SND_ATTACH = 10`)
+- `Hc::DomSetDisk = 39` (`DomDevCtrl`) op `SND_ATTACH = 10` (dom0-only): exposes PCI slot `00:08.0` (`1AF4:1019`, Subsystem `1AF4:0019` = `VIRTIO_ID_SOUND`, Class `0x040100`, transitional VirtIO 1.0 with BAR0 `0xC0E1` at `0xC0E0..=0xC0FF` and BAR4 `0xFE00_C004`, `SND_GSI = 12`, legacy vector `SND_IRQ = 0x48`) backed by `VirtioSnd` (`crates/kernel/src/virtio_snd.rs`), returning `0` on success.
+- Device config reports `jacks = 1`, `streams = 1`, `chmaps = 1`, `controls = 0`. Virtqueues: `0 = control` (`JACK_INFO`, `PCM_INFO` for playback stream 0 at `44.1/48 kHz` `S16_LE` `1..=2` ch, `CHMAP_INFO` stereo `FL/FR`, and PCM lifecycle stubs), `1 = event`, `2 = tx`, `3 = rx`. Exercised by `vm-snd-probe-test` (`HVOS_VIRTIO_SND_PROBE_OK`, `/dev/snd/pcmC0D0p`).

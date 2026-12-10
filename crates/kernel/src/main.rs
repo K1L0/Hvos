@@ -66,6 +66,8 @@ mod uart16550;
 #[cfg(not(test))]
 mod virtio;
 #[cfg(not(test))]
+mod virtio_snd;
+#[cfg(not(test))]
 #[allow(dead_code)]
 mod virtqueue;
 

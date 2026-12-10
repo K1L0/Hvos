@@ -359,6 +359,11 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             d.virtio.blk2.enable(sectors);
             Ok(sectors)
         }
+        hv_abi::SND_ATTACH => {
+            d.pci.enable_snd();
+            d.virtio.snd.enable();
+            Ok(0)
+        }
         _ => Err(Errno::Inval),
     }
 }

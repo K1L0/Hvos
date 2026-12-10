@@ -236,3 +236,6 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `vm-uplink-ping`: boot `term-rootfs` on `NetSwitch` with SLIRP uplink enabled, lease via DHCP, and ping `10.0.2.2` via proxy ARP + L2 MAC-NAT over `Hc::HostNetIo`.
 - `vm-uplink-http`: boot `term-rootfs` on `NetSwitch` with SLIRP uplink enabled, lease via DHCP, and `wget http://10.0.2.100/` (`guestfwd` to the `xtask` responder).
 - `vm-net-desktop [--self-test | --uplink-test | --persist] [--font-scale 1|2]`: two networked `term-rootfs.img` containers on `NetSwitch` + `NetGateway`; `--self-test` verifies DHCP and `domA` fetching `INTERVM_PONG` from `domB:9000`.
+
+### VirtIO-Sound Audio
+- `vm-snd-probe-test`: spawn a Linux domain with `SND_ATTACH` (`virtio-snd` at `00:08.0`, `1AF4:1019`), verify Linux probes `virtio_snd` and creates `/dev/snd/pcmC0D0p` (`HVOS_VIRTIO_SND_PROBE_OK`), and tear down with zero leaked frames (`HVOS_VIRTIO_SND_HOST_OK`).

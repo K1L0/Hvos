@@ -24,13 +24,15 @@ use virtio_modern::input::{self, InputEvent};
 use virtio_modern::net::{self, FrameError};
 use virtio_modern::{self as vm, CommonCfg, Event};
 
+pub use crate::virtio_snd::{SND_BASE, SND_IRQ, VirtioSnd};
+
 /// I/O window of the console and of the blk device.
 pub const CONSOLE_BASE: u16 = 0xC000;
 pub const BLK_BASE: u16 = 0xC040;
 pub const VIRTIO_PORT_FIRST: u16 = CONSOLE_BASE;
 pub const VSOCK_BASE: u16 = 0xC080;
 pub const BLK2_BASE: u16 = 0xC0C0;
-pub const VIRTIO_PORT_LAST: u16 = BLK2_BASE + 0x3F;
+pub const VIRTIO_PORT_LAST: u16 = SND_BASE + 0x1F;
 
 /// Virtual IRQ vectors.
 pub const CONSOLE_IRQ: u8 = 0x41;
@@ -53,17 +55,17 @@ pub const DISK_BYTES: usize = DISK_SECTORS as usize * SECTOR_SIZE;
 /// Longest console message logged per chain (the rest is dropped).
 const MAX_LOG_BYTES: usize = 256;
 
-/// Register state shared by both devices (`NQ` queues).
-struct Regs<const NQ: usize> {
+/// Register state shared by legacy virtio devices (`NQ` queues).
+pub(crate) struct Regs<const NQ: usize> {
     guest_features: u32,
     queue_sel: u16,
     status: u8,
-    isr_status: u8,
-    queues: [Option<SplitVirtqueue>; NQ],
+    pub(crate) isr_status: u8,
+    pub(crate) queues: [Option<SplitVirtqueue>; NQ],
 }
 
 impl<const NQ: usize> Regs<NQ> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             guest_features: 0,
             queue_sel: 0,
@@ -73,7 +75,7 @@ impl<const NQ: usize> Regs<NQ> {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::new();
     }
 
@@ -112,7 +114,7 @@ impl<const NQ: usize> Regs<NQ> {
         }
     }
 
-    fn read(&mut self, off: u16, size: u8, cfg: &[u8]) -> u32 {
+    pub(crate) fn read(&mut self, off: u16, size: u8, cfg: &[u8]) -> u32 {
         let mut v = 0u32;
         for i in 0..size.min(4) as u16 {
             v |= (self.read_byte(off + i, cfg) as u32) << (i * 8);
@@ -121,7 +123,7 @@ impl<const NQ: usize> Regs<NQ> {
     }
 
     /// Handle a register write. Returns the queue index when `QUEUE_NOTIFY` was written.
-    fn write(&mut self, off: u16, val: u32, ram: &GuestRam) -> Option<u16> {
+    pub(crate) fn write(&mut self, off: u16, val: u32, ram: &GuestRam) -> Option<u16> {
         match off {
             VIRTIO_REG_GUEST_FEATURES => self.guest_features = val,
             VIRTIO_REG_QUEUE_PFN => {
@@ -146,7 +148,7 @@ impl<const NQ: usize> Regs<NQ> {
 
 /// Pop the next chain from queue `q`, skipping malformed chains (which `pop_chain` consumes).
 /// `None` once the ring is empty.
-fn next_chain(vq: &mut SplitVirtqueue, ram: &GuestRam) -> Option<DescChain> {
+pub(crate) fn next_chain(vq: &mut SplitVirtqueue, ram: &GuestRam) -> Option<DescChain> {
     for _ in 0..=QUEUE_SIZE {
         let before = vq.last_avail_idx;
         if let Some(c) = vq.pop_chain(ram) {
@@ -1480,6 +1482,7 @@ pub struct VirtioDevices {
     pub gpu: VirtioGpu,
     pub input: VirtioInput,
     pub net: VirtioNet,
+    pub snd: VirtioSnd,
 }
 
 impl VirtioDevices {
@@ -1492,6 +1495,7 @@ impl VirtioDevices {
             gpu: VirtioGpu::new(),
             input: VirtioInput::new(),
             net: VirtioNet::new(dom_id),
+            snd: VirtioSnd::new(),
         }
     }
 
@@ -1506,7 +1510,9 @@ impl VirtioDevices {
         val: u32,
         ram: &GuestRam,
     ) -> (u32, Option<u8>) {
-        if port >= BLK2_BASE {
+        if port >= SND_BASE {
+            self.snd.handle_io(port - SND_BASE, size, is_in, val, ram)
+        } else if port >= BLK2_BASE {
             self.blk2.handle_io(port - BLK2_BASE, size, is_in, val, ram)
         } else if port >= VSOCK_BASE {
             self.vsock

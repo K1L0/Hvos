@@ -2050,6 +2050,21 @@ case " $(cat /proc/cmdline) " in
     sync
     exec poweroff -f
     ;;
+  *" hvos_snd_probe_test=1 "*)
+    # Card 33.0: verify virtio-snd PCI device (00:08.0, 1af4:1019) and ALSA /dev/snd/pcmC0D0p.
+    i=0
+    while [ $i -lt 40 ] && [ ! -c /dev/snd/pcmC0D0p ]; do i=$((i+1)); sleep 1; done
+    ven=$(cat /sys/bus/pci/devices/0000:00:08.0/vendor 2>/dev/null || echo none)
+    dev=$(cat /sys/bus/pci/devices/0000:00:08.0/device 2>/dev/null || echo none)
+    if [ "$ven" != "0x1af4" ] || [ "$dev" != "0x1019" ] || [ ! -c /dev/snd/pcmC0D0p ]; then
+      echo "HVOS_VIRTIO_SND_PROBE_FAIL ven=$ven dev=$dev pcm=$(ls -la /dev/snd 2>/dev/null | tr '\n' ' ')"
+      exec sleep 3600
+    fi
+    cards=$(tr '\n' ' ' </proc/asound/cards 2>/dev/null || echo none)
+    echo "HVOS_VIRTIO_SND_PROBE_OK dev=/dev/snd/pcmC0D0p pci=00:08.0 id=${ven#0x}:${dev#0x} cards=$cards"
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_gui_ws=vault "*)
     # Card 30.3: Tab 2 [VAULT] (64 MiB, NVMe slot 1) — ext4 write + air-gap check.
     mount -o remount,rw / || { echo HVOS_GUI_WS_FAIL; exec sleep 3600; }
@@ -2437,6 +2452,10 @@ CONFIG_NET_CORE=y
 CONFIG_PACKET=y
 CONFIG_VIRTIO_NET=y
 CONFIG_INET=y
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_PCM=y
+CONFIG_SND_VIRTIO=y
 ";
 
 fn nonempty(path: &str) -> bool {

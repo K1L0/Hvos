@@ -269,6 +269,10 @@ pub const DISK_WRITE_SECTOR: u64 = 8;
 /// target domain's secondary `virtio-blk` device (`00:07.0` -> `/dev/vdb`, BAR0 `0xC0C1`, GSI 10,
 /// `VIRTIO_BLK_F_RO`). Returns the disk capacity in 512-byte sectors, or `NoEnt` if absent.
 pub const DISK_ATTACH_GUI_RO: u64 = 9;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 33.0): attach a virtual `virtio-snd` PCI audio
+/// controller (`00:08.0`, `1AF4:1019`, Class `0x040100`, BAR0 `0xC0E1`, `SND_GSI = 12`) to the
+/// target domain. Returns `0` on success.
+pub const SND_ATTACH: u64 = 10;
 /// Size of the dirty bitset: 262144 sectors (128 MiB, the largest disk) / 8.
 pub const DISK_DIRTY_BITMAP_BYTES: usize = 32768;
 /// Maximum number of CPUs reported by `Hc::SmpInfo`.
@@ -639,6 +643,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(46), Some(Hc::DomSetVcpus));
         assert_eq!(Hc::DomSetVcpus as u64, 46);
         assert_eq!(Hc::from_u64(47), None);
+        assert_eq!(SND_ATTACH, 10);
         assert_eq!(core::mem::size_of::<VcpuInfo>(), 32);
         assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);

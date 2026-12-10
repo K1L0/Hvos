@@ -19,7 +19,7 @@ use hv_abi::{
 };
 use hv_abi::{
     DISK_ATTACH_GUI_RO, DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR,
-    DISK_WRITE_SECTOR,
+    DISK_WRITE_SECTOR, SND_ATTACH,
 };
 use hv_abi::{HOST_BLK_FLUSH, HOST_BLK_INFO, HOST_BLK_READ, HOST_BLK_WRITE};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
@@ -379,6 +379,7 @@ static LINUX_CMDLINE_GUI_PROFILE_VAULT: &[u8] = b"console=ttyS0,115200 earlyprin
 static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox";
 static LINUX_CMDLINE_GUI_OPENBOX_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_gui_live=1";
 static LINUX_CMDLINE_GUI_DISK_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_disk_test=1";
+static LINUX_CMDLINE_SND_PROBE_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_probe_test=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
 static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1 hvos_apps_persist=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
@@ -1470,6 +1471,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-gui-disk-test",
         usage: "vm-gui-disk-test",
         help: "spawn a 2-vCPU [GUI] tab with gui-rootfs.ext4 attached read-only on /dev/vdb, verify /mnt/gui mounts read-only with freedoom1.wad (HVOS_GUI_ROOTFS_MOUNT_OK), and tear down with zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-snd-probe-test",
+        usage: "vm-snd-probe-test",
+        help: "spawn a Linux domain with SND_ATTACH (virtio-snd at 00:08.0, 1AF4:1019), verify Linux probes virtio_snd and creates /dev/snd/pcmC0D0p (HVOS_VIRTIO_SND_PROBE_OK), and tear down with zero leaked frames",
     },
     CmdSpec {
         name: "vm-real-xorg-test",
@@ -9904,6 +9910,74 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-snd-probe-test` (card 33.0): spawns a Linux guest domain, attaches `virtio-snd` at
+    /// `00:08.0` (`1AF4:1019`) via `SND_ATTACH`, verifies Linux probes `virtio_snd` and creates
+    /// `/dev/snd/pcmC0D0p` (`HVOS_VIRTIO_SND_PROBE_OK`), and tears down with zero leaked frames.
+    fn vm_snd_probe_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<u32, CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_snd, _p1) = sess.tab_open_custom(
+                TrustZone::Work,
+                false,
+                Some(LINUX_CMDLINE_SND_PROBE_TEST),
+                Some((tw, th)),
+            )?;
+            let rc = hc4(Hc::DomSetDisk, u64::from(d_snd), SND_ATTACH, 0, 0);
+            if rc < 0 {
+                return Err(errmsg(rc));
+            }
+            let mut slices = 0u32;
+            let mut done = false;
+            while !done && slices < REAL_MAX_SLICES {
+                if Self::is_dying(d_snd as i64)? {
+                    done = true;
+                } else {
+                    let sub = hc(
+                        Hc::DomSmpRun,
+                        hv_abi::SMP_RUN_SUBMIT_SLICE,
+                        u64::from(d_snd),
+                    );
+                    if sub >= 0 {
+                        loop {
+                            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_snd));
+                            if p >= 0 {
+                                break;
+                            }
+                            if p != hv_abi::Errno::Busy as i64 {
+                                return Err(errmsg(p));
+                            }
+                            let _ = hc(Hc::SchedYield, 0, 0);
+                        }
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_snd), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                slices += 1;
+            }
+            if !done {
+                return Err(CmdError::Msg("vm-snd-probe-test: guest timed out"));
+            }
+            Ok(d_snd)
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let d_snd = res?;
+        close_res?;
+        let _ = writeln!(out, "HVOS_VIRTIO_SND_HOST_OK dom=d{d_snd} pci=00:08.0");
+        Ok(())
+    }
+
     /// `vm-real-xorg-test` (card 32.1): spawns a `2-vCPU` `256 MiB` `[GUI]` domain with
     /// `gui-rootfs.ext4` attached on `/dev/vdb`, verifies real `Xorg :0` + `openbox` + `xterm` +
     /// `pcmanfm` start (`HVOS_REAL_XORG_SESSION_OK`), injects a mouse move + keystroke via
@@ -12439,6 +12513,7 @@ impl Backend for Dom0Backend {
             | "vm-gui-profile-test"
             | "vm-alpine-xorg-test"
             | "vm-gui-disk-test"
+            | "vm-snd-probe-test"
             | "vm-real-xorg-test"
             | "doom-tab"
             | "vm-doom-test"
@@ -12463,6 +12538,7 @@ impl Backend for Dom0Backend {
             "vm-gui-profile-test" => self.vm_gui_profile_test(out),
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
             "vm-gui-disk-test" => self.vm_gui_disk_test(out),
+            "vm-snd-probe-test" => self.vm_snd_probe_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),

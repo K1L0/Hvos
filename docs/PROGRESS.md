@@ -276,7 +276,7 @@
 ## Batch 33 - VirtIO-Sound PCM Audio (virtio-snd)
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 33.0 | virtio-snd PCI device (00:08.0, 1AF4:1019) & control/event/tx virtqueues | todo | card: docs/cards/33.0.md |
+| 33.0 | virtio-snd PCI device (00:08.0, 1AF4:1019) & control/event/tx virtqueues | done | gate-33.0 PASS (KVM -smp 4, 16s, hv-abi PASS) + gate-32.3 PASS; SND_ATTACH=10 + 00:08.0 1AF4:1019 transitional VirtIO 1.0 (BAR0 0xC0E1 + BAR4 0xFE00_C004, SND_GSI=12) + VirtioSnd (virtio_snd.rs: JACK_INFO/PCM_INFO/CHMAP_INFO, 4 vqs) + CONFIG_SND_VIRTIO=y, vm-snd-probe-test -> ALSA #0 VirtIO SoundCard + HVOS_VIRTIO_SND_PROBE_OK dev=/dev/snd/pcmC0D0p pci=00:08.0 id=1af4:1019 + HVOS_VIRTIO_SND_HOST_OK, free=108476 before/after | card: docs/cards/33.0.md |
 | 33.1 | PCM stream negotiation (48 kHz S16LE stereo) & zero-copy TX ring drain | todo | card: docs/cards/33.1.md |
 | 33.2 | Host audio sink bridge (Intel HDA/AC97 + QEMU audiodev) & guest ALSA config | todo | card: docs/cards/33.2.md |
 | 33.3 | aplay + fbDOOM live audio playback gate (vm-audio-test, removing -nosound) | todo | card: docs/cards/33.3.md |
