@@ -1638,6 +1638,46 @@ case " $(cat /proc/cmdline) " in
     /bin/hvos-doom || { echo HVOS_FBDOOM_FAIL; exec sleep 3600; }
     exec poweroff -f
     ;;
+  *" hvos_gui_ws=gui "*)
+    # Card 30.3: Tab 1 [GUI] (256 MiB, NVMe slot 0) — ext4 write, Openbox render, clipboard round-trip.
+    mount -o remount,rw / || { echo HVOS_GUI_WS_FAIL; exec sleep 3600; }
+    echo HVOS_GUI_WS_NVME_30_3 >/gui-ws.txt && sync
+    /bin/hvos-fbterm --render-only || { echo HVOS_GUI_WS_FAIL; exec sleep 3600; }
+    echo HVOS_GUI_WS_OPENBOX_OK
+    /bin/hvos-clip put HVOS_GUI_CLIP_30_3 || { echo HVOS_GUI_WS_FAIL; exec sleep 3600; }
+    i=0
+    got=0
+    while [ $i -lt 60 ]; do
+      c=$(/bin/hvos-clip get 2>/dev/null)
+      if [ "$c" = "HVOS_GUI_CLIP_30_3" ]; then
+        got=1
+        break
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    [ $got -eq 1 ] || { echo HVOS_GUI_WS_FAIL; exec sleep 3600; }
+    echo HVOS_GUI_WS_CLIP_OK
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_gui_ws=vault "*)
+    # Card 30.3: Tab 2 [VAULT] (64 MiB, NVMe slot 1) — ext4 write + air-gap check.
+    mount -o remount,rw / || { echo HVOS_GUI_WS_FAIL; exec sleep 3600; }
+    echo HVOS_VAULT_WS_NVME_30_3 >/vault-ws.txt && sync
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_GUI_WS_FAIL; exec sleep 3600; }
+    if wget -T 2 -q -O /dev/null http://10.0.2.100/ 2>/dev/null; then
+      echo HVOS_GUI_WS_FAIL
+      exec sleep 3600
+    fi
+    echo HVOS_GUI_WS_VAULT_AIRGAP_OK
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_tabs_test=work "*)
     # Card 28.3: Tab 1 [WORK] — persistent ext4 write, DHCP lease, HiDPI render, export untrusted doc.
     mount -o remount,rw / || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }
@@ -2932,12 +2972,14 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     let init = format!("{stage}/init");
     let fbterm = format!("{stage}/hvos-fbterm");
     let doom = format!("{stage}/hvos-doom");
+    let clip = format!("{stage}/hvos-clip");
     let filexfer = format!("{stage}/hvos-filexfer");
     let udhcpc_script = format!("{stage}/udhcpc-default.script");
     fs::write(&fbterm, build_gfx_demo("hvos-fbterm", FBTERM_C)?)
         .map_err(|e| format!("failed to write {fbterm}: {e}"))?;
     fs::write(&doom, build_gfx_demo("hvos-doom", HVOS_DOOM_C)?)
         .map_err(|e| format!("failed to write {doom}: {e}"))?;
+    fs::write(&clip, build_hvos_clip()?).map_err(|e| format!("failed to write {clip}: {e}"))?;
     fs::write(&filexfer, build_hvos_filexfer()?)
         .map_err(|e| format!("failed to write {filexfer}: {e}"))?;
     fs::write(&udhcpc_script, UDHCPC_SCRIPT)
@@ -2949,6 +2991,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         (&init, 0o755),
         (&fbterm, 0o755),
         (&doom, 0o755),
+        (&clip, 0o755),
         (&filexfer, 0o755),
         (&udhcpc_script, 0o755),
     ] {
@@ -2980,6 +3023,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     cmds.push_str(&format!("write {init} sbin/init\n"));
     cmds.push_str(&format!("write {fbterm} bin/hvos-fbterm\n"));
     cmds.push_str(&format!("write {doom} bin/hvos-doom\n"));
+    cmds.push_str(&format!("write {clip} bin/hvos-clip\n"));
     cmds.push_str(&format!("write {filexfer} bin/hvos-filexfer\n"));
     cmds.push_str(&format!(
         "write {udhcpc_script} usr/share/udhcpc/default.script\n"

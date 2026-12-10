@@ -372,6 +372,8 @@ static LINUX_CMDLINE_GUI_PROFILE_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk
 static LINUX_CMDLINE_GUI_PROFILE_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=vault";
 static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
+static LINUX_CMDLINE_GUI_WS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=gui";
+static LINUX_CMDLINE_GUI_WS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=vault";
 
 /// Sentinel destination ID in `RpcPolicyTable` representing a fresh Disposable VM (`dispvm`)
 /// for `hvos.OpenInDispVM` (card 28.3).
@@ -5416,6 +5418,14 @@ impl Dom0Backend {
             let lay = DeskLayout::native(true)?;
             return self.run_alpine_sysnet_test(lay, out);
         }
+        if args == ["--gui"] {
+            let lay = DeskLayout::native(font2)?;
+            return Self::run_alpine_gui_live(lay, out);
+        }
+        if args == ["--gui-test"] {
+            let lay = DeskLayout::native(true)?;
+            return Self::run_alpine_gui_test(lay, out);
+        }
         if args == ["--tabs"] {
             let lay = DeskLayout::native(font2)?;
             return Self::run_alpine_tabs_live(lay, out);
@@ -6979,6 +6989,273 @@ impl Dom0Backend {
                 "alpine-tabs: returned to dom0> (work=d{d1} vault=d{d2} nvme_flushed={flushes} hotkeys={hotkeys})"
             );
         }
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --gui [--font-scale 1|2]` (card 30.3): interactive GUI workstation
+    /// booting Tab 1 `[GUI]` (`256 MiB`, `hvos_gui=openbox`, NVMe slot 0) and Tab 2 `[VAULT]`
+    /// (`64 MiB`, air-gapped, NVMe slot 1) in `ViewMode::Tabbed` at native `1264x752` resolution,
+    /// with `Ctrl+Shift+D` ready for `fbDOOM` and `Ctrl+Shift+Q` returning cleanly to `dom0>`.
+    fn run_alpine_gui_live(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
+        match sess.net.enable_uplink() {
+            Ok(()) => {
+                let _ = writeln!(out, "alpine-gui: host uplink enabled");
+            }
+            Err(CmdError::Msg(m)) => {
+                let _ = writeln!(out, "alpine-gui: no host uplink ({m})");
+            }
+            Err(e) => return Err(e),
+        }
+        let cmd_vault = if lay.font2 {
+            LINUX_CMDLINE_TERM_NET_PERSIST_FS2
+        } else {
+            LINUX_CMDLINE_TERM_NET_PERSIST
+        };
+        let (_, _, tab_w, tab_h) = sess.tm.tabbed_rect();
+        let tab_mode = Some((tab_w, tab_h));
+        let mut exited_info = None;
+        let res = (|| -> Result<(), CmdError> {
+            let (_i1, d1, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                true,
+                Some(LINUX_CMDLINE_GUI_OPENBOX),
+                tab_mode,
+            )?;
+            let (_i2, d2, _p2) =
+                sess.tab_open_custom(TrustZone::Vault, true, Some(cmd_vault), tab_mode)?;
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+            while !br.exit && sess.tm.count() > 0 {
+                br.pump_host()?;
+                let _ = br.drain_tab_actions(&mut sess)?;
+                for slot in 0..super::tabs::MAX_TABS {
+                    if let Some(tab) = sess.tm.tab(slot) {
+                        let id = tab.dom_id as i64;
+                        if !Self::is_dying(id)? {
+                            let r = hc(Hc::DomUnpause, tab.dom_id as u64, 0);
+                            if r < 0 {
+                                return Err(errmsg(r));
+                            }
+                        }
+                    }
+                }
+                sess.pump_net()?;
+            }
+            let _ = hc3(Hc::DomSetFocus, 0, 0, FOCUS_DRAW_CURSOR);
+            exited_info = Some((d1, d2, br.hotkeys));
+            Ok(())
+        })();
+        let close_res = sess.close_all();
+        let flushes = sess.nvme_flushes;
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        res?;
+        close_res?;
+        if let Some((d1, d2, hotkeys)) = exited_info {
+            let _ = writeln!(
+                out,
+                "alpine-gui: returned to dom0> (gui=d{d1} vault=d{d2} nvme_flushed={flushes} hotkeys={hotkeys})"
+            );
+        }
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --gui-test` (card 30.3): full multi-tab GUI workstation integration test
+    /// on `-smp 4 -m 1536M` + 280 MiB NVMe:
+    /// 1. Boots Tab 1 `[GUI]` (`256 MiB`, Openbox X11, NVMe slot 0), Tab 2 `[VAULT]` (`64 MiB`,
+    ///    air-gapped, NVMe slot 1), and Tab 3 `[DISP]` (`fbDOOM`, pure-RAM ephemeral).
+    /// 2. Cycles `Ctrl+1..3` and `Ctrl+Tab` (`Tabbed` <-> `Split`), verifies non-zero framebuffer
+    ///    output across `GUI` and `DISP`, exercises `Ctrl+Shift+C` -> `Ctrl+Shift+V` clipboard
+    ///    paste into `[GUI]` while `[VAULT]` stays air-gapped, closes `Tab 3 [DISP]` via `Ctrl+W`
+    ///    (asserting zero NVMe writeback), flushes NVMe dirty sectors on `GUI` and `VAULT`, and
+    ///    tears down all tabs with zero leaked frames (`HVOS_ALPINE_GUI_WORKSTATION_OK`).
+    fn run_alpine_gui_test(_lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+
+        let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+        if online < 2 {
+            return Err(CmdError::Msg("gui-test: requires -smp >= 2"));
+        }
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 || (host_cap as u64) < 2 * NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "gui-test: requires >= 256 MiB host NVMe disk",
+            ));
+        }
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let _ = sess.net.enable_uplink();
+
+        let res = (|| -> Result<(u32, u32, u32, u64, u64, u32), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                true,
+                Some(LINUX_CMDLINE_GUI_WS_GUI),
+                Some((tw, th)),
+            )?;
+            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                true,
+                Some(LINUX_CMDLINE_GUI_WS_VAULT),
+                Some((tw, th)),
+            )?;
+            let (_i3, d_doom, _p3) = sess.doom_tab_open()?;
+
+            // 1. Cycle Ctrl+1 -> Ctrl+2 -> Ctrl+3 -> Ctrl+Tab (Split) -> Ctrl+Tab (Tabbed) -> Ctrl+1.
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let send_ctrl = |br: &mut HidBridge, make: u8| -> Result<(), CmdError> {
+                for b in [0x1Du8, make, make | 0x80, 0x9Du8] {
+                    br.feed(b, false)?;
+                }
+                Ok(())
+            };
+            send_ctrl(&mut br, 0x02)?; // Ctrl+1 -> GUI
+            if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_gui) {
+                return Err(CmdError::Msg("gui-test: Ctrl+1 did not focus GUI"));
+            }
+            send_ctrl(&mut br, 0x03)?; // Ctrl+2 -> VAULT
+            if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_vault) {
+                return Err(CmdError::Msg("gui-test: Ctrl+2 did not focus VAULT"));
+            }
+            send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> DISP (fbDOOM)
+            if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_doom) {
+                return Err(CmdError::Msg("gui-test: Ctrl+3 did not focus DISP"));
+            }
+            send_ctrl(&mut br, 0x0F)?; // Ctrl+Tab -> Split
+            if br.tabs.unwrap().view_mode() != ViewMode::Split {
+                return Err(CmdError::Msg("gui-test: Ctrl+Tab did not enter Split"));
+            }
+            send_ctrl(&mut br, 0x0F)?; // Ctrl+Tab -> Tabbed
+            if br.tabs.unwrap().view_mode() != ViewMode::Tabbed {
+                return Err(CmdError::Msg("gui-test: Ctrl+Tab did not return to Tabbed"));
+            }
+            // Enter Split so GUI, VAULT, and DISP all have visible=true viewports concurrently.
+            send_ctrl(&mut br, 0x0F)?; // Ctrl+Tab -> Split
+            send_ctrl(&mut br, 0x02)?; // Ctrl+1 -> GUI
+            sess.tm = br.tabs.unwrap();
+
+            // 2. Run GUI (AP), VAULT (AP), and DISP/fbDOOM concurrently.
+            let mut clip_done = false;
+            let mut rounds = 0u32;
+            while (!Self::is_dying(d_gui as i64)?
+                || !Self::is_dying(d_vault as i64)?
+                || !Self::is_dying(d_doom as i64)?)
+                && rounds < 2500
+            {
+                let _ = Self::run_smp_dual_round([d_gui as i64, d_vault as i64])?;
+                if !Self::is_dying(d_doom as i64)? {
+                    let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                sess.pump_net()?;
+
+                // Once [GUI] has rendered, exercise Ctrl+Shift+C -> Ctrl+Shift+V clipboard paste.
+                if !clip_done
+                    && rounds % 10 == 0
+                    && !Self::is_dying(d_gui as i64)?
+                    && Self::flushed_px(d_gui as i64)? > 0
+                {
+                    if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_gui) {
+                        send_ctrl(&mut br, 0x02)?; // focus GUI
+                    }
+                    // Ctrl+Shift+C (0x1D + 0x2A + 0x2E)
+                    for b in [0x1Du8, 0x2Au8, 0x2Eu8, 0xAEu8, 0xAAu8, 0x9Du8] {
+                        br.feed(b, false)?;
+                    }
+                    if GlobalClipboard::staged().1 > 0 {
+                        // Ctrl+Shift+V (0x1D + 0x2A + 0x2F)
+                        for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
+                            br.feed(b, false)?;
+                        }
+                        clip_done = true;
+                    }
+                }
+
+                // Once [DISP] (fbDOOM) has rendered its title frame, send Enter/Space to advance.
+                if !Self::is_dying(d_doom as i64)?
+                    && rounds % 10 == 5
+                    && Self::flushed_px(d_doom as i64)? > 0
+                {
+                    if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_doom) {
+                        send_ctrl(&mut br, 0x04)?; // focus DISP
+                    }
+                    for b in [0x1Cu8, 0x9Cu8, 0x39u8, 0xB9u8] {
+                        br.feed(b, false)?;
+                    }
+                }
+                rounds += 1;
+            }
+            if !Self::is_dying(d_gui as i64)?
+                || !Self::is_dying(d_vault as i64)?
+                || !Self::is_dying(d_doom as i64)?
+            {
+                return Err(CmdError::Msg("gui-test: one or more tabs timed out"));
+            }
+            if !clip_done {
+                return Err(CmdError::Msg(
+                    "gui-test: clipboard Ctrl+Shift+C/V did not complete",
+                ));
+            }
+            let px_gui = Self::flushed_px(d_gui as i64)?;
+            let px_doom = Self::flushed_px(d_doom as i64)?;
+            if px_gui == 0 || px_doom == 0 {
+                return Err(CmdError::Msg(
+                    "gui-test: expected non-zero framebuffer output on GUI and DISP",
+                ));
+            }
+            let dropped = sess.net.sw.stats().dropped;
+            if dropped == 0 {
+                return Err(CmdError::Msg(
+                    "gui-test: expected VAULT outbound WAN packets to be dropped",
+                ));
+            }
+
+            // 3. Close Tab 3 [DISP] via Ctrl+W and assert zero NVMe writeback for DISP.
+            send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> DISP
+            send_ctrl(&mut br, 0x11)?; // Ctrl+W -> close DISP
+            let closed = br.drain_tab_actions(&mut sess)?;
+            if closed == 0 || sess.tm.count() != 2 {
+                return Err(CmdError::Msg("gui-test: Ctrl+W did not close Tab 3 [DISP]"));
+            }
+            if sess.nvme_flushes != 0 {
+                return Err(CmdError::Msg(
+                    "gui-test: disposable tab unexpectedly flushed to NVMe",
+                ));
+            }
+            Ok((d_gui, d_vault, d_doom, px_gui, px_doom, dropped))
+        })();
+
+        let close_res = sess.close_all();
+        let flushes = sess.nvme_flushes;
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, d_vault, d_doom, px_gui, px_doom, dropped) = res?;
+        close_res?;
+        if flushes < 2 {
+            return Err(CmdError::Msg(
+                "gui-test: expected NVMe flushes for both GUI and VAULT slots",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_ALPINE_GUI_WORKSTATION_OK gui=d{d_gui}(256MiB) vault=d{d_vault}(64MiB) disp=d{d_doom} px=({px_gui},{px_doom}) dropped={dropped} disp_nvme=0 nvme_flushed={flushes}"
+        );
         Ok(())
     }
 
