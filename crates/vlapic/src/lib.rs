@@ -9,6 +9,8 @@ pub const REG_ID: u32 = 0x020;
 pub const REG_VERSION: u32 = 0x030;
 pub const REG_TPR: u32 = 0x080;
 pub const REG_EOI: u32 = 0x0B0;
+pub const REG_LDR: u32 = 0x0D0;
+pub const REG_DFR: u32 = 0x0E0;
 pub const REG_SVR: u32 = 0x0F0;
 pub const REG_ICR_LOW: u32 = 0x300;
 pub const REG_ICR_HIGH: u32 = 0x310;
@@ -43,6 +45,7 @@ pub const ICR_DELIVERY_STATUS: u32 = 1 << 12;
 pub struct IpiRequest {
     pub vector: u8,
     pub delivery_mode: u8,
+    pub dest_logical: bool,
     pub level_assert: bool,
     pub shorthand: u8,
     pub dest_apic_id: u32,
@@ -52,6 +55,8 @@ pub struct IpiRequest {
 pub struct Vlapic {
     pub id: u32,
     pub tpr: u32,
+    pub ldr: u32,
+    pub dfr: u32,
     pub svr: u32,
     pub icr_low: u32,
     pub icr_high: u32,
@@ -74,6 +79,8 @@ impl Vlapic {
         Self {
             id: apic_id << 24,
             tpr: 0,
+            ldr: 0,
+            dfr: 0xFFFF_FFFF,
             svr: 0x0000_00FF,
             icr_low: 0,
             icr_high: 0,
@@ -103,6 +110,8 @@ impl Vlapic {
             REG_ID => self.id,
             REG_VERSION => APIC_VERSION_DEFAULT,
             REG_TPR => self.tpr,
+            REG_LDR => self.ldr,
+            REG_DFR => self.dfr,
             REG_SVR => self.svr,
             REG_ICR_LOW => self.icr_low & !ICR_DELIVERY_STATUS,
             REG_ICR_HIGH => self.icr_high,
@@ -121,6 +130,8 @@ impl Vlapic {
             REG_ID => self.id = val & 0xFF00_0000,
             REG_TPR => self.tpr = val & 0xFF,
             REG_EOI => self.ack_eoi(),
+            REG_LDR => self.ldr = val & 0xFF00_0000,
+            REG_DFR => self.dfr = val | 0x0FFF_FFFF,
             REG_SVR => self.svr = val,
             REG_ICR_LOW => self.icr_low = val & !ICR_DELIVERY_STATUS,
             REG_ICR_HIGH => self.icr_high = val,
@@ -141,6 +152,7 @@ impl Vlapic {
             Some(IpiRequest {
                 vector: (val & 0xFF) as u8,
                 delivery_mode: ((val >> 8) & 0x7) as u8,
+                dest_logical: (val & (1 << 11)) != 0,
                 level_assert: (val & (1 << 14)) != 0,
                 shorthand: ((val >> 18) & 0x3) as u8,
                 dest_apic_id: self.icr_high >> 24,
@@ -159,6 +171,7 @@ impl Vlapic {
         IpiRequest {
             vector: (low & 0xFF) as u8,
             delivery_mode: ((low >> 8) & 0x7) as u8,
+            dest_logical: (low & (1 << 11)) != 0,
             level_assert: (low & (1 << 14)) != 0,
             shorthand: ((low >> 18) & 0x3) as u8,
             dest_apic_id: high,

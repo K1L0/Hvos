@@ -60,6 +60,7 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             let mut r = unsafe { __cpuid(1) };
             r.ecx |= 1 << 31; // hypervisor present
             r.ecx &= !(1 << 5); // no VMX
+            r.ecx &= !(1 << 21); // no x2APIC: Linux uses xAPIC MMIO (0xFEE0_0000)
             r.ecx &= !(1 << 24); // no TSC-deadline: guests use the MMIO LAPIC timer
             // XSAVE/AVX only when the host runs with XCR0 enabled (see `host_init`); OSXSAVE
             // mirrors the guest's CR4 and is filled in by `handle_cpuid`.
@@ -72,6 +73,12 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             }
             r
         }
+        0x0000_000B => CpuidResult {
+            eax: 0,
+            ebx: 0,
+            ecx: 0,
+            edx: 0,
+        },
         0x0000_000D => {
             let host = host_xcr0();
             if host == 0 {
@@ -134,7 +141,9 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
         0x8000_0001 => {
             // SAFETY: as above.
             let mut r = unsafe { __cpuid(0x8000_0001) };
+            r.ecx &= !(1 << 1); // no CmpLegacy
             r.ecx &= !(1 << 2); // no SVM: guests must not attempt nested VMRUN
+            r.ecx &= !(1 << 22); // no TopoExt: use MADT + Leaf 1 APIC IDs
             r
         }
         7 => {
@@ -218,11 +227,20 @@ pub fn handle_cpuid(d: &mut Domain) -> Outcome {
     let leaf = d.vcpu.rax() as u32;
     let sub = d.vcpu.regs.rcx as u32;
     let mut r = emulate(leaf, sub);
-    if leaf == 1 && host_xcr0() != 0 {
-        let cr4 = d.vcpu.view().u64_at(svm_defs::OFF_CR4);
-        if cr4 & CR4_OSXSAVE != 0 {
-            r.ecx |= 1 << 27; // OSXSAVE mirrors the guest's CR4
+    if leaf == 1 {
+        if host_xcr0() != 0 {
+            let cr4 = d.vcpu.view().u64_at(svm_defs::OFF_CR4);
+            if cr4 & CR4_OSXSAVE != 0 {
+                r.ecx |= 1 << 27; // OSXSAVE mirrors the guest's CR4
+            }
         }
+        r.ebx =
+            (r.ebx & 0x0000_FFFF) | ((d.nr_vcpus & 0xFF) << 16) | ((d.active_vcpu & 0xFF) << 24);
+        if d.nr_vcpus > 1 {
+            r.edx |= 1 << 28; // HTT: advertise logical processor count in EBX[23:16]
+        }
+    } else if leaf == 0x8000_0008 {
+        r.ecx = (r.ecx & !0xFF) | (d.nr_vcpus.saturating_sub(1) & 0xFF);
     }
     d.vcpu.set_rax(r.eax as u64);
     d.vcpu.regs.rbx = r.ebx as u64;

@@ -1480,6 +1480,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot a 2-vCPU bare-metal guest where vcpu 0 sends INIT-SIPI-SIPI (0x8000) to wake vcpu 1, vcpu 1 increments a shared counter and sends fixed IPI 0x41 back to vcpu 0, and both halt cleanly (HVOS_GUEST_IPI_OK)",
     },
     CmdSpec {
+        name: "vm-alpine-smp-test",
+        usage: "vm-alpine-smp-test",
+        help: "boot a 2-vCPU Alpine Linux domain under -smp 4, verify nproc == 2 and 2-worker parallel computation (HVOS_LINUX_SMP_OK nproc=2), and tear down with zero leaked frames (HVOS_ALPINE_SMP_TAB_OK)",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -9792,6 +9797,69 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-alpine-smp-test` (card 31.2): boots an Alpine Linux domain with `vcpus = 2` under
+    /// `-smp 4 -m 1536M` via `Hc::DomSmpRun`, verifies the guest brings `CPU0` and `CPU1` online
+    /// (`HVOS_LINUX_SMP_OK nproc=2`) and powers off cleanly, then destroys with zero leaked frames.
+    fn vm_alpine_smp_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        const CMDLINE_SMP_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_smp_test=1";
+        let id = Self::spawn_linux_guest_vcpus(
+            b"alpine-smp",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            CMDLINE_SMP_TEST,
+            None,
+            None,
+            ALPINE_PAGES,
+            2,
+        )?;
+        let dom_id = id as u32;
+        let mut last_apic = 0i64;
+        let mut slices = 0u32;
+        let mut exited = false;
+        for _ in 0..REAL_MAX_SLICES {
+            let sub = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_SUBMIT_SLICE, dom_id as u64);
+            if sub < 0 {
+                break;
+            }
+            loop {
+                let r = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, dom_id as u64);
+                if r >= 0 {
+                    last_apic = r;
+                    break;
+                }
+                if r != hv_abi::Errno::Busy as i64 {
+                    break;
+                }
+                let _ = hc(Hc::SchedYield, 0, 0);
+            }
+            slices += 1;
+            let mut list: [Option<DomInfo>; 8] = [None; 8];
+            let dying = dom_list(&mut list).is_ok_and(|n| {
+                list[..n]
+                    .iter()
+                    .flatten()
+                    .any(|d| d.id == dom_id && d.state == DomState::Dying as u32)
+            });
+            if dying {
+                exited = true;
+                break;
+            }
+        }
+        let d = hc(Hc::DomDestroy, dom_id as u64, 0);
+        if !exited {
+            return Err(CmdError::Msg("vm-alpine-smp-test: guest timed out"));
+        }
+        if d < 0 {
+            return Err(errmsg(d));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_ALPINE_SMP_TAB_OK dom=d{} vcpus=2 host_apic={} slices={}",
+            dom_id, last_apic, slices
+        );
+        Ok(())
+    }
+
     /// `tab-close [tab_idx]` (card 28.1): closes the targeted (1-based) or currently focused
     /// AppVM tab, flushing dirty sectors to NVMe if persistent and reclaiming its `NetSwitch`
     /// port and all 4 KiB frames.
@@ -10394,6 +10462,29 @@ impl Dom0Backend {
         mode: Option<(u32, u32)>,
         mem_pages: u64,
     ) -> Result<i64, CmdError> {
+        Self::spawn_linux_guest_vcpus(
+            dom_name,
+            disk,
+            disk_cap_mib,
+            cmdline,
+            viewport,
+            mode,
+            mem_pages,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_linux_guest_vcpus(
+        dom_name: &[u8],
+        disk: &'static [u8],
+        disk_cap_mib: u32,
+        cmdline: &'static [u8],
+        viewport: Option<((u32, u32, u32, u32), u32)>,
+        mode: Option<(u32, u32)>,
+        mem_pages: u64,
+        nr_vcpus: u32,
+    ) -> Result<i64, CmdError> {
         if LINUX_BZIMAGE_REAL.is_empty() || LINUX_INITRAMFS_REAL.is_empty() || disk.is_empty() {
             return Err(CmdError::Msg(
                 "app guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
@@ -10405,7 +10496,7 @@ impl Dom0Backend {
             abi: ABI_VERSION,
             flags: 0,
             mem_pages,
-            nr_vcpus: 1,
+            nr_vcpus,
             _pad: 0,
             name,
         };
@@ -11604,6 +11695,7 @@ impl Backend for Dom0Backend {
             | "vm-doom-test"
             | "vm-madt-smp-test"
             | "vm-guest-ipi-test"
+            | "vm-alpine-smp-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -11624,6 +11716,7 @@ impl Backend for Dom0Backend {
             "vm-doom-test" => self.vm_doom_test(out),
             "vm-madt-smp-test" => self.vm_madt_smp_test(out),
             "vm-guest-ipi-test" => self.vm_guest_ipi_test(out),
+            "vm-alpine-smp-test" => self.vm_alpine_smp_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),

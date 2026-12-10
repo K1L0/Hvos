@@ -121,8 +121,95 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                     break true;
                 }
             }
+        } else if crate::smp::has_spare_ap() {
+            // Card 31.2: Parallel host execution — run BSP (`vcpu 0`) on this physical core
+            // while concurrently dispatching runnable AP vCPUs (`1..N-1`) to spare physical APs.
+            use core::sync::atomic::Ordering::{Acquire, Release};
+            d.ap_stop.store(false, Release);
+            d.ap_fatal.store(false, Release);
+            let dom_ptr = d as *mut Domain as usize;
+            let res = loop {
+                cpu.preempted.store(false, Relaxed);
+                // Dispatch any AP that transitioned to `Runnable` (e.g. via SIPI).
+                for ap_idx in 0..d.ap_vcpus.len() {
+                    let should_dispatch = {
+                        let _g = crate::domain::lock_dev(d.id);
+                        d.ap_vcpus[ap_idx].state == crate::domain::VcpuState::Runnable
+                            && !d.ap_vcpus[ap_idx].dispatched.load(Acquire)
+                    };
+                    if should_dispatch {
+                        d.ap_vcpus[ap_idx].dispatched.store(true, Release);
+                        d.ap_running_count.fetch_add(1, Release);
+                        crate::smp::submit_ap_vcpu(hhdm, dom_ptr, ap_idx);
+                    }
+                }
+                if d.ap_fatal.load(Acquire) {
+                    arch_x86_64::serial_println!("[sched] d{} died: AP fatal exit", d.id);
+                    d.state = hv_abi::DomState::Dying;
+                    d.status = Status::Died;
+                    break true;
+                }
+                if d.bsp_state == crate::domain::VcpuState::Runnable {
+                    match run_until_switch(hhdm, d) {
+                        Outcome::Yield | Outcome::Resume => {}
+                        Outcome::Halt => d.bsp_state = crate::domain::VcpuState::Halted,
+                        Outcome::Fatal => {
+                            arch_x86_64::serial_println!("[sched] d{} died: fatal exit", d.id);
+                            d.state = hv_abi::DomState::Dying;
+                            d.status = Status::Died;
+                            break true;
+                        }
+                    }
+                } else {
+                    core::hint::spin_loop();
+                }
+                let any_runnable = {
+                    let _g = crate::domain::lock_dev(d.id);
+                    d.bsp_state == crate::domain::VcpuState::Runnable
+                        || d.ap_vcpus
+                            .iter()
+                            .any(|ap| ap.state == crate::domain::VcpuState::Runnable)
+                };
+                if !any_runnable {
+                    d.state = hv_abi::DomState::Dying;
+                    d.status = Status::Halted;
+                    break true;
+                }
+                if cpu.preempted.swap(false, Relaxed) {
+                    preempts += 1;
+                    if max_preempts.is_some_and(|m| preempts >= m) {
+                        break false;
+                    }
+                }
+            };
+            // Cleanly stop all concurrently executing AP vCPUs before returning `Domain`.
+            d.ap_stop.store(true, Release);
+            for ap in &d.ap_vcpus {
+                let host_apic = ap.host_apic_id.load(Acquire);
+                if host_apic != u32::MAX {
+                    crate::smp::kick_host_apic(hhdm, host_apic);
+                }
+            }
+            let mut spins = 0u32;
+            while d.ap_running_count.load(Acquire) != 0 {
+                spins = spins.wrapping_add(1);
+                if spins & 0xFFFF == 0 {
+                    for ap in &d.ap_vcpus {
+                        let host_apic = ap.host_apic_id.load(Acquire);
+                        if host_apic != u32::MAX {
+                            crate::smp::kick_host_apic(hhdm, host_apic);
+                        }
+                    }
+                }
+                core::hint::spin_loop();
+            }
+            for ap in &d.ap_vcpus {
+                ap.dispatched.store(false, Release);
+                ap.host_apic_id.store(u32::MAX, Release);
+            }
+            break res;
         } else {
-            // Multi-vCPU round-robin across BSP (`vcpu 0`) and runnable APs (`vcpu 1..N-1`).
+            // Single-core fallback (`-smp 1`): round-robin across BSP and runnable APs.
             let mut any_ran = false;
             let mut fatal = false;
             if d.bsp_state == crate::domain::VcpuState::Runnable {
@@ -214,7 +301,7 @@ pub(crate) fn run_slice(hhdm: u64, d: &mut Domain) -> Outcome {
 
 /// Raise legacy IRQ 0 (PIT channel 0 tick) once the guest has programmed channel 0. It is routed
 /// through the IOAPIC (GSI 2, the usual timer override) when unmasked, else through the 8259A.
-fn pit0_tick(d: &mut Domain) {
+fn pit0_tick(hhdm: u64, d: &mut Domain) {
     use core::sync::atomic::Ordering::Relaxed;
     if !d.pit.ch0_running() {
         return;
@@ -242,7 +329,14 @@ fn pit0_tick(d: &mut Domain) {
     } else {
         last + period
     };
-    if let Some(vec) = d.ioapic.route_gsi(2) {
+    if d.nr_vcpus > 1 {
+        let _g = crate::domain::lock_dev(d.id);
+        if d.ioapic.route_gsi(2).is_some() {
+            d.raise_gsi(hhdm, 2);
+        } else if d.pic.master_imr() & 1 == 0 {
+            d.pending_virq = Some(d.pic.master_vector_base());
+        }
+    } else if let Some(vec) = d.ioapic.route_gsi(2) {
         d.pending_virq = Some(vec);
     } else if d.pic.master_imr() & 1 == 0 {
         d.pending_virq = Some(d.pic.master_vector_base());
@@ -262,12 +356,63 @@ pub(crate) fn prepare_virq(d: &mut Domain) {
         d.pending_virq = Some(d.virq_backlog.remove(0));
     }
     if d.pending_virq.is_none() {
+        let _g = if d.nr_vcpus > 1 {
+            Some(crate::domain::lock_dev(d.id))
+        } else {
+            None
+        };
         if let Some(vec) = d.vlapic.pop_irr() {
             d.pending_virq = Some(vec);
         }
     }
-    if d.pending_virq.is_none() && d.uart.irq_pending() {
-        d.pending_virq = Some(d.ioapic.route_gsi(COM1_GSI).unwrap_or(COM1_LEGACY_VECTOR));
+    if d.pending_virq.is_none() {
+        let _g = if d.nr_vcpus > 1 {
+            Some(crate::domain::lock_dev(d.id))
+        } else {
+            None
+        };
+        if d.uart.irq_pending() {
+            if d.nr_vcpus <= 1 {
+                d.pending_virq = Some(d.ioapic.route_gsi(COM1_GSI).unwrap_or(COM1_LEGACY_VECTOR));
+            } else if let Some((vec, dest, dest_logical)) = d.ioapic.route_gsi_target(COM1_GSI) {
+                let target_is_bsp = if dest_logical {
+                    let bits = (d.vlapic.ldr >> 24) as u8;
+                    if bits != 0 {
+                        (bits & dest) != 0
+                    } else {
+                        (dest & 1) != 0
+                    }
+                } else {
+                    dest == 0 || (dest as u32) >= d.nr_vcpus
+                };
+                if target_is_bsp {
+                    d.pending_virq = Some(vec);
+                } else {
+                    let ap_idx = if dest_logical {
+                        (1..d.nr_vcpus)
+                            .find(|&v| {
+                                let bits = (d.ap_vcpus[(v - 1) as usize].vlapic.ldr >> 24) as u8;
+                                if bits != 0 {
+                                    (bits & dest) != 0
+                                } else {
+                                    ((1u8 << v) & dest) != 0
+                                }
+                            })
+                            .map(|v| (v - 1) as usize)
+                            .unwrap_or(0)
+                    } else {
+                        (dest - 1) as usize
+                    };
+                    let ap = &mut d.ap_vcpus[ap_idx];
+                    ap.vlapic.set_irr(vec);
+                    ap.halted = false;
+                    ap.irq_pending
+                        .store(true, core::sync::atomic::Ordering::Release);
+                }
+            } else {
+                d.pending_virq = Some(COM1_LEGACY_VECTOR);
+            }
+        }
     }
     let Some(mut vec) = d.pending_virq else {
         return;
@@ -396,6 +541,11 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 o => return o,
             },
             svm_defs::EXIT_IOIO => {
+                let _dev_guard = if d.nr_vcpus > 1 {
+                    Some(crate::domain::lock_dev(d.id))
+                } else {
+                    None
+                };
                 let io = svm_defs::IoioInfo::decode(info1, info2);
                 let is_pci =
                     (crate::pci::PCI_PORT_FIRST..=crate::pci::PCI_PORT_LAST).contains(&io.port);
@@ -515,9 +665,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                         } else {
                             crate::pci::CONSOLE_GSI
                         };
-                        if let Some(vec) = d.ioapic.route_gsi(gsi) {
-                            d.raise_virq(vec);
-                        }
+                        d.raise_gsi(hhdm, gsi);
                     }
                     v
                 } else {
@@ -546,7 +694,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     .preempted
                     .store(true, core::sync::atomic::Ordering::Relaxed);
                 vlapic_sync(d);
-                pit0_tick(d);
+                pit0_tick(hhdm, d);
                 return Outcome::Yield;
             }
             svm_defs::EXIT_CPUID => match crate::cpuid::handle_cpuid(d) {
@@ -577,8 +725,12 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     return Outcome::Fatal;
                 }
                 vlapic_sync(d);
-                pit0_tick(d);
-                if d.pending_virq.is_some() {
+                pit0_tick(hhdm, d);
+                let has_irr = d.nr_vcpus > 1 && {
+                    let _g = crate::domain::lock_dev(d.id);
+                    d.vlapic.irr.iter().any(|&w| w != 0)
+                };
+                if d.pending_virq.is_some() || has_irr {
                     continue; // prepare_virq injects on the next iteration
                 }
                 d.halted = true;
@@ -600,23 +752,51 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     continue;
                 }
                 if let Some(off) = d.pci.gpu_bar4_offset(n.gpa)
-                    && handle_modern_mmio(hhdm, d, ModernDev::Gpu, off)
+                    && {
+                        let _g = if d.nr_vcpus > 1 {
+                            Some(crate::domain::lock_dev(d.id))
+                        } else {
+                            None
+                        };
+                        handle_modern_mmio(hhdm, d, ModernDev::Gpu, off)
+                    }
                 {
                     continue;
                 }
                 if let Some(off) = d.pci.input_bar4_offset(n.gpa)
-                    && handle_modern_mmio(hhdm, d, ModernDev::Input, off)
+                    && {
+                        let _g = if d.nr_vcpus > 1 {
+                            Some(crate::domain::lock_dev(d.id))
+                        } else {
+                            None
+                        };
+                        handle_modern_mmio(hhdm, d, ModernDev::Input, off)
+                    }
                 {
                     continue;
                 }
                 if let Some(off) = d.pci.net_bar4_offset(n.gpa)
-                    && handle_modern_mmio(hhdm, d, ModernDev::Net, off)
+                    && {
+                        let _g = if d.nr_vcpus > 1 {
+                            Some(crate::domain::lock_dev(d.id))
+                        } else {
+                            None
+                        };
+                        handle_modern_mmio(hhdm, d, ModernDev::Net, off)
+                    }
                 {
                     continue;
                 }
                 if (ioapic::IOAPIC_BASE_GPA..ioapic::IOAPIC_BASE_GPA + ioapic::IOAPIC_PAGE_SIZE)
                     .contains(&n.gpa)
-                    && handle_ioapic_mmio(hhdm, d, n.gpa)
+                    && {
+                        let _g = if d.nr_vcpus > 1 {
+                            Some(crate::domain::lock_dev(d.id))
+                        } else {
+                            None
+                        };
+                        handle_ioapic_mmio(hhdm, d, n.gpa)
+                    }
                 {
                     continue;
                 }
@@ -864,7 +1044,20 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
     }
     d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
     if let Some(req) = ipi {
+        let _g = if d.nr_vcpus > 1 {
+            Some(crate::domain::lock_dev(d.id))
+        } else {
+            None
+        };
         d.deliver_ipi(req);
+        if req.delivery_mode == vlapic::DELIVERY_FIXED {
+            for ap in &d.ap_vcpus {
+                let host_apic = ap.host_apic_id.load(core::sync::atomic::Ordering::Acquire);
+                if host_apic != u32::MAX {
+                    crate::smp::kick_host_apic(hhdm, host_apic);
+                }
+            }
+        }
     }
     true
 }
@@ -924,9 +1117,7 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
             };
             if raised.is_some() {
                 // PCI INTx on GSI 13/14/15; a masked pin is not delivered (the guest sees ISR/used ring).
-                if let Some(vec) = d.ioapic.route_gsi(gsi) {
-                    d.raise_virq(vec);
-                }
+                d.raise_gsi(hhdm, gsi);
             }
         }
     }
@@ -958,4 +1149,677 @@ fn handle_ioapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
     }
     d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
     true
+}
+
+// ---------------------------------------------------------------------------
+// Parallel AP vCPU execution on physical host APs (card 31.2)
+// ---------------------------------------------------------------------------
+
+fn ap_gpr_get(vcpu: &arch_x86_64::svm::vmcb::SvmVcpu, n: u8) -> u64 {
+    match n {
+        0 => vcpu.rax(),
+        1 => vcpu.regs.rcx,
+        2 => vcpu.regs.rdx,
+        3 => vcpu.regs.rbx,
+        4 => vcpu.view().u64_at(svm_defs::OFF_RSP),
+        5 => vcpu.regs.rbp,
+        6 => vcpu.regs.rsi,
+        7 => vcpu.regs.rdi,
+        8 => vcpu.regs.r8,
+        9 => vcpu.regs.r9,
+        10 => vcpu.regs.r10,
+        11 => vcpu.regs.r11,
+        12 => vcpu.regs.r12,
+        13 => vcpu.regs.r13,
+        14 => vcpu.regs.r14,
+        15 => vcpu.regs.r15,
+        _ => 0,
+    }
+}
+
+fn ap_gpr_set(vcpu: &mut arch_x86_64::svm::vmcb::SvmVcpu, n: u8, val: u64) {
+    match n {
+        0 => vcpu.set_rax(val),
+        1 => vcpu.regs.rcx = val,
+        2 => vcpu.regs.rdx = val,
+        3 => vcpu.regs.rbx = val,
+        4 => vcpu.view().set_u64(svm_defs::OFF_RSP, val),
+        5 => vcpu.regs.rbp = val,
+        6 => vcpu.regs.rsi = val,
+        7 => vcpu.regs.rdi = val,
+        8 => vcpu.regs.r8 = val,
+        9 => vcpu.regs.r9 = val,
+        10 => vcpu.regs.r10 = val,
+        11 => vcpu.regs.r11 = val,
+        12 => vcpu.regs.r12 = val,
+        13 => vcpu.regs.r13 = val,
+        14 => vcpu.regs.r14 = val,
+        15 => vcpu.regs.r15 = val,
+        _ => {}
+    }
+}
+
+fn ap_va_to_gpa(
+    hhdm: u64,
+    extents: &gmem::Extents,
+    vcpu: &arch_x86_64::svm::vmcb::SvmVcpu,
+    va: u64,
+) -> Option<u64> {
+    let mut table = vcpu.view().u64_at(svm_defs::OFF_CR3) & 0x000F_FFFF_FFFF_F000;
+    for level in (1..=4u32).rev() {
+        let idx = (va >> (12 + 9 * (level - 1))) & 0x1FF;
+        let hpa = extents.translate(table + idx * 8, 8)?;
+        // SAFETY: `translate` verified the 8 bytes lie inside guest RAM mapped in HHDM.
+        let e = unsafe { core::ptr::read_unaligned((hhdm + hpa) as *const u64) };
+        if e & 1 == 0 {
+            return None;
+        }
+        if level == 1 || (level <= 3 && e & (1 << 7) != 0) {
+            let shift = 12 + 9 * (level - 1);
+            let mask = (1u64 << shift) - 1;
+            return Some((e & 0x000F_FFFF_FFFF_F000 & !mask) | (va & mask));
+        }
+        table = e & 0x000F_FFFF_FFFF_F000;
+    }
+    None
+}
+
+fn ap_fetch_insn(
+    hhdm: u64,
+    extents: &gmem::Extents,
+    vcpu: &arch_x86_64::svm::vmcb::SvmVcpu,
+    rip: u64,
+) -> Option<[u8; 15]> {
+    let paging = vcpu.view().u64_at(svm_defs::OFF_CR0) & (1 << 31) != 0;
+    let cs_base = if paging {
+        0
+    } else {
+        vcpu.view().seg(svm_defs::OFF_CS).3
+    };
+    let mut buf = [0u8; 15];
+    let mut done = 0usize;
+    while done < buf.len() {
+        let va = rip + done as u64;
+        let gpa = if paging {
+            ap_va_to_gpa(hhdm, extents, vcpu, va)
+        } else {
+            Some(cs_base.wrapping_add(va))
+        };
+        let Some(gpa) = gpa else { break };
+        let n = (4096 - (gpa & 4095) as usize).min(buf.len() - done);
+        let Some(hpa) = extents.translate(gpa, n as u64) else {
+            break;
+        };
+        // SAFETY: `translate` verified `n` bytes at `gpa` lie inside guest RAM mapped in HHDM.
+        unsafe {
+            core::ptr::copy_nonoverlapping((hhdm + hpa) as *const u8, buf[done..].as_mut_ptr(), n);
+        }
+        done += n;
+    }
+    if done == 0 { None } else { Some(buf) }
+}
+
+fn ap_vlapic_sync(ap: &mut crate::domain::ApVcpu) {
+    // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
+    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    let last = core::mem::replace(&mut ap.vlapic_tsc, now);
+    if last == 0 {
+        return;
+    }
+    let dcr = ap.vlapic.timer_dcr;
+    let shift = match ((dcr >> 1) & 4) | (dcr & 3) {
+        7 => 0,
+        n => n + 1,
+    };
+    let delta = (now.wrapping_sub(last) >> shift).min(u32::MAX as u64) as u32;
+    if let Some(vec) = ap.vlapic.tick(delta) {
+        if ap.pending_virq.is_none() {
+            ap.pending_virq = Some(vec);
+        } else if ap.pending_virq != Some(vec)
+            && !ap.virq_backlog.contains(&vec)
+            && ap.virq_backlog.len() < 8
+        {
+            ap.virq_backlog.push(vec);
+        }
+    }
+}
+
+fn ap_prepare_virq(dom: &Domain, ap: &mut crate::domain::ApVcpu) {
+    use svm_defs::*;
+    if ap.pending_virq.is_none() && !ap.virq_backlog.is_empty() {
+        ap.pending_virq = Some(ap.virq_backlog.remove(0));
+    }
+    if ap.pending_virq.is_none() && ap.irq_pending.load(core::sync::atomic::Ordering::Acquire) {
+        let _g = crate::domain::lock_dev(dom.id);
+        if let Some(vec) = ap.vlapic.pop_irr() {
+            ap.pending_virq = Some(vec);
+        } else {
+            ap.irq_pending
+                .store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+    let Some(vec) = ap.pending_virq else {
+        return;
+    };
+    let mut v = ap.vcpu.view();
+    if v.u32_at(OFF_EVENT_INJ) & EVENT_INJ_VALID != 0 {
+        return;
+    }
+    let w3 = v.u32_at(OFF_INTERCEPT_W3);
+    let ic = v.u32_at(OFF_INT_CTL);
+    let can_take =
+        v.u64_at(OFF_RFLAGS) & RFLAGS_IF != 0 && v.u32_at(OFF_INT_STATE) & INT_STATE_SHADOW == 0;
+    if can_take {
+        v.set_u32(OFF_INTERCEPT_W3, w3 & !W3_VINTR);
+        v.set_u32(
+            OFF_INT_CTL,
+            ic & !(INT_CTL_V_IRQ | (0xF << INT_CTL_V_INTR_PRIO_SHIFT)),
+        );
+        v.set_u64(OFF_EVENT_INJ, event_inj(vec, EVT_EXT_INTR, None));
+        ap.pending_virq = None;
+        ap.halted = false;
+    } else {
+        v.set_u32(OFF_INTERCEPT_W3, w3 | W3_VINTR);
+        v.set_u32(
+            OFF_INT_CTL,
+            ic | INT_CTL_V_IRQ | (0xF << INT_CTL_V_INTR_PRIO_SHIFT),
+        );
+        v.set_u32(OFF_INT_VECTOR, vec as u32);
+    }
+}
+
+/// Execute secondary guest vCPU `ap_idx` concurrently on a physical host AP until `dom.ap_stop`
+/// is asserted or the vCPU halts/dies (card 31.2).
+pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    // SAFETY: `dom_ptr` points to a live `Domain` pinned on `run_to_end`'s stack while
+    // `ap_running_count > 0`; `ap_vcpus[ap_idx]` is exclusively owned by this host AP except
+    // for cross-vCPU `vlapic.irr` / `state` accesses which are serialized by `dom.dev_lock`.
+    let dom: &mut Domain = unsafe { &mut *(dom_ptr as *mut Domain) };
+    let ap_ptr: *mut crate::domain::ApVcpu = &mut dom.ap_vcpus[ap_idx];
+    // SAFETY: disjoint from shared device fields (`uart`, `virtio`, `pci`, `ioapic`, `pit`, `pic`)
+    // and BSP's `vcpu`; cross-vCPU accesses acquire `dom.dev_lock`.
+    let ap: &mut crate::domain::ApVcpu = unsafe { &mut *ap_ptr };
+
+    timer_start(hhdm);
+    Domain::ap_fpu_load(ap);
+
+    loop {
+        if dom.ap_stop.load(Acquire) {
+            break;
+        }
+        ap_prepare_virq(dom, ap);
+        let (asid, tlb_ctl) = crate::smp::prepare_ap_asid(ap);
+        {
+            let mut v = ap.vcpu.view();
+            v.set_u32(svm_defs::OFF_ASID, asid);
+            v.set_u32(svm_defs::OFF_TLB_CTL, tlb_ctl);
+        }
+        // SAFETY: SVM enabled on this AP with its own `VM_HSAVE_PA`, VMCB consistent, CPL 0.
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+            ap.vcpu.run();
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
+        let (code, info1, info2) = ap.vcpu.exit_info();
+        match code {
+            svm_defs::EXIT_INTR => {
+                // Service the pending host LAPIC timer / wakeup IPI so host EOI is sent.
+                // SAFETY: IDT is loaded on this AP; vector 0x20/0x21 handlers only send EOI.
+                unsafe {
+                    core::arch::asm!("sti; nop; cli", options(nomem, nostack));
+                }
+                ap_vlapic_sync(ap);
+                if dom.ap_stop.load(Acquire) {
+                    break;
+                }
+            }
+            svm_defs::EXIT_VINTR => {
+                let mut v = ap.vcpu.view();
+                let w3 = v.u32_at(svm_defs::OFF_INTERCEPT_W3);
+                let ic = v.u32_at(svm_defs::OFF_INT_CTL);
+                v.set_u32(svm_defs::OFF_INTERCEPT_W3, w3 & !svm_defs::W3_VINTR);
+                v.set_u32(
+                    svm_defs::OFF_INT_CTL,
+                    ic & !(svm_defs::INT_CTL_V_IRQ | (0xF << svm_defs::INT_CTL_V_INTR_PRIO_SHIFT)),
+                );
+            }
+            svm_defs::EXIT_HLT => {
+                if ap.vcpu.view().u64_at(svm_defs::OFF_RFLAGS) & svm_defs::RFLAGS_IF == 0 {
+                    let _g = crate::domain::lock_dev(dom.id);
+                    ap.state = crate::domain::VcpuState::Halted;
+                    break;
+                }
+                // SAFETY: NPT guests use nRIP.
+                if !unsafe { ap.vcpu.advance_rip() } {
+                    dom.ap_fatal.store(true, Release);
+                    ap.state = crate::domain::VcpuState::Dead;
+                    break;
+                }
+                ap.halted = true;
+                let mut hlt_spins = 0u32;
+                while !dom.ap_stop.load(Acquire) {
+                    ap_vlapic_sync(ap);
+                    if ap.pending_virq.is_some() || ap.irq_pending.load(Acquire) {
+                        ap.halted = false;
+                        break;
+                    }
+                    hlt_spins = hlt_spins.wrapping_add(1);
+                    if hlt_spins & 0x3FF == 0 {
+                        // Service any pending host timer/wakeup IPI so host LAPIC EOI is sent.
+                        // SAFETY: IDT is loaded on this AP; vector 0x20/0x21 handlers only send EOI.
+                        unsafe {
+                            core::arch::asm!("sti; nop; cli", options(nomem, nostack));
+                        }
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            svm_defs::EXIT_CPUID => {
+                let leaf = ap.vcpu.rax() as u32;
+                let sub = ap.vcpu.regs.rcx as u32;
+                let mut r = crate::cpuid::emulate(leaf, sub);
+                if leaf == 1 {
+                    if crate::cpuid::host_xcr0() != 0 {
+                        let cr4 = ap.vcpu.view().u64_at(svm_defs::OFF_CR4);
+                        if cr4 & crate::cpuid::CR4_OSXSAVE != 0 {
+                            r.ecx |= 1 << 27;
+                        }
+                    }
+                    r.ebx = (r.ebx & 0x0000_FFFF)
+                        | ((dom.nr_vcpus & 0xFF) << 16)
+                        | ((ap.id & 0xFF) << 24);
+                    if dom.nr_vcpus > 1 {
+                        r.edx |= 1 << 28;
+                    }
+                } else if leaf == 0x8000_0008 {
+                    r.ecx = (r.ecx & !0xFF) | (dom.nr_vcpus.saturating_sub(1) & 0xFF);
+                }
+                ap.vcpu.set_rax(r.eax as u64);
+                ap.vcpu.regs.rbx = r.ebx as u64;
+                ap.vcpu.regs.rcx = r.ecx as u64;
+                ap.vcpu.regs.rdx = r.edx as u64;
+                // SAFETY: NPT guests use nRIP.
+                if !unsafe { ap.vcpu.advance_rip() } {
+                    dom.ap_fatal.store(true, Release);
+                    ap.state = crate::domain::VcpuState::Dead;
+                    break;
+                }
+            }
+            svm_defs::EXIT_MSR => {
+                let msr = ap.vcpu.regs.rcx as u32;
+                let vmcb_off = match msr {
+                    crate::msr::MSR_STAR => Some(svm_defs::OFF_STAR),
+                    crate::msr::MSR_LSTAR => Some(svm_defs::OFF_LSTAR),
+                    crate::msr::MSR_CSTAR => Some(svm_defs::OFF_CSTAR),
+                    crate::msr::MSR_SFMASK => Some(svm_defs::OFF_SFMASK),
+                    crate::msr::MSR_FS_BASE => Some(svm_defs::OFF_FS + 8),
+                    crate::msr::MSR_GS_BASE => Some(svm_defs::OFF_GS + 8),
+                    crate::msr::MSR_KERNEL_GS_BASE => Some(svm_defs::OFF_KERNEL_GS_BASE),
+                    _ => None,
+                };
+                if info1 == 0 {
+                    let val = match msr {
+                        // SAFETY: rdtsc is side-effect free at CPL 0.
+                        0x10 => unsafe { core::arch::x86_64::_rdtsc() },
+                        0xC000_0080 => ap.vcpu.view().u64_at(svm_defs::OFF_EFER),
+                        vlapic::MSR_X2APIC_ICR => {
+                            ((ap.vlapic.icr_high as u64) << 32)
+                                | ((ap.vlapic.icr_low & !vlapic::ICR_DELIVERY_STATUS) as u64)
+                        }
+                        _ => {
+                            if let Some(off) = vmcb_off {
+                                ap.msrs.write_msr(msr, ap.vcpu.view().u64_at(off));
+                            }
+                            ap.msrs.read_msr(msr)
+                        }
+                    };
+                    ap.vcpu.set_rax(val & 0xFFFF_FFFF);
+                    ap.vcpu.regs.rdx = val >> 32;
+                } else {
+                    let val = (ap.vcpu.regs.rdx << 32) | (ap.vcpu.rax() & 0xFFFF_FFFF);
+                    match msr {
+                        0x10 => {
+                            ap.vcpu.view().set_u64(
+                                svm_defs::OFF_EVENT_INJ,
+                                svm_defs::event_inj(13, svm_defs::EVT_EXCEPTION, Some(0)),
+                            );
+                            continue;
+                        }
+                        0xC000_0080 => {
+                            const ALLOWED: u64 =
+                                (1 << 0) | (1 << 8) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 14);
+                            let mut v = ap.vcpu.view();
+                            if val & !ALLOWED != 0 {
+                                v.set_u64(
+                                    svm_defs::OFF_EVENT_INJ,
+                                    svm_defs::event_inj(13, svm_defs::EVT_EXCEPTION, Some(0)),
+                                );
+                                continue;
+                            }
+                            let old = v.u64_at(svm_defs::OFF_EFER);
+                            v.set_u64(
+                                svm_defs::OFF_EFER,
+                                (val & ((1 << 0) | (1 << 8) | (1 << 11) | (1 << 14)))
+                                    | (1 << 12)
+                                    | (old & (1 << 10)),
+                            );
+                        }
+                        vlapic::MSR_X2APIC_ICR => {
+                            let req = ap.vlapic.x2apic_write_icr(val);
+                            let _g = crate::domain::lock_dev(dom.id);
+                            dom.deliver_ipi_from(ap.id, req);
+                            crate::smp::kick_host_apic(hhdm, dom.last_apic_id);
+                        }
+                        _ => {
+                            ap.msrs.write_msr(msr, val);
+                            if let Some(off) = vmcb_off {
+                                ap.vcpu.view().set_u64(off, val);
+                            }
+                        }
+                    }
+                }
+                // SAFETY: NPT guests use nRIP.
+                if !unsafe { ap.vcpu.advance_rip() } {
+                    dom.ap_fatal.store(true, Release);
+                    ap.state = crate::domain::VcpuState::Dead;
+                    break;
+                }
+            }
+            EXIT_XSETBV => {
+                let host = crate::cpuid::host_xcr0();
+                let index = ap.vcpu.regs.rcx as u32;
+                let val = (ap.vcpu.rax() & 0xFFFF_FFFF) | (ap.vcpu.regs.rdx << 32);
+                let mut v = ap.vcpu.view();
+                if host == 0 || v.u64_at(svm_defs::OFF_CR4) & crate::cpuid::CR4_OSXSAVE == 0 {
+                    v.set_u64(svm_defs::OFF_EVENT_INJ, svm_defs::event_inj(6, 3, None));
+                    continue;
+                }
+                if (v.u32_at(svm_defs::OFF_CPL & !3) >> 24) != 0
+                    || index != 0
+                    || !crate::cpuid::xcr0_valid(val, host)
+                {
+                    v.set_u64(svm_defs::OFF_EVENT_INJ, svm_defs::event_inj(13, 3, Some(0)));
+                    continue;
+                }
+                ap.xcr0 = val;
+                // SAFETY: CR4.OSXSAVE is set on host and `val` was validated.
+                unsafe { arch_x86_64::cpu::xsetbv(val) };
+                // SAFETY: NPT guests use nRIP.
+                if !unsafe { ap.vcpu.advance_rip() } {
+                    dom.ap_fatal.store(true, Release);
+                    ap.state = crate::domain::VcpuState::Dead;
+                    break;
+                }
+            }
+            svm_defs::EXIT_IOIO => {
+                let io = svm_defs::IoioInfo::decode(info1, info2);
+                if io.string || io.rep || io.size == 0 {
+                    dom.ap_fatal.store(true, Release);
+                    ap.state = crate::domain::VcpuState::Dead;
+                    break;
+                }
+                let _g = crate::domain::lock_dev(dom.id);
+                let rax = ap.vcpu.rax();
+                let mask: u64 = match io.size {
+                    1 => 0xFF,
+                    2 => 0xFFFF,
+                    _ => 0xFFFF_FFFF,
+                };
+                if (crate::uart16550::UART_PORT_FIRST..=crate::uart16550::UART_PORT_LAST)
+                    .contains(&io.port)
+                    || matches!(
+                        io.port,
+                        0x20..=0x21 | 0xA0..=0xA1 | 0x40..=0x43 | 0x61 | 0x70..=0x71 | 0x80
+                    )
+                {
+                    let v = if (crate::uart16550::UART_PORT_FIRST
+                        ..=crate::uart16550::UART_PORT_LAST)
+                        .contains(&io.port)
+                    {
+                        dom.uart
+                            .handle_io(dom.id, io.port, !io.is_in, (rax & mask) as u32)
+                    } else if matches!(io.port, 0x20..=0x21 | 0xA0..=0xA1) {
+                        dom.pic.handle_io(io.port, !io.is_in, (rax & mask) as u32)
+                    } else {
+                        dom.pit.handle_io(io.port, !io.is_in, (rax & mask) as u32)
+                    };
+                    if io.is_in {
+                        let new = if io.size == 4 {
+                            v as u64
+                        } else {
+                            (rax & !mask) | (v as u64 & mask)
+                        };
+                        ap.vcpu.set_rax(new);
+                    }
+                } else if (0x600..=0x60F).contains(&io.port) {
+                    if io.is_in {
+                        let v = if (0x608..=0x60B).contains(&io.port) {
+                            pm_timer_read() & mask
+                        } else {
+                            mask
+                        };
+                        let new = if io.size == 4 { v } else { (rax & !mask) | v };
+                        ap.vcpu.set_rax(new);
+                    }
+                } else if (crate::pci::PCI_PORT_FIRST..=crate::pci::PCI_PORT_LAST)
+                    .contains(&io.port)
+                {
+                    let v = dom
+                        .pci
+                        .handle_io(io.port, io.size, io.is_in, (rax & mask) as u32);
+                    if io.is_in {
+                        let new = if io.size == 4 {
+                            v as u64
+                        } else {
+                            (rax & !mask) | v as u64
+                        };
+                        ap.vcpu.set_rax(new);
+                    }
+                } else if (crate::virtio::VIRTIO_PORT_FIRST..=crate::virtio::VIRTIO_PORT_LAST)
+                    .contains(&io.port)
+                {
+                    let ram = crate::virtio::GuestRam::new(&dom.extents, hhdm);
+                    let (v, irq) = dom.virtio.handle_io(
+                        dom.id,
+                        io.port,
+                        io.size,
+                        io.is_in,
+                        (rax & mask) as u32,
+                        &ram,
+                    );
+                    if let Some(raised) = irq {
+                        let gsi = if raised == crate::virtio::VSOCK_IRQ {
+                            crate::pci::VSOCK_GSI
+                        } else if raised == crate::virtio::BLK_IRQ {
+                            crate::pci::BLK_GSI
+                        } else {
+                            crate::pci::CONSOLE_GSI
+                        };
+                        dom.raise_gsi(hhdm, gsi);
+                    }
+                    if io.is_in {
+                        let new = if io.size == 4 {
+                            v as u64
+                        } else {
+                            (rax & !mask) | v as u64
+                        };
+                        ap.vcpu.set_rax(new);
+                    }
+                } else if io.is_in {
+                    let new = if io.size == 4 {
+                        mask
+                    } else {
+                        (rax & !mask) | mask
+                    };
+                    ap.vcpu.set_rax(new);
+                }
+                ap.vcpu.view().set_u64(svm_defs::OFF_RIP, io.next_rip);
+            }
+            svm_defs::EXIT_NPF => {
+                let n = svm_defs::NpfInfo::decode(info1, info2);
+                let rip = ap.vcpu.view().u64_at(svm_defs::OFF_RIP);
+                if (vlapic::VLAPIC_BASE_GPA..vlapic::VLAPIC_BASE_GPA + vlapic::VLAPIC_PAGE_SIZE)
+                    .contains(&n.gpa)
+                {
+                    ap_vlapic_sync(ap);
+                    let Some(buf) = ap_fetch_insn(hhdm, &dom.extents, &ap.vcpu, rip) else {
+                        dom.ap_fatal.store(true, Release);
+                        ap.state = crate::domain::VcpuState::Dead;
+                        break;
+                    };
+                    let Some((op, len)) = decode_mov(&buf) else {
+                        dom.ap_fatal.store(true, Release);
+                        ap.state = crate::domain::VcpuState::Dead;
+                        break;
+                    };
+                    let off = (n.gpa - vlapic::VLAPIC_BASE_GPA) as u32;
+                    let mut ipi = None;
+                    match op {
+                        MovOp::Load { reg } => {
+                            let v = ap.vlapic.mmio_read(off);
+                            ap_gpr_set(&mut ap.vcpu, reg, v as u64);
+                        }
+                        MovOp::Store { reg } => {
+                            let v = ap_gpr_get(&ap.vcpu, reg) as u32;
+                            ipi = ap.vlapic.mmio_write_icr(off, v);
+                        }
+                        MovOp::StoreImm { imm } => {
+                            ipi = ap.vlapic.mmio_write_icr(off, imm);
+                        }
+                    }
+                    ap.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
+                    if let Some(req) = ipi {
+                        let _g = crate::domain::lock_dev(dom.id);
+                        dom.deliver_ipi_from(ap.id, req);
+                        crate::smp::kick_host_apic(hhdm, dom.last_apic_id);
+                    }
+                    continue;
+                }
+                if (ioapic::IOAPIC_BASE_GPA..ioapic::IOAPIC_BASE_GPA + ioapic::IOAPIC_PAGE_SIZE)
+                    .contains(&n.gpa)
+                {
+                    let Some(buf) = ap_fetch_insn(hhdm, &dom.extents, &ap.vcpu, rip) else {
+                        dom.ap_fatal.store(true, Release);
+                        ap.state = crate::domain::VcpuState::Dead;
+                        break;
+                    };
+                    let Some((op, len)) = decode_mov(&buf) else {
+                        dom.ap_fatal.store(true, Release);
+                        ap.state = crate::domain::VcpuState::Dead;
+                        break;
+                    };
+                    let off = (n.gpa - ioapic::IOAPIC_BASE_GPA) as u32;
+                    let _g = crate::domain::lock_dev(dom.id);
+                    match op {
+                        MovOp::Load { reg } => {
+                            let v = dom.ioapic.mmio_read(off);
+                            ap_gpr_set(&mut ap.vcpu, reg, v as u64);
+                        }
+                        MovOp::Store { reg } => {
+                            let v = ap_gpr_get(&ap.vcpu, reg) as u32;
+                            dom.ioapic.mmio_write(off, v);
+                        }
+                        MovOp::StoreImm { imm } => dom.ioapic.mmio_write(off, imm),
+                    }
+                    ap.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
+                    continue;
+                }
+                let modern_dev = if let Some(off) = dom.pci.gpu_bar4_offset(n.gpa) {
+                    Some((ModernDev::Gpu, off))
+                } else if let Some(off) = dom.pci.input_bar4_offset(n.gpa) {
+                    Some((ModernDev::Input, off))
+                } else {
+                    dom.pci
+                        .net_bar4_offset(n.gpa)
+                        .map(|off| (ModernDev::Net, off))
+                };
+                if let Some((dev, off)) = modern_dev {
+                    let Some(buf) = ap_fetch_insn(hhdm, &dom.extents, &ap.vcpu, rip) else {
+                        dom.ap_fatal.store(true, Release);
+                        ap.state = crate::domain::VcpuState::Dead;
+                        break;
+                    };
+                    let Some(insn) = virtio_modern::mmio::decode(&buf) else {
+                        dom.ap_fatal.store(true, Release);
+                        ap.state = crate::domain::VcpuState::Dead;
+                        break;
+                    };
+                    let _g = crate::domain::lock_dev(dom.id);
+                    match insn.access {
+                        virtio_modern::mmio::Access::Load { reg, .. } => {
+                            let v = match dev {
+                                ModernDev::Gpu => dom.virtio.gpu.mmio_read(off, insn.size),
+                                ModernDev::Input => dom.virtio.input.mmio_read(off, insn.size),
+                                ModernDev::Net => dom.virtio.net.mmio_read(off, insn.size),
+                            };
+                            let new = insn.apply_load(ap_gpr_get(&ap.vcpu, reg), v);
+                            ap_gpr_set(&mut ap.vcpu, reg, new);
+                        }
+                        access => {
+                            let regval = match access {
+                                virtio_modern::mmio::Access::Store { reg, .. } => {
+                                    ap_gpr_get(&ap.vcpu, reg)
+                                }
+                                _ => 0,
+                            };
+                            let val = insn.store_value(regval);
+                            let ram = crate::virtio::GuestRam::new(&dom.extents, hhdm);
+                            let (raised, gsi) = match dev {
+                                ModernDev::Gpu => (
+                                    dom.virtio.gpu.mmio_write(off, insn.size, val, &ram),
+                                    crate::pci::GPU_GSI,
+                                ),
+                                ModernDev::Input => (
+                                    {
+                                        dom.virtio.input.allowed =
+                                            crate::virtio::input_allowed(dom.id);
+                                        dom.virtio.input.mmio_write(off, insn.size, val, &ram)
+                                    },
+                                    crate::pci::INPUT_GSI,
+                                ),
+                                ModernDev::Net => (
+                                    dom.virtio.net.mmio_write(off, insn.size, val, &ram),
+                                    crate::pci::NET_GSI,
+                                ),
+                            };
+                            if raised.is_some() {
+                                dom.raise_gsi(hhdm, gsi);
+                            }
+                        }
+                    }
+                    ap.vcpu
+                        .view()
+                        .set_u64(svm_defs::OFF_RIP, rip + insn.len as u64);
+                    continue;
+                }
+                arch_x86_64::serial_println!(
+                    "[npf-ap{}] gpa={:#x} present={} write={} fetch={}",
+                    ap.id,
+                    n.gpa,
+                    n.present,
+                    n.write,
+                    n.fetch
+                );
+                dom.ap_fatal.store(true, Release);
+                ap.state = crate::domain::VcpuState::Dead;
+                break;
+            }
+            _ => {
+                arch_x86_64::serial_println!(
+                    "[sched] d{} ap{} fatal exit {:#x}",
+                    dom.id,
+                    ap.id,
+                    code
+                );
+                dom.ap_fatal.store(true, Release);
+                ap.state = crate::domain::VcpuState::Dead;
+                break;
+            }
+        }
+    }
+
+    Domain::ap_fpu_save(ap);
+    timer_stop(hhdm);
+    dom.ap_running_count.fetch_sub(1, Release);
 }

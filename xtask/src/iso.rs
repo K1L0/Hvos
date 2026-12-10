@@ -1795,6 +1795,34 @@ case " $(cat /proc/cmdline) " in
     echo "HVOS_VAULT_MEM_OK mem_kb=$mem_kb"
     exec poweroff -f
     ;;
+  *" hvos_smp_test=1 "*)
+    # Card 31.2: verify multi-vCPU Linux guest brought CPU0 and CPU1 online (nproc == 2)
+    # and run a lightweight 2-worker parallel computation across both vCPUs.
+    ncpu=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 0)
+    if command -v nproc >/dev/null 2>&1; then
+      ncpu=$(nproc)
+    fi
+    online=$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "?")
+    [ "$ncpu" -eq 2 ] || { echo "HVOS_LINUX_SMP_FAIL nproc=$ncpu online=$online"; exec sleep 3600; }
+    (
+      i=0; s=0
+      while [ $i -lt 200 ]; do s=$((s + i)); i=$((i + 1)); done
+      echo "$s" >/tmp/smp_w1
+    ) &
+    p1=$!
+    (
+      i=0; s=0
+      while [ $i -lt 200 ]; do s=$((s + i)); i=$((i + 1)); done
+      echo "$s" >/tmp/smp_w2
+    ) &
+    p2=$!
+    wait "$p1" "$p2"
+    w1=$(cat /tmp/smp_w1 2>/dev/null || echo 0)
+    w2=$(cat /tmp/smp_w2 2>/dev/null || echo 0)
+    [ "$w1" = "19900" ] && [ "$w2" = "19900" ] || { echo "HVOS_LINUX_SMP_FAIL w1=$w1 w2=$w2"; exec sleep 3600; }
+    echo "HVOS_LINUX_SMP_OK nproc=$ncpu online=$online w1=$w1 w2=$w2"
+    exec poweroff -f
+    ;;
   *" hvos_gui=openbox "*)
     # Card 30.1 / 30.4b: Xorg fbdev + Openbox desktop entrypoint (or graphical fbdev desktop).
     fb_sz="1264,752"
@@ -2198,6 +2226,8 @@ CONFIG_TTY=y
 CONFIG_SERIAL_8250=y
 CONFIG_SERIAL_8250_CONSOLE=y
 CONFIG_ACPI=y
+CONFIG_SMP=y
+CONFIG_NR_CPUS=4
 CONFIG_X86_LOCAL_APIC=y
 CONFIG_X86_IO_APIC=y
 CONFIG_BINFMT_ELF=y

@@ -32,6 +32,13 @@ pub struct ApVcpu {
     pub halted: bool,
     pub xcr0: u64,
     pub fpu: alloc::vec::Vec<u8>,
+    pub last_cpu: u32,
+    pub last_asid: u32,
+    pub last_asid_gen: u32,
+    pub last_apic_id: u32,
+    pub dispatched: core::sync::atomic::AtomicBool,
+    pub host_apic_id: core::sync::atomic::AtomicU32,
+    pub irq_pending: core::sync::atomic::AtomicBool,
 }
 
 pub struct Domain {
@@ -102,6 +109,30 @@ pub struct Domain {
     pub ap_vcpus: alloc::vec::Vec<ApVcpu>,
     /// Logical vCPU currently loaded into the primary `Domain` fields (`0` = BSP, `1..N-1` = AP).
     pub active_vcpu: u32,
+    /// Signals concurrently executing AP vCPUs to exit their `VMRUN` loop cleanly.
+    pub ap_stop: core::sync::atomic::AtomicBool,
+    /// Number of AP vCPUs currently executing concurrently on other physical host cores.
+    pub ap_running_count: core::sync::atomic::AtomicU32,
+    /// Set if any concurrently executing AP vCPU hit a fatal exit.
+    pub ap_fatal: core::sync::atomic::AtomicBool,
+}
+
+/// Per-domain device & cross-vCPU IPI lock pool (indexed by `dom_id % MAX_LIVE_DOMAINS`).
+/// Kept outside `Domain` so callers can hold the guard while mutably borrowing `&mut Domain`.
+static DOM_DEV_LOCKS: [crate::smp::IrqSpinLock<()>; MAX_LIVE_DOMAINS] = [
+    crate::smp::IrqSpinLock::new(()),
+    crate::smp::IrqSpinLock::new(()),
+    crate::smp::IrqSpinLock::new(()),
+    crate::smp::IrqSpinLock::new(()),
+    crate::smp::IrqSpinLock::new(()),
+    crate::smp::IrqSpinLock::new(()),
+    crate::smp::IrqSpinLock::new(()),
+    crate::smp::IrqSpinLock::new(()),
+];
+
+/// Acquire the per-domain device & IPI synchronization lock for `dom_id`.
+pub fn lock_dev(dom_id: u32) -> crate::smp::IrqSpinGuard<'static, ()> {
+    DOM_DEV_LOCKS[(dom_id as usize) % MAX_LIVE_DOMAINS].lock()
 }
 
 // SAFETY: a `Domain` is exclusively owned by one CPU at a time (either in `TABLE`, in
@@ -183,6 +214,66 @@ impl Domain {
         }
     }
 
+    /// Route IOAPIC `gsi` to the target vCPU programmed in its redirection table entry
+    /// (supporting both physical and flat-logical destination modes, card 31.2).
+    pub fn raise_gsi(&mut self, hhdm: u64, gsi: u8) {
+        let Some((vec, dest, dest_logical)) = self.ioapic.route_gsi_target(gsi) else {
+            return;
+        };
+        let target = if self.nr_vcpus <= 1 {
+            0
+        } else if dest_logical {
+            let mut chosen = 0u32;
+            for v in 0..self.nr_vcpus {
+                let ldr = if v == 0 {
+                    self.vlapic.ldr
+                } else {
+                    self.ap_vcpus[(v - 1) as usize].vlapic.ldr
+                };
+                let bits = (ldr >> 24) as u8;
+                let hit = if bits != 0 {
+                    (bits & dest) != 0
+                } else {
+                    ((1u8 << v) & dest) != 0
+                };
+                if hit {
+                    chosen = v;
+                    break;
+                }
+            }
+            chosen
+        } else if (dest as u32) < self.nr_vcpus {
+            dest as u32
+        } else {
+            0
+        };
+        if target == 0 {
+            if self.nr_vcpus <= 1 {
+                self.raise_virq(vec);
+            } else {
+                self.vlapic.set_irr(vec);
+                self.halted = false;
+                if self
+                    .ap_running_count
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    > 0
+                {
+                    crate::smp::kick_host_apic(hhdm, self.last_apic_id);
+                }
+            }
+        } else {
+            let ap = &mut self.ap_vcpus[(target - 1) as usize];
+            ap.vlapic.set_irr(vec);
+            ap.halted = false;
+            ap.irq_pending
+                .store(true, core::sync::atomic::Ordering::Release);
+            let host_apic = ap.host_apic_id.load(core::sync::atomic::Ordering::Acquire);
+            if host_apic != u32::MAX {
+                crate::smp::kick_host_apic(hhdm, host_apic);
+            }
+        }
+    }
+
     /// Build a domain with 1 MiB RAM at GPA 0, `payload` at 0x1000 and ASID = `id`.
     pub fn new(hhdm: u64, caps: svm::SvmCaps, id: u32, payload: &[u8]) -> Self {
         Self::create(hhdm, caps, id, id, String::new(), "", payload)
@@ -237,6 +328,9 @@ impl Domain {
             bsp_state: VcpuState::Runnable,
             ap_vcpus: alloc::vec::Vec::new(),
             active_vcpu: 0,
+            ap_stop: core::sync::atomic::AtomicBool::new(false),
+            ap_running_count: core::sync::atomic::AtomicU32::new(0),
+            ap_fatal: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -288,6 +382,9 @@ impl Domain {
             bsp_state: VcpuState::Runnable,
             ap_vcpus: alloc::vec::Vec::new(),
             active_vcpu: 0,
+            ap_stop: core::sync::atomic::AtomicBool::new(false),
+            ap_running_count: core::sync::atomic::AtomicU32::new(0),
+            ap_fatal: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -331,6 +428,9 @@ impl Domain {
                 v.set_u32(svm_defs::OFF_INT_CTL, ic | svm_defs::INT_CTL_V_INTR_MASKING);
             }
             clear_osxsave(&vcpu);
+            let mut ap_msrs = crate::msr::GuestMsrs::new();
+            // APs clear the BSP flag (bit 8) in IA32_APIC_BASE (0xFEE0_0800).
+            ap_msrs.apic_base = 0xFEE0_0800;
             new_aps.push(ApVcpu {
                 id: vcpu_id,
                 apic_id: vcpu_id,
@@ -338,12 +438,19 @@ impl Domain {
                 vcpu,
                 vlapic: vlapic::Vlapic::new(vcpu_id),
                 vlapic_tsc: 0,
-                msrs: crate::msr::GuestMsrs::new(),
+                msrs: ap_msrs,
                 pending_virq: None,
                 virq_backlog: alloc::vec::Vec::new(),
                 halted: false,
                 xcr0: 1,
                 fpu: new_fpu_area(),
+                last_cpu: u32::MAX,
+                last_asid: 0,
+                last_asid_gen: 0,
+                last_apic_id: 0,
+                dispatched: core::sync::atomic::AtomicBool::new(false),
+                host_apic_id: core::sync::atomic::AtomicU32::new(u32::MAX),
+                irq_pending: core::sync::atomic::AtomicBool::new(false),
             });
         }
         self.allocs.extend_from_slice(&rec.log);
@@ -425,14 +532,37 @@ impl Domain {
         v.set_u32(d::OFF_TLB_CTL, 1);
     }
 
-    /// Deliver a decoded vLAPIC IPI (`INIT`, `SIPI`, or `FIXED`) from `self.active_vcpu` to
-    /// matching target vCPUs in `0..self.nr_vcpus` (card 31.1).
+    /// Deliver a decoded vLAPIC IPI (`INIT`, `SIPI`, or `FIXED`) from `src` to
+    /// matching target vCPUs in `0..self.nr_vcpus` (cards 31.1 & 31.2).
     pub fn deliver_ipi(&mut self, req: vlapic::IpiRequest) {
-        let src = self.active_vcpu;
+        self.deliver_ipi_from(self.active_vcpu, req);
+    }
+
+    /// Like [`Domain::deliver_ipi`] with an explicit source `vcpu_id` (used by parallel APs).
+    pub fn deliver_ipi_from(&mut self, src: u32, req: vlapic::IpiRequest) {
         let nr = self.nr_vcpus;
         for target in 0..nr {
+            let target_ldr = if target == self.active_vcpu {
+                self.vlapic.ldr
+            } else if target == 0 {
+                self.ap_vcpus[(self.active_vcpu - 1) as usize].vlapic.ldr
+            } else {
+                self.ap_vcpus[(target - 1) as usize].vlapic.ldr
+            };
             let matched = match req.shorthand {
-                vlapic::SHORTHAND_NONE => target == req.dest_apic_id,
+                vlapic::SHORTHAND_NONE => {
+                    if req.dest_logical {
+                        let mask = req.dest_apic_id & 0xFF;
+                        let ldr_bits = target_ldr >> 24;
+                        if ldr_bits != 0 {
+                            (ldr_bits & mask) != 0
+                        } else {
+                            ((1u32 << target) & mask) != 0
+                        }
+                    } else {
+                        target == req.dest_apic_id
+                    }
+                }
                 vlapic::SHORTHAND_SELF => target == src,
                 vlapic::SHORTHAND_ALL_INCL_SELF => true,
                 vlapic::SHORTHAND_ALL_EXCL_SELF => target != src,
@@ -443,8 +573,8 @@ impl Domain {
             }
             match req.delivery_mode {
                 vlapic::DELIVERY_INIT => {
-                    // Only APs (`target >= 1`) reset on INIT.
-                    if target == 0 || target == src {
+                    // Ignore INIT de-assert and INIT targeting BSP or self.
+                    if !req.level_assert || target == 0 || target == src {
                         continue;
                     }
                     let ap = &mut self.ap_vcpus[(target - 1) as usize];
@@ -483,9 +613,44 @@ impl Domain {
                         let ap = &mut self.ap_vcpus[(target - 1) as usize];
                         ap.vlapic.set_irr(req.vector);
                         ap.halted = false;
+                        ap.irq_pending
+                            .store(true, core::sync::atomic::Ordering::Release);
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Restore an `ApVcpu`'s FPU/SSE/AVX save area on the executing physical CPU.
+    pub fn ap_fpu_load(ap: &mut ApVcpu) {
+        let host = crate::cpuid::host_xcr0();
+        let off = fpu_off(&ap.fpu);
+        // SAFETY: `ap.fpu` holds a valid 64-byte aligned save area of size `xsave_area_size()`.
+        unsafe {
+            let p = ap.fpu.as_ptr().add(off);
+            if host != 0 {
+                arch_x86_64::cpu::xsetbv(host);
+                arch_x86_64::cpu::xrstor(p, host);
+                arch_x86_64::cpu::xsetbv(ap.xcr0);
+            } else {
+                arch_x86_64::cpu::fxrstor(p);
+            }
+        }
+    }
+
+    /// Save an `ApVcpu`'s FPU/SSE/AVX state on the executing physical CPU.
+    pub fn ap_fpu_save(ap: &mut ApVcpu) {
+        let host = crate::cpuid::host_xcr0();
+        let off = fpu_off(&ap.fpu);
+        // SAFETY: as in `ap_fpu_load`.
+        unsafe {
+            let p = ap.fpu.as_mut_ptr().add(off);
+            if host != 0 {
+                arch_x86_64::cpu::xsetbv(host);
+                arch_x86_64::cpu::xsave(p, host);
+            } else {
+                arch_x86_64::cpu::fxsave(p);
             }
         }
     }

@@ -100,6 +100,19 @@ impl Ioapic {
         }
         Some((e & 0xFF) as u8)
     }
+
+    /// `(vector, dest, dest_logical)` for `gsi` if its redirection entry exists and is unmasked.
+    pub fn route_gsi_target(&self, gsi: u8) -> Option<(u8, u8, bool)> {
+        let e = *self.redir.get(gsi as usize)?;
+        if e & REDIR_MASK_BIT != 0 {
+            return None;
+        }
+        Some((
+            (e & 0xFF) as u8,
+            ((e >> 56) & 0xFF) as u8,
+            (e & (1 << 11)) != 0,
+        ))
+    }
 }
 
 /// One 8259A chip.

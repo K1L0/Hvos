@@ -140,6 +140,9 @@ static SVM_FLUSH_BY_ASID: AtomicBool = AtomicBool::new(false);
 static SMP_READY_QUEUE: IrqSpinLock<Vec<(Box<crate::domain::Domain>, Option<u32>)>> =
     IrqSpinLock::new(Vec::new());
 static SMP_IN_FLIGHT: IrqSpinLock<Vec<u32>> = IrqSpinLock::new(Vec::new());
+/// Queue of secondary guest vCPUs `(dom_ptr, ap_idx, hhdm)` dispatched to run concurrently on
+/// physical host APs alongside their domain's BSP vCPU (card 31.2).
+static SMP_VCPU_QUEUE: IrqSpinLock<Vec<(usize, usize, u64)>> = IrqSpinLock::new(Vec::new());
 
 #[repr(C)]
 struct TrampolineArgs {
@@ -280,6 +283,18 @@ fn ap_scheduler_loop(hhdm: u64) -> ! {
         // cannot be lost before `sti; hlt`.
         unsafe {
             core::arch::asm!("cli", options(nomem, nostack));
+        }
+        let ap_job = {
+            let mut vq = SMP_VCPU_QUEUE.lock();
+            if vq.is_empty() {
+                None
+            } else {
+                Some(vq.remove(0))
+            }
+        };
+        if let Some((dom_ptr, ap_idx, job_hhdm)) = ap_job {
+            crate::sched::run_ap_vcpu_parallel(job_hhdm, dom_ptr, ap_idx);
+            continue;
         }
         let next = {
             let mut q = SMP_READY_QUEUE.lock();
@@ -518,6 +533,65 @@ pub fn prepare_asid(d: &mut crate::domain::Domain) -> (u32, u32) {
     };
     d.last_apic_id = cpu.apic_id.load(Ordering::Relaxed);
     (d.last_asid, tlb_ctl)
+}
+
+/// Allocate/refresh a per-CPU ASID and TLB control word for a secondary vCPU (`ApVcpu`).
+pub fn prepare_ap_asid(ap: &mut crate::domain::ApVcpu) -> (u32, u32) {
+    let cpu = current_cpu();
+    let max_asids = SVM_MAX_ASIDS.load(Ordering::Relaxed).max(2);
+    let flush_by_asid = SVM_FLUSH_BY_ASID.load(Ordering::Relaxed);
+    let cur_gen = cpu.asid_gen.load(Ordering::Relaxed);
+    let tlb_ctl = if ap.last_cpu == cpu.cpu_id && ap.last_asid != 0 && ap.last_asid_gen == cur_gen {
+        if flush_by_asid { 3 } else { 1 }
+    } else {
+        let mut asid = cpu.next_asid.fetch_add(1, Ordering::Relaxed);
+        let (asid_val, gen_val, ctl) = if asid >= max_asids {
+            cpu.next_asid.store(2, Ordering::Relaxed);
+            let new_gen = cpu.asid_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            asid = 1;
+            (asid, new_gen, 1)
+        } else {
+            (asid, cur_gen, if flush_by_asid { 3 } else { 1 })
+        };
+        ap.last_cpu = cpu.cpu_id;
+        ap.last_asid = asid_val;
+        ap.last_asid_gen = gen_val;
+        ctl
+    };
+    let apic = cpu.apic_id.load(Ordering::Relaxed);
+    ap.last_apic_id = apic;
+    ap.host_apic_id.store(apic, Ordering::Relaxed);
+    (ap.last_asid, tlb_ctl)
+}
+
+/// True when another online SVM-capable host AP is available beyond the calling CPU.
+pub fn has_spare_ap() -> bool {
+    let cur = current_cpu().cpu_id;
+    PER_CPU[1..].iter().any(|c| {
+        c.cpu_id != cur && c.online.load(Ordering::Acquire) && c.svm_enabled.load(Ordering::Acquire)
+    })
+}
+
+/// Enqueue a secondary guest vCPU to execute concurrently on an idle host AP.
+pub fn submit_ap_vcpu(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
+    SMP_VCPU_QUEUE.lock().push((dom_ptr, ap_idx, hhdm));
+    let cur = current_cpu().cpu_id;
+    for cpu in &PER_CPU[1..] {
+        if cpu.cpu_id != cur
+            && cpu.online.load(Ordering::Acquire)
+            && cpu.svm_enabled.load(Ordering::Acquire)
+        {
+            let apic = cpu.apic_id.load(Ordering::Relaxed) as u8;
+            lapic::send_ipi(hhdm, apic, lapic::WAKEUP_VECTOR);
+        }
+    }
+}
+
+/// Send a host wakeup IPI to `apic_id` (interrupting a guest `VMRUN` via `EXIT_INTR`).
+pub fn kick_host_apic(hhdm: u64, apic_id: u32) {
+    if apic_id < 256 {
+        lapic::send_ipi(hhdm, apic_id as u8, lapic::WAKEUP_VECTOR);
+    }
 }
 
 /// Submit a ready domain for concurrent execution on an idle AP (or synchronously on BSP

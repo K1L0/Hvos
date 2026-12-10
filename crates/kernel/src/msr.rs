@@ -172,6 +172,11 @@ pub fn handle_msr(d: &mut Domain, info1: u64) -> Outcome {
             }
             vlapic::MSR_X2APIC_ICR => {
                 let req = d.vlapic.x2apic_write_icr(val);
+                let _g = if d.nr_vcpus > 1 {
+                    Some(crate::domain::lock_dev(d.id))
+                } else {
+                    None
+                };
                 d.deliver_ipi(req);
             }
             _ => {
