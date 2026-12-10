@@ -1258,6 +1258,7 @@ const HVOS_SND_TEST_C: &str = r#"#include <stdint.h>
 #define SYS_ioctl 16
 #define SYS_exit_group 231
 #define HV_O_RDWR 2
+#define HV_O_WRONLY_CREAT_TRUNC (1 | 0100 | 01000)
 static long sc(long n, long a, long b, long c) {
     long r;
     __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
@@ -1295,7 +1296,46 @@ static void set_interval(struct snd_pcm_hw_params *p, int var, unsigned val) {
     iv->integer = 1;
     iv->empty = 0;
 }
-void _start(void) {
+static void write_tone_wav(void) {
+    long fd = sc(SYS_open, (long)"/tmp/tone.wav", HV_O_WRONLY_CREAT_TRUNC, 0644);
+    if (fd < 0) { say("hvos-snd-test: wav open err="); say_i(fd); say("\n"); sc(SYS_exit_group, 6, 0, 0); }
+    uint32_t data_bytes = 12U * 1024U * 4U;
+    uint32_t riff_size = 36U + data_bytes;
+    uint8_t hdr[44] = {
+        'R','I','F','F',
+        (uint8_t)(riff_size), (uint8_t)(riff_size >> 8), (uint8_t)(riff_size >> 16), (uint8_t)(riff_size >> 24),
+        'W','A','V','E',
+        'f','m','t',' ',
+        16,0,0,0, // fmt chunk size
+        1,0,      // PCM
+        2,0,      // stereo
+        0x80,0xBB,0,0, // 48000 Hz
+        0x00,0xEE,0x02,0, // byte rate = 192000
+        4,0,      // block align
+        16,0,     // bits per sample
+        'd','a','t','a',
+        (uint8_t)(data_bytes), (uint8_t)(data_bytes >> 8), (uint8_t)(data_bytes >> 16), (uint8_t)(data_bytes >> 24),
+    };
+    sc(SYS_write, fd, (long)hdr, 44);
+    static int16_t pcm[1024 * 2];
+    for (unsigned p = 0; p < 12; p++) {
+        for (unsigned f = 0; f < 1024; f++) {
+            unsigned sample_idx = p * 1024 + f;
+            unsigned phase = (unsigned)(((uint64_t)sample_idx * 440ULL * 64ULL) / 48000ULL) & 63U;
+            int16_t s = SIN64[phase];
+            pcm[f * 2] = s;
+            pcm[f * 2 + 1] = s;
+        }
+        sc(SYS_write, fd, (long)pcm, (long)sizeof(pcm));
+    }
+    sc(SYS_close, fd, 0, 0);
+    sc(SYS_exit_group, 0, 0, 0);
+}
+void snd_main(long *sp) {
+    if (sp[0] > 1) {
+        const char *a1 = (const char *)sp[2];
+        if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'w') write_tone_wav();
+    }
     long fd = sc(SYS_open, (long)"/dev/snd/pcmC0D0p", HV_O_RDWR, 0);
     if (fd < 0) { say("hvos-snd-test: open err="); say_i(fd); say("\n"); sc(SYS_exit_group, 1, 0, 0); }
 
@@ -1369,6 +1409,7 @@ void _start(void) {
     say(" rate=48000 ch=2\n");
     sc(SYS_exit_group, 0, 0, 0);
 }
+__asm__(".global _start\n_start:\n mov %rsp, %rdi\n and $-16, %rsp\n call snd_main\n");
 "#;
 
 /// Deterministic Doom-engine framebuffer harness (`/bin/hvos-doom`, card 30.2):
@@ -1767,13 +1808,13 @@ if [ -b /dev/vdb ]; then
     [ -d /mnt/gui/usr/lib ] && [ ! -e /usr/lib ] && ln -sf /mnt/gui/usr/lib /usr/lib 2>/dev/null || true
     [ -d /mnt/gui/usr/libexec ] && [ ! -e /usr/libexec ] && ln -sf /mnt/gui/usr/libexec /usr/libexec 2>/dev/null || true
     [ -d /mnt/gui/usr/sbin ] && [ ! -e /usr/sbin ] && ln -sf /mnt/gui/usr/sbin /usr/sbin 2>/dev/null || true
-    for b in Xorg openbox openbox-session xterm pcmanfm dillo fbdoom xprop xkbcomp xsetroot; do
+    for b in Xorg openbox openbox-session xterm pcmanfm dillo fbdoom xprop xkbcomp xsetroot aplay; do
       [ -e "/mnt/gui/usr/bin/$b" ] && [ ! -e "/usr/bin/$b" ] && ln -sf "/mnt/gui/usr/bin/$b" "/usr/bin/$b" 2>/dev/null || true
     done
-    for d in doom X11 fonts openbox glib-2.0 icons mime pixmaps terminfo; do
+    for d in doom X11 fonts openbox glib-2.0 icons mime pixmaps terminfo alsa; do
       [ -d "/mnt/gui/usr/share/$d" ] && [ ! -e "/usr/share/$d" ] && ln -sf "/mnt/gui/usr/share/$d" "/usr/share/$d" 2>/dev/null || true
     done
-    for e in xorg-hvos.conf xdg fonts X11; do
+    for e in xorg-hvos.conf xdg fonts X11 asound.conf; do
       [ -e "/mnt/gui/etc/$e" ] && [ ! -e "/etc/$e" ] && ln -sf "/mnt/gui/etc/$e" "/etc/$e" 2>/dev/null || true
     done
     [ -d /mnt/gui/root/.config/openbox ] && [ ! -e /root/.config/openbox ] && ln -sf /mnt/gui/root/.config/openbox /root/.config/openbox 2>/dev/null || true
@@ -2202,6 +2243,31 @@ case " $(cat /proc/cmdline) " in
       exec sleep 3600
     fi
     /bin/hvos-snd-test || { echo HVOS_VIRTIO_SND_PCM_GUEST_FAIL; exec sleep 3600; }
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_snd_alsa_test=1 "*)
+    # Card 33.2: verify /etc/asound.conf + aplay -l (card 0: VirtIO SoundCard) and play 48 kHz S16_LE WAV.
+    i=0
+    while [ $i -lt 40 ] && [ ! -c /dev/snd/pcmC0D0p ]; do i=$((i+1)); sleep 1; done
+    if [ ! -c /dev/snd/pcmC0D0p ]; then
+      echo HVOS_VIRTIO_SND_ALSA_GUEST_FAIL
+      exec sleep 3600
+    fi
+    if [ -x /usr/bin/aplay ] && [ -r /etc/asound.conf ]; then
+      aplay_out=$(/usr/bin/aplay -l 2>&1 || true)
+      echo "$aplay_out"
+      if ! echo "$aplay_out" | grep -qi "VirtIO SoundCard"; then
+        echo HVOS_VIRTIO_SND_ALSA_GUEST_FAIL
+        exec sleep 3600
+      fi
+      /bin/hvos-snd-test --wav || { echo HVOS_VIRTIO_SND_ALSA_GUEST_FAIL; exec sleep 3600; }
+      /usr/bin/aplay -v -D plughw:0,0 --period-size=1024 --buffer-size=4096 /tmp/tone.wav || { echo HVOS_VIRTIO_SND_ALSA_GUEST_FAIL; exec sleep 3600; }
+      echo "HVOS_VIRTIO_SND_ALSA_GUEST_OK card=0 dev=/dev/snd/pcmC0D0p aplay=1"
+    else
+      /bin/hvos-snd-test || { echo HVOS_VIRTIO_SND_ALSA_GUEST_FAIL; exec sleep 3600; }
+      echo "HVOS_VIRTIO_SND_ALSA_GUEST_OK card=0 dev=/dev/snd/pcmC0D0p aplay=fallback"
+    fi
     sync
     exec poweroff -f
     ;;

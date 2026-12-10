@@ -38,7 +38,24 @@ pub const GUI_PKGS: &[&str] = &[
     "eudev",
     "xprop",
     "xsetroot",
+    "alsa-lib",
+    "alsa-utils",
 ];
+
+/// `/etc/asound.conf`: default ALSA PCM and mixer control to `card 0` (`VirtIO SoundCard`, card 33.2),
+/// routing `default` directly through `plug -> hw:0,0` (avoiding `dmix` SysV IPC/mmap overhead).
+pub const ASOUND_CONF: &str = "\
+defaults.pcm.card 0
+defaults.ctl.card 0
+pcm.!default {
+    type plug
+    slave.pcm \"hw:0,0\"
+}
+ctl.!default {
+    type hw
+    card 0
+}
+";
 
 /// `/etc/xorg-hvos.conf`: Xorg `fbdev` + `evdev` configuration targeting `/dev/fb0` at
 /// `1264x752x32` with `AutoAddDevices` disabled so Xorg binds `/dev/input/event*` directly
@@ -368,6 +385,8 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     // Write Xorg fbdev+evdev configuration, Openbox autostart & launcher, and package manifest.
     fs::write(format!("{stage_dir}/etc/xorg-hvos.conf"), XORG_HVOS_CONF)
         .map_err(|e| format!("failed to write xorg-hvos.conf: {e}"))?;
+    fs::write(format!("{stage_dir}/etc/asound.conf"), ASOUND_CONF)
+        .map_err(|e| format!("failed to write asound.conf: {e}"))?;
     let ob_dir = format!("{stage_dir}/root/.config/openbox");
     fs::create_dir_all(&ob_dir).map_err(|e| format!("failed to create {ob_dir}: {e}"))?;
     let ob_auto = format!("{ob_dir}/autostart");
@@ -710,5 +729,13 @@ mod tests {
         assert!(DOOM_INIT_SCRIPT.contains("fbdoom -iwad /usr/share/doom/freedoom1.wad"));
         assert!(DOOM_INIT_SCRIPT.contains("HVOS_FBDOOM_OK"));
         assert_eq!(&MINIMAL_IWAD_HEADER[..4], b"IWAD");
+    }
+
+    #[test]
+    fn alsa_packages_and_asound_conf_configured() {
+        assert!(GUI_PKGS.contains(&"alsa-lib"));
+        assert!(GUI_PKGS.contains(&"alsa-utils"));
+        assert!(ASOUND_CONF.contains("defaults.pcm.card 0"));
+        assert!(ASOUND_CONF.contains("defaults.ctl.card 0"));
     }
 }

@@ -280,6 +280,16 @@ pub const SND_STATS: u64 = 11;
 /// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 33.1): drain up to `r10` bytes (capped at 65536) from
 /// domain `rdi`'s `virtio-snd` 64 KiB PCM ring buffer into `dom0` GPA `rdx`. Returns bytes copied.
 pub const SND_DRAIN: u64 = 12;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 33.2): pump all domains' `virtio-snd` PCM ring buffers
+/// through the focus-gated host audio bridge (`host_audio_pump`). `rdi` = focused `dom_id` (or
+/// `FOCUS_NONE` to use the kernel's active focus), `rdx` = optional GPA for [`HostAudioStats`]
+/// (48 bytes), `r10` = flags (bit 0 = reset cumulative host audio counters before pumping).
+/// Returns cumulative focused bytes submitted to the host audio sink.
+pub const SND_PUMP: u64 = 13;
+/// Host audio backend identifiers reported in [`HostAudioStats::backend`].
+pub const AUDIO_BACKEND_NONE: u32 = 0;
+pub const AUDIO_BACKEND_AC97: u32 = 1;
+pub const AUDIO_BACKEND_HDA: u32 = 2;
 /// Size of the dirty bitset: 262144 sectors (128 MiB, the largest disk) / 8.
 pub const DISK_DIRTY_BITMAP_BYTES: usize = 32768;
 /// Maximum number of CPUs reported by `Hc::SmpInfo`.
@@ -624,6 +634,19 @@ pub struct SndStats {
     pub channels: u32,
 }
 
+/// Focus-gated host audio sink statistics returned by `SND_PUMP` (48 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostAudioStats {
+    pub focused_bytes: u64,
+    pub focused_nonzero: u64,
+    pub muted_bg_bytes: u64,
+    pub muted_bg_samples: u64,
+    pub dma_submits: u64,
+    pub backend: u32,
+    pub focused_dom: u32,
+}
+
 #[cfg(test)]
 mod linux_abi_tests {
     use super::*;
@@ -666,7 +689,9 @@ mod linux_abi_tests {
         assert_eq!(SND_ATTACH, 10);
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
+        assert_eq!(SND_PUMP, 13);
         assert_eq!(core::mem::size_of::<SndStats>(), 40);
+        assert_eq!(core::mem::size_of::<HostAudioStats>(), 48);
         assert_eq!(core::mem::size_of::<VcpuInfo>(), 32);
         assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);

@@ -68,6 +68,12 @@ const SND_CFG: [u8; 16] = [
     0, 0, 0, 0, // controls = 0
 ];
 
+#[inline]
+fn rdtsc() -> u64 {
+    // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 /// Lifecycle state of PCM playback stream 0.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +108,9 @@ pub struct VirtioSnd {
     total_tx_bytes: u64,
     total_tx_frames: u64,
     nonzero_samples: u64,
+    // Minimum TSC pacing between consecutive TX period completions so Linux's `elapsed_period`
+    // workqueue always observes each period before `hw_ptr` wraps modulo `buffer_bytes`.
+    last_tx_tsc: u64,
 }
 
 impl VirtioSnd {
@@ -125,6 +134,7 @@ impl VirtioSnd {
             total_tx_bytes: 0,
             total_tx_frames: 0,
             nonzero_samples: 0,
+            last_tx_tsc: 0,
         }
     }
 
@@ -139,6 +149,45 @@ impl VirtioSnd {
     /// True while an unacknowledged interrupt is pending (for IOAPIC unmask level re-assertion).
     pub fn isr_pending(&self) -> bool {
         self.enabled && (self.isr != 0 || self.legacy_regs.isr_status != 0)
+    }
+
+    /// True while stream 0 is actively playing (`PcmState::Running`).
+    pub fn is_running(&self) -> bool {
+        self.enabled && self.state == PcmState::Running
+    }
+
+    /// Complete at most one queued TX period on a scheduler timer/HLT tick so ALSA's `hw_ptr`
+    /// advances one period at a time without wrapping modulo `buffer_bytes` in a single IRQ.
+    pub fn tick(&mut self, ram: &GuestRam) -> bool {
+        if !self.enabled || self.state != PcmState::Running {
+            return false;
+        }
+        let now = rdtsc();
+        // Pace period completions by >= 5 ms so Linux's `elapsed_period` workqueue observes
+        // each period cleanly before `hw_ptr` can wrap modulo `buffer_bytes`.
+        let min_gap = (crate::cpuid::tsc_khz() as u64).saturating_mul(5);
+        if self.last_tx_tsc != 0 && now.saturating_sub(self.last_tx_tsc) < min_gap {
+            return false;
+        }
+        if let Some(mut txq) = self.queues[VQ_TX].take() {
+            let d = self.service_tx(&mut txq, ram, 1);
+            self.queues[VQ_TX] = Some(txq);
+            if d {
+                self.last_tx_tsc = now;
+                self.isr |= 1;
+                return true;
+            }
+        }
+        if let Some(mut txq) = self.legacy_regs.queues[VQ_TX].take() {
+            let d = self.service_tx(&mut txq, ram, 1);
+            self.legacy_regs.queues[VQ_TX] = Some(txq);
+            if d {
+                self.last_tx_tsc = now;
+                self.legacy_regs.isr_status |= 1;
+                return true;
+            }
+        }
+        false
     }
 
     /// Snapshot stream state and TX ring statistics for `dom0` (`SND_STATS = 11`).
@@ -281,7 +330,11 @@ impl VirtioSnd {
                         if self.state == PcmState::Running
                             && let Some(mut txq) = self.queues[VQ_TX].take()
                         {
-                            d |= self.service_tx(&mut txq, ram);
+                            let tx_done = self.service_tx(&mut txq, ram, 1);
+                            if tx_done {
+                                self.last_tx_tsc = rdtsc();
+                            }
+                            d |= tx_done;
                             self.queues[VQ_TX] = Some(txq);
                         }
                         d
@@ -290,7 +343,19 @@ impl VirtioSnd {
                         if self.state == PcmState::Running
                             && let Some(mut vq) = self.queues[VQ_TX].take()
                         {
-                            let d = self.service_tx(&mut vq, ram);
+                            let now = rdtsc();
+                            let min_gap = (crate::cpuid::tsc_khz() as u64).saturating_mul(5);
+                            let d = if self.last_tx_tsc == 0
+                                || now.saturating_sub(self.last_tx_tsc) >= min_gap
+                            {
+                                let done = self.service_tx(&mut vq, ram, 1);
+                                if done {
+                                    self.last_tx_tsc = now;
+                                }
+                                done
+                            } else {
+                                false
+                            };
                             self.queues[VQ_TX] = Some(vq);
                             d
                         } else {
@@ -340,7 +405,7 @@ impl VirtioSnd {
                         if self.state == PcmState::Running
                             && let Some(mut txq) = self.legacy_regs.queues[VQ_TX].take()
                         {
-                            d |= self.service_tx(&mut txq, ram);
+                            d |= self.service_tx(&mut txq, ram, 1);
                             self.legacy_regs.queues[VQ_TX] = Some(txq);
                         }
                         d
@@ -349,7 +414,7 @@ impl VirtioSnd {
                         if self.state == PcmState::Running
                             && let Some(mut vq) = self.legacy_regs.queues[VQ_TX].take()
                         {
-                            let d = self.service_tx(&mut vq, ram);
+                            let d = self.service_tx(&mut vq, ram, 1);
                             self.legacy_regs.queues[VQ_TX] = Some(vq);
                             d
                         } else {
@@ -551,17 +616,23 @@ impl VirtioSnd {
             return VIRTIO_SND_S_BAD_MSG;
         }
         let ok = match target {
-            PcmState::Prepared => matches!(
-                self.state,
-                PcmState::ParamsSet | PcmState::Prepared | PcmState::Stopped
-            ),
+            PcmState::Prepared => {
+                self.rate_hz != 0
+                    && matches!(
+                        self.state,
+                        PcmState::ParamsSet
+                            | PcmState::Prepared
+                            | PcmState::Stopped
+                            | PcmState::Idle
+                    )
+            }
             PcmState::Running => matches!(
                 self.state,
                 PcmState::Prepared | PcmState::Stopped | PcmState::Running
             ),
             PcmState::Stopped => matches!(
                 self.state,
-                PcmState::Running | PcmState::Prepared | PcmState::Stopped
+                PcmState::Running | PcmState::Prepared | PcmState::Stopped | PcmState::Idle
             ),
             PcmState::Idle => true,
             PcmState::ParamsSet => false,
@@ -573,13 +644,17 @@ impl VirtioSnd {
         VIRTIO_SND_S_OK
     }
 
-    /// Drain pending playback buffers on `queue 2` (`tx`), strip the 4-byte `virtio_snd_pcm_xfer`
-    /// header, copy raw S16_LE samples into the bounded 64 KiB ring buffer, and write back
-    /// `virtio_snd_pcm_status { status: VIRTIO_SND_S_OK, latency_bytes }`.
-    fn service_tx(&mut self, vq: &mut SplitVirtqueue, ram: &GuestRam) -> bool {
+    /// Drain up to `max_chains` pending playback buffers on `queue 2` (`tx`), strip the 4-byte
+    /// `virtio_snd_pcm_xfer` header, copy raw S16_LE samples into the bounded 64 KiB ring buffer,
+    /// and write back `virtio_snd_pcm_status { status: VIRTIO_SND_S_OK, latency_bytes }`.
+    fn service_tx(&mut self, vq: &mut SplitVirtqueue, ram: &GuestRam, max_chains: usize) -> bool {
         let mut done = false;
+        let mut processed = 0usize;
         let mut tmp = [0u8; 1024];
-        while let Some(chain) = next_chain(vq, ram) {
+        while processed < max_chains
+            && let Some(chain) = next_chain(vq, ram)
+        {
+            processed += 1;
             let mut hdr = [0u8; 4];
             let mut hdr_got = 0usize;
             let mut payload_bytes = 0u64;

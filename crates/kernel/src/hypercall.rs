@@ -292,6 +292,31 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
         return Err(Errno::Inval);
     }
     let mut t = crate::domain::TABLE.lock();
+    if op == hv_abi::SND_PUMP {
+        let flags = dom.vcpu.regs.r10;
+        if (flags & 1) != 0 {
+            crate::host_audio::reset_stats();
+        }
+        let focused = if target == hv_abi::FOCUS_NONE {
+            crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed)
+        } else {
+            target
+        };
+        crate::host_audio::host_audio_pump(&mut t.doms, focused);
+        let st = crate::host_audio::stats(focused);
+        if arg != 0 {
+            // SAFETY: `HostAudioStats` is `#[repr(C)]` with no uninitialized padding bytes.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&st as *const hv_abi::HostAudioStats) as *const u8,
+                    core::mem::size_of::<hv_abi::HostAudioStats>(),
+                )
+            };
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, bytes)
+                .map_err(|_| Errno::Fault)?;
+        }
+        return Ok(st.focused_bytes);
+    }
     if (hv_abi::DISK_PERSIST..=hv_abi::DISK_RELEASE).contains(&op) {
         return disk_slot_op(&mut t, target, op, arg);
     }

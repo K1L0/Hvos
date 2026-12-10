@@ -495,6 +495,15 @@ fn build_args(
         args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
     }
 
+    // Host audio controller (card 33.2): Intel 82801AA AC97 (`8086:2415`) backed by `-audiodev none`
+    // in headless CI gates so `host_audio::init` exercises real PCI/BDL DMA without host sound deps.
+    if !opts.extra.iter().any(|a| a == "-audiodev") {
+        args.push("-audiodev".into());
+        args.push("none,id=snd0".into());
+        args.push("-device".into());
+        args.push("AC97,audiodev=snd0".into());
+    }
+
     if opts.kvm {
         args.push("-accel".into());
         args.push("kvm".into());
@@ -706,6 +715,25 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
         args.push("-device".into());
         args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
     }
+    // Host audio output for `live-gui` (card 33.2): prefer PulseAudio (`pa`) when active, then
+    // `alsa` when `/dev/snd` exists, then `sdl` on GTK desktop, falling back safely to `none`.
+    let audio_driver = if std::env::var_os("PULSE_SERVER").is_some()
+        || std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|d| std::path::Path::new(&d).join("pulse").exists())
+            .unwrap_or(false)
+    {
+        "pa"
+    } else if std::path::Path::new("/dev/snd").exists() {
+        "alsa"
+    } else if !opts.vnc {
+        "sdl"
+    } else {
+        "none"
+    };
+    args.push("-audiodev".into());
+    args.push(format!("{audio_driver},id=snd0"));
+    args.push("-device".into());
+    args.push("AC97,audiodev=snd0".into());
     if opts.vnc {
         args.push("-vnc".into());
         args.push(":0".into());

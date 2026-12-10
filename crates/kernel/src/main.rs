@@ -24,6 +24,8 @@ mod grant;
 mod guest;
 #[cfg(not(test))]
 mod heap;
+#[cfg(not(test))]
+mod host_audio;
 mod host_blk;
 #[cfg(not(test))]
 mod host_net;
@@ -269,6 +271,7 @@ pub extern "C" fn _start() -> ! {
     hv::phase2(hhdm.offset);
     host_net::init(hhdm.offset);
     host_blk::init(hhdm.offset);
+    host_audio::init(hhdm.offset);
     hv::phase3(hhdm.offset);
     #[cfg(feature = "dom0")]
     hv::boot_dom0(hhdm.offset);

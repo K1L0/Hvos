@@ -15,11 +15,12 @@ use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, Viewpo
 mod virtio_input;
 
 use hv_abi::{
-    DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
+    AUDIO_BACKEND_AC97, DISK_ATTACH_GUI_RO, DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES,
+    DISK_READ_SECTOR, DISK_WRITE_SECTOR, HostAudioStats, SND_ATTACH, SND_DRAIN, SND_PUMP,
+    SND_STATS, SndStats,
 };
 use hv_abi::{
-    DISK_ATTACH_GUI_RO, DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR,
-    DISK_WRITE_SECTOR, SND_ATTACH, SND_DRAIN, SND_STATS, SndStats,
+    DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
 };
 use hv_abi::{HOST_BLK_FLUSH, HOST_BLK_INFO, HOST_BLK_READ, HOST_BLK_WRITE};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
@@ -381,6 +382,7 @@ static LINUX_CMDLINE_GUI_OPENBOX_LIVE: &[u8] = b"console=ttyS0,115200 earlyprint
 static LINUX_CMDLINE_GUI_DISK_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_disk_test=1";
 static LINUX_CMDLINE_SND_PROBE_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_probe_test=1";
 static LINUX_CMDLINE_SND_PCM_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_pcm_test=1";
+static LINUX_CMDLINE_SND_ALSA_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_alsa_test=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
 static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1 hvos_apps_persist=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
@@ -1482,6 +1484,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-snd-pcm-test",
         usage: "vm-snd-pcm-test",
         help: "spawn a Linux domain with SND_ATTACH, stream a 440 Hz 48 kHz S16_LE stereo sine wave into /dev/snd/pcmC0D0p, verify VirtioSnd TX ring stats and non-zero drained PCM samples (HVOS_VIRTIO_SND_PCM_OK), and tear down with zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-snd-alsa-test",
+        usage: "vm-snd-alsa-test",
+        help: "boot focused [GUI] (SND_ATTACH + DISK_ATTACH_GUI_RO, aplay -l + tone playback) and unfocused [VAULT] (SND_ATTACH), pump focus-gated host audio bridge (AC97), verify focused playback + muted background tab (HVOS_VIRTIO_SND_ALSA_OK), and tear down with zero leaked frames",
     },
     CmdSpec {
         name: "vm-real-xorg-test",
@@ -10106,6 +10113,152 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-snd-alsa-test` (card 33.2): boots a focused `[GUI]` domain (`SND_ATTACH` +
+    /// `DISK_ATTACH_GUI_RO`, verifying `aplay -l` + 48 kHz S16_LE WAV playback) alongside an
+    /// unfocused `[VAULT]` background domain (`SND_ATTACH`), pumps `host_audio_pump` (`SND_PUMP`)
+    /// so only the focused tab reaches host AC97 DMA while the background tab is silently muted
+    /// (`muted_bg_samples > 0`), prints `HVOS_VIRTIO_SND_ALSA_OK`, and tears down cleanly.
+    fn vm_snd_alsa_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        const HOST_AUDIO_STATS_GPA: u64 = 0x0181_4300;
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u32, HostAudioStats), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_fg, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_SND_ALSA_TEST),
+                Some((tw, th)),
+            )?;
+            let (_i2, d_bg, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                false,
+                Some(LINUX_CMDLINE_SND_PCM_TEST),
+                Some((tw, th)),
+            )?;
+            if hc4(Hc::DomSetDisk, u64::from(d_fg), DISK_ATTACH_GUI_RO, 0, 0) <= 0 {
+                return Err(CmdError::Msg(
+                    "vm-snd-alsa-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            let r1 = hc4(Hc::DomSetDisk, u64::from(d_fg), SND_ATTACH, 0, 0);
+            if r1 < 0 {
+                return Err(errmsg(r1));
+            }
+            let r2 = hc4(Hc::DomSetDisk, u64::from(d_bg), SND_ATTACH, 0, 0);
+            if r2 < 0 {
+                return Err(errmsg(r2));
+            }
+            let _ = hc(Hc::DomSetFocus, u64::from(d_fg), FOCUS_SET);
+            // Reset cumulative host audio sink counters before pumping.
+            let _ = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_fg),
+                SND_PUMP,
+                HOST_AUDIO_STATS_GPA,
+                1,
+            );
+
+            let mut slices = 0u32;
+            let mut fg_done = false;
+            let mut bg_done = false;
+            while (!fg_done || !bg_done) && slices < REAL_MAX_SLICES * 2 {
+                if !fg_done {
+                    if Self::is_dying(d_fg as i64)? {
+                        fg_done = true;
+                    } else {
+                        let sub = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_SUBMIT_SLICE, u64::from(d_fg));
+                        if sub >= 0 {
+                            loop {
+                                let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_fg));
+                                if p >= 0 {
+                                    break;
+                                }
+                                if p != hv_abi::Errno::Busy as i64 {
+                                    return Err(errmsg(p));
+                                }
+                                let _ = hc(Hc::SchedYield, 0, 0);
+                            }
+                        } else {
+                            let r = hc(Hc::DomUnpause, u64::from(d_fg), 0);
+                            if r < 0 {
+                                return Err(errmsg(r));
+                            }
+                        }
+                    }
+                }
+                if !bg_done {
+                    if Self::is_dying(d_bg as i64)? {
+                        bg_done = true;
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_bg), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_fg),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                slices += 1;
+            }
+            if !fg_done || !bg_done {
+                return Err(CmdError::Msg("vm-snd-alsa-test: guest timed out"));
+            }
+            let pr = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_fg),
+                SND_PUMP,
+                HOST_AUDIO_STATS_GPA,
+                0,
+            );
+            if pr < 0 {
+                return Err(errmsg(pr));
+            }
+            // SAFETY: `HOST_AUDIO_STATS_GPA` is a mapped staging address inside dom0 RAM
+            // populated by `SND_PUMP` with a `#[repr(C)]` `HostAudioStats`.
+            let st = unsafe { *(HOST_AUDIO_STATS_GPA as *const HostAudioStats) };
+            if st.backend != AUDIO_BACKEND_AC97
+                || st.focused_bytes == 0
+                || st.focused_nonzero == 0
+                || st.dma_submits == 0
+                || st.muted_bg_bytes == 0
+                || st.muted_bg_samples == 0
+            {
+                return Err(CmdError::Msg(
+                    "vm-snd-alsa-test: host audio bridge or focus isolation check failed",
+                ));
+            }
+            Ok((d_fg, d_bg, st))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_fg, d_bg, st) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_VIRTIO_SND_ALSA_OK fg=d{d_fg} bg=d{d_bg} backend={} fg_bytes={} fg_nz={} muted_bg_bytes={} muted_bg_samples={} dma={}",
+            st.backend,
+            st.focused_bytes,
+            st.focused_nonzero,
+            st.muted_bg_bytes,
+            st.muted_bg_samples,
+            st.dma_submits
+        );
+        Ok(())
+    }
+
     /// `vm-real-xorg-test` (card 32.1): spawns a `2-vCPU` `256 MiB` `[GUI]` domain with
     /// `gui-rootfs.ext4` attached on `/dev/vdb`, verifies real `Xorg :0` + `openbox` + `xterm` +
     /// `pcmanfm` start (`HVOS_REAL_XORG_SESSION_OK`), injects a mouse move + keystroke via
@@ -12643,6 +12796,7 @@ impl Backend for Dom0Backend {
             | "vm-gui-disk-test"
             | "vm-snd-probe-test"
             | "vm-snd-pcm-test"
+            | "vm-snd-alsa-test"
             | "vm-real-xorg-test"
             | "doom-tab"
             | "vm-doom-test"
@@ -12669,6 +12823,7 @@ impl Backend for Dom0Backend {
             "vm-gui-disk-test" => self.vm_gui_disk_test(out),
             "vm-snd-probe-test" => self.vm_snd_probe_test(out),
             "vm-snd-pcm-test" => self.vm_snd_pcm_test(out),
+            "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),

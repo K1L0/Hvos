@@ -669,6 +669,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     .store(true, core::sync::atomic::Ordering::Relaxed);
                 vlapic_sync(d);
                 pit0_tick(hhdm, d);
+                snd_tick(hhdm, d);
                 return Outcome::Yield;
             }
             svm_defs::EXIT_CPUID => match crate::cpuid::handle_cpuid(d) {
@@ -700,6 +701,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 }
                 vlapic_sync(d);
                 pit0_tick(hhdm, d);
+                snd_tick(hhdm, d);
                 let has_irr = d.nr_vcpus > 1 && {
                     let _g = crate::domain::lock_dev(d.id);
                     d.vlapic.irr.iter().any(|&w| w != 0)
@@ -1119,6 +1121,21 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
     true
 }
 
+fn snd_tick(hhdm: u64, d: &mut Domain) {
+    if !d.virtio.snd.is_running() {
+        return;
+    }
+    let _g = if d.nr_vcpus > 1 {
+        Some(crate::domain::lock_dev(d.id))
+    } else {
+        None
+    };
+    let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+    if d.virtio.snd.tick(&ram) {
+        d.raise_gsi(hhdm, crate::pci::SND_GSI);
+    }
+}
+
 fn reassert_level_irqs(hhdm: u64, d: &mut Domain, off: u32, val: u32) {
     // When Linux unmasks a level-triggered IOAPIC pin (IOWIN write with mask bit 16 clear),
     // re-assert any virtio-blk device whose legacy INTx line is still high (`isr_status != 0`).
@@ -1382,6 +1399,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                     core::arch::asm!("sti; nop; cli", options(nomem, nostack));
                 }
                 ap_vlapic_sync(ap);
+                snd_tick(hhdm, dom);
                 if dom.ap_stop.load(Acquire) {
                     break;
                 }
@@ -1423,6 +1441,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         unsafe {
                             core::arch::asm!("sti; nop; cli", options(nomem, nostack));
                         }
+                        snd_tick(hhdm, dom);
                     }
                     core::hint::spin_loop();
                 }
