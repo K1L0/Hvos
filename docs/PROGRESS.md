@@ -244,4 +244,13 @@
 | 29.1 | Bare-metal PCIe Intel e1000e (8086:10D3) Ethernet driver | done | gate-29.1 PASS (KVM e1000e, no virtio-net) + gate-29.0 PASS (virtio-net fallback); PCI 8086:10D3/100E scan + uncached BAR0 MMIO + CTRL.RST + RAL0/RAH0 + 32-desc RX/TX DMA rings wired into host_net, [e1000e] 00:03.0 bar0=0xfeb80000 mac=52:54:00:12:34:56 link=up, host-e1000e-probe -> HVOS_HOST_E1000E_OK gw=52:55:0a:00:02:02, free=108994 before/after | card: docs/cards/29.1.md |
 | 29.2 | Built-in DHCP client & real-LAN uplink in sys-net | done | gate-29.2 PASS (KVM e1000e 192.168.76.0/24, 36s, virtio-modern 107/107) + gate-29.0 PASS; RFC 2131 DhcpClient + ARP router discovery + NetSwitch L3 SNAT/DNAT + dynamic DNS propagation, sys-net-dhcp-test -> ip=192.168.76.50 gw=192.168.76.2 dns=192.168.76.3 gw_mac=52:55:c0:a8:4c:02 lease=86400s uplink=(4,5) HVOS_SYSNET_DHCP_GUEST_OK + HVOS_SYSNET_DHCP_OK, free=108971 before/after | card: docs/cards/29.2.md |
 | 29.3 | Crash-isolated sys-net restart & real-hardware boot hardening | done | gate-29.3 PASS (KVM -smp 4 -m 1024M + NVMe + e1000e 192.168.76.0/24, 63s) + gate-28.3 PASS (25s); NetVmSession::restart + sys-net-restart + vm-alpine-desktop --sysnet-test -> old_sysnet=d2 new_sysnet=d5 ip=192.168.76.50 uplink_pre=(4,5) uplink_post=(8,10) dropped=3 nvme_flushed=2 HVOS_SYSNET_RECOVERY_OK, COM1 non-blocking LSR=0xFF fallback + docs/HARDWARE.md, free=239999 before/after | card: docs/cards/29.3.md |
-| 29.4 | Batch 29 docs, docs/BOOK.md Chapter 15 & parallel regression | todo | card: docs/cards/29.4.md |
+| 29.4 | Batch 29 docs, docs/BOOK.md Chapter 15 & parallel regression | doing | card: docs/cards/29.4.md |
+
+## Batch 30 - Linux X11/Wayland Desktop Profile (alpine-gui / Openbox + fbDOOM)
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 30.0 | High-memory GUI tab profile (256 MiB RAM) & pointer focus tuning | todo | card: docs/cards/30.0.md |
+| 30.1 | alpine-gui rootfs builder (Xorg fbdev + Openbox + PCManFM + Dillo) | todo | card: docs/cards/30.1.md |
+| 30.2 | Framebuffer fbDOOM + Freedoom shareware WAD integration (doom-tab) | todo | card: docs/cards/30.2.md |
+| 30.3 | Full multi-tab GUI workstation (vm-alpine-desktop --gui-test) | todo | card: docs/cards/30.3.md |
+| 30.4 | Batch 30 docs, docs/BOOK.md Chapter 16 & parallel regression | todo | card: docs/cards/30.4.md |
