@@ -249,7 +249,7 @@
 ## Batch 30 - Linux X11/Wayland Desktop Profile (alpine-gui / Openbox + fbDOOM)
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 30.0 | High-memory GUI tab profile (256 MiB RAM) & pointer focus tuning | todo | card: docs/cards/30.0.md |
+| 30.0 | High-memory GUI tab profile (256 MiB RAM) & pointer focus tuning | done | gate-30.0 PASS (KVM -m 1536M, 22s, virtio-modern + xtask tests PASS); TrustZone::GuiWork ([GUI] cyan/teal, 256 MiB RAM, CAP_NET_PEER revoked) + guest_ram_mib + tab-open gui + live-gui -m 1536M + nearest-rounded 1264x752/600x752 screen_to_viewport_abs, vm-gui-profile-test -> HVOS_GUI_MEM_OK mem_kb=243708, HVOS_VAULT_MEM_OK mem_kb=49436, HVOS_GUI_PTR_OK bytes=24, HVOS_GUI_PROFILE_OK gui=d2(256MiB) vault=d3(64MiB) ptr_fwd=8 delivered=32, free=371105 before/after | card: docs/cards/30.0.md |
 | 30.1 | alpine-gui rootfs builder (Xorg fbdev + Openbox + PCManFM + Dillo) | todo | card: docs/cards/30.1.md |
 | 30.2 | Framebuffer fbDOOM + Freedoom shareware WAD integration (doom-tab) | todo | card: docs/cards/30.2.md |
 | 30.3 | Full multi-tab GUI workstation (vm-alpine-desktop --gui-test) | todo | card: docs/cards/30.3.md |

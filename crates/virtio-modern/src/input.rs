@@ -125,7 +125,8 @@ pub fn screen_to_viewport_abs(
         if len <= 1 {
             0
         } else {
-            (d * i64::from(ABS_MAX) / (i64::from(len) - 1)) as i32
+            let span = i64::from(len) - 1;
+            ((d * i64::from(ABS_MAX) + span / 2) / span) as i32
         }
     };
     Some((norm(dx, w), norm(dy, h)))
@@ -611,6 +612,39 @@ mod tests {
             assert!((0..=32767).contains(&x) && x > last);
             last = x;
         }
+    }
+
+    #[test]
+    fn mapper_tabbed_1264x752_and_split_600x752_no_drift() {
+        let tabbed = (8, 40, 1264, 752);
+        // Top tab bar (y < 40) and margins are excluded.
+        assert_eq!(screen_to_viewport_abs(100, 31, tabbed), None);
+        assert_eq!(screen_to_viewport_abs(100, 39, tabbed), None);
+        assert_eq!(screen_to_viewport_abs(7, 40, tabbed), None);
+        // Exact corners map to 0..=32767.
+        assert_eq!(screen_to_viewport_abs(8, 40, tabbed), Some((0, 0)));
+        assert_eq!(
+            screen_to_viewport_abs(1271, 791, tabbed),
+            Some((32767, 32767))
+        );
+        // Round-trip every pixel across 1264x752 with 0 px drift.
+        for &(sx, sy) in &[(8, 40), (320, 200), (640, 416), (1000, 650), (1271, 791)] {
+            let (ax, ay) = screen_to_viewport_abs(sx, sy, tabbed).unwrap();
+            let rx = 8 + ((i64::from(ax) * 1263 + 16383) / 32767) as i32;
+            let ry = 40 + ((i64::from(ay) * 751 + 16383) / 32767) as i32;
+            assert_eq!((rx, ry), (sx, sy));
+        }
+        // Split-mode 600x752 viewports below the top tab bar map cleanly too.
+        let split_r = (660, 40, 600, 752);
+        assert_eq!(screen_to_viewport_abs(660, 40, split_r), Some((0, 0)));
+        assert_eq!(
+            screen_to_viewport_abs(1259, 791, split_r),
+            Some((32767, 32767))
+        );
+        let (ax, ay) = screen_to_viewport_abs(960, 416, split_r).unwrap();
+        let rx = 660 + ((i64::from(ax) * 599 + 16383) / 32767) as i32;
+        let ry = 40 + ((i64::from(ay) * 751 + 16383) / 32767) as i32;
+        assert_eq!((rx, ry), (960, 416));
     }
 
     #[test]

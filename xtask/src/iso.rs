@@ -1392,6 +1392,33 @@ case " $(cat /proc/cmdline) " in
     sync
     exec poweroff -f
     ;;
+  *" hvos_gui_profile=gui "*)
+    # Card 30.0: verify 256 MiB RAM (>= 240000 kB), flush 1264x752 scanout, and receive pointer event.
+    mem_kb=0
+    while read k v _; do
+      if [ "$k" = "MemTotal:" ]; then mem_kb=$v; break; fi
+    done </proc/meminfo
+    [ "$mem_kb" -ge 240000 ] || { echo "HVOS_GUI_PROFILE_FAIL mem_kb=$mem_kb"; exec sleep 3600; }
+    echo "HVOS_GUI_MEM_OK mem_kb=$mem_kb"
+    /bin/hvos-fbterm --render-only || { echo HVOS_GUI_PROFILE_FAIL; exec sleep 3600; }
+    i=0
+    while [ $i -lt 60 ] && [ ! -e /dev/input/event0 ]; do i=$((i+1)); sleep 1; done
+    [ -e /dev/input/event0 ] || { echo HVOS_GUI_PROFILE_FAIL; exec sleep 3600; }
+    n=$(/bin/busybox dd if=/dev/input/event0 bs=24 count=1 2>/dev/null | /bin/busybox wc -c)
+    [ "$n" -eq 24 ] || { echo "HVOS_GUI_PROFILE_FAIL ptr_bytes=$n"; exec sleep 3600; }
+    echo "HVOS_GUI_PTR_OK bytes=$n"
+    exec poweroff -f
+    ;;
+  *" hvos_gui_profile=vault "*)
+    # Card 30.0: verify companion VAULT tab runs at 64 MiB profile.
+    mem_kb=0
+    while read k v _; do
+      if [ "$k" = "MemTotal:" ]; then mem_kb=$v; break; fi
+    done </proc/meminfo
+    [ "$mem_kb" -gt 40000 ] && [ "$mem_kb" -lt 100000 ] || { echo "HVOS_GUI_PROFILE_FAIL vault_mem_kb=$mem_kb"; exec sleep 3600; }
+    echo "HVOS_VAULT_MEM_OK mem_kb=$mem_kb"
+    exec poweroff -f
+    ;;
   *" hvos_tabs_test=work "*)
     # Card 28.3: Tab 1 [WORK] — persistent ext4 write, DHCP lease, HiDPI render, export untrusted doc.
     mount -o remount,rw / || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }

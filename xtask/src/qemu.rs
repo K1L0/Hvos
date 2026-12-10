@@ -660,7 +660,7 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
         "-M".into(),
         "q35".into(),
         "-m".into(),
-        "1024M".into(),
+        "1536M".into(),
         "-rtc".into(),
         "base=utc".into(),
         "-smp".into(),

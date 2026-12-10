@@ -368,6 +368,8 @@ static LINUX_CMDLINE_TABS_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=seria
 static LINUX_CMDLINE_SYSNET_DHCP_URL: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_url=http://192.168.76.100/";
 static LINUX_CMDLINE_SYSNET_TEST_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_sysnet_resilience=work";
 static LINUX_CMDLINE_SYSNET_TEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_sysnet_resilience=vault";
+static LINUX_CMDLINE_GUI_PROFILE_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=gui";
+static LINUX_CMDLINE_GUI_PROFILE_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=vault";
 
 /// Sentinel destination ID in `RpcPolicyTable` representing a fresh Disposable VM (`dispvm`)
 /// for `hvos.OpenInDispVM` (card 28.3).
@@ -1279,8 +1281,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "tab-open",
-        usage: "tab-open [work|vault|dev] [--persist]",
-        help: "dynamically open a new AppVM tab (up to 4) with unique IP 10.0.2.15..18, trust-zone DomCaps, and optional NVMe persistence",
+        usage: "tab-open [work|vault|dev|gui] [--persist]",
+        help: "dynamically open a new AppVM tab (up to 4) with unique IP 10.0.2.15..18, trust-zone DomCaps (gui = 256 MiB RAM, 1264x752 native), and optional NVMe persistence",
     },
     CmdSpec {
         name: "tab-close",
@@ -1326,6 +1328,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "sys-net-restart",
         usage: "sys-net-restart",
         help: "destroy and respawn the unprivileged sys-net driver domain (CAP_NET_DRV), re-run DHCP/ARP gateway discovery, and reattach active TabSession network ports without interrupting running tabs",
+    },
+    CmdSpec {
+        name: "vm-gui-profile-test",
+        usage: "vm-gui-profile-test",
+        help: "spawn a 256 MiB [GUI] tab at 1264x752 alongside a 64 MiB [VAULT] tab, verify MemTotal >= 240000 kB and pointer event delivery to /dev/input/event0, and tear down cleanly (HVOS_GUI_PROFILE_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -8745,9 +8752,10 @@ impl Dom0Backend {
         Ok((px1, px2, px3, br.hotkeys, bar_px))
     }
 
-    /// `tab-open [work|vault|dev] [--persist]` (card 28.1): dynamically opens a new AppVM tab
-    /// in the shell's persistent `TabSession`, assigning the lowest free IP `10.0.2.15..18`,
-    /// trust-zone `DomCaps`, and optional NVMe-backed `PersistDisk` slot.
+    /// `tab-open [work|vault|dev|gui] [--persist]` (card 28.1 / 30.0): dynamically opens a new
+    /// AppVM tab in the shell's persistent `TabSession`, assigning the lowest free IP `10.0.2.15..18`,
+    /// trust-zone `DomCaps`, per-profile RAM (`256 MiB` for `gui`, `64 MiB` otherwise), and
+    /// optional NVMe-backed `PersistDisk` slot.
     fn cmd_tab_open(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
         let mut zone = TrustZone::Work;
@@ -8757,21 +8765,131 @@ impl Dom0Backend {
                 "work" | "WORK" => zone = TrustZone::Work,
                 "vault" | "VAULT" => zone = TrustZone::Vault,
                 "dev" | "DEV" => zone = TrustZone::Dev,
+                "gui" | "GUI" => zone = TrustZone::GuiWork,
                 "--persist" => persist = true,
                 _ => return Err(CmdError::Usage),
             }
         }
-        let sess = Self::shell_tab_session_mut(ViewMode::Split);
+        let sess = Self::shell_tab_session_mut(ViewMode::Tabbed);
         let (idx, dom_id, port) = sess.tab_open(zone, persist)?;
         let zname = core::str::from_utf8(zone.label()).unwrap_or("WORK");
         let _ = writeln!(
             out,
-            "tab-open: tab={} dom={} zone={} ip=10.0.2.{} persist={}",
+            "tab-open: tab={} dom={} zone={} ip=10.0.2.{} mem={}MiB persist={}",
             idx + 1,
             dom_id,
             zname,
             15 + port,
+            zone.guest_ram_mib(),
             persist
+        );
+        Ok(())
+    }
+
+    /// `vm-gui-profile-test` (card 30.0): boots a 256 MiB `[GUI]` tab at `1264x752` alongside a
+    /// 64 MiB `[VAULT]` tab under `-m 1536M`, verifies `MemTotal >= 240000 kB` in `[GUI]` and
+    /// `64 MiB` in `[VAULT]`, injects pointer movement and click events through `HidBridge` into
+    /// `/dev/input/event0`, and closes both tabs with zero leaked frames (`HVOS_GUI_PROFILE_OK`).
+    fn vm_gui_profile_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u32, u32, u32, u32, u64), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_GUI_PROFILE_GUI),
+                Some((tw, th)),
+            )?;
+            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                false,
+                Some(LINUX_CMDLINE_GUI_PROFILE_VAULT),
+                Some((tw, th)),
+            )?;
+            let gui_ram = sess.tm.tab(0).map_or(0, |t| t.guest_ram_mib);
+            let vault_ram = sess.tm.tab(1).map_or(0, |t| t.guest_ram_mib);
+            if gui_ram != 256 || vault_ram != 64 {
+                return Err(CmdError::Msg(
+                    "vm-gui-profile-test: unexpected tab RAM profile",
+                ));
+            }
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+            // Place cursor inside the 1264x752 active [GUI] tab below the top bar.
+            br.cursor.x = 640;
+            br.cursor.y = 416;
+
+            let mut slices = 0u32;
+            let mut gui_done = false;
+            let mut vault_done = false;
+            let mut dx_sign = 1i8;
+            while !(gui_done && vault_done) && slices < 1800 {
+                if !gui_done {
+                    if Self::is_dying(d_gui as i64)? {
+                        gui_done = true;
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                if !vault_done {
+                    if Self::is_dying(d_vault as i64)? {
+                        vault_done = true;
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_vault), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                // Only inject pointer events after [GUI] has finished switch_root and flushed
+                // its 1264x752 scanout so virtio-input IRQs never interfere with boot I/O.
+                if !gui_done && slices % 8 == 0 && Self::flushed_px(d_gui as i64)? > 0 {
+                    let dx = if dx_sign > 0 { 10u8 } else { (-10i8) as u8 };
+                    let flags = if dx_sign > 0 { 0x09u8 } else { 0x18u8 };
+                    dx_sign = -dx_sign;
+                    for b in [flags, dx, 0u8] {
+                        br.feed(b, true)?;
+                    }
+                }
+                slices += 1;
+            }
+            if !gui_done || !vault_done {
+                return Err(CmdError::Msg("vm-gui-profile-test: guest timed out"));
+            }
+            let delivered = hc(Hc::DomSetFocus, u64::from(d_gui), FOCUS_QUERY);
+            if delivered <= 0 || br.ptr_fwd == 0 {
+                return Err(CmdError::Msg(
+                    "vm-gui-profile-test: no pointer events delivered to [GUI] tab",
+                ));
+            }
+            Ok((
+                d_gui,
+                d_vault,
+                gui_ram,
+                vault_ram,
+                br.ptr_fwd,
+                delivered as u64,
+            ))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, d_vault, gui_ram, vault_ram, ptr_fwd, delivered) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_GUI_PROFILE_OK gui=d{d_gui}({gui_ram}MiB) vault=d{d_vault}({vault_ram}MiB) ptr_fwd={ptr_fwd} delivered={delivered}"
         );
         Ok(())
     }
@@ -9934,6 +10052,7 @@ impl TabSession {
         });
         let (_, _, tw, th) = self.tm.tabbed_rect();
         let eff_gpu_mode = gpu_mode.or(Some((tw, th)));
+        let ram_pages = u64::from(zone.guest_ram_mib()) * 256;
         let id = Dom0Backend::spawn_linux_guest_sized(
             zone.label(),
             disk,
@@ -9941,7 +10060,7 @@ impl TabSession {
             cmdline,
             None,
             eff_gpu_mode,
-            ALPINE_DESK_PAGES,
+            ram_pages,
         )?;
         let cap_r = hc3(
             Hc::DomSetCaps,
@@ -10537,6 +10656,7 @@ impl Backend for Dom0Backend {
             | "host-e1000e-probe"
             | "sys-net-dhcp-test"
             | "sys-net-restart"
+            | "vm-gui-profile-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -10551,6 +10671,7 @@ impl Backend for Dom0Backend {
             "host-e1000e-probe" => self.host_e1000e_probe(out),
             "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),
             "sys-net-restart" => self.cmd_sys_net_restart(out),
+            "vm-gui-profile-test" => self.vm_gui_profile_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),

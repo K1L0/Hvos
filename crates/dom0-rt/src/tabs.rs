@@ -5,8 +5,8 @@
 #![allow(dead_code)]
 
 use hv_abi::{
-    CAP_ALL, CAP_CLIPBOARD_IN, CAP_FILE_XFER, CAP_NET_PEER, CAP_NET_WAN, TAB_BAR_MAX,
-    TAB_VIEW_SPLIT, TAB_VIEW_TABBED, TabBarReq, TabPillReq,
+    CAP_ALL, CAP_CLIPBOARD_IN, CAP_CLIPBOARD_OUT, CAP_FILE_XFER, CAP_NET_PEER, CAP_NET_WAN,
+    TAB_BAR_MAX, TAB_VIEW_SPLIT, TAB_VIEW_TABBED, TabBarReq, TabPillReq,
 };
 
 /// Maximum number of concurrent tabs managed by the dom0 compositor.
@@ -34,6 +34,7 @@ pub enum TrustZone {
     Vault,
     Dev,
     Disposable,
+    GuiWork,
 }
 
 impl TrustZone {
@@ -44,6 +45,7 @@ impl TrustZone {
             Self::Vault => 0x00F4_3F5E,      // crimson red
             Self::Dev => 0x0010_B981,        // emerald green
             Self::Disposable => 0x00F5_9E0B, // amber orange
+            Self::GuiWork => 0x0006_B6D4,    // cyan/teal
         }
     }
 
@@ -64,16 +66,26 @@ impl TrustZone {
             Self::Vault => b"VAULT",
             Self::Dev => b"DEV",
             Self::Disposable => b"DISP",
+            Self::GuiWork => b"GUI",
         }
     }
 
-    /// Default `DomCaps` capability mask for this trust zone (card 27.3 / 28.1 / 28.2).
+    /// Default `DomCaps` capability mask for this trust zone (card 27.3 / 28.1 / 28.2 / 30.0).
     pub const fn default_caps(self) -> u64 {
         match self {
             Self::Work => CAP_ALL & !CAP_NET_PEER,
             Self::Vault => CAP_CLIPBOARD_IN | CAP_FILE_XFER,
             Self::Dev => CAP_ALL,
             Self::Disposable => CAP_NET_WAN | CAP_CLIPBOARD_IN | CAP_FILE_XFER,
+            Self::GuiWork => CAP_NET_WAN | CAP_CLIPBOARD_IN | CAP_CLIPBOARD_OUT | CAP_FILE_XFER,
+        }
+    }
+
+    /// Default guest RAM allocation in MiB for this tab profile (card 30.0).
+    pub const fn guest_ram_mib(self) -> u32 {
+        match self {
+            Self::GuiWork => 256,
+            Self::Work | Self::Vault | Self::Dev | Self::Disposable => 64,
         }
     }
 }
@@ -89,6 +101,7 @@ pub struct TabEntry {
     pub slot_opt: Option<u8>,
     pub net_port: u8,
     pub is_disposable: bool,
+    pub guest_ram_mib: u32,
 }
 
 impl TabEntry {
@@ -183,6 +196,7 @@ impl TabManager {
             slot_opt,
             net_port,
             is_disposable,
+            guest_ram_mib: trust_zone.guest_ram_mib(),
         });
         if focus_new || self.active.is_none() {
             self.active = Some(idx);
