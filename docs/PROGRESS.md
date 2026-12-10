@@ -277,7 +277,7 @@
 | ID | Task | Status | Notes |
 |---|---|---|---|
 | 33.0 | virtio-snd PCI device (00:08.0, 1AF4:1019) & control/event/tx virtqueues | done | gate-33.0 PASS (KVM -smp 4, 16s, hv-abi PASS) + gate-32.3 PASS; SND_ATTACH=10 + 00:08.0 1AF4:1019 transitional VirtIO 1.0 (BAR0 0xC0E1 + BAR4 0xFE00_C004, SND_GSI=12) + VirtioSnd (virtio_snd.rs: JACK_INFO/PCM_INFO/CHMAP_INFO, 4 vqs) + CONFIG_SND_VIRTIO=y, vm-snd-probe-test -> ALSA #0 VirtIO SoundCard + HVOS_VIRTIO_SND_PROBE_OK dev=/dev/snd/pcmC0D0p pci=00:08.0 id=1af4:1019 + HVOS_VIRTIO_SND_HOST_OK, free=108476 before/after | card: docs/cards/33.0.md |
-| 33.1 | PCM stream negotiation (48 kHz S16LE stereo) & zero-copy TX ring drain | todo | card: docs/cards/33.1.md |
+| 33.1 | PCM stream negotiation (48 kHz S16LE stereo) & zero-copy TX ring drain | done | gate-33.1 PASS (KVM -smp 4, 17s, hv-abi + xtask 21/21 PASS) + gate-33.0 PASS; PCM state machine (SET_PARAMS/PREPARE/START/STOP/RELEASE) + 64 KiB TX ring drain + SND_STATS=11/SND_DRAIN=12/SndStats(40B) + /bin/hvos-snd-test (ALSA ioctls, 440 Hz 48kHz S16_LE stereo), vm-snd-pcm-test -> HVOS_VIRTIO_SND_PCM_GUEST_OK frames=12288 rate=48000 ch=2 + HVOS_VIRTIO_SND_PCM_OK tx_bytes=49152 tx_frames=12288 nonzero=23796 drained=4096 drained_nz=3968, free=108443 before/after | card: docs/cards/33.1.md |
 | 33.2 | Host audio sink bridge (Intel HDA/AC97 + QEMU audiodev) & guest ALSA config | todo | card: docs/cards/33.2.md |
 | 33.3 | aplay + fbDOOM live audio playback gate (vm-audio-test, removing -nosound) | todo | card: docs/cards/33.3.md |
 | 33.4 | Batch 33 docs, docs/BOOK.md Chapter 19 & parallel regression | todo | card: docs/cards/33.4.md |

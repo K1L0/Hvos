@@ -273,6 +273,13 @@ pub const DISK_ATTACH_GUI_RO: u64 = 9;
 /// controller (`00:08.0`, `1AF4:1019`, Class `0x040100`, BAR0 `0xC0E1`, `SND_GSI = 12`) to the
 /// target domain. Returns `0` on success.
 pub const SND_ATTACH: u64 = 10;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 33.1): query `virtio-snd` stream & TX ring stats for
+/// domain `rdi`. If `rdx != 0`, copies a 40-byte [`SndStats`] struct to `dom0` GPA `rdx`.
+/// Returns `total_tx_frames`.
+pub const SND_STATS: u64 = 11;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 33.1): drain up to `r10` bytes (capped at 65536) from
+/// domain `rdi`'s `virtio-snd` 64 KiB PCM ring buffer into `dom0` GPA `rdx`. Returns bytes copied.
+pub const SND_DRAIN: u64 = 12;
 /// Size of the dirty bitset: 262144 sectors (128 MiB, the largest disk) / 8.
 pub const DISK_DIRTY_BITMAP_BYTES: usize = 32768;
 /// Maximum number of CPUs reported by `Hc::SmpInfo`.
@@ -604,6 +611,19 @@ pub struct VcpuInfo {
     pub rip: u64,
 }
 
+/// `virtio-snd` PCM stream & TX ring statistics returned by `SND_STATS` (40 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SndStats {
+    pub total_tx_bytes: u64,
+    pub total_tx_frames: u64,
+    pub nonzero_samples: u64,
+    pub buffered_bytes: u32,
+    pub state: u32,
+    pub rate_hz: u32,
+    pub channels: u32,
+}
+
 #[cfg(test)]
 mod linux_abi_tests {
     use super::*;
@@ -644,6 +664,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomSetVcpus as u64, 46);
         assert_eq!(Hc::from_u64(47), None);
         assert_eq!(SND_ATTACH, 10);
+        assert_eq!(SND_STATS, 11);
+        assert_eq!(SND_DRAIN, 12);
+        assert_eq!(core::mem::size_of::<SndStats>(), 40);
         assert_eq!(core::mem::size_of::<VcpuInfo>(), 32);
         assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);

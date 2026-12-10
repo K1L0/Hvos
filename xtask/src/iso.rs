@@ -1243,6 +1243,134 @@ __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n mov %rsp,%rdi\n and $-16,%rsp\
 
 /// `/sbin/init` of the block rootfs. It runs after `switch_root` and ends the guest only when
 /// every check passed (dom0's `vm-blk-rootfs-test` treats a clean end of the guest as success).
+/// Freestanding ALSA PCM playback test (`/bin/hvos-snd-test`, card 33.1): opens
+/// `/dev/snd/pcmC0D0p`, configures 48 kHz S16_LE stereo via `SNDRV_PCM_IOCTL_HW_PARAMS` /
+/// `SW_PARAMS` / `PREPARE`, writes 12 periods (12288 frames ~= 0.256s) of a 440 Hz sine wave
+/// via `SNDRV_PCM_IOCTL_WRITEI_FRAMES`, drains, drops, and prints `HVOS_VIRTIO_SND_PCM_GUEST_OK`.
+const HVOS_SND_TEST_C: &str = r#"#include <stdint.h>
+#include <stddef.h>
+#include <time.h>
+#include <linux/ioctl.h>
+#include <sound/asound.h>
+#define SYS_write 1
+#define SYS_open 2
+#define SYS_close 3
+#define SYS_ioctl 16
+#define SYS_exit_group 231
+#define HV_O_RDWR 2
+static long sc(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+void *memset(void *p, int v, size_t n) { unsigned char *d = p; while (n--) *d++ = (unsigned char)v; return p; }
+static void say(const char *s) { size_t n = 0; while (s[n]) n++; sc(SYS_write, 1, (long)s, (long)n); }
+static void say_i(long v) {
+    if (v < 0) { say("-"); v = -v; }
+    char b[24]; int i = 23; b[i] = 0;
+    do { b[--i] = (char)('0' + (v % 10)); v /= 10; } while (v);
+    say(b + i);
+}
+static const int16_t SIN64[64] = {
+       0,  1568,  3121,  4644,  6123,  7542,  8889, 10150,
+   11314, 12369, 13304, 14111, 14782, 15311, 15692, 15923,
+   16000, 15923, 15692, 15311, 14782, 14111, 13304, 12369,
+   11314, 10150,  8889,  7542,  6123,  4644,  3121,  1568,
+       0, -1568, -3121, -4644, -6123, -7542, -8889,-10150,
+  -11314,-12369,-13304,-14111,-14782,-15311,-15692,-15923,
+  -16000,-15923,-15692,-15311,-14782,-14111,-13304,-12369,
+  -11314,-10150, -8889, -7542, -6123, -4644, -3121, -1568
+};
+static void set_mask(struct snd_pcm_hw_params *p, int var, unsigned bit) {
+    struct snd_mask *m = &p->masks[var - SNDRV_PCM_HW_PARAM_FIRST_MASK];
+    memset(m, 0, sizeof(*m));
+    m->bits[bit / 32] = 1U << (bit % 32);
+}
+static void set_interval(struct snd_pcm_hw_params *p, int var, unsigned val) {
+    struct snd_interval *iv = &p->intervals[var - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
+    iv->min = val;
+    iv->max = val;
+    iv->openmin = 0;
+    iv->openmax = 0;
+    iv->integer = 1;
+    iv->empty = 0;
+}
+void _start(void) {
+    long fd = sc(SYS_open, (long)"/dev/snd/pcmC0D0p", HV_O_RDWR, 0);
+    if (fd < 0) { say("hvos-snd-test: open err="); say_i(fd); say("\n"); sc(SYS_exit_group, 1, 0, 0); }
+
+    struct snd_pcm_hw_params hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.rmask = ~0U;
+    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++) {
+        memset(&hw.masks[i], 0xFF, sizeof(hw.masks[i]));
+    }
+    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL; i++) {
+        hw.intervals[i].min = 0;
+        hw.intervals[i].max = ~0U;
+    }
+    set_mask(&hw, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+    set_mask(&hw, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
+    set_mask(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
+    set_interval(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
+    set_interval(&hw, SNDRV_PCM_HW_PARAM_RATE, 48000);
+    set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 1024);
+    set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIODS, 4);
+
+    long rc = sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_HW_PARAMS, (long)&hw);
+    if (rc < 0) { say("hvos-snd-test: hw_params err="); say_i(rc); say("\n"); sc(SYS_exit_group, 2, 0, 0); }
+
+    struct snd_pcm_sw_params sw;
+    memset(&sw, 0, sizeof(sw));
+    sw.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
+    sw.period_step = 1;
+    sw.avail_min = 1024;
+    sw.start_threshold = 1024;
+    sw.boundary = 4096UL * 1024UL;
+    sw.stop_threshold = sw.boundary;
+    rc = sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_SW_PARAMS, (long)&sw);
+    if (rc < 0) { say("hvos-snd-test: sw_params err="); say_i(rc); say("\n"); sc(SYS_exit_group, 3, 0, 0); }
+
+    rc = sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_PREPARE, 0);
+    if (rc < 0) { say("hvos-snd-test: prepare err="); say_i(rc); say("\n"); sc(SYS_exit_group, 4, 0, 0); }
+
+    static int16_t pcm[1024 * 2];
+    unsigned total = 0;
+    for (unsigned p = 0; p < 12; p++) {
+        for (unsigned f = 0; f < 1024; f++) {
+            unsigned sample_idx = p * 1024 + f;
+            unsigned phase = (unsigned)(((uint64_t)sample_idx * 440ULL * 64ULL) / 48000ULL) & 63U;
+            int16_t s = SIN64[phase];
+            pcm[f * 2] = s;
+            pcm[f * 2 + 1] = s;
+        }
+        unsigned off = 0;
+        while (off < 1024) {
+            struct snd_xferi xf;
+            xf.result = 0;
+            xf.buf = &pcm[off * 2];
+            xf.frames = 1024 - off;
+            rc = sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_WRITEI_FRAMES, (long)&xf);
+            if (rc == -32) { // -EPIPE (XRUN)
+                sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_PREPARE, 0);
+                continue;
+            }
+            if (rc < 0) { say("hvos-snd-test: writei err="); say_i(rc); say("\n"); sc(SYS_exit_group, 5, 0, 0); }
+            off += (unsigned)xf.result;
+            total += (unsigned)xf.result;
+        }
+    }
+    (void)sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_DRAIN, 0);
+    (void)sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_DROP, 0);
+    sc(SYS_close, fd, 0, 0);
+
+    say("HVOS_VIRTIO_SND_PCM_GUEST_OK frames=");
+    say_i((long)total);
+    say(" rate=48000 ch=2\n");
+    sc(SYS_exit_group, 0, 0, 0);
+}
+"#;
+
 /// Deterministic Doom-engine framebuffer harness (`/bin/hvos-doom`, card 30.2):
 /// renders a multi-color 3D perspective corridor + HUD status bar via `/dev/dri/card0`
 /// dumb buffer, prints `HVOS_FBDOOM_OK`, waits for `Enter`/`Space` on `/dev/input/event0`,
@@ -2062,6 +2190,18 @@ case " $(cat /proc/cmdline) " in
     fi
     cards=$(tr '\n' ' ' </proc/asound/cards 2>/dev/null || echo none)
     echo "HVOS_VIRTIO_SND_PROBE_OK dev=/dev/snd/pcmC0D0p pci=00:08.0 id=${ven#0x}:${dev#0x} cards=$cards"
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_snd_pcm_test=1 "*)
+    # Card 33.1: open /dev/snd/pcmC0D0p via ALSA ioctls (48 kHz S16_LE stereo), stream ~0.25s 440 Hz sine wave.
+    i=0
+    while [ $i -lt 40 ] && [ ! -c /dev/snd/pcmC0D0p ]; do i=$((i+1)); sleep 1; done
+    if [ ! -c /dev/snd/pcmC0D0p ]; then
+      echo HVOS_VIRTIO_SND_PCM_GUEST_FAIL
+      exec sleep 3600
+    fi
+    /bin/hvos-snd-test || { echo HVOS_VIRTIO_SND_PCM_GUEST_FAIL; exec sleep 3600; }
     sync
     exec poweroff -f
     ;;
@@ -3393,6 +3533,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     let fbterm = format!("{stage}/hvos-fbterm");
     let doom = format!("{stage}/hvos-doom");
     let openbox_fb = format!("{stage}/hvos-openbox-fb");
+    let snd_test = format!("{stage}/hvos-snd-test");
     let clip = format!("{stage}/hvos-clip");
     let filexfer = format!("{stage}/hvos-filexfer");
     let udhcpc_script = format!("{stage}/udhcpc-default.script");
@@ -3405,6 +3546,8 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         build_gfx_demo("hvos-openbox-fb", HVOS_OPENBOX_FB_C)?,
     )
     .map_err(|e| format!("failed to write {openbox_fb}: {e}"))?;
+    fs::write(&snd_test, build_gfx_demo("hvos-snd-test", HVOS_SND_TEST_C)?)
+        .map_err(|e| format!("failed to write {snd_test}: {e}"))?;
     fs::write(&clip, build_hvos_clip()?).map_err(|e| format!("failed to write {clip}: {e}"))?;
     fs::write(&filexfer, build_hvos_filexfer()?)
         .map_err(|e| format!("failed to write {filexfer}: {e}"))?;
@@ -3418,6 +3561,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         (&fbterm, 0o755),
         (&doom, 0o755),
         (&openbox_fb, 0o755),
+        (&snd_test, 0o755),
         (&clip, 0o755),
         (&filexfer, 0o755),
         (&udhcpc_script, 0o755),
@@ -3451,6 +3595,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     cmds.push_str(&format!("write {fbterm} bin/hvos-fbterm\n"));
     cmds.push_str(&format!("write {doom} bin/hvos-doom\n"));
     cmds.push_str(&format!("write {openbox_fb} bin/hvos-openbox-fb\n"));
+    cmds.push_str(&format!("write {snd_test} bin/hvos-snd-test\n"));
     cmds.push_str(&format!("write {clip} bin/hvos-clip\n"));
     cmds.push_str(&format!("write {filexfer} bin/hvos-filexfer\n"));
     cmds.push_str(&format!(

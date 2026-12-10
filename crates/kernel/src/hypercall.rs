@@ -364,6 +364,45 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             d.virtio.snd.enable();
             Ok(0)
         }
+        hv_abi::SND_STATS => {
+            let st = d.virtio.snd.stats();
+            if arg != 0 {
+                // SAFETY: `SndStats` is `#[repr(C)]` with no padding/uninitialized bytes.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&st as *const hv_abi::SndStats) as *const u8,
+                        core::mem::size_of::<hv_abi::SndStats>(),
+                    )
+                };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, bytes)
+                    .map_err(|_| Errno::Fault)?;
+            }
+            Ok(st.total_tx_frames)
+        }
+        hv_abi::SND_DRAIN => {
+            let max_len = (dom.vcpu.regs.r10 as usize).min(crate::virtio_snd::SND_RING_CAP);
+            if max_len == 0 {
+                return Ok(0);
+            }
+            let mut tmp = [0u8; 4096];
+            let mut total = 0usize;
+            while total < max_len {
+                let want = (max_len - total).min(tmp.len());
+                let got = d.virtio.snd.drain_pcm(&mut tmp[..want]);
+                if got == 0 {
+                    break;
+                }
+                gmem::copy_to_guest(
+                    &dom.extents,
+                    &mut HhdmMem { hhdm },
+                    arg + total as u64,
+                    &tmp[..got],
+                )
+                .map_err(|_| Errno::Fault)?;
+                total += got;
+            }
+            Ok(total as u64)
+        }
         _ => Err(Errno::Inval),
     }
 }

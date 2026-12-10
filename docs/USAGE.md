@@ -239,3 +239,4 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 
 ### VirtIO-Sound Audio
 - `vm-snd-probe-test`: spawn a Linux domain with `SND_ATTACH` (`virtio-snd` at `00:08.0`, `1AF4:1019`), verify Linux probes `virtio_snd` and creates `/dev/snd/pcmC0D0p` (`HVOS_VIRTIO_SND_PROBE_OK`), and tear down with zero leaked frames (`HVOS_VIRTIO_SND_HOST_OK`).
+- `vm-snd-pcm-test`: spawn a Linux domain with `SND_ATTACH`, stream ~0.25s of a 440 Hz 48 kHz `S16_LE` stereo sine wave into `/dev/snd/pcmC0D0p` via ALSA `SNDRV_PCM_IOCTL_*`, verify `VirtioSnd` TX ring metrics (`tx_frames > 0`, `nonzero_samples > 0`) and `SND_DRAIN` (`HVOS_VIRTIO_SND_PCM_OK`), and tear down with zero leaked frames.

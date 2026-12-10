@@ -19,7 +19,7 @@ use hv_abi::{
 };
 use hv_abi::{
     DISK_ATTACH_GUI_RO, DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR,
-    DISK_WRITE_SECTOR, SND_ATTACH,
+    DISK_WRITE_SECTOR, SND_ATTACH, SND_DRAIN, SND_STATS, SndStats,
 };
 use hv_abi::{HOST_BLK_FLUSH, HOST_BLK_INFO, HOST_BLK_READ, HOST_BLK_WRITE};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
@@ -380,6 +380,7 @@ static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=ser
 static LINUX_CMDLINE_GUI_OPENBOX_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_gui_live=1";
 static LINUX_CMDLINE_GUI_DISK_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_disk_test=1";
 static LINUX_CMDLINE_SND_PROBE_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_probe_test=1";
+static LINUX_CMDLINE_SND_PCM_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_pcm_test=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
 static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1 hvos_apps_persist=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
@@ -1476,6 +1477,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-snd-probe-test",
         usage: "vm-snd-probe-test",
         help: "spawn a Linux domain with SND_ATTACH (virtio-snd at 00:08.0, 1AF4:1019), verify Linux probes virtio_snd and creates /dev/snd/pcmC0D0p (HVOS_VIRTIO_SND_PROBE_OK), and tear down with zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-snd-pcm-test",
+        usage: "vm-snd-pcm-test",
+        help: "spawn a Linux domain with SND_ATTACH, stream a 440 Hz 48 kHz S16_LE stereo sine wave into /dev/snd/pcmC0D0p, verify VirtioSnd TX ring stats and non-zero drained PCM samples (HVOS_VIRTIO_SND_PCM_OK), and tear down with zero leaked frames",
     },
     CmdSpec {
         name: "vm-real-xorg-test",
@@ -9978,6 +9984,128 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-snd-pcm-test` (card 33.1): spawns a Linux guest with `SND_ATTACH`, streams a 440 Hz
+    /// 48 kHz S16_LE stereo sine wave into `/dev/snd/pcmC0D0p`, queries `SND_STATS` and drains
+    /// buffered PCM bytes via `SND_DRAIN`, verifies `tx_frames > 0` and `nonzero_samples > 0`
+    /// (`HVOS_VIRTIO_SND_PCM_OK`), and tears down with zero leaked frames.
+    fn vm_snd_pcm_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        const SND_STATS_GPA: u64 = 0x0181_4200;
+        const SND_DRAIN_GPA: u64 = 0x0181_5000;
+        const SND_DRAIN_LEN: u64 = 4096;
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, SndStats, u64, usize), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_snd, _p1) = sess.tab_open_custom(
+                TrustZone::Work,
+                false,
+                Some(LINUX_CMDLINE_SND_PCM_TEST),
+                Some((tw, th)),
+            )?;
+            let rc = hc4(Hc::DomSetDisk, u64::from(d_snd), SND_ATTACH, 0, 0);
+            if rc < 0 {
+                return Err(errmsg(rc));
+            }
+            let mut slices = 0u32;
+            let mut done = false;
+            while !done && slices < REAL_MAX_SLICES {
+                if Self::is_dying(d_snd as i64)? {
+                    done = true;
+                } else {
+                    let sub = hc(
+                        Hc::DomSmpRun,
+                        hv_abi::SMP_RUN_SUBMIT_SLICE,
+                        u64::from(d_snd),
+                    );
+                    if sub >= 0 {
+                        loop {
+                            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_snd));
+                            if p >= 0 {
+                                break;
+                            }
+                            if p != hv_abi::Errno::Busy as i64 {
+                                return Err(errmsg(p));
+                            }
+                            let _ = hc(Hc::SchedYield, 0, 0);
+                        }
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_snd), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                slices += 1;
+            }
+            if !done {
+                return Err(CmdError::Msg("vm-snd-pcm-test: guest timed out"));
+            }
+            let rc = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_snd),
+                SND_STATS,
+                SND_STATS_GPA,
+                0,
+            );
+            if rc < 0 {
+                return Err(errmsg(rc));
+            }
+            // SAFETY: `SND_STATS_GPA` is a mapped staging address inside dom0 RAM populated by
+            // `SND_STATS` with a `#[repr(C)]` `SndStats`.
+            let st = unsafe { *(SND_STATS_GPA as *const SndStats) };
+            let drained = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_snd),
+                SND_DRAIN,
+                SND_DRAIN_GPA,
+                SND_DRAIN_LEN,
+            );
+            if drained < 0 {
+                return Err(errmsg(drained));
+            }
+            // SAFETY: `SND_DRAIN_GPA..+drained` is inside dom0 RAM and populated by `SND_DRAIN`.
+            let drained_slice = unsafe {
+                core::slice::from_raw_parts(SND_DRAIN_GPA as *const u8, drained as usize)
+            };
+            let drained_nonzero = drained_slice.iter().filter(|&&b| b != 0).count();
+            if st.total_tx_frames == 0
+                || st.nonzero_samples == 0
+                || st.rate_hz != 48000
+                || st.channels != 2
+                || drained == 0
+                || drained_nonzero == 0
+            {
+                return Err(CmdError::Msg(
+                    "vm-snd-pcm-test: expected non-zero 48kHz stereo PCM frames",
+                ));
+            }
+            Ok((d_snd, st, drained as u64, drained_nonzero))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_snd, st, drained, drained_nonzero) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_VIRTIO_SND_PCM_OK dom=d{d_snd} tx_bytes={} tx_frames={} nonzero={} drained={} drained_nz={} rate={} ch={}",
+            st.total_tx_bytes,
+            st.total_tx_frames,
+            st.nonzero_samples,
+            drained,
+            drained_nonzero,
+            st.rate_hz,
+            st.channels
+        );
+        Ok(())
+    }
+
     /// `vm-real-xorg-test` (card 32.1): spawns a `2-vCPU` `256 MiB` `[GUI]` domain with
     /// `gui-rootfs.ext4` attached on `/dev/vdb`, verifies real `Xorg :0` + `openbox` + `xterm` +
     /// `pcmanfm` start (`HVOS_REAL_XORG_SESSION_OK`), injects a mouse move + keystroke via
@@ -12514,6 +12642,7 @@ impl Backend for Dom0Backend {
             | "vm-alpine-xorg-test"
             | "vm-gui-disk-test"
             | "vm-snd-probe-test"
+            | "vm-snd-pcm-test"
             | "vm-real-xorg-test"
             | "doom-tab"
             | "vm-doom-test"
@@ -12539,6 +12668,7 @@ impl Backend for Dom0Backend {
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
             "vm-gui-disk-test" => self.vm_gui_disk_test(out),
             "vm-snd-probe-test" => self.vm_snd_probe_test(out),
+            "vm-snd-pcm-test" => self.vm_snd_pcm_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
