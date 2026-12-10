@@ -1874,12 +1874,21 @@ case " $(cat /proc/cmdline) " in
     fi
     gui_live=0
     gui_xorg_test=0
+    gui_apps_persist=0
     case " $(cat /proc/cmdline) " in
       *" hvos_gui_live=1 "*) gui_live=1 ;;
     esac
     case " $(cat /proc/cmdline) " in
       *" hvos_real_xorg_test=1 "*) gui_xorg_test=1 ;;
     esac
+    case " $(cat /proc/cmdline) " in
+      *" hvos_apps_persist=1 "*) gui_apps_persist=1 ;;
+    esac
+    if [ $gui_apps_persist -eq 1 ]; then
+      mount -o remount,rw / || true
+      echo HVOS_APPS_GUI_NVME_32_3 >/gui-apps.txt && sync
+      [ -x /bin/hvos-clip ] && /bin/hvos-clip put HVOS_APPS_CLIP_32_3 || true
+    fi
     if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
       export HOME=/root
       export DISPLAY=:0

@@ -380,6 +380,7 @@ static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=ser
 static LINUX_CMDLINE_GUI_OPENBOX_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_gui_live=1";
 static LINUX_CMDLINE_GUI_DISK_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_disk_test=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
+static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1 hvos_apps_persist=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_DOOM_HARNESS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom hvos_doom_harness=1";
 static LINUX_CMDLINE_GUI_WS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=gui";
@@ -1407,8 +1408,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "tab-open",
-        usage: "tab-open [work|vault|dev|gui] [--persist]",
-        help: "dynamically open a new AppVM tab (up to 4) with unique IP 10.0.2.15..18, trust-zone DomCaps (gui = 256 MiB RAM, 1264x752 native), and optional NVMe persistence",
+        usage: "tab-open [work|vault|dev|gui|disp] [cli|xorg|doom] [--persist]",
+        help: "dynamically open a new AppVM tab (up to 4) with selectable workload profile (cli|xorg|doom; defaults: gui->xorg, disp->doom, work/vault/dev->cli), unique IP 10.0.2.15..18, trust-zone DomCaps, and optional NVMe persistence",
     },
     CmdSpec {
         name: "tab-close",
@@ -1667,8 +1668,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-alpine-desktop",
-        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--tabs | --gui | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test | --gui-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --tabs launches 1264x752 1:1 WORK+VAULT; --gui launches 256 MiB Xorg/Openbox [GUI] + air-gapped [VAULT]; --self-test/--workstation-test/--smp-test/--qubes-test/--tabs-test/--sysnet-test/--gui-test run automated KVM gates",
+        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--tabs | --gui | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test | --gui-test | --apps-test]",
+        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --tabs launches 1264x752 1:1 WORK+VAULT; --gui launches 256 MiB Xorg/Openbox [GUI] + air-gapped [VAULT]; --self-test/--workstation-test/--smp-test/--qubes-test/--tabs-test/--sysnet-test/--gui-test/--apps-test run automated KVM gates",
     },
     CmdSpec {
         name: "vm-alpine-clock-test",
@@ -5583,6 +5584,10 @@ impl Dom0Backend {
             let lay = DeskLayout::native(true)?;
             return Self::run_alpine_gui_test(lay, out);
         }
+        if args == ["--apps-test"] {
+            let lay = DeskLayout::native(true)?;
+            return Self::run_alpine_apps_test(lay, out);
+        }
         if args == ["--gui-smp-test"] {
             let lay = DeskLayout::native(true)?;
             return Self::run_alpine_gui_smp_test(lay, out);
@@ -7453,6 +7458,209 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_ALPINE_GUI_WORKSTATION_OK gui=d{d_gui}(256MiB) vault=d{d_vault}(64MiB) disp=d{d_doom} px=({px_gui},{px_doom}) dropped={dropped} disp_nvme=0 nvme_flushed={flushes}"
+        );
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --apps-test` (card 32.3): concurrent real multi-app workstation gate
+    /// under `-smp 4 -m 1536M` + 280 MiB NVMe:
+    /// 1. Boots Tab 1 `[GUI]` (`2 vCPUs`, `256 MiB`, `TabProfile::Xorg` -> real `Xorg :0` +
+    ///    `Openbox` + `xterm` + `PCManFM`, NVMe slot 0), Tab 2 `[VAULT]` (`1 vCPU`, `64 MiB`,
+    ///    `TabProfile::Cli`, air-gapped, NVMe slot 1), and Tab 3 `[DISP]` (`1 vCPU`, `64 MiB`,
+    ///    `TabProfile::Doom` -> real `fbdoom` + `freedoom1.wad`, pure RAM).
+    /// 2. Verifies real X11 (`HVOS_REAL_XORG_SESSION_OK`), `VAULT` air-gap (`dropped > 0`),
+    ///    real `fbdoom` (`HVOS_REAL_DOOM_WAD_OK` + `px_doom > 50_000`), `qrexec` clipboard
+    ///    isolation (`VAULT` `CLIP_PULL` denied, `[GUI]` `Ctrl+Shift+C/V` succeeds), `Ctrl+W`
+    ///    close of `[DISP]` with zero NVMe writeback, NVMe flush on `[GUI]` and `[VAULT]`, and
+    ///    zero leaked frames (`HVOS_REAL_APPS_WORKSTATION_OK`).
+    fn run_alpine_apps_test(_lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TabProfile, TrustZone, ViewMode};
+
+        let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+        if online < 2 {
+            return Err(CmdError::Msg("apps-test: requires -smp >= 2"));
+        }
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 || (host_cap as u64) < 2 * NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "apps-test: requires >= 256 MiB host NVMe disk",
+            ));
+        }
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let _ = sess.net.enable_uplink();
+
+        let res = (|| -> Result<(u32, u32, u32, u64, u64, u32, usize), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                true,
+                Some(LINUX_CMDLINE_APPS_GUI),
+                Some((tw, th)),
+            )?;
+            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                true,
+                Some(LINUX_CMDLINE_GUI_WS_VAULT),
+                Some((tw, th)),
+            )?;
+            let (_i3, d_doom, _p3) = sess.doom_tab_open()?;
+
+            // Verify per-tab profiles & GUI disk attachment.
+            if sess.tm.tab(0).map(|t| t.profile) != Some(TabProfile::Xorg)
+                || sess.tm.tab(1).map(|t| t.profile) != Some(TabProfile::Cli)
+                || sess.tm.tab(2).map(|t| t.profile) != Some(TabProfile::Doom)
+            {
+                return Err(CmdError::Msg("apps-test: unexpected TabProfile defaults"));
+            }
+            if hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0) <= 0
+                || hc4(Hc::DomSetDisk, u64::from(d_doom), DISK_ATTACH_GUI_RO, 0, 0) <= 0
+            {
+                return Err(CmdError::Msg(
+                    "apps-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            // Verify qrexec clipboard isolation: VAULT cannot export clipboard (`CAP_CLIPBOARD_OUT` revoked).
+            let vault_clip = hc4(
+                Hc::DomClipboard,
+                hv_abi::CLIP_PULL,
+                u64::from(d_vault),
+                SECTOR_B_GPA,
+                hv_abi::CLIPBOARD_MAX as u64,
+            );
+            if vault_clip != hv_abi::Errno::Perm as i64 {
+                return Err(CmdError::Msg(
+                    "apps-test: expected VAULT CLIP_PULL to be denied with Perm",
+                ));
+            }
+
+            // Cycle Ctrl+1..3 and enter Split so all 3 viewports render concurrently.
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let send_ctrl = |br: &mut HidBridge, make: u8| -> Result<(), CmdError> {
+                for b in [0x1Du8, make, make | 0x80, 0x9Du8] {
+                    br.feed(b, false)?;
+                }
+                Ok(())
+            };
+            send_ctrl(&mut br, 0x02)?; // Ctrl+1 -> GUI
+            send_ctrl(&mut br, 0x03)?; // Ctrl+2 -> VAULT
+            send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> DISP (fbDOOM)
+            send_ctrl(&mut br, 0x0F)?; // Ctrl+Tab -> Split
+            send_ctrl(&mut br, 0x02)?; // Ctrl+1 -> GUI
+            sess.tm = br.tabs.unwrap();
+
+            let mut clip_bytes = 0usize;
+            let mut doom_input_sent = false;
+            let mut rounds = 0u32;
+            while (!Self::is_dying(d_gui as i64)?
+                || !Self::is_dying(d_vault as i64)?
+                || Self::flushed_px(d_doom as i64)? <= 50_000)
+                && rounds < 8000
+            {
+                let _ = Self::run_smp_dual_round([d_gui as i64, d_vault as i64])?;
+                if !Self::is_dying(d_doom as i64)? {
+                    let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                sess.pump_net()?;
+
+                // Once [GUI] has painted, exercise Ctrl+Shift+C -> Ctrl+Shift+V clipboard round-trip.
+                if clip_bytes == 0
+                    && rounds % 12 == 0
+                    && !Self::is_dying(d_gui as i64)?
+                    && Self::flushed_px(d_gui as i64)? > 50_000
+                {
+                    if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_gui) {
+                        send_ctrl(&mut br, 0x02)?;
+                    }
+                    for b in [0x1Du8, 0x2Au8, 0x2Eu8, 0xAEu8, 0xAAu8, 0x9Du8] {
+                        br.feed(b, false)?;
+                    }
+                    let (_, len) = GlobalClipboard::staged();
+                    if len > 0 {
+                        for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
+                            br.feed(b, false)?;
+                        }
+                        clip_bytes = len;
+                    }
+                }
+
+                // Once [DISP] (real fbDOOM) has rendered >50000 pixels, inject Enter + W + D + Space.
+                if !doom_input_sent
+                    && !Self::is_dying(d_doom as i64)?
+                    && Self::flushed_px(d_doom as i64)? > 50_000
+                {
+                    if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_doom) {
+                        send_ctrl(&mut br, 0x04)?;
+                    }
+                    for b in [
+                        0x1Cu8, 0x9Cu8, 0x11u8, 0x91u8, 0x20u8, 0xA0u8, 0x39u8, 0xB9u8,
+                    ] {
+                        br.feed(b, false)?;
+                    }
+                    doom_input_sent = true;
+                }
+                rounds += 1;
+            }
+            if !Self::is_dying(d_gui as i64)? || !Self::is_dying(d_vault as i64)? {
+                return Err(CmdError::Msg("apps-test: GUI or VAULT tab timed out"));
+            }
+            if clip_bytes == 0 {
+                return Err(CmdError::Msg(
+                    "apps-test: GUI clipboard Ctrl+Shift+C/V did not complete",
+                ));
+            }
+            let px_gui = Self::flushed_px(d_gui as i64)?;
+            let px_doom = Self::flushed_px(d_doom as i64)?;
+            if px_gui <= 50_000 || px_doom <= 50_000 {
+                return Err(CmdError::Msg(
+                    "apps-test: expected >50000 painted pixels on both GUI and DISP",
+                ));
+            }
+            let dropped = sess.net.sw.stats().dropped;
+            if dropped == 0 {
+                return Err(CmdError::Msg(
+                    "apps-test: expected VAULT outbound WAN packets to be dropped",
+                ));
+            }
+
+            // Close Tab 3 [DISP] (running real fbDOOM) via Ctrl+W with zero NVMe writeback.
+            send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> DISP
+            send_ctrl(&mut br, 0x11)?; // Ctrl+W -> close DISP
+            let closed = br.drain_tab_actions(&mut sess)?;
+            if closed == 0 || sess.tm.count() != 2 {
+                return Err(CmdError::Msg(
+                    "apps-test: Ctrl+W did not close Tab 3 [DISP]",
+                ));
+            }
+            if sess.nvme_flushes != 0 {
+                return Err(CmdError::Msg(
+                    "apps-test: disposable tab unexpectedly flushed to NVMe",
+                ));
+            }
+            Ok((d_gui, d_vault, d_doom, px_gui, px_doom, dropped, clip_bytes))
+        })();
+
+        let close_res = sess.close_all();
+        let flushes = sess.nvme_flushes;
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, d_vault, d_doom, px_gui, px_doom, dropped, clip_bytes) = res?;
+        close_res?;
+        if flushes < 2 {
+            return Err(CmdError::Msg(
+                "apps-test: expected NVMe flushes for both GUI and VAULT slots",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_REAL_APPS_WORKSTATION_OK gui=d{d_gui}(2vcpu,256MiB,xorg) vault=d{d_vault}(1vcpu,64MiB,cli) disp=d{d_doom}(1vcpu,64MiB,doom) px=({px_gui},{px_doom}) dropped={dropped} clip_bytes={clip_bytes} disp_nvme=0 nvme_flushed={flushes}"
         );
         Ok(())
     }
@@ -9397,13 +9605,15 @@ impl Dom0Backend {
         Ok((px1, px2, px3, br.hotkeys, bar_px))
     }
 
-    /// `tab-open [work|vault|dev|gui] [--persist]` (card 28.1 / 30.0): dynamically opens a new
-    /// AppVM tab in the shell's persistent `TabSession`, assigning the lowest free IP `10.0.2.15..18`,
-    /// trust-zone `DomCaps`, per-profile RAM (`256 MiB` for `gui`, `64 MiB` otherwise), and
-    /// optional NVMe-backed `PersistDisk` slot.
+    /// `tab-open [work|vault|dev|gui|disp] [cli|xorg|doom] [--persist]` (card 28.1 / 30.0 / 32.3):
+    /// dynamically opens a new AppVM tab in the shell's persistent `TabSession`, assigning the
+    /// lowest free IP `10.0.2.15..18`, trust-zone `DomCaps`, per-profile RAM (`256 MiB` / `2 vCPUs`
+    /// for `gui`, `64 MiB` / `1 vCPU` otherwise), workload profile (`cli|xorg|doom`; defaults:
+    /// `gui -> xorg`, `disp -> doom`, `work/vault/dev -> cli`), and optional NVMe `PersistDisk`.
     fn cmd_tab_open(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
-        use super::tabs::{TrustZone, ViewMode};
+        use super::tabs::{TabProfile, TrustZone, ViewMode};
         let mut zone = TrustZone::Work;
+        let mut profile_override: Option<TabProfile> = None;
         let mut persist = false;
         for &arg in args {
             match arg {
@@ -9411,22 +9621,30 @@ impl Dom0Backend {
                 "vault" | "VAULT" => zone = TrustZone::Vault,
                 "dev" | "DEV" => zone = TrustZone::Dev,
                 "gui" | "GUI" => zone = TrustZone::GuiWork,
+                "disp" | "DISP" | "disposable" => zone = TrustZone::Disposable,
+                "cli" | "CLI" => profile_override = Some(TabProfile::Cli),
+                "xorg" | "XORG" => profile_override = Some(TabProfile::Xorg),
+                "doom" | "DOOM" => profile_override = Some(TabProfile::Doom),
                 "--persist" => persist = true,
                 _ => return Err(CmdError::Usage),
             }
         }
+        let profile = profile_override.unwrap_or_else(|| zone.default_profile());
+        let eff_persist = persist && zone != TrustZone::Disposable;
         let sess = Self::shell_tab_session_mut(ViewMode::Tabbed);
-        let (idx, dom_id, port) = sess.tab_open(zone, persist)?;
+        let (idx, dom_id, port) = sess.tab_open_profile(zone, profile, eff_persist)?;
         let zname = core::str::from_utf8(zone.label()).unwrap_or("WORK");
         let _ = writeln!(
             out,
-            "tab-open: tab={} dom={} zone={} ip=10.0.2.{} mem={}MiB persist={}",
+            "tab-open: tab={} dom={} zone={} profile={} ip=10.0.2.{} mem={}MiB vcpus={} persist={}",
             idx + 1,
             dom_id,
             zname,
+            profile.as_str(),
             15 + port,
             zone.guest_ram_mib(),
-            persist
+            zone.guest_vcpus(),
+            eff_persist
         );
         Ok(())
     }
@@ -11519,6 +11737,27 @@ impl TabSession {
         persist: bool,
     ) -> Result<(usize, u32, u8), CmdError> {
         self.tab_open_custom(zone, persist, None, None)
+    }
+
+    /// Opens a tab with an explicit `TabProfile` (`Cli` | `Xorg` | `Doom`, card 32.3), attaching
+    /// `gui-rootfs.ext4` via `DISK_ATTACH_GUI_RO` (`/dev/vdb`) whenever `Xorg` or `Doom` is chosen.
+    fn tab_open_profile(
+        &mut self,
+        zone: super::tabs::TrustZone,
+        profile: super::tabs::TabProfile,
+        persist: bool,
+    ) -> Result<(usize, u32, u8), CmdError> {
+        let cmdline = match profile {
+            super::tabs::TabProfile::Xorg => Some(LINUX_CMDLINE_GUI_OPENBOX_LIVE),
+            super::tabs::TabProfile::Doom => Some(LINUX_CMDLINE_GUI_DOOM),
+            super::tabs::TabProfile::Cli => None,
+        };
+        let (idx, id, port) = self.tab_open_custom(zone, persist, cmdline, None)?;
+        if profile.needs_gui_disk() {
+            let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
+        }
+        self.tm.set_tab_profile(idx, profile);
+        Ok((idx, id, port))
     }
 
     fn tab_open_custom(

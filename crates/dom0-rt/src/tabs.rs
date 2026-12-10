@@ -27,6 +27,31 @@ pub enum ViewMode {
     Split,
 }
 
+/// Per-tab OS workload profile selectable via `tab-open <zone> [cli|xorg|doom]` (card 32.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabProfile {
+    /// Standard Alpine/BusyBox framebuffer terminal (`hvos-fbterm`).
+    Cli,
+    /// Real `Xorg :0` + `Openbox` + `xterm` + `PCManFM` desktop session (`gui-rootfs.ext4` on `/dev/vdb`).
+    Xorg,
+    /// Real `fbdoom` + `freedoom1.wad` engine (`gui-rootfs.ext4` on `/dev/vdb`).
+    Doom,
+}
+
+impl TabProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Xorg => "xorg",
+            Self::Doom => "doom",
+        }
+    }
+
+    pub const fn needs_gui_disk(self) -> bool {
+        matches!(self, Self::Xorg | Self::Doom)
+    }
+}
+
 /// Trust-zone visual identity for a tab (accent color + focused/unfocused border).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustZone {
@@ -96,6 +121,15 @@ impl TrustZone {
             Self::Work | Self::Vault | Self::Dev | Self::Disposable => 1,
         }
     }
+
+    /// Default workload profile for this trust zone (card 32.3).
+    pub const fn default_profile(self) -> TabProfile {
+        match self {
+            Self::GuiWork => TabProfile::Xorg,
+            Self::Disposable => TabProfile::Doom,
+            Self::Work | Self::Vault | Self::Dev => TabProfile::Cli,
+        }
+    }
 }
 
 /// One active tab in the session table.
@@ -106,6 +140,7 @@ pub struct TabEntry {
     pub label: [u8; 12],
     pub label_len: u8,
     pub trust_zone: TrustZone,
+    pub profile: TabProfile,
     pub slot_opt: Option<u8>,
     pub net_port: u8,
     pub is_disposable: bool,
@@ -202,6 +237,7 @@ impl TabManager {
             label: buf,
             label_len: len as u8,
             trust_zone,
+            profile: trust_zone.default_profile(),
             slot_opt,
             net_port,
             is_disposable,
@@ -212,6 +248,13 @@ impl TabManager {
             self.active = Some(idx);
         }
         Some(idx)
+    }
+
+    /// Override the workload profile recorded on tab slot `idx` (card 32.3).
+    pub fn set_tab_profile(&mut self, idx: usize, profile: TabProfile) {
+        if let Some(Some(t)) = self.tabs.get_mut(idx) {
+            t.profile = profile;
+        }
     }
 
     /// Removes the tab at slot `idx`, moving focus to another active tab if needed.
