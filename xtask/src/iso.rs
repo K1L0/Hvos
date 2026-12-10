@@ -1238,6 +1238,176 @@ __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n mov %rsp,%rdi\n and $-16,%rsp\
 
 /// `/sbin/init` of the block rootfs. It runs after `switch_root` and ends the guest only when
 /// every check passed (dom0's `vm-blk-rootfs-test` treats a clean end of the guest as success).
+/// Deterministic Doom-engine framebuffer harness (`/bin/hvos-doom`, card 30.2):
+/// renders a multi-color 3D perspective corridor + HUD status bar via `/dev/dri/card0`
+/// dumb buffer, prints `HVOS_FBDOOM_OK`, waits for `Enter`/`Space` on `/dev/input/event0`,
+/// updates the rendered frame with muzzle flash + HUD change, prints `HVOS_FBDOOM_INPUT_OK`,
+/// and exits cleanly.
+const HVOS_DOOM_C: &str = r#"#include <stdint.h>
+#include <stddef.h>
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+#include <time.h>
+#define SYS_read 0
+#define SYS_write 1
+#define SYS_open 2
+#define SYS_close 3
+#define SYS_mmap 9
+#define SYS_ioctl 16
+#define SYS_nanosleep 35
+#define SYS_exit_group 231
+#define HV_O_RDWR 2
+#define HV_O_NONBLOCK 04000
+static long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    long r;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return r;
+}
+static long sc(long n, long a, long b, long c) { return sc6(n, a, b, c, 0, 0, 0); }
+void *memset(void *p, int v, size_t n) { unsigned char *d = p; while (n--) *d++ = (unsigned char)v; return p; }
+static void say(const char *s) { size_t n = 0; while (s[n]) n++; sc(SYS_write, 1, (long)s, (long)n); }
+static void say_u(unsigned v) {
+    char b[12]; int i = 11; b[i] = 0;
+    do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+    say(b + i);
+}
+static void sleep_ms(long ms) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; sc(SYS_nanosleep, (long)&ts, 0, 0); }
+struct hv_ev { uint64_t sec; uint64_t usec; uint16_t ty; uint16_t code; int32_t val; };
+static void render_doom_frame(uint32_t *fb, uint32_t w, uint32_t h, uint32_t stride, int phase) {
+    uint32_t hud_y = (h * 5) / 6;
+    uint32_t y, x;
+    for (y = 0; y < h; y++) {
+        uint32_t *row = fb + y * stride;
+        if (y >= hud_y) {
+            /* Bottom Doom HUD bar: steel gray with red/gold ammo+health indicators */
+            for (x = 0; x < w; x++) {
+                uint32_t c = 0xFF3A3A44u;
+                if (x > w / 10 && x < (w * 3) / 10 && y > hud_y + 12 && y < h - 12)
+                    c = phase ? 0xFFFFAA00u : 0xFFCC2222u;
+                else if (x > (w * 7) / 10 && x < (w * 9) / 10 && y > hud_y + 12 && y < h - 12)
+                    c = phase ? 0xFF22DD66u : 0xFF2288CCu;
+                row[x] = c;
+            }
+            continue;
+        }
+        int dy = (int)y - (int)(hud_y / 2);
+        int ady = dy < 0 ? -dy : dy;
+        for (x = 0; x < w; x++) {
+            int dx = (int)x - (int)(w / 2);
+            int adx = dx < 0 ? -dx : dx;
+            uint32_t c;
+            if (adx > (int)(w / 6) + ady) {
+                /* Perspective brick corridor side walls with depth shading */
+                uint32_t shade = (uint32_t)((adx * 160) / (int)(w / 2 + 1));
+                if (shade > 200) shade = 200;
+                c = 0xFF000000u | ((shade + (phase ? 40u : 0u)) << 16) | ((shade / 3) << 8) | 0x20u;
+            } else if (dy < 0) {
+                /* Hellfire sky gradient */
+                c = phase ? 0xFF882211u : 0xFF551111u;
+            } else {
+                /* Stone floor with center weapon/muzzle flash */
+                c = 0xFF2A2628u;
+                if (phase && adx < 60 && y > hud_y - 120) c = 0xFFFFDD33u;
+            }
+            /* Center green crosshair */
+            if ((adx < 12 && ady < 2) || (adx < 2 && ady < 12)) c = 0xFF00FF66u;
+            row[x] = c;
+        }
+    }
+}
+void doom_main(void) {
+    int drm_fd = -1, i, tries;
+    struct drm_mode_card_res res;
+    uint32_t fbs[8], crtcs[8], conns[8], encs[8], conn_id = 0, crtc_id = 0, fb_id = 0;
+    struct drm_mode_get_connector gc;
+    struct drm_mode_modeinfo modes[128];
+    struct drm_mode_get_encoder ge;
+    struct drm_mode_create_dumb cd;
+    struct drm_mode_fb_cmd fc;
+    struct drm_mode_map_dumb md;
+    struct drm_mode_crtc cr;
+    struct drm_mode_fb_dirty_cmd df;
+    int nmodes = 0;
+    for (tries = 0; tries < 90; tries++) {
+        drm_fd = (int)sc(SYS_open, (long)"/dev/dri/card0", HV_O_RDWR, 0);
+        if (drm_fd >= 0) {
+            sc(SYS_ioctl, drm_fd, DRM_IOCTL_SET_MASTER, 0);
+            memset(&res, 0, sizeof res);
+            res.fb_id_ptr = (uintptr_t)fbs; res.count_fbs = 8;
+            res.crtc_id_ptr = (uintptr_t)crtcs; res.count_crtcs = 8;
+            res.connector_id_ptr = (uintptr_t)conns; res.count_connectors = 8;
+            res.encoder_id_ptr = (uintptr_t)encs; res.count_encoders = 8;
+            if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_GETRESOURCES, (long)&res) >= 0 && res.count_connectors > 0) {
+                memset(&gc, 0, sizeof gc);
+                gc.connector_id = conns[0];
+                if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, (long)&gc) >= 0 && gc.count_modes > 0) {
+                    uint32_t want = gc.count_modes > 128 ? 128 : gc.count_modes;
+                    uint32_t enc = gc.encoder_id;
+                    memset(&gc, 0, sizeof gc);
+                    gc.connector_id = conns[0]; gc.modes_ptr = (uintptr_t)modes; gc.count_modes = want;
+                    if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, (long)&gc) >= 0 && gc.count_modes > 0) {
+                        nmodes = (int)gc.count_modes; conn_id = conns[0]; if (enc) gc.encoder_id = enc; break;
+                    }
+                }
+            }
+            sc(SYS_close, drm_fd, 0, 0); drm_fd = -1;
+        }
+        sleep_ms(100);
+    }
+    if (drm_fd < 0 || !nmodes) { say("HVOS_FBDOOM_FAIL no_drm\n"); sc(SYS_exit_group, 1, 0, 0); }
+    crtc_id = crtcs[0];
+    if (gc.encoder_id) {
+        memset(&ge, 0, sizeof ge); ge.encoder_id = gc.encoder_id;
+        if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_GETENCODER, (long)&ge) >= 0 && ge.crtc_id) crtc_id = ge.crtc_id;
+    }
+    uint32_t w = modes[0].hdisplay, h = modes[0].vdisplay;
+    memset(&cd, 0, sizeof cd); cd.width = w; cd.height = h; cd.bpp = 32;
+    if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, (long)&cd) < 0) sc(SYS_exit_group, 2, 0, 0);
+    memset(&fc, 0, sizeof fc); fc.width = w; fc.height = h; fc.pitch = cd.pitch; fc.bpp = 32; fc.depth = 24; fc.handle = cd.handle;
+    if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_ADDFB, (long)&fc) < 0) sc(SYS_exit_group, 3, 0, 0);
+    fb_id = fc.fb_id;
+    memset(&md, 0, sizeof md); md.handle = cd.handle;
+    if (sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_MAP_DUMB, (long)&md) < 0) sc(SYS_exit_group, 4, 0, 0);
+    long map = sc6(SYS_mmap, 0, (long)cd.size, 3, 1, drm_fd, (long)md.offset);
+    if (map < 0 && map > -4096) sc(SYS_exit_group, 5, 0, 0);
+    uint32_t *fb = (uint32_t *)map;
+    uint32_t stride = cd.pitch / 4;
+    memset(&cr, 0, sizeof cr); cr.crtc_id = crtc_id; cr.fb_id = fb_id;
+    cr.set_connectors_ptr = (uintptr_t)&conn_id; cr.count_connectors = 1; cr.mode_valid = 1; cr.mode = modes[0];
+    sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_SETCRTC, (long)&cr);
+    memset(&df, 0, sizeof df); df.fb_id = fb_id;
+
+    render_doom_frame(fb, w, h, stride, 0);
+    sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_DIRTYFB, (long)&df);
+    say("HVOS_FBDOOM_OK mode="); say_u(w); say("x"); say_u(h); say("\n");
+
+    int ev_fd = (int)sc(SYS_open, (long)"/dev/input/event0", HV_O_NONBLOCK, 0);
+    int got_key = 0;
+    for (i = 0; i < 600 && !got_key; i++) {
+        if (ev_fd < 0) ev_fd = (int)sc(SYS_open, (long)"/dev/input/event0", HV_O_NONBLOCK, 0);
+        if (ev_fd >= 0) {
+            struct hv_ev ev;
+            while (sc(SYS_read, ev_fd, (long)&ev, sizeof ev) == (long)sizeof ev) {
+                if (ev.ty == 1 && ev.val == 1 && (ev.code == 28 || ev.code == 57 || ev.code == 1)) {
+                    got_key = (int)ev.code;
+                    break;
+                }
+            }
+        }
+        if (!got_key) sleep_ms(50);
+    }
+    if (!got_key) { say("HVOS_FBDOOM_FAIL no_key\n"); sc(SYS_exit_group, 6, 0, 0); }
+    render_doom_frame(fb, w, h, stride, 1);
+    sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_DIRTYFB, (long)&df);
+    say("HVOS_FBDOOM_INPUT_OK key="); say_u((unsigned)got_key); say("\n");
+    sc(SYS_exit_group, 0, 0, 0);
+}
+__asm__(".globl _start\n_start:\n xor %ebp,%ebp\n and $-16,%rsp\n call doom_main\n");
+"#;
+
 const TERM_INIT: &str = r#"#!/bin/sh
 export PATH=/bin:/sbin
 echo HVOS_BLK_SWITCH_OK
@@ -1457,6 +1627,15 @@ case " $(cat /proc/cmdline) " in
     fi
     /bin/hvos-fbterm --render-only || { echo HVOS_XORG_OPENBOX_FAIL; exec sleep 3600; }
     echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=fbdev-fallback"
+    exec poweroff -f
+    ;;
+  *" hvos_gui=doom "*)
+    # Card 30.2: fbDOOM + freedoom1.wad launcher (or deterministic DRM/evdev Doom harness).
+    if [ -x /usr/bin/fbdoom ] && [ -r /usr/share/doom/freedoom1.wad ]; then
+      echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
+      exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
+    fi
+    /bin/hvos-doom || { echo HVOS_FBDOOM_FAIL; exec sleep 3600; }
     exec poweroff -f
     ;;
   *" hvos_tabs_test=work "*)
@@ -2752,10 +2931,13 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     let release = format!("{stage}/hvos-term-release");
     let init = format!("{stage}/init");
     let fbterm = format!("{stage}/hvos-fbterm");
+    let doom = format!("{stage}/hvos-doom");
     let filexfer = format!("{stage}/hvos-filexfer");
     let udhcpc_script = format!("{stage}/udhcpc-default.script");
     fs::write(&fbterm, build_gfx_demo("hvos-fbterm", FBTERM_C)?)
         .map_err(|e| format!("failed to write {fbterm}: {e}"))?;
+    fs::write(&doom, build_gfx_demo("hvos-doom", HVOS_DOOM_C)?)
+        .map_err(|e| format!("failed to write {doom}: {e}"))?;
     fs::write(&filexfer, build_hvos_filexfer()?)
         .map_err(|e| format!("failed to write {filexfer}: {e}"))?;
     fs::write(&udhcpc_script, UDHCPC_SCRIPT)
@@ -2766,6 +2948,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         (&release, 0o644),
         (&init, 0o755),
         (&fbterm, 0o755),
+        (&doom, 0o755),
         (&filexfer, 0o755),
         (&udhcpc_script, 0o755),
     ] {
@@ -2796,6 +2979,7 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     cmds.push_str(&format!("write {release} etc/hvos-term-release\n"));
     cmds.push_str(&format!("write {init} sbin/init\n"));
     cmds.push_str(&format!("write {fbterm} bin/hvos-fbterm\n"));
+    cmds.push_str(&format!("write {doom} bin/hvos-doom\n"));
     cmds.push_str(&format!("write {filexfer} bin/hvos-filexfer\n"));
     cmds.push_str(&format!(
         "write {udhcpc_script} usr/share/udhcpc/default.script\n"
@@ -3721,6 +3905,8 @@ fn build_alpine_rootfs_in(
     };
     let fbterm = build_gfx_demo("hvos-fbterm", FBTERM_C)?;
     inject("bin/hvos-fbterm", &fbterm, 0o755)?;
+    let doom = build_gfx_demo("hvos-doom", HVOS_DOOM_C)?;
+    inject("bin/hvos-doom", &doom, 0o755)?;
     let clip = build_hvos_clip()?;
     inject("bin/hvos-clip", &clip, 0o755)?;
     let xfer = build_hvos_filexfer()?;

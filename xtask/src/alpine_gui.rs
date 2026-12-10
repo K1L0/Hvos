@@ -11,6 +11,10 @@ use std::process::Command;
 pub const GUI_ROOTFS_DIR: &str = "target/alpine-gui";
 pub const GUI_ROOTFS_OUT: &str = "target/alpine-gui/gui-rootfs.ext4";
 pub const GUI_ROOTFS_MIB: u64 = 256;
+pub const FBDOOM_BIN_PATH: &str = "/usr/bin/fbdoom";
+pub const FREEDOOM_WAD_PATH: &str = "/usr/share/doom/freedoom1.wad";
+pub const FBDOOM_CACHE_BIN: &str = "target/alpine-gui/fbdoom";
+pub const FREEDOOM_CACHE_WAD: &str = "target/cache/freedoom1.wad";
 
 /// Alpine packages staged for the lightweight X11 desktop profile.
 pub const GUI_PKGS: &[&str] = &[
@@ -82,6 +86,17 @@ fi
 # Deterministic framebuffer fallback when Xorg packages were not installed offline.
 /bin/hvos-fbterm --render-only || exit 1
 echo "HVOS_XORG_OPENBOX_OK mode=1264x752 driver=fbdev-fallback"
+"#;
+
+/// `/etc/init.d/hvos-doom`: launches `fbdoom -iwad /usr/share/doom/freedoom1.wad` on `/dev/fb0`
+/// + `/dev/input/event0` when present, falling back to `/bin/hvos-doom` offline.
+pub const DOOM_INIT_SCRIPT: &str = r#"#!/bin/sh
+# hvOS fbDOOM + Freedoom launcher (card 30.2)
+if [ -x /usr/bin/fbdoom ] && [ -r /usr/share/doom/freedoom1.wad ]; then
+    echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
+    exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
+fi
+exec /bin/hvos-doom
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +205,26 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     fs::write(&init_path, GUI_INIT_SCRIPT)
         .map_err(|e| format!("failed to write hvos-openbox: {e}"))?;
     let _ = Command::new("chmod").args(["+x", &init_path]).status();
+    let doom_init_path = format!("{stage_dir}/etc/init.d/hvos-doom");
+    fs::write(&doom_init_path, DOOM_INIT_SCRIPT)
+        .map_err(|e| format!("failed to write hvos-doom: {e}"))?;
+    let _ = Command::new("chmod").args(["+x", &doom_init_path]).status();
+    // Card 30.2: bundle cached `/usr/bin/fbdoom` and `/usr/share/doom/freedoom1.wad` when present.
+    if Path::new(FBDOOM_CACHE_BIN).exists() {
+        let dst = format!("{stage_dir}{FBDOOM_BIN_PATH}");
+        if let Some(p) = Path::new(&dst).parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::copy(FBDOOM_CACHE_BIN, &dst);
+        let _ = Command::new("chmod").args(["+x", &dst]).status();
+    }
+    if Path::new(FREEDOOM_CACHE_WAD).exists() {
+        let dst = format!("{stage_dir}{FREEDOOM_WAD_PATH}");
+        if let Some(p) = Path::new(&dst).parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::copy(FREEDOOM_CACHE_WAD, &dst);
+    }
     fs::write(
         format!("{stage_dir}/etc/hvos-gui-packages.txt"),
         format!("{}\n", GUI_PKGS.join("\n")),
@@ -284,5 +319,13 @@ mod tests {
             );
         }
         assert!(GUI_INIT_SCRIPT.contains("HVOS_XORG_OPENBOX_OK"));
+    }
+
+    #[test]
+    fn doom_paths_and_launcher_configured() {
+        assert_eq!(FBDOOM_BIN_PATH, "/usr/bin/fbdoom");
+        assert_eq!(FREEDOOM_WAD_PATH, "/usr/share/doom/freedoom1.wad");
+        assert!(DOOM_INIT_SCRIPT.contains("fbdoom -iwad /usr/share/doom/freedoom1.wad"));
+        assert!(DOOM_INIT_SCRIPT.contains("HVOS_FBDOOM_OK"));
     }
 }

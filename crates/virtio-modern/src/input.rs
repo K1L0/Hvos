@@ -282,6 +282,8 @@ pub enum KeyAction {
     TabNew,
     /// `Ctrl+Shift+T`: open an instant pre-warmed disposable AppVM tab (`@dispvm`).
     DispTabNew,
+    /// `Ctrl+Shift+D`: open a dedicated `fbDOOM` tab (`doom-tab`, card 30.2).
+    DoomTabNew,
     /// `Ctrl+W`: close the currently focused AppVM tab in `dom0`.
     TabClose,
     /// The release of a hotkey that was handled by dom0; dropped.
@@ -311,6 +313,7 @@ impl Hotkeys {
     pub fn on_key(&mut self, ev: KeyEvent) -> KeyAction {
         const KEY_LEFTSHIFT: u16 = 42;
         const KEY_RIGHTSHIFT: u16 = 54;
+        const KEY_D: u16 = 32;
         const KEY_C: u16 = 46;
         const KEY_V: u16 = 47;
         let bit = if ev.code < 128 { 1u128 << ev.code } else { 0 };
@@ -343,6 +346,7 @@ impl Hotkeys {
             KEY_4 if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabSelect(4),
             KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabNew,
             KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DispTabNew,
+            KEY_D if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DoomTabNew,
             KEY_W if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabClose,
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
             KEY_Q if self.ctrl != 0 && self.shift != 0 && self.alt == 0 => KeyAction::QuitDesktop,
@@ -785,6 +789,18 @@ mod tests {
         let _ = act(&mut h, KEY_LEFTCTRL, false);
         // Plain Q after releasing modifiers is forwarded again.
         assert!(matches!(act(&mut h, KEY_Q, true), KeyAction::Forward(_)));
+    }
+
+    #[test]
+    fn ctrl_shift_d_opens_doom_tab_and_swallows_release() {
+        let mut h = Hotkeys::new();
+        let _ = act(&mut h, KEY_LEFTCTRL, true);
+        let _ = act(&mut h, 42, true); // KEY_LEFTSHIFT
+        assert_eq!(act(&mut h, 32, true), KeyAction::DoomTabNew); // KEY_D
+        assert_eq!(act(&mut h, 32, false), KeyAction::Swallow);
+        let _ = act(&mut h, 42, false);
+        let _ = act(&mut h, KEY_LEFTCTRL, false);
+        assert!(matches!(act(&mut h, 32, true), KeyAction::Forward(_)));
     }
 
     #[test]

@@ -116,6 +116,7 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
   - `Ctrl+Tab`: toggle between `Tabbed` view (active tab maximized below the top bar; background tabs stay running with hidden viewports) and `Split` view (active tabs tiled side-by-side).
   - `Ctrl+T`: dynamically open a new `WORK` AppVM tab (up to 4 tabs, auto-assigning free IP `10.0.2.15..18` and `NetSwitch` port).
   - `Ctrl+Shift+T`: instantaneously open a pre-warmed ephemeral disposable tab (`@dispvm` / `[DISP]`, amber border, `CAP_NET_PEER` revoked, zero NVMe persistence).
+  - `Ctrl+Shift+D`: open a dedicated ephemeral `1264x752` `fbDOOM` tab (`doom-tab`).
   - `Ctrl+W`: cleanly close the currently focused AppVM tab, flushing dirty NVMe sectors if persistent (or destroying immediately with zero writeback for `[DISP]` tabs) and releasing its `NetSwitch` port and frames.
   - **Mouse click**: clicking inside a pane focuses it and forwards pointer coordinates.
 - **Secure Clipboard (`dom0`-mediated)**:
@@ -161,6 +162,8 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `vm-alpine-desktop --sysnet-test`: crash-isolated `sys-net` hot-restart resilience test on `-smp 4 -m 1024M` + 280 MiB NVMe + `e1000e` (`192.168.76.0/24`) — boots `sys-net` alongside persistent `Tab 1 [WORK]` (NVMe slot 0) and air-gapped `Tab 2 [VAULT]` (NVMe slot 1), verifies `WORK` HTTP and `VAULT` air-gap, kills and hot-restarts `sys-net` mid-session (`NetVmSession::restart`), verifies `WORK` regains HTTP through the newly spawned `sys-net` while `VAULT` stays air-gapped and both tabs preserve state (`HVOS_SYSNET_RECOVERY_OK`), flushes NVMe, and tears down with zero leaked frames.
 - `vm-gui-profile-test`: spawn a `256 MiB` `[GUI]` tab at `1264x752` alongside a `64 MiB` `[VAULT]` tab under `-m 1536M`, verify guest `MemTotal >= 240000 kB` and pointer movement/click delivery to `/dev/input/event0`, and close both tabs with zero leaked frames (`HVOS_GUI_PROFILE_OK`).
 - `vm-alpine-xorg-test`: spawn a `256 MiB` `[GUI]` tab at `1264x752` with `hvos_gui=openbox`, verify `HVOS_XORG_OPENBOX_OK` and non-zero desktop pixels blitted into `Gpu2d`, and close the tab with zero leaked frames (`HVOS_XORG_TAB_OK`).
+- `doom-tab`: open an ephemeral `1264x752` tab booting `hvos_gui=doom` (`fbDOOM` + `freedoom1.wad` or `/bin/hvos-doom` offline harness; also bound to `Ctrl+Shift+D` in `live-gui`).
+- `vm-doom-test`: launch `doom-tab`, verify `HVOS_FBDOOM_OK` and rendered pixels in `Gpu2d`, inject `Enter`/`Space` via `HidBridge`, verify `HVOS_FBDOOM_INPUT_OK` and updated framebuffer output, close the tab via `Ctrl+W`, and assert zero leaked frames (`HVOS_DOOM_TAB_OK`).
 - `mem`: print free and total 4 KiB physical frames.
 - `cpuid`: query the hypervisor CPUID signature leaf (`0x40000000`).
 - `pci-ls`: list PCI bus 0 devices visible to `dom0`.

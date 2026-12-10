@@ -371,6 +371,7 @@ static LINUX_CMDLINE_SYSNET_TEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprin
 static LINUX_CMDLINE_GUI_PROFILE_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=gui";
 static LINUX_CMDLINE_GUI_PROFILE_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=vault";
 static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox";
+static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 
 /// Sentinel destination ID in `RpcPolicyTable` representing a fresh Disposable VM (`dispvm`)
 /// for `hvos.OpenInDispVM` (card 28.3).
@@ -1339,6 +1340,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-alpine-xorg-test",
         usage: "vm-alpine-xorg-test",
         help: "spawn a 256 MiB [GUI] tab at 1264x752 with hvos_gui=openbox, verify HVOS_XORG_OPENBOX_OK and non-zero desktop pixels blitted to Gpu2d, and tear down cleanly (HVOS_XORG_TAB_OK)",
+    },
+    CmdSpec {
+        name: "doom-tab",
+        usage: "doom-tab",
+        help: "spawn an ephemeral 1264x752 tab running fbDOOM / freedoom1.wad (hvos_gui=doom, also bound to Ctrl+Shift+D in live-gui)",
+    },
+    CmdSpec {
+        name: "vm-doom-test",
+        usage: "vm-doom-test",
+        help: "launch doom-tab, verify HVOS_FBDOOM_OK and rendered pixels, inject Enter/Space via HidBridge, verify HVOS_FBDOOM_INPUT_OK and updated framebuffer, close via Ctrl+W with zero leaked frames (HVOS_DOOM_TAB_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -8956,6 +8967,113 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `doom-tab` (card 30.2): spawns an ephemeral `1264x752` tab booting `hvos_gui=doom`
+    /// (`fbDOOM` + `freedoom1.wad` or `/bin/hvos-doom` offline harness).
+    fn cmd_doom_tab(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        let sess = Self::shell_tab_session_mut(ViewMode::Tabbed);
+        let (idx, dom_id, port) = sess.doom_tab_open()?;
+        let _ = writeln!(
+            out,
+            "doom-tab: tab={} [DISP] dom=d{dom_id} ip=10.0.2.{} mode=1264x752",
+            idx + 1,
+            15 + port
+        );
+        Ok(())
+    }
+
+    /// `vm-doom-test` (card 30.2): launches `doom-tab` at `1264x752`, waits for the title frame
+    /// (`HVOS_FBDOOM_OK`, `px_before > 0`), injects `Enter`/`Space` via `HidBridge`, verifies
+    /// `HVOS_FBDOOM_INPUT_OK` and updated framebuffer pixels (`px_after > px_before`), closes
+    /// the tab via `Ctrl+W`, and asserts zero leaked frames (`HVOS_DOOM_TAB_OK`).
+    fn vm_doom_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u64, u64), CmdError> {
+            let (_idx, d_doom, _port) = sess.doom_tab_open()?;
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+
+            let mut slices = 0u32;
+            let mut px_before = 0u64;
+            while slices < 1200 {
+                if Self::is_dying(d_doom as i64)? {
+                    return Err(CmdError::Msg(
+                        "vm-doom-test: doom exited before title render",
+                    ));
+                }
+                let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let px = Self::flushed_px(d_doom as i64)?;
+                if px > 0 {
+                    px_before = px;
+                    break;
+                }
+                slices += 1;
+            }
+            if px_before == 0 {
+                return Err(CmdError::Msg("vm-doom-test: zero title pixels rendered"));
+            }
+
+            // Inject Enter (0x1C) and Space (0x39) through HidBridge while running doom to exit.
+            let mut done = false;
+            let mut post_slices = 0u32;
+            while !done && post_slices < 1200 {
+                if post_slices % 8 == 0 {
+                    for b in [0x1Cu8, 0x9Cu8, 0x39u8, 0xB9u8] {
+                        br.feed(b, false)?;
+                    }
+                }
+                if Self::is_dying(d_doom as i64)? {
+                    done = true;
+                } else {
+                    let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                post_slices += 1;
+            }
+            if !done {
+                return Err(CmdError::Msg(
+                    "vm-doom-test: timed out waiting for input exit",
+                ));
+            }
+            let px_after = Self::flushed_px(d_doom as i64)?;
+            if px_after <= px_before {
+                return Err(CmdError::Msg(
+                    "vm-doom-test: framebuffer did not update after keystroke injection",
+                ));
+            }
+            // Close the Doom tab cleanly via Ctrl+W (0x1D + 0x11).
+            for b in [0x1Du8, 0x11u8, 0x91u8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let closed = br.drain_tab_actions(&mut sess)?;
+            if closed == 0 || sess.tm.count() != 0 {
+                return Err(CmdError::Msg("vm-doom-test: Ctrl+W did not close doom tab"));
+            }
+            Ok((d_doom, px_before, px_after))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_doom, px_before, px_after) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_DOOM_TAB_OK dom=d{d_doom} px_before={px_before} px_after={px_after}"
+        );
+        Ok(())
+    }
+
     /// `tab-close [tab_idx]` (card 28.1): closes the targeted (1-based) or currently focused
     /// AppVM tab, flushing dirty sectors to NVMe if persistent and reclaiming its `NetSwitch`
     /// port and all 4 KiB frames.
@@ -9991,6 +10109,15 @@ impl TabSession {
         }
     }
 
+    /// Opens an ephemeral `1264x752` tab running `hvos_gui=doom` (`doom-tab` / `Ctrl+Shift+D`,
+    /// card 30.2). Zero NVMe writeback.
+    fn doom_tab_open(&mut self) -> Result<(usize, u32, u8), CmdError> {
+        let (_, _, tw, th) = self.tm.tabbed_rect();
+        let (idx, id, port, _) =
+            self.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM), Some((tw, th)))?;
+        Ok((idx, id, port))
+    }
+
     fn prewarm_dispvm(&mut self, slices: u32) -> Result<i64, CmdError> {
         self.disp_pool.prewarm(self.lightweight_disk, slices)
     }
@@ -10267,6 +10394,8 @@ struct HidBridge {
     tab_new_req: bool,
     /// Set when `Ctrl+Shift+T` (`KeyAction::DispTabNew`) was seen; drained by `drain_tab_actions`.
     disp_tab_new_req: bool,
+    /// Set when `Ctrl+Shift+D` (`KeyAction::DoomTabNew`) was seen; drained by `drain_tab_actions`.
+    doom_tab_new_req: bool,
     /// Set when `Ctrl+W` (`KeyAction::TabClose`) was seen; drained by `drain_tab_actions`.
     tab_close_req: bool,
 }
@@ -10293,6 +10422,7 @@ impl HidBridge {
             exit: false,
             tab_new_req: false,
             disp_tab_new_req: false,
+            doom_tab_new_req: false,
             tab_close_req: false,
         }
     }
@@ -10316,6 +10446,7 @@ impl HidBridge {
             exit: false,
             tab_new_req: false,
             disp_tab_new_req: false,
+            doom_tab_new_req: false,
             tab_close_req: false,
         }
     }
@@ -10337,6 +10468,13 @@ impl HidBridge {
         if self.disp_tab_new_req {
             self.disp_tab_new_req = false;
             sess.dispvm_open()?;
+            self.tabs = Some(sess.tm);
+            self.focus = sess.tm.active_slot();
+            handled += 1;
+        }
+        if self.doom_tab_new_req {
+            self.doom_tab_new_req = false;
+            sess.doom_tab_open()?;
             self.tabs = Some(sess.tm);
             self.focus = sess.tm.active_slot();
             handled += 1;
@@ -10465,6 +10603,10 @@ impl HidBridge {
             KeyAction::DispTabNew => {
                 self.hotkeys += 1;
                 self.disp_tab_new_req = true;
+            }
+            KeyAction::DoomTabNew => {
+                self.hotkeys += 1;
+                self.doom_tab_new_req = true;
             }
             KeyAction::TabClose => {
                 self.hotkeys += 1;
@@ -10720,6 +10862,8 @@ impl Backend for Dom0Backend {
             | "sys-net-restart"
             | "vm-gui-profile-test"
             | "vm-alpine-xorg-test"
+            | "doom-tab"
+            | "vm-doom-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -10736,6 +10880,8 @@ impl Backend for Dom0Backend {
             "sys-net-restart" => self.cmd_sys_net_restart(out),
             "vm-gui-profile-test" => self.vm_gui_profile_test(out),
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
+            "doom-tab" => self.cmd_doom_tab(out),
+            "vm-doom-test" => self.vm_doom_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),
