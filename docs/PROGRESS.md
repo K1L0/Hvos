@@ -258,7 +258,7 @@
 ## Batch 31 - Multi-vCPU Guest SMP (nproc >= 2 Inside Tabs)
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 31.0 | Multi-processor ACPI MADT & per-domain vCPU table (vcpus = 1..4) | todo | card: docs/cards/31.0.md |
+| 31.0 | Multi-processor ACPI MADT & per-domain vCPU table (vcpus = 1..4) | done | gate-31.0 PASS (KVM, hv-abi + linux-boot tests PASS) + gate-26.1 PASS; MAX_VCPUS_PER_DOM=4, Hc::DomSetVcpus=46 (SET_COUNT/QUERY/READ_MADT), ApVcpu per-vCPU VMCB/Vlapic/Msrs, dynamic ACPI MADT build_tables_for_vcpus, vm-madt-smp-test -> HVOS_GUEST_MADT_SMP_OK dom=d2 vcpus=2 bsp_state=1 ap_state=2 madt_len=142 madt_lapics=2, free=108725 before/after | card: docs/cards/31.0.md |
 | 31.1 | Virtual LAPIC INIT-SIPI-SIPI & inter-vCPU IPI delivery | todo | card: docs/cards/31.1.md |
 | 31.2 | Multi-vCPU Linux guest boot (nproc == 2) & parallel host scheduling | todo | card: docs/cards/31.2.md |
 | 31.3 | Multi-vCPU tabbed GUI workstation (vm-alpine-desktop --smp-test) | todo | card: docs/cards/31.3.md |

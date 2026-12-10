@@ -90,6 +90,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSetCaps) => dom_set_caps(hhdm, dom),
         Some(Hc::DomClipboard) => dom_clipboard(hhdm, dom),
         Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
+        Some(Hc::DomSetVcpus) => dom_set_vcpus(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
         Some(Hc::DomSendInput) => dom_send_input(hhdm, dom),
         Some(Hc::DomNetIo) => dom_net_io(hhdm, dom),
@@ -278,6 +279,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSetCaps
             | Hc::DomClipboard
             | Hc::DomFileXfer
+            | Hc::DomSetVcpus
     )
 }
 
@@ -1033,7 +1035,11 @@ fn domid_arg(v: u64) -> Result<u32, Errno> {
 /// `DomCreate`: rdi = GPA of `hv_abi::DomCreate`. Returns the new domain id.
 fn dom_create(hhdm: u64, dom: &mut Domain) -> HvResult {
     let req: hv_abi::DomCreate = read_struct(hhdm, dom, dom.vcpu.regs.rdi)?;
-    if req.abi != hv_abi::ABI_VERSION || !(1..=MAX_MEM_PAGES).contains(&req.mem_pages) {
+    let nr_vcpus = if req.nr_vcpus == 0 { 1 } else { req.nr_vcpus };
+    if req.abi != hv_abi::ABI_VERSION
+        || !(1..=MAX_MEM_PAGES).contains(&req.mem_pages)
+        || nr_vcpus > hv_abi::MAX_VCPUS_PER_DOM
+    {
         return Err(Errno::Inval);
     }
     let caps = arch_x86_64::svm::probe().map_err(|_| Errno::NoSys)?;
@@ -1065,7 +1071,13 @@ fn dom_create(hhdm: u64, dom: &mut Domain) -> HvResult {
     if name.is_empty() {
         name = alloc::format!("d{}", id);
     }
-    let d = Domain::try_create_empty(hhdm, caps, id, name, pages).ok_or(Errno::NoMem)?;
+    let mut d = Domain::try_create_empty(hhdm, caps, id, name, pages).ok_or(Errno::NoMem)?;
+    if nr_vcpus > 1 {
+        if let Err(e) = d.set_vcpus(caps, nr_vcpus) {
+            d.destroy();
+            return Err(e);
+        }
+    }
     t.next_id += 1;
     t.doms.push(d);
     Ok(id as u64)
@@ -1422,20 +1434,109 @@ fn dom_set_caps(hhdm: u64, dom: &mut Domain) -> HvResult {
     }
 }
 
-/// `DomSmpRun` (card 26.1): rdi = op (`SMP_RUN_SUBMIT` / `SMP_RUN_POLL`), rsi = domid.
+/// `DomSetVcpus` (card 31.0): `rdi = op` (`VCPU_OP_SET_COUNT` / `VCPU_OP_QUERY` /
+/// `VCPU_OP_READ_MADT`), `rsi = dom_id`, `rdx = arg1`, `r10 = arg2`. Dom0-only.
+fn dom_set_vcpus(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let target = domid_arg(dom.vcpu.regs.rsi)?;
+    let (arg1, arg2) = (dom.vcpu.regs.rdx, dom.vcpu.regs.r10);
+    match op {
+        hv_abi::VCPU_OP_SET_COUNT => {
+            if target == dom.id {
+                return Err(Errno::Inval);
+            }
+            let count = u32::try_from(arg1).map_err(|_| Errno::Inval)?;
+            let caps = arch_x86_64::svm::probe().map_err(|_| Errno::NoSys)?;
+            let mut t = TABLE.lock();
+            let d = t
+                .doms
+                .iter_mut()
+                .find(|d| d.id == target)
+                .ok_or(Errno::NoEnt)?;
+            if d.status != Status::Ready || d.state == hv_abi::DomState::Running {
+                return Err(Errno::Busy);
+            }
+            let n = d.set_vcpus(caps, count)?;
+            Ok(n as u64)
+        }
+        hv_abi::VCPU_OP_QUERY => {
+            let vcpu_id = u32::try_from(arg1).map_err(|_| Errno::Inval)?;
+            let info = if target == dom.id {
+                dom.vcpu_info(vcpu_id).ok_or(Errno::Inval)?
+            } else {
+                let t = TABLE.lock();
+                let d = t.doms.iter().find(|d| d.id == target).ok_or(Errno::NoEnt)?;
+                d.vcpu_info(vcpu_id).ok_or(Errno::Inval)?
+            };
+            if arg2 != 0 {
+                // SAFETY: `VcpuInfo` is `repr(C)` plain data with no padding (4*4 + 2*8 = 32 bytes).
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&raw const info).cast::<u8>(),
+                        size_of::<hv_abi::VcpuInfo>(),
+                    )
+                };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg2, bytes)
+                    .map_err(|_| Errno::Fault)?;
+            }
+            Ok(info.state as u64)
+        }
+        hv_abi::VCPU_OP_READ_MADT => {
+            let (out_gpa, max_len) = (arg1, arg2);
+            if out_gpa == 0 || max_len < linux_boot::acpi::HEADER_LEN as u64 {
+                return Err(Errno::Inval);
+            }
+            let madt_gpa = linux_boot::acpi::ACPI_BASE_GPA + linux_boot::acpi::MADT_OFF as u64;
+            let mut buf = [0u8; 256];
+            let madt_len = {
+                let t = TABLE.lock();
+                let d = t.doms.iter().find(|d| d.id == target).ok_or(Errno::NoEnt)?;
+                let mut hdr = [0u8; linux_boot::acpi::HEADER_LEN];
+                gmem::copy_from_guest(&d.extents, &HhdmMem { hhdm }, madt_gpa, &mut hdr)
+                    .map_err(|_| Errno::Fault)?;
+                if &hdr[0..4] != b"APIC" {
+                    return Err(Errno::NoEnt);
+                }
+                let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                if len < 44 || len > buf.len() || len as u64 > max_len {
+                    return Err(Errno::Inval);
+                }
+                gmem::copy_from_guest(&d.extents, &HhdmMem { hhdm }, madt_gpa, &mut buf[..len])
+                    .map_err(|_| Errno::Fault)?;
+                len
+            };
+            gmem::copy_to_guest(
+                &dom.extents,
+                &mut HhdmMem { hhdm },
+                out_gpa,
+                &buf[..madt_len],
+            )
+            .map_err(|_| Errno::Fault)?;
+            Ok(madt_len as u64)
+        }
+        _ => Err(Errno::Inval),
+    }
+}
+
+/// `DomSmpRun` (card 26.1): rdi = op (`SMP_RUN_SUBMIT` / `SMP_RUN_POLL`), rsi = domid,
+/// rdx = vcpu_id (default 0 for BSP).
 /// Submits a built `Ready` domain to the SMP ready queue for concurrent AP execution, or polls
 /// completion returning the executing host CPU's Local APIC ID.
 fn dom_smp_run(hhdm: u64, dom: &mut Domain) -> HvResult {
     let op = dom.vcpu.regs.rdi;
     let id = domid_arg(dom.vcpu.regs.rsi)?;
+    let vcpu_id = u32::try_from(dom.vcpu.regs.rdx).map_err(|_| Errno::Inval)?;
     match op {
         hv_abi::SMP_RUN_SUBMIT | hv_abi::SMP_RUN_SUBMIT_SLICE => {
             let mut child = {
                 let mut t = TABLE.lock();
                 let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
                 let d = &t.doms[pos];
-                if !d.built || d.status != Status::Ready {
+                if !d.built || d.status != Status::Ready || vcpu_id >= d.nr_vcpus {
                     return Err(Errno::Inval);
+                }
+                if vcpu_id != 0 {
+                    return Err(Errno::Busy);
                 }
                 t.doms.remove(pos)
             };
@@ -1474,12 +1575,16 @@ fn dom_smp_run(hhdm: u64, dom: &mut Domain) -> HvResult {
 /// returns 0 so the caller can destroy it).
 fn dom_unpause(hhdm: u64, dom: &mut Domain) -> HvResult {
     let id = domid_arg(dom.vcpu.regs.rdi)?;
+    let vcpu_id = u32::try_from(dom.vcpu.regs.rsi).map_err(|_| Errno::Inval)?;
     let (pos, mut child) = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
         let d = &t.doms[pos];
-        if !d.built || d.status != Status::Ready {
+        if !d.built || d.status != Status::Ready || vcpu_id >= d.nr_vcpus {
             return Err(Errno::Inval);
+        }
+        if vcpu_id != 0 {
+            return Err(Errno::Busy);
         }
         (pos, t.doms.remove(pos))
     };
@@ -1539,7 +1644,7 @@ fn dom_info(d: &Domain) -> hv_abi::DomInfo {
         id: d.id,
         state: d.state as u32,
         flags: d.privileged as u32,
-        nr_vcpus: 1,
+        nr_vcpus: d.nr_vcpus,
         mem_pages: d.mem_pages(),
         cpu_time_ns: 0,
         name,

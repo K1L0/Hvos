@@ -77,6 +77,9 @@ const DIRTYMAP_GPA: u64 = 0x0180_9000;
 const SECTOR_A_GPA: u64 = 0x0181_1000;
 const SECTOR_B_GPA: u64 = 0x0181_2000;
 const TABBAR_GPA: u64 = 0x0181_3000;
+/// Staging buffers for `Hc::DomSetVcpus` (`VcpuInfo` + guest ACPI MADT read-back, card 31.0).
+const VCPU_INFO_GPA: u64 = 0x0181_4000;
+const MADT_BUF_GPA: u64 = 0x0181_4100;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -1353,6 +1356,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-doom-test",
         usage: "vm-doom-test",
         help: "launch doom-tab, verify HVOS_FBDOOM_OK and rendered pixels, inject Enter/Space via HidBridge, verify HVOS_FBDOOM_INPUT_OK and updated framebuffer, close via Ctrl+W with zero leaked frames (HVOS_DOOM_TAB_OK)",
+    },
+    CmdSpec {
+        name: "vm-madt-smp-test",
+        usage: "vm-madt-smp-test",
+        help: "create a 2-vCPU domain, verify BSP RUNNABLE + AP WAIT_SIPI dedicated VMCBs and 2 enabled LAPIC entries in guest ACPI MADT, then destroy with zero leaked frames (HVOS_GUEST_MADT_SMP_OK)",
     },
     CmdSpec {
         name: "mem",
@@ -9380,6 +9388,196 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-madt-smp-test` (card 31.0): creates a 2-vCPU domain, verifies per-vCPU VMCB
+    /// allocation (`vcpu 0` = `RUNNABLE`, `vcpu 1` = `WAIT_SIPI`, distinct 4 KiB VMCB PAs),
+    /// loads the guest ACPI tables via `DomLoadLinux`, verifies 2 enabled Processor Local APIC
+    /// entries in the guest MADT with valid ACPI checksum, destroys the domain, and reports
+    /// `HVOS_GUEST_MADT_SMP_OK`.
+    fn vm_madt_smp_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let mut name = [0u8; 16];
+        name[..8].copy_from_slice(b"madt-smp");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: `DOMCREATE_GPA` is a dedicated page in dom0 RAM.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(CmdError::Msg("vm-madt-smp-test: DomCreate failed"));
+        }
+        let dom_id = id as u32;
+
+        let res: Result<(hv_abi::VcpuInfo, hv_abi::VcpuInfo, usize, u32), CmdError> = (|| {
+            let n = hc4(
+                Hc::DomSetVcpus,
+                hv_abi::VCPU_OP_SET_COUNT,
+                dom_id as u64,
+                2,
+                0,
+            );
+            if n != 2 {
+                return Err(CmdError::Msg("vm-madt-smp-test: DomSetVcpus(2) failed"));
+            }
+
+            // Confirm DomList reports nr_vcpus == 2.
+            let cnt = hc(Hc::DomList, DOMLIST_GPA, 8);
+            if cnt < 0 {
+                return Err(CmdError::Msg("vm-madt-smp-test: DomList failed"));
+            }
+            let mut listed_vcpus = 0u32;
+            for i in 0..(cnt as usize).min(8) {
+                // SAFETY: `DOMLIST_GPA` holds `DomInfo[8]` written by `Hc::DomList`.
+                let info =
+                    unsafe { core::ptr::read_volatile((DOMLIST_GPA as *const DomInfo).add(i)) };
+                if info.id == dom_id {
+                    listed_vcpus = info.nr_vcpus;
+                    break;
+                }
+            }
+            if listed_vcpus != 2 {
+                return Err(CmdError::Msg("vm-madt-smp-test: DomList nr_vcpus != 2"));
+            }
+
+            // Query vcpu 0 (BSP, RUNNABLE) and vcpu 1 (AP, WAIT_SIPI).
+            let s0 = hc4(
+                Hc::DomSetVcpus,
+                hv_abi::VCPU_OP_QUERY,
+                dom_id as u64,
+                0,
+                VCPU_INFO_GPA,
+            );
+            if s0 != hv_abi::VCPU_STATE_RUNNABLE as i64 {
+                return Err(CmdError::Msg("vm-madt-smp-test: vcpu 0 not RUNNABLE"));
+            }
+            // SAFETY: `VCPU_INFO_GPA` holds the `VcpuInfo` written by `VCPU_OP_QUERY`.
+            let info0 =
+                unsafe { core::ptr::read_volatile(VCPU_INFO_GPA as *const hv_abi::VcpuInfo) };
+
+            let s1 = hc4(
+                Hc::DomSetVcpus,
+                hv_abi::VCPU_OP_QUERY,
+                dom_id as u64,
+                1,
+                VCPU_INFO_GPA,
+            );
+            if s1 != hv_abi::VCPU_STATE_WAIT_SIPI as i64 {
+                return Err(CmdError::Msg("vm-madt-smp-test: vcpu 1 not WAIT_SIPI"));
+            }
+            // SAFETY: `VCPU_INFO_GPA` holds the `VcpuInfo` written by `VCPU_OP_QUERY`.
+            let info1 =
+                unsafe { core::ptr::read_volatile(VCPU_INFO_GPA as *const hv_abi::VcpuInfo) };
+
+            if info0.vcpu_id != 0
+                || info0.apic_id != 0
+                || info0.nr_vcpus != 2
+                || info0.vmcb_pa == 0
+                || (info0.vmcb_pa & 0xFFF) != 0
+                || info1.vcpu_id != 1
+                || info1.apic_id != 1
+                || info1.nr_vcpus != 2
+                || info1.vmcb_pa == 0
+                || (info1.vmcb_pa & 0xFFF) != 0
+                || info0.vmcb_pa == info1.vmcb_pa
+            {
+                return Err(CmdError::Msg("vm-madt-smp-test: invalid VcpuInfo/VMCB"));
+            }
+
+            // Out-of-range vcpu_id must fail.
+            if hc4(Hc::DomSetVcpus, hv_abi::VCPU_OP_QUERY, dom_id as u64, 2, 0) >= 0 {
+                return Err(CmdError::Msg("vm-madt-smp-test: vcpu 2 should fail"));
+            }
+
+            // Load synthetic Linux guest so linux_loader builds the 2-vCPU ACPI MADT at 0xE0200.
+            let lreq = hv_abi::LinuxLoadReq {
+                dom_id,
+                disk_cap_mib: 0,
+                bzimage_gpa: LINUX_BZIMAGE.as_ptr() as u64,
+                bzimage_len: LINUX_BZIMAGE.len() as u64,
+                initrd_gpa: LINUX_INITRAMFS.as_ptr() as u64,
+                initrd_len: LINUX_INITRAMFS.len() as u64,
+                cmdline_gpa: LINUX_CMDLINE.as_ptr() as u64,
+                cmdline_len: LINUX_CMDLINE.len() as u64,
+                disk_gpa: 0,
+                disk_len: 0,
+            };
+            // SAFETY: `LINUXREQ_GPA` is a dedicated staging page in dom0 RAM.
+            unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut hv_abi::LinuxLoadReq, lreq) };
+            if hc(Hc::DomLoadLinux, LINUXREQ_GPA, 0) < 0 {
+                return Err(CmdError::Msg("vm-madt-smp-test: DomLoadLinux failed"));
+            }
+
+            // Read back the guest's ACPI MADT and validate checksum + 2 enabled LAPICs.
+            let mlen = hc4(
+                Hc::DomSetVcpus,
+                hv_abi::VCPU_OP_READ_MADT,
+                dom_id as u64,
+                MADT_BUF_GPA,
+                256,
+            );
+            if mlen < 44 || mlen > 256 {
+                return Err(CmdError::Msg("vm-madt-smp-test: VCPU_OP_READ_MADT failed"));
+            }
+            let mlen = mlen as usize;
+            let mut madt = [0u8; 256];
+            for (i, b) in madt[..mlen].iter_mut().enumerate() {
+                // SAFETY: `MADT_BUF_GPA` holds `mlen` bytes written by `VCPU_OP_READ_MADT`.
+                *b = unsafe { core::ptr::read_volatile((MADT_BUF_GPA as *const u8).add(i)) };
+            }
+            if &madt[0..4] != b"APIC" {
+                return Err(CmdError::Msg("vm-madt-smp-test: bad MADT signature"));
+            }
+            let tbl_len = u32::from_le_bytes([madt[4], madt[5], madt[6], madt[7]]) as usize;
+            let csum = madt[..mlen].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+            if tbl_len != mlen || csum != 0 {
+                return Err(CmdError::Msg("vm-madt-smp-test: bad MADT length/checksum"));
+            }
+            let mut off = 44usize;
+            let mut lapics = 0u32;
+            while off + 2 <= mlen {
+                let etype = madt[off];
+                let elen = madt[off + 1] as usize;
+                if elen < 2 || off + elen > mlen {
+                    return Err(CmdError::Msg("vm-madt-smp-test: truncated MADT entry"));
+                }
+                if etype == 0 && elen == 8 {
+                    let acpi_id = madt[off + 2];
+                    let apic_id = madt[off + 3];
+                    let flags = u32::from_le_bytes([
+                        madt[off + 4],
+                        madt[off + 5],
+                        madt[off + 6],
+                        madt[off + 7],
+                    ]);
+                    if flags == 1 && acpi_id as u32 == lapics && apic_id as u32 == lapics {
+                        lapics += 1;
+                    }
+                }
+                off += elen;
+            }
+            if lapics != 2 {
+                return Err(CmdError::Msg("vm-madt-smp-test: expected 2 enabled LAPICs"));
+            }
+            Ok((info0, info1, mlen, lapics))
+        })();
+
+        let destroy_rc = hc(Hc::DomDestroy, dom_id as u64, 0);
+        let (info0, info1, mlen, lapics) = res?;
+        if destroy_rc < 0 {
+            return Err(CmdError::Msg("vm-madt-smp-test: DomDestroy failed"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_GUEST_MADT_SMP_OK dom=d{} vcpus=2 bsp_state={} ap_state={} vmcb0={:#x} vmcb1={:#x} madt_len={} madt_lapics={}",
+            dom_id, info0.state, info1.state, info0.vmcb_pa, info1.vmcb_pa, mlen, lapics
+        );
+        Ok(())
+    }
+
     /// `tab-close [tab_idx]` (card 28.1): closes the targeted (1-based) or currently focused
     /// AppVM tab, flushing dirty sectors to NVMe if persistent and reclaiming its `NetSwitch`
     /// port and all 4 KiB frames.
@@ -11190,6 +11388,7 @@ impl Backend for Dom0Backend {
             | "vm-alpine-xorg-test"
             | "doom-tab"
             | "vm-doom-test"
+            | "vm-madt-smp-test"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -11208,6 +11407,7 @@ impl Backend for Dom0Backend {
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
+            "vm-madt-smp-test" => self.vm_madt_smp_test(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),

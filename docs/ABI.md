@@ -32,6 +32,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 34 | DomSetFocus |
 | 35 | DomSendInput |
 | 36 | DomNetIo |
+| 46 | DomSetVcpus |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -217,3 +218,12 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 ## Batch 29 (card 29.0): Delegated `CAP_NET_DRV` & `sys-net`
 - `CAP_NET_DRV = 1 << 6` (`0x40`) added to `DomCaps` (excluded from default `CAP_ALL = 0x3F`; must be explicitly granted by `dom0` via `Hc::DomSetCaps(CAPS_SET, dom_id, mask)` where `mask` allows `CAP_ALL | CAP_NET_DRV`).
 - `Hc::HostNetIo = 37` is now callable by any domain holding `CAP_NET_DRV` (as well as `dom0` for legacy gates). Unprivileged domains without `CAP_NET_DRV` receive `-EPERM` and emit a `SEC_AUDIT` entry (`op_code = 37`, `missing_cap = 0x40`).
+
+## Batch 31 (card 31.0): Multi-vCPU Table & `Hc::DomSetVcpus = 46`
+- `MAX_VCPUS_PER_DOM = 4`. `DomCreate.nr_vcpus` (`0` defaults to `1`; `> 4` returns `Inval`) and `Hc::DomSetVcpus = 46` (dom0-only) configure per-domain vCPUs, allocating a dedicated 4 KiB `VMCB` (and `SvmVcpu` support frames, tracked in `Domain::allocs` and freed by `DomDestroy`) per AP (`vcpu 1..N-1`) initialized in `VCPU_STATE_WAIT_SIPI` (`2`), while BSP (`vcpu 0`) starts in `VCPU_STATE_RUNNABLE` (`1`). `DomInfo.nr_vcpus` reports the configured count.
+- `Hc::DomSetVcpus = 46` (`rdi = op`, `rsi = dom_id`, `rdx = arg1`, `r10 = arg2`):
+  - `VCPU_OP_SET_COUNT = 0`: configures `dom_id` to `rdx` (`1..=4`) vCPUs on a non-running domain; returns configured count.
+  - `VCPU_OP_QUERY = 1`: queries `vcpu_id = rdx` (`0..nr_vcpus`), optionally writes `VcpuInfo` (32 B: `vcpu_id`, `apic_id`, `state`, `nr_vcpus`, `vmcb_pa`, `rip`) to `dom0` GPA `r10`, and returns `VCPU_STATE_*` (`OFFLINE=0`, `RUNNABLE=1`, `WAIT_SIPI=2`, `HALTED=3`, `DEAD=4`).
+  - `VCPU_OP_READ_MADT = 2`: copies the guest's ACPI MADT from GPA `0xE0200` (`ACPI_BASE_GPA + MADT_OFF`) into `dom0` GPA `rdx` (up to `r10` bytes) and returns the MADT byte length.
+- `Hc::DomUnpause` (`rsi = vcpu_id`) and `Hc::DomSmpRun` (`rdx = vcpu_id`) validate `vcpu_id < nr_vcpus` (default `0` for BSP; returns `Busy` for `WAIT_SIPI` APs until SIPI bring-up in 31.1).
+- Guest ACPI MADT (`linux_boot::acpi::build_tables_for_vcpus`) emits `N` enabled `Processor Local APIC` entries (`type = 0`, `len = 8`, `acpi_id = 0..N-1`, `apic_id = 0..N-1`, `flags = 1`). `dom0` staging page `0x0181_4000` holds `VcpuInfo` (`+0x000`) and MADT read-back (`+0x100`).

@@ -12,6 +12,20 @@ pub const HEADER_LEN: usize = 36;
 pub const XSDT_LEN: usize = HEADER_LEN + 2 * 8;
 pub const FADT_LEN: usize = 244;
 pub const MADT_LEN: usize = 44 + 8 + 12 + 10 + 10 + 10 + 10 + 10 + 10 + 10;
+/// Maximum guest vCPUs supported by the dynamic ACPI MADT builder (card 31.0).
+pub const MAX_ACPI_VCPUS: u32 = 4;
+
+/// Byte length of the guest MADT for `nr_vcpus` (`1..=MAX_ACPI_VCPUS`) Processor Local APIC entries.
+pub const fn madt_len(nr_vcpus: u32) -> usize {
+    let n = if nr_vcpus < 1 {
+        1
+    } else if nr_vcpus > MAX_ACPI_VCPUS {
+        MAX_ACPI_VCPUS
+    } else {
+        nr_vcpus
+    } as usize;
+    44 + n * 8 + 12 + 7 * 10
+}
 
 pub const RSDP_OFF: usize = 0x000;
 pub const XSDT_OFF: usize = 0x040;
@@ -90,8 +104,17 @@ fn sdt_header(t: &mut [u8], sig: &[u8; 4], rev: u8) {
     put_u32(t, 32, 1);
 }
 
-/// Fill `out` (zeroed first) with RSDP/XSDT/FADT/MADT laid out for guest base [`ACPI_BASE_GPA`].
+/// Fill `out` (zeroed first) with RSDP/XSDT/FADT/MADT laid out for guest base [`ACPI_BASE_GPA`]
+/// with 1 Processor Local APIC entry.
 pub fn build_tables(out: &mut [u8; ACPI_BLOB_BYTES]) {
+    build_tables_for_vcpus(out, 1);
+}
+
+/// Fill `out` (zeroed first) with RSDP/XSDT/FADT/MADT laid out for guest base [`ACPI_BASE_GPA`],
+/// emitting `nr_vcpus` (`1..=MAX_ACPI_VCPUS`) enabled Processor Local APIC entries (`type = 0`,
+/// `acpi_id = 0..N-1`, `apic_id = 0..N-1`, `flags = 1`) in the MADT.
+pub fn build_tables_for_vcpus(out: &mut [u8; ACPI_BLOB_BYTES], nr_vcpus: u32) {
+    let vcpus = nr_vcpus.clamp(1, MAX_ACPI_VCPUS);
     out.fill(0);
 
     // FADT (revision 3).
@@ -126,20 +149,23 @@ pub fn build_tables(out: &mut [u8; ACPI_BLOB_BYTES]) {
 
     // MADT.
     let madt_gpa = ACPI_BASE_GPA + MADT_OFF as u64;
+    let madt_bytes = madt_len(vcpus);
     {
-        let t = &mut out[MADT_OFF..MADT_OFF + MADT_LEN];
+        let t = &mut out[MADT_OFF..MADT_OFF + madt_bytes];
         sdt_header(t, b"APIC", 3);
         put_u32(t, 36, LAPIC_BASE);
         put_u32(t, 40, 1); // PCAT_COMPAT
-        let p = &mut t[44..];
-        // Processor Local APIC.
-        p[0] = 0;
-        p[1] = 8;
-        p[2] = 0; // ACPI processor ID
-        p[3] = 0; // APIC ID
-        put_u32(p, 4, 1); // enabled
-                          // I/O APIC.
-        let p = &mut p[8..];
+        let mut p = &mut t[44..];
+        // Processor Local APIC entries (vcpu 0..vcpus-1).
+        for cpu_id in 0..vcpus {
+            p[0] = 0;
+            p[1] = 8;
+            p[2] = cpu_id as u8; // ACPI processor ID
+            p[3] = cpu_id as u8; // APIC ID
+            put_u32(p, 4, 1); // enabled
+            p = &mut p[8..];
+        }
+        // I/O APIC.
         p[0] = 1;
         p[1] = 12;
         p[2] = 0; // IOAPIC ID
@@ -299,5 +325,26 @@ mod tests {
         assert_eq!(&t[120..124], &[0, 0, 0x0F, 0]);
         assert_eq!(&t[124..130], &[2, 10, 0, 15, 15, 0]);
         assert_eq!(&t[130..134], &[0, 0, 0x0F, 0]);
+    }
+
+    #[test]
+    fn madt_multi_vcpu_valid() {
+        for n in [2u32, 4u32] {
+            let mut b = [0u8; ACPI_BLOB_BYTES];
+            build_tables_for_vcpus(&mut b, n);
+            let len = madt_len(n);
+            assert!(MADT_OFF + len <= DSDT_OFF);
+            let t = &b[MADT_OFF..MADT_OFF + len];
+            assert_eq!(&t[0..4], b"APIC");
+            assert_eq!(u32_at(t, 4) as usize, len);
+            assert_eq!(sum(t), 0);
+            for i in 0..n as usize {
+                let off = 44 + i * 8;
+                assert_eq!(&t[off..off + 8], &[0, 8, i as u8, i as u8, 1, 0, 0, 0]);
+            }
+            let ioapic_off = 44 + (n as usize) * 8;
+            assert_eq!(&t[ioapic_off..ioapic_off + 4], &[1, 12, 0, 0]);
+            assert_eq!(u32_at(t, ioapic_off + 4), IOAPIC_BASE);
+        }
     }
 }

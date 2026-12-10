@@ -3,6 +3,37 @@
 use alloc::string::String;
 use arch_x86_64::svm::{self, vmcb::SvmVcpu};
 
+/// Per-vCPU lifecycle state (mirrors `hv_abi::VCPU_STATE_*`, card 31.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VcpuState {
+    Offline = hv_abi::VCPU_STATE_OFFLINE,
+    Runnable = hv_abi::VCPU_STATE_RUNNABLE,
+    WaitSipi = hv_abi::VCPU_STATE_WAIT_SIPI,
+    Halted = hv_abi::VCPU_STATE_HALTED,
+    Dead = hv_abi::VCPU_STATE_DEAD,
+}
+
+/// Secondary vCPU (AP, `vcpu_id = 1..MAX_VCPUS_PER_DOM`) control block (card 31.0).
+/// Each AP owns a dedicated 4 KiB VMCB frame (plus host-save/IOPM/MSRPM via [`SvmVcpu`],
+/// all tracked in `Domain::allocs` so `Domain::destroy` frees every frame with zero leaks),
+/// along with its own `Vlapic`, `GuestMsrs`, and FPU save area.
+#[allow(dead_code)]
+pub struct ApVcpu {
+    pub id: u32,
+    pub apic_id: u32,
+    pub state: VcpuState,
+    pub vcpu: SvmVcpu,
+    pub vlapic: vlapic::Vlapic,
+    pub vlapic_tsc: u64,
+    pub msrs: crate::msr::GuestMsrs,
+    pub pending_virq: Option<u8>,
+    pub virq_backlog: alloc::vec::Vec<u8>,
+    pub halted: bool,
+    pub xcr0: u64,
+    pub fpu: alloc::vec::Vec<u8>,
+}
+
 pub struct Domain {
     pub id: u32,
     #[allow(dead_code)]
@@ -63,6 +94,12 @@ pub struct Domain {
     pub last_apic_id: u32,
     /// Per-domain capability mask (`hv_abi::CAP_*`, card 27.0).
     pub caps: u64,
+    /// Total configured vCPU count (`1..=hv_abi::MAX_VCPUS_PER_DOM`, card 31.0).
+    pub nr_vcpus: u32,
+    /// Lifecycle state of BSP (`vcpu 0`).
+    pub bsp_state: VcpuState,
+    /// Secondary vCPUs (`vcpu 1..nr_vcpus-1`), initialized in `VcpuState::WaitSipi`.
+    pub ap_vcpus: alloc::vec::Vec<ApVcpu>,
 }
 
 // SAFETY: a `Domain` is exclusively owned by one CPU at a time (either in `TABLE`, in
@@ -194,6 +231,9 @@ impl Domain {
             last_asid_gen: 0,
             last_apic_id: 0,
             caps: hv_abi::CAP_ALL,
+            nr_vcpus: 1,
+            bsp_state: VcpuState::Runnable,
+            ap_vcpus: alloc::vec::Vec::new(),
         }
     }
 
@@ -241,7 +281,95 @@ impl Domain {
             last_asid_gen: 0,
             last_apic_id: 0,
             caps: hv_abi::CAP_ALL,
+            nr_vcpus: 1,
+            bsp_state: VcpuState::Runnable,
+            ap_vcpus: alloc::vec::Vec::new(),
         })
+    }
+
+    /// Configure this domain for `count` (`1..=MAX_VCPUS_PER_DOM`) vCPUs, allocating a dedicated
+    /// 4 KiB VMCB (and `SvmVcpu` support frames) for each secondary vCPU `1..count-1` in
+    /// `VcpuState::WaitSipi`. All allocated frames are recorded in `self.allocs` (or freed
+    /// immediately on OOM) so [`Domain::destroy`] leaks zero frames.
+    pub fn set_vcpus(&mut self, caps: svm::SvmCaps, count: u32) -> Result<u32, hv_abi::Errno> {
+        if count < 1 || count > hv_abi::MAX_VCPUS_PER_DOM || count < self.nr_vcpus {
+            return Err(hv_abi::Errno::Inval);
+        }
+        if count == self.nr_vcpus {
+            return Ok(self.nr_vcpus);
+        }
+        let extra = (count - self.nr_vcpus) as u64;
+        let free = crate::memory::FRAMES
+            .lock()
+            .as_ref()
+            .map_or(0, |a| a.free_frames());
+        // Each SvmVcpu allocates 7 frames (1 VMCB + 1 host_save + 3 IOPM + 2 MSRPM).
+        if free < extra * 8 + 8 {
+            return Err(hv_abi::Errno::NoMem);
+        }
+        let mut rec = crate::mem3::Recorder::new();
+        let mut new_aps = alloc::vec::Vec::with_capacity(extra as usize);
+        for vcpu_id in self.nr_vcpus..count {
+            let Ok(mut vcpu) = SvmVcpu::new(&mut rec, caps) else {
+                crate::mem3::free_all(&rec.log);
+                return Err(hv_abi::Errno::NoMem);
+            };
+            // SAFETY: SVM is enabled, we are at CPL 0, and the VMCB page + NPT root are valid.
+            unsafe {
+                vcpu.setup_controls_npt(self.npt.root(), self.id);
+                vcpu.setup_guest_own_aspace(0, 0, 0x2000, 0);
+            }
+            {
+                let mut v = vcpu.view();
+                let w3 = v.u32_at(svm_defs::OFF_INTERCEPT_W3);
+                v.set_u32(svm_defs::OFF_INTERCEPT_W3, w3 | svm_defs::W3_INTR);
+                let ic = v.u32_at(svm_defs::OFF_INT_CTL);
+                v.set_u32(svm_defs::OFF_INT_CTL, ic | svm_defs::INT_CTL_V_INTR_MASKING);
+            }
+            clear_osxsave(&vcpu);
+            new_aps.push(ApVcpu {
+                id: vcpu_id,
+                apic_id: vcpu_id,
+                state: VcpuState::WaitSipi,
+                vcpu,
+                vlapic: vlapic::Vlapic::new(vcpu_id),
+                vlapic_tsc: 0,
+                msrs: crate::msr::GuestMsrs::new(),
+                pending_virq: None,
+                virq_backlog: alloc::vec::Vec::new(),
+                halted: false,
+                xcr0: 1,
+                fpu: new_fpu_area(),
+            });
+        }
+        self.allocs.extend_from_slice(&rec.log);
+        self.ap_vcpus.extend(new_aps);
+        self.nr_vcpus = count;
+        Ok(self.nr_vcpus)
+    }
+
+    /// Snapshot metadata for `vcpu_id` (`0..self.nr_vcpus`).
+    pub fn vcpu_info(&self, vcpu_id: u32) -> Option<hv_abi::VcpuInfo> {
+        if vcpu_id == 0 {
+            Some(hv_abi::VcpuInfo {
+                vcpu_id: 0,
+                apic_id: 0,
+                state: self.bsp_state as u32,
+                nr_vcpus: self.nr_vcpus,
+                vmcb_pa: self.vcpu.vmcb.pa,
+                rip: self.vcpu.view().u64_at(svm_defs::OFF_RIP),
+            })
+        } else {
+            let ap = self.ap_vcpus.get((vcpu_id - 1) as usize)?;
+            Some(hv_abi::VcpuInfo {
+                vcpu_id: ap.id,
+                apic_id: ap.apic_id,
+                state: ap.state as u32,
+                nr_vcpus: self.nr_vcpus,
+                vmcb_pa: ap.vcpu.vmcb.pa,
+                rip: ap.vcpu.view().u64_at(svm_defs::OFF_RIP),
+            })
+        }
     }
 
     /// RAM size in pages.

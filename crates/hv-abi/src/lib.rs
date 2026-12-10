@@ -48,6 +48,7 @@ pub enum Hc {
     DomSetCaps = 43,
     DomClipboard = 44,
     DomFileXfer = 45,
+    DomSetVcpus = 46,
 }
 
 impl Hc {
@@ -87,6 +88,7 @@ impl Hc {
             43 => Self::DomSetCaps,
             44 => Self::DomClipboard,
             45 => Self::DomFileXfer,
+            46 => Self::DomSetVcpus,
             _ => return None,
         })
     }
@@ -559,6 +561,41 @@ pub const XFER_PUSH: u64 = 1;
 /// the kernel security audit ring.
 pub const XFER_AUDIT_POLICY: u64 = 2;
 
+/// Maximum number of virtual CPUs supported per domain (card 31.0).
+pub const MAX_VCPUS_PER_DOM: u32 = 4;
+
+/// Per-vCPU lifecycle states reported by `Hc::DomSetVcpus` (`VCPU_OP_QUERY`).
+pub const VCPU_STATE_OFFLINE: u32 = 0;
+pub const VCPU_STATE_RUNNABLE: u32 = 1;
+pub const VCPU_STATE_WAIT_SIPI: u32 = 2;
+pub const VCPU_STATE_HALTED: u32 = 3;
+pub const VCPU_STATE_DEAD: u32 = 4;
+
+/// `Hc::DomSetVcpus` (`rdi`) op: configure domain `rsi` to have `rdx` vCPUs
+/// (`1..=MAX_VCPUS_PER_DOM`), allocating dedicated 4 KiB VMCB frames for APs (`1..N-1`)
+/// initialized in `VCPU_STATE_WAIT_SIPI`. Returns the configured vCPU count.
+pub const VCPU_OP_SET_COUNT: u64 = 0;
+/// `Hc::DomSetVcpus` (`rdi`) op: query vCPU `rdx` (`0..nr_vcpus`) of domain `rsi`.
+/// If `r10 != 0`, writes a `VcpuInfo` struct (32 bytes) to `dom0` GPA `r10`.
+/// Returns the vCPU's `VCPU_STATE_*`.
+pub const VCPU_OP_QUERY: u64 = 1;
+/// `Hc::DomSetVcpus` (`rdi`) op: copy the guest ACPI MADT table from guest GPA
+/// `0xE0200` (`ACPI_BASE_GPA + MADT_OFF`) of domain `rsi` into `dom0` GPA `rdx`
+/// (up to `r10` bytes). Returns the MADT byte length.
+pub const VCPU_OP_READ_MADT: u64 = 2;
+
+/// Per-vCPU metadata returned by `Hc::DomSetVcpus` (`VCPU_OP_QUERY`, 32 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VcpuInfo {
+    pub vcpu_id: u32,
+    pub apic_id: u32,
+    pub state: u32,
+    pub nr_vcpus: u32,
+    pub vmcb_pa: u64,
+    pub rip: u64,
+}
+
 #[cfg(test)]
 mod linux_abi_tests {
     use super::*;
@@ -595,7 +632,10 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomClipboard as u64, 44);
         assert_eq!(Hc::from_u64(45), Some(Hc::DomFileXfer));
         assert_eq!(Hc::DomFileXfer as u64, 45);
-        assert_eq!(Hc::from_u64(46), None);
+        assert_eq!(Hc::from_u64(46), Some(Hc::DomSetVcpus));
+        assert_eq!(Hc::DomSetVcpus as u64, 46);
+        assert_eq!(Hc::from_u64(47), None);
+        assert_eq!(core::mem::size_of::<VcpuInfo>(), 32);
         assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
         assert_eq!(core::mem::size_of::<TabPillReq>(), 24);
@@ -618,7 +658,8 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostNetIo as u64, 37);
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
-        assert_eq!(Hc::from_u64(46), None);
+        assert_eq!(Hc::from_u64(46), Some(Hc::DomSetVcpus));
+        assert_eq!(Hc::from_u64(47), None);
     }
 
     #[test]

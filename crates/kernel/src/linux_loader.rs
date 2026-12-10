@@ -211,9 +211,9 @@ pub fn load_linux_guest(
     };
     put(dom, hhdm, GUEST_BOOT_PARAMS_GPA, bp_bytes)?;
 
-    // ACPI tables (RSDP/XSDT/FADT/MADT) at 0xE0000.
+    // ACPI tables (RSDP/XSDT/FADT/MADT) at 0xE0000 with `dom.nr_vcpus` enabled LAPICs.
     let mut acpi_blob = [0u8; linux_boot::acpi::ACPI_BLOB_BYTES];
-    linux_boot::acpi::build_tables(&mut acpi_blob);
+    linux_boot::acpi::build_tables_for_vcpus(&mut acpi_blob, dom.nr_vcpus);
     put(dom, hhdm, linux_boot::acpi::ACPI_BASE_GPA, &acpi_blob)?;
 
     // Command line (NUL-terminated), kernel, initrd.
@@ -241,5 +241,8 @@ pub fn load_linux_guest(
         v.set_seg(d::OFF_SS, 0x18, d::ATTR_DATA, 0xFFFF_FFFF, 0);
     }
     dom.vcpu.regs.rsi = GUEST_BOOT_PARAMS_GPA;
+    for ap in &mut dom.ap_vcpus {
+        ap.vcpu.view().set_u32(svm_defs::OFF_INTERCEPT_EXC, 0);
+    }
     Ok(())
 }
