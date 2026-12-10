@@ -6,6 +6,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::cpu::{inb, outb};
 
 static SERIAL_LOCK: AtomicBool = AtomicBool::new(false);
+static COM1_PRESENT: AtomicBool = AtomicBool::new(true);
+
+/// Bounded spin limit waiting for 16550 THRE (prevents infinite hangs when COM1 is absent).
+const TX_SPIN_LIMIT: u32 = 10_000;
 
 /// Acquire the serial output spinlock, execute `f`, and release it.
 pub fn with_lock<R>(f: impl FnOnce(&mut Serial) -> R) -> R {
@@ -24,9 +28,25 @@ pub fn with_lock<R>(f: impl FnOnce(&mut Serial) -> R) -> R {
 /// COM1 base I/O port.
 const COM1: u16 = 0x3F8;
 
+/// Returns `true` if a legacy 16550 COM1 UART was detected at `0x3F8`.
+pub fn is_present() -> bool {
+    COM1_PRESENT.load(Ordering::Relaxed)
+}
+
 /// Initialize COM1 for 115200 baud, 8N1.
+///
+/// On physical motherboards without a legacy SuperIO COM1 UART, port `0x3FD` (LSR) floats at
+/// `0xFF`. Detecting that up front marks COM1 absent so subsequent serial prints and reads
+/// return immediately instead of spinning forever.
 pub fn init() {
     let base = COM1;
+    // SAFETY: Reading COM1 LSR (`0x3FD`) is a side-effect-free ISA port probe.
+    let lsr_pre = unsafe { inb(base + 5) };
+    if lsr_pre == 0xFF {
+        COM1_PRESENT.store(false, Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: Standard 16550 UART initialization on COM1 I/O ports `0x3F8..=0x3FF`.
     unsafe {
         outb(base + 1, 0x00); // Disable interrupts
         outb(base + 3, 0x80); // Enable DLAB (divisor latch access bit)
@@ -36,17 +56,47 @@ pub fn init() {
         outb(base + 2, 0x01); // Enable FIFO without clearing it (keeps early input)
         outb(base + 4, 0x0B); // IRQs enabled, RTS/DSR set
     }
+    // SAFETY: Re-reading LSR confirms a UART responded rather than a floating bus.
+    let lsr_post = unsafe { inb(base + 5) };
+    COM1_PRESENT.store(lsr_post != 0xFF, Ordering::Relaxed);
 }
 
 /// Read one byte from COM1 if the receiver has data ready.
 pub fn try_read_byte() -> Option<u8> {
+    if !is_present() {
+        return None;
+    }
     // SAFETY: port I/O on the COM1 line status and receive registers has no
     // memory-safety side effects.
     unsafe {
-        if inb(COM1 + 5) & 1 != 0 {
+        let lsr = inb(COM1 + 5);
+        if lsr != 0xFF && (lsr & 1) != 0 {
             Some(inb(COM1))
         } else {
             None
+        }
+    }
+}
+
+/// Write a single byte to COM1 with a bounded non-blocking LSR check.
+fn write_byte(b: u8) {
+    if !is_present() {
+        return;
+    }
+    // SAFETY: Port I/O on COM1 LSR (`0x3FD`) and THR (`0x3F8`); bounded spin ensures
+    // writes never hang if the UART stops responding or LSR floats to `0xFF`.
+    unsafe {
+        for _ in 0..TX_SPIN_LIMIT {
+            let lsr = inb(COM1 + 5);
+            if lsr == 0xFF {
+                COM1_PRESENT.store(false, Ordering::Relaxed);
+                return;
+            }
+            if lsr & 0x20 != 0 {
+                outb(COM1, b);
+                return;
+            }
+            core::hint::spin_loop();
         }
     }
 }
@@ -56,17 +106,14 @@ pub struct Serial;
 
 impl fmt::Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        if !is_present() {
+            return Ok(());
+        }
         for b in s.bytes() {
             if b == b'\n' {
-                unsafe {
-                    outb(COM1, b'\r');
-                }
+                write_byte(b'\r');
             }
-            unsafe {
-                // Spin until the transmitter holding register is empty (THRE).
-                while inb(COM1 + 5) & 0x20 == 0 {}
-                outb(COM1, b);
-            }
+            write_byte(b);
         }
         Ok(())
     }

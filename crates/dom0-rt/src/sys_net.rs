@@ -362,12 +362,50 @@ impl NetVmSession {
         if r < 0 { Err(errmsg(r)) } else { Ok(()) }
     }
 
+    /// Cleanly destroys the active `sys-net` domain, reclaims its `hvchan` grant page and
+    /// frames, spawns a fresh `sys-net` domain (`CAP_NET_DRV`), and re-runs `DhcpClient` / ARP
+    /// gateway discovery over the host NIC (`e1000e` or `virtio-net`).
+    ///
+    /// Returns `(old_dom_id, lease)`. Active `TabSession` domains are untouched.
+    pub fn restart(
+        &mut self,
+        grant_ref_hint: u32,
+        xid: u32,
+    ) -> Result<(i64, super::dhcp_client::DhcpLease), CmdError> {
+        let old_id = self.dom_id;
+        if self.grant_mapped {
+            let _ = hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
+            self.grant_mapped = false;
+        }
+        if old_id > 0 {
+            let r = hc(Hc::DomDestroy, old_id as u64, 0);
+            self.dom_id = 0;
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        let fresh = Self::start(grant_ref_hint)?;
+        self.dom_id = fresh.dom_id;
+        self.grant_mapped = fresh.grant_mapped;
+        self.mac = fresh.mac;
+        let dhcp = super::dhcp_client::DhcpClient::new(self.mac, xid);
+        let lease = dhcp.acquire(self)?;
+        Ok((old_id, lease))
+    }
+
     pub fn stop(mut self) -> Result<(), CmdError> {
         if self.grant_mapped {
             let _ = hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
             self.grant_mapped = false;
         }
-        let r = hc(Hc::DomDestroy, self.dom_id as u64, 0);
-        if r < 0 { Err(errmsg(r)) } else { Ok(()) }
+        if self.dom_id > 0 {
+            let id = self.dom_id;
+            self.dom_id = 0;
+            let r = hc(Hc::DomDestroy, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        Ok(())
     }
 }

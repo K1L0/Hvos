@@ -366,6 +366,8 @@ static LINUX_CMDLINE_TABS_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=seria
 static LINUX_CMDLINE_TABS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=vault";
 static LINUX_CMDLINE_TABS_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=disp";
 static LINUX_CMDLINE_SYSNET_DHCP_URL: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_url=http://192.168.76.100/";
+static LINUX_CMDLINE_SYSNET_TEST_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_sysnet_resilience=work";
+static LINUX_CMDLINE_SYSNET_TEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_sysnet_resilience=vault";
 
 /// Sentinel destination ID in `RpcPolicyTable` representing a fresh Disposable VM (`dispvm`)
 /// for `hvos.OpenInDispVM` (card 28.3).
@@ -1321,6 +1323,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "run RFC 2131 DHCPv4 client + ARP router discovery in sys-net over e1000e on a non-default subnet, route WORK HTTP via dynamic L3 NAT, and tear down cleanly (HVOS_SYSNET_DHCP_OK)",
     },
     CmdSpec {
+        name: "sys-net-restart",
+        usage: "sys-net-restart",
+        help: "destroy and respawn the unprivileged sys-net driver domain (CAP_NET_DRV), re-run DHCP/ARP gateway discovery, and reattach active TabSession network ports without interrupting running tabs",
+    },
+    CmdSpec {
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
@@ -1482,8 +1489,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-alpine-desktop",
-        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test | --workstation-test | --smp-test | --qubes-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot; --workstation-test verifies dual 600x700 HiDPI hvos-fbterm panes; --smp-test runs both panes concurrently on -smp 4 APs with NVMe persistence; --qubes-test enforces WORK vs air-gapped VAULT trust zones, dom0-mediated clipboard + policy-gated vm-copy, and NVMe persistence on -smp 4 (HVOS_ALPINE_QUBES_OK)",
+        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--tabs | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test]",
+        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --self-test verifies DHCP, inter-VM TCP, uplink HTTP fetch, and persisted markers across a reboot; --workstation-test verifies dual 600x700 HiDPI hvos-fbterm panes; --smp-test runs both panes concurrently on -smp 4 APs with NVMe persistence; --qubes-test enforces WORK vs air-gapped VAULT trust zones, dom0-mediated clipboard + policy-gated vm-copy, and NVMe persistence on -smp 4 (HVOS_ALPINE_QUBES_OK); --tabs-test exercises tabbed WORK/VAULT/DISP lifecycle; --sysnet-test kills and hot-restarts sys-net mid-session while WORK and air-gapped VAULT keep running (HVOS_SYSNET_RECOVERY_OK)",
     },
     CmdSpec {
         name: "vm-alpine-clock-test",
@@ -1681,6 +1688,9 @@ struct NetFabric {
     pongs: [u32; net_gw::SWITCH_PORTS],
     /// The `NetSwitch` uplink is enabled: `PORT_UPLINK` frames go to / come from `Hc::HostNetIo`.
     uplink: bool,
+    /// Remaining `sys-net` poll slices armed by recent uplink TX/RX activity (avoids stalling
+    /// SMP guest APIC calibration with idle `sys-net` `DomUnpause` slices).
+    sysnet_budget: u8,
 }
 
 /// Payload `domB` serves on TCP 9000 (`vm-net-desktop --self-test`).
@@ -1693,6 +1703,7 @@ impl NetFabric {
             ids: [-1; net_gw::SWITCH_PORTS],
             pongs: [0; net_gw::SWITCH_PORTS],
             uplink: false,
+            sysnet_budget: 0,
         }
     }
 
@@ -1817,6 +1828,7 @@ impl NetFabric {
             ids,
             pongs,
             uplink,
+            ..
         } = self;
         for port in 0..net_gw::SWITCH_PORTS {
             let id = ids[port];
@@ -1844,6 +1856,83 @@ impl NetFabric {
                 sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
                     if to == net_gw::PORT_UPLINK {
                         return NetFabric::host_tx(frame);
+                    }
+                    Dom0Backend::net_push(ids[to], frame)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Attaches (or reattaches after a hot-restart) an unprivileged `sys-net` domain and its
+    /// DHCP lease to the virtual switch uplink without disturbing any active tab ports.
+    fn attach_sysnet(
+        &mut self,
+        sys_net: &super::sys_net::NetVmSession,
+        lease: &super::dhcp_client::DhcpLease,
+    ) -> Result<(), CmdError> {
+        if !self.sw.enable_uplink(sys_net.mac, Some(lease.gateway_mac)) {
+            return Err(CmdError::Msg("sys-net: NIC reported a multicast MAC"));
+        }
+        self.sw.configure_uplink_l3(lease.ip, lease.dns);
+        self.uplink = true;
+        for port in 0..net_gw::SWITCH_PORTS {
+            let id = self.ids[port];
+            if id >= 0 {
+                let caps = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, id as u64, 0);
+                if caps >= 0 {
+                    self.sw.set_port_caps(port, caps as u64);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pumps guest frames and `sys-net` `hvchan` rings (zero `HostNetIo` calls in `dom0`).
+    fn pump_sysnet(&mut self, sys_net: &super::sys_net::NetVmSession) -> Result<(), CmdError> {
+        let mut rx = [0u8; NET_FRAME_MAX];
+        let NetFabric {
+            sw,
+            ids,
+            pongs,
+            uplink,
+            sysnet_budget,
+        } = self;
+        let mut activity = false;
+        for port in 0..net_gw::SWITCH_PORTS {
+            let id = ids[port];
+            if id < 0 || Dom0Backend::is_dying(id)? {
+                continue;
+            }
+            while let Some(n) = Dom0Backend::net_pop(id, &mut rx)? {
+                sw.ingress(port, &rx[..n], &mut |to, frame| {
+                    if to == net_gw::PORT_UPLINK {
+                        let _ = sys_net.tx_frame(frame);
+                        activity = true;
+                        return Ok(());
+                    }
+                    if net_gw::find(frame, PONG_TEXT) {
+                        pongs[to] += 1;
+                    }
+                    Dom0Backend::net_push(ids[to], frame)
+                })?;
+            }
+        }
+        if activity {
+            *sysnet_budget = 8;
+        }
+        if *uplink && *sysnet_budget > 0 {
+            *sysnet_budget -= 1;
+            sys_net.step()?;
+            for _ in 0..UPLINK_RX_BURST {
+                let Some(n) = sys_net.rx_frame(&mut rx) else {
+                    break;
+                };
+                *sysnet_budget = 8;
+                sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                    if to == net_gw::PORT_UPLINK {
+                        let _ = sys_net.tx_frame(frame);
+                        return Ok(());
                     }
                     Dom0Backend::net_push(ids[to], frame)
                 })?;
@@ -5291,6 +5380,10 @@ impl Dom0Backend {
             let lay = DeskLayout::native(true)?;
             return Self::run_alpine_tabs_test(lay, out);
         }
+        if args == ["--sysnet-test"] {
+            let lay = DeskLayout::native(true)?;
+            return self.run_alpine_sysnet_test(lay, out);
+        }
         if args == ["--tabs"] {
             let lay = DeskLayout::native(font2)?;
             return Self::run_alpine_tabs_live(lay, out);
@@ -6460,6 +6553,279 @@ impl Dom0Backend {
             l.gateway_mac[4],
             l.gateway_mac[5],
             l.lease_secs
+        );
+        Ok(())
+    }
+
+    /// `sys-net-restart` (card 29.3): cleanly destroys the active `sys-net` domain (if any),
+    /// spawns a fresh `sys-net` (`CAP_NET_DRV`), re-runs DHCP + ARP gateway discovery, and
+    /// reattaches active `TabSession` network ports without interrupting running tabs.
+    fn cmd_sys_net_restart(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::dhcp_client::DhcpClient;
+        use super::sys_net::NetVmSession;
+
+        let grant_ref = self.next_ref;
+        self.next_ref += 1;
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_SYSNET` / `SHELL_SYSNET_XID`.
+        let (old_id, new_id, lease, tabs_reattached) = unsafe {
+            let xid_ptr = &raw mut SHELL_SYSNET_XID;
+            *xid_ptr = (*xid_ptr).wrapping_add(1);
+            let xid = *xid_ptr;
+            let slot = &mut *(&raw mut SHELL_SYSNET);
+            let (old_id, lease) = if let Some(sn) = slot.as_mut() {
+                sn.restart(grant_ref, xid)?
+            } else {
+                let sn = NetVmSession::start(grant_ref)?;
+                let lease = match DhcpClient::new(sn.mac, xid).acquire(&sn) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = sn.stop();
+                        return Err(e);
+                    }
+                };
+                *slot = Some(sn);
+                (0, lease)
+            };
+            let sn = slot.as_ref().unwrap();
+            let mut reattached = 0usize;
+            if let Some(sess) = (&mut *(&raw mut SHELL_TABS)).as_mut() {
+                sess.attach_sysnet(sn, &lease)?;
+                reattached = sess.tm.count();
+            }
+            (old_id, sn.dom_id, lease, reattached)
+        };
+        let _ = writeln!(
+            out,
+            "sys-net-restart: old=d{old_id} new=d{new_id} ip={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} tabs={tabs_reattached}",
+            lease.ip[0],
+            lease.ip[1],
+            lease.ip[2],
+            lease.ip[3],
+            lease.gateway[0],
+            lease.gateway[1],
+            lease.gateway[2],
+            lease.gateway[3],
+            lease.dns[0],
+            lease.dns[1],
+            lease.dns[2],
+            lease.dns[3],
+        );
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --sysnet-test` (card 29.3): crash-isolated `sys-net` hot-restart
+    /// integration test under `-smp 4 -m 1024M` + 280 MiB NVMe + `e1000e` (`192.168.76.0/24`):
+    /// 1. Boots `sys-net` (`CAP_NET_DRV`), acquires `192.168.76.50` DHCP lease + ARP gateway MAC.
+    /// 2. Opens persistent `Tab 1 [WORK]` (NVMe slot 0) and air-gapped `Tab 2 [VAULT]` (NVMe slot 1).
+    /// 3. Verifies `WORK` fetches `http://192.168.76.100/` through `sys-net` while `VAULT` stays air-gapped.
+    /// 4. Kills and hot-restarts `sys-net` mid-session (`NetVmSession::restart`), reattaches `TabSession`,
+    ///    verifies `WORK` regains HTTP through the new `sys-net` domain while `VAULT` stays air-gapped
+    ///    and both tabs keep their state (`HVOS_SYSNET_RECOVERY_OK`), flushes NVMe, and tears down cleanly.
+    fn run_alpine_sysnet_test(
+        &mut self,
+        lay: DeskLayout,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        use super::dhcp_client::DhcpClient;
+        use super::sys_net::NetVmSession;
+        use super::tabs::{TrustZone, ViewMode};
+
+        let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+        if online < 2 {
+            return Err(CmdError::Msg("sysnet-test: requires -smp >= 2"));
+        }
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 || (host_cap as u64) < 2 * NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "sysnet-test: requires >= 256 MiB host NVMe disk",
+            ));
+        }
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+
+        let grant_ref1 = self.next_ref;
+        self.next_ref += 1;
+        let mut sys_net = NetVmSession::start(grant_ref1)?;
+        let mut sess = TabSession::new(fw, fh, ViewMode::Split, true);
+
+        let res = (|| -> Result<(i64, i64, super::dhcp_client::DhcpLease, (u32, u32), (u32, u32), u32), CmdError> {
+            let lease1 = DhcpClient::new(sys_net.mac, 0x2903_0001).acquire(&sys_net)?;
+            if lease1.ip != [192, 168, 76, 50]
+                || lease1.gateway != [192, 168, 76, 2]
+                || lease1.dns != [192, 168, 76, 3]
+                || lease1.gateway_mac == [0; 6]
+            {
+                return Err(CmdError::Msg(
+                    "sysnet-test: unexpected initial DHCP lease",
+                ));
+            }
+            sess.attach_sysnet(&sys_net, &lease1)?;
+
+            let (_i1, d_work, p1) = sess.tab_open_custom(
+                TrustZone::Work,
+                true,
+                Some(LINUX_CMDLINE_SYSNET_TEST_WORK),
+                lay.mode,
+            )?;
+            let (_i2, d_vault, p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                true,
+                Some(LINUX_CMDLINE_SYSNET_TEST_VAULT),
+                lay.mode,
+            )?;
+            if (p1, p2) != (0, 1) {
+                return Err(CmdError::Msg("sysnet-test: unexpected tab ports"));
+            }
+
+            // Phase 1: run WORK & VAULT concurrently on -smp 4 until both finish pre-restart checks.
+            let mut work_pre = false;
+            let mut vault_pre = false;
+            let mut rounds = 0u32;
+            while !(work_pre && vault_pre) && rounds < 2500 {
+                let _ = Self::run_smp_dual_round([d_work as i64, d_vault as i64])?;
+                sess.pump_net_sysnet(&sys_net)?;
+                if !work_pre {
+                    let r = hc4(
+                        Hc::DomFileXfer,
+                        hv_abi::XFER_PULL,
+                        u64::from(d_work),
+                        DIRTYMAP_GPA,
+                        hv_abi::FILE_XFER_MAX as u64,
+                    );
+                    if r > 0 {
+                        work_pre = true;
+                    }
+                }
+                if !vault_pre {
+                    let r = hc4(
+                        Hc::DomFileXfer,
+                        hv_abi::XFER_PULL,
+                        u64::from(d_vault),
+                        DIRTYMAP_GPA,
+                        hv_abi::FILE_XFER_MAX as u64,
+                    );
+                    if r > 0 {
+                        vault_pre = true;
+                    }
+                }
+                rounds += 1;
+            }
+            if !work_pre || !vault_pre {
+                return Err(CmdError::Msg(
+                    "sysnet-test: timed out waiting for pre-restart phase",
+                ));
+            }
+            let st_pre = sess.net.sw.stats();
+            if st_pre.uplink_tx == 0 || st_pre.uplink_rx == 0 {
+                return Err(CmdError::Msg(
+                    "sysnet-test: zero pre-restart uplink frames",
+                ));
+            }
+            if Self::is_dying(d_work as i64)? || Self::is_dying(d_vault as i64)? {
+                return Err(CmdError::Msg(
+                    "sysnet-test: tab exited prematurely before sys-net restart",
+                ));
+            }
+
+            // Phase 2: kill and hot-restart sys-net mid-session without touching WORK or VAULT.
+            let grant_ref2 = self.next_ref;
+            self.next_ref += 1;
+            let (old_id, lease2) = sys_net.restart(grant_ref2, 0x2903_0002)?;
+            let new_id = sys_net.dom_id;
+            if new_id == old_id || new_id <= 0 {
+                return Err(CmdError::Msg(
+                    "sysnet-test: expected fresh domain id after sys-net restart",
+                ));
+            }
+            if lease2.ip != [192, 168, 76, 50] || lease2.gateway_mac == [0; 6] {
+                return Err(CmdError::Msg(
+                    "sysnet-test: unexpected post-restart DHCP lease",
+                ));
+            }
+            sess.attach_sysnet(&sys_net, &lease2)?;
+            let _ = writeln!(
+                out,
+                "sysnet-test: hot-restarted sys-net d{old_id} -> d{new_id} (WORK d{d_work} and VAULT d{d_vault} uninterrupted)"
+            );
+
+            // Signal both running tabs to execute their post-restart HTTP / air-gap + state checks.
+            let trigger = b"/tmp/sysnet-go\nGO_POST";
+            // SAFETY: DIRTYMAP_GPA is identity-mapped 32 KiB dom0 scratch RAM.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    trigger.as_ptr(),
+                    DIRTYMAP_GPA as *mut u8,
+                    trigger.len(),
+                );
+            }
+            for dst in [d_work, d_vault] {
+                let r = hc4(
+                    Hc::DomFileXfer,
+                    hv_abi::XFER_PUSH,
+                    u64::from(dst),
+                    DIRTYMAP_GPA,
+                    trigger.len() as u64,
+                );
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+
+            // Phase 3: run WORK & VAULT until both finish post-restart verification and power off.
+            let mut post_rounds = 0u32;
+            while (!Self::is_dying(d_work as i64)? || !Self::is_dying(d_vault as i64)?)
+                && post_rounds < 2500
+            {
+                let _ = Self::run_smp_dual_round([d_work as i64, d_vault as i64])?;
+                sess.pump_net_sysnet(&sys_net)?;
+                post_rounds += 1;
+            }
+            if !Self::is_dying(d_work as i64)? || !Self::is_dying(d_vault as i64)? {
+                return Err(CmdError::Msg(
+                    "sysnet-test: timed out waiting for post-restart phase",
+                ));
+            }
+            let st_post = sess.net.sw.stats();
+            if st_post.uplink_tx <= st_pre.uplink_tx || st_post.uplink_rx <= st_pre.uplink_rx {
+                return Err(CmdError::Msg(
+                    "sysnet-test: uplink counters did not advance after sys-net restart",
+                ));
+            }
+            if st_post.dropped == 0 {
+                return Err(CmdError::Msg(
+                    "sysnet-test: expected VAULT WAN packets to be dropped",
+                ));
+            }
+            Ok((
+                old_id,
+                new_id,
+                lease2,
+                (st_pre.uplink_tx, st_pre.uplink_rx),
+                (st_post.uplink_tx, st_post.uplink_rx),
+                st_post.dropped,
+            ))
+        })();
+
+        let close_res = sess.close_all();
+        let flushes = sess.nvme_flushes;
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let stop_res = sys_net.stop();
+        let (old_id, new_id, l, pre, post, dropped) = res?;
+        close_res?;
+        stop_res?;
+        if flushes < 2 {
+            return Err(CmdError::Msg(
+                "sysnet-test: expected NVMe flush for both WORK and VAULT slots",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_SYSNET_RECOVERY_OK old_sysnet=d{old_id} new_sysnet=d{new_id} ip={}.{}.{}.{} uplink_pre=({},{}) uplink_post=({},{}) dropped={dropped} nvme_flushed={flushes}",
+            l.ip[0], l.ip[1], l.ip[2], l.ip[3], pre.0, pre.1, post.0, post.1,
         );
         Ok(())
     }
@@ -9411,6 +9777,9 @@ struct TabSession {
 
 /// Interactive `dom0>` shell tab session backing `tab-open` and `tab-close`.
 static mut SHELL_TABS: Option<TabSession> = None;
+/// Interactive `dom0>` shell `sys-net` driver domain backing `sys-net-restart`.
+static mut SHELL_SYSNET: Option<super::sys_net::NetVmSession> = None;
+static mut SHELL_SYSNET_XID: u32 = 0x2903_1000;
 
 impl TabSession {
     fn new(fb_w: u32, fb_h: u32, mode: super::tabs::ViewMode, lightweight_disk: bool) -> Self {
@@ -9657,6 +10026,18 @@ impl TabSession {
 
     fn pump_net(&mut self) -> Result<(), CmdError> {
         self.net.pump()
+    }
+
+    fn attach_sysnet(
+        &mut self,
+        sys_net: &super::sys_net::NetVmSession,
+        lease: &super::dhcp_client::DhcpLease,
+    ) -> Result<(), CmdError> {
+        self.net.attach_sysnet(sys_net, lease)
+    }
+
+    fn pump_net_sysnet(&mut self, sys_net: &super::sys_net::NetVmSession) -> Result<(), CmdError> {
+        self.net.pump_sysnet(sys_net)
     }
 }
 
@@ -10133,6 +10514,7 @@ impl Backend for Dom0Backend {
             | "sys-net-test"
             | "host-e1000e-probe"
             | "sys-net-dhcp-test"
+            | "sys-net-restart"
                 if !args.is_empty() =>
             {
                 Err(CmdError::Usage)
@@ -10146,6 +10528,7 @@ impl Backend for Dom0Backend {
             "sys-net-test" => self.sys_net_test(out),
             "host-e1000e-probe" => self.host_e1000e_probe(out),
             "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),
+            "sys-net-restart" => self.cmd_sys_net_restart(out),
             "tab-open" => self.cmd_tab_open(args, out),
             "tab-close" => self.cmd_tab_close(args, out),
             "vm-open-dispvm" => self.cmd_vm_open_dispvm(args, out),

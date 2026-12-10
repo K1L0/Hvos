@@ -1318,6 +1318,80 @@ case " $(cat /proc/cmdline) " in
     echo "HVOS_SYSNET_DHCP_GUEST_FAIL body=$body"
     exec sleep 3600
     ;;
+  *" hvos_sysnet_resilience=work "*)
+    # Card 29.3: Tab 1 [WORK] survives a mid-session sys-net kill & hot-restart.
+    mount -o remount,rw / || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    echo WORK_STATE_29_3 >/work-sysnet.txt && sync
+    echo WORK_RAM_29_3 >/tmp/work-ram.txt
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    b1=$(wget -T 10 -q -O - http://192.168.76.100/ 2>/dev/null)
+    [ "$b1" = "HVOS_HOST_HTTP_OK" ] || { echo "HVOS_SYSNET_GUEST_FAIL pre=$b1"; exec sleep 3600; }
+    echo HVOS_SYSNET_WORK_PRE_OK
+    echo PRE_OK >/tmp/pre
+    /bin/hvos-filexfer export /tmp/pre || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    go=0
+    while [ $i -lt 60 ]; do
+      dst=$(/bin/hvos-filexfer recv 2>/dev/null)
+      if [ -n "$dst" ] && [ -f "$dst" ] && [ "$(cat "$dst")" = "GO_POST" ]; then
+        go=1
+        break
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    [ $go -eq 1 ] || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    b2=$(wget -T 10 -q -O - http://192.168.76.100/ 2>/dev/null)
+    [ "$b2" = "HVOS_HOST_HTTP_OK" ] || { echo "HVOS_SYSNET_GUEST_FAIL post=$b2"; exec sleep 3600; }
+    [ "$(cat /work-sysnet.txt)" = "WORK_STATE_29_3" ] || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    [ "$(cat /tmp/work-ram.txt)" = "WORK_RAM_29_3" ] || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_SYSNET_WORK_POST_OK
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_sysnet_resilience=vault "*)
+    # Card 29.3: Tab 2 [VAULT] stays air-gapped before and after sys-net hot-restart.
+    mount -o remount,rw / || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    echo VAULT_STATE_29_3 >/vault-sysnet.txt && sync
+    echo VAULT_RAM_29_3 >/tmp/vault-ram.txt
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    if wget -T 2 -q -O /dev/null http://192.168.76.100/ 2>/dev/null; then
+      echo HVOS_SYSNET_GUEST_FAIL
+      exec sleep 3600
+    fi
+    echo HVOS_SYSNET_VAULT_PRE_AIRGAP_OK
+    echo VAULT_PRE >/tmp/vpre
+    /bin/hvos-filexfer export /tmp/vpre || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    i=0
+    go=0
+    while [ $i -lt 60 ]; do
+      dst=$(/bin/hvos-filexfer recv 2>/dev/null)
+      if [ -n "$dst" ] && [ -f "$dst" ] && [ "$(cat "$dst")" = "GO_POST" ]; then
+        go=1
+        break
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    [ $go -eq 1 ] || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    if wget -T 2 -q -O /dev/null http://192.168.76.100/ 2>/dev/null; then
+      echo HVOS_SYSNET_GUEST_FAIL
+      exec sleep 3600
+    fi
+    [ "$(cat /vault-sysnet.txt)" = "VAULT_STATE_29_3" ] || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    [ "$(cat /tmp/vault-ram.txt)" = "VAULT_RAM_29_3" ] || { echo HVOS_SYSNET_GUEST_FAIL; exec sleep 3600; }
+    echo HVOS_SYSNET_VAULT_POST_AIRGAP_OK
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_tabs_test=work "*)
     # Card 28.3: Tab 1 [WORK] — persistent ext4 write, DHCP lease, HiDPI render, export untrusted doc.
     mount -o remount,rw / || { echo HVOS_TABS_GUEST_FAIL; exec sleep 3600; }

@@ -79,7 +79,23 @@ use limine::memmap;
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     arch_x86_64::serial::init();
-    arch_x86_64::serial_println!("[hvos] serial online");
+    if arch_x86_64::serial::is_present() {
+        arch_x86_64::serial_println!("[hvos] serial online");
+    } else {
+        // Headless/no-COM1 motherboard fallback: paint an early boot status bar on the
+        // Limine framebuffer so bare-metal AMD Ryzen hosts without a legacy 16550 UART
+        // show immediate visual boot feedback and never spin on port 0x3FD.
+        fb::with_host_fb(|host| {
+            if let Some(fb) = host {
+                let st = virtio_modern::gpu2d::BarState {
+                    left: None,
+                    right: None,
+                    focused: u32::MAX,
+                };
+                virtio_modern::gpu2d::render_status_bar(fb, &st);
+            }
+        });
+    }
     assert!(
         boot::BASE_REVISION.is_supported(),
         "Limine base revision not supported"

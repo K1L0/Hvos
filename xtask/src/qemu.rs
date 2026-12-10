@@ -429,11 +429,13 @@ fn build_args(
         "-display".into(),
         "none".into(),
         "-no-reboot".into(),
-        "-m".into(),
-        "512M".into(),
         "-rtc".into(),
         "base=utc".into(),
     ];
+    if !opts.extra.iter().any(|a| a == "-m") {
+        args.push("-m".into());
+        args.push("512M".into());
+    }
     match in_path {
         Some(inp) => {
             args.push("-chardev".into());
