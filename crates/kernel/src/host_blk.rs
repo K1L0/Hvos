@@ -19,6 +19,8 @@ use crate::smp::IrqSpinLock;
 const VIRTIO_VENDOR: u32 = 0x1AF4;
 /// Legacy (transitional) `virtio-blk` PCI device ID.
 const VIRTIO_BLK_DEVICE: u32 = 0x1001;
+/// `VIRTIO_BLK_F_RO`: read-only device (identifies the secondary `gui-rootfs.ext4` drive, card 32.0).
+const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 /// `VIRTIO_BLK_F_FLUSH`: the device supports `VIRTIO_BLK_T_FLUSH`.
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 
@@ -82,6 +84,39 @@ struct HostBlk {
 unsafe impl Send for HostBlk {}
 
 static DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
+/// Secondary read-only host `virtio-blk` backing `gui-rootfs.ext4` (`/dev/vdb` in GUI/DISP guests,
+/// card 32.0).
+static GUI_DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
+
+/// Whether the secondary read-only GUI rootfs disk (`gui-rootfs.ext4`) was detected.
+#[allow(dead_code)]
+pub fn gui_present() -> bool {
+    GUI_DISK.lock().is_some()
+}
+
+/// Capacity in 512-byte sectors of the secondary read-only GUI rootfs disk, if present.
+pub fn gui_sectors() -> Option<u64> {
+    GUI_DISK.lock().as_ref().map(|d| d.sectors)
+}
+
+/// Read `buf.len() / 512` sectors from the secondary read-only GUI rootfs disk starting at
+/// `sector`. Splits transfers larger than one page (`4096` bytes) into page-sized requests.
+pub fn gui_read(mut sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
+    if buf.is_empty() || buf.len() % SECTOR != 0 {
+        return Err(Errno::Inval);
+    }
+    let mut g = GUI_DISK.lock();
+    let d = g.as_mut().ok_or(Errno::NoEnt)?;
+    for chunk in buf.chunks_mut(PAGE as usize) {
+        d.check(sector, chunk.len())?;
+        d.request(T_IN, sector, chunk.len())?;
+        // SAFETY: `d.data` is a 4 KiB buffer owned by `GUI_DISK`, `chunk.len() <= PAGE`, and
+        // `request` completed successfully before returning.
+        unsafe { core::ptr::copy_nonoverlapping(d.data, chunk.as_mut_ptr(), chunk.len()) };
+        sector += (chunk.len() / SECTOR) as u64;
+    }
+    Ok(())
+}
 
 /// Whether a host block backend (NVMe or `virtio-blk`) was found and initialised.
 pub fn present() -> bool {
@@ -232,8 +267,9 @@ impl HostBlk {
     }
 }
 
-/// Find, initialise and stash the host disk. Prints one `[host-blk]` line either way.
-/// Probe for a bare-metal PCIe NVMe controller first, falling back to legacy host `virtio-blk`.
+/// Find, initialise and stash the host disk(s). Prints `[host-blk]` lines.
+/// Probe for a bare-metal PCIe NVMe controller first, falling back to legacy host `virtio-blk`
+/// for the writable persistence disk, and always probe for a read-only `gui-rootfs.ext4` disk.
 pub fn init(hhdm: u64) {
     if crate::nvme::init(hhdm) {
         if let Some(s) = crate::nvme::sectors() {
@@ -242,27 +278,47 @@ pub fn init(hhdm: u64) {
                 s
             );
         }
-        return;
-    }
-    match probe(hhdm) {
-        Some(d) => {
-            arch_x86_64::serial_println!(
-                "[host-blk] virtio-blk io=0x{:x} sectors={} flush={} queue={}",
-                d.io,
-                d.sectors,
-                d.flush,
-                d.queue_size
-            );
-            *DISK.lock() = Some(d);
+    } else {
+        match probe(hhdm, false) {
+            Some(d) => {
+                arch_x86_64::serial_println!(
+                    "[host-blk] virtio-blk io=0x{:x} sectors={} flush={} queue={}",
+                    d.io,
+                    d.sectors,
+                    d.flush,
+                    d.queue_size
+                );
+                *DISK.lock() = Some(d);
+            }
+            None => arch_x86_64::serial_println!("[host-blk] no host virtio-blk"),
         }
-        None => arch_x86_64::serial_println!("[host-blk] no host virtio-blk"),
+    }
+    if let Some(g) = probe(hhdm, true) {
+        arch_x86_64::serial_println!(
+            "[host-blk] gui-rootfs ro io=0x{:x} sectors={} queue={}",
+            g.io,
+            g.sectors,
+            g.queue_size
+        );
+        *GUI_DISK.lock() = Some(g);
     }
 }
 
-fn probe(hhdm: u64) -> Option<HostBlk> {
+fn probe(hhdm: u64, want_ro: bool) -> Option<HostBlk> {
     let dev = (0u32..32).find(|&d| {
         let id = pci_read(d, 0);
-        id & 0xFFFF == VIRTIO_VENDOR && id >> 16 == VIRTIO_BLK_DEVICE
+        if id & 0xFFFF != VIRTIO_VENDOR || id >> 16 != VIRTIO_BLK_DEVICE {
+            return false;
+        }
+        let bar0 = pci_read(d, 0x10);
+        if bar0 & 1 == 0 || bar0 & 0xFFFC == 0 {
+            return false;
+        }
+        let cmd = pci_read(d, 0x04);
+        pci_write(d, 0x04, (cmd & 0xFFFF) | 0x5);
+        let io = (bar0 & 0xFFFC) as u16;
+        let is_ro = (inl(io + REG_DEVICE_FEATURES) & VIRTIO_BLK_F_RO) != 0;
+        is_ro == want_ro
     })?;
     // Enable I/O space + bus mastering.
     let cmd = pci_read(dev, 0x04);
@@ -277,11 +333,10 @@ fn probe(hhdm: u64) -> Option<HostBlk> {
     outb(io + REG_STATUS, STATUS_ACKNOWLEDGE);
     outb(io + REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
     let features = inl(io + REG_DEVICE_FEATURES);
-    let flush = features & VIRTIO_BLK_F_FLUSH != 0;
-    outl(
-        io + REG_GUEST_FEATURES,
-        if flush { VIRTIO_BLK_F_FLUSH } else { 0 },
-    );
+    let flush = !want_ro && (features & VIRTIO_BLK_F_FLUSH != 0);
+    let guest_feat =
+        (if flush { VIRTIO_BLK_F_FLUSH } else { 0 }) | (if want_ro { VIRTIO_BLK_F_RO } else { 0 });
+    outl(io + REG_GUEST_FEATURES, guest_feat);
     let lo = u64::from(inl(io + REG_CONFIG_CAPACITY));
     let hi = u64::from(inl(io + REG_CONFIG_CAPACITY + 4));
     let sectors = lo | (hi << 32);

@@ -29,7 +29,8 @@ pub const CONSOLE_BASE: u16 = 0xC000;
 pub const BLK_BASE: u16 = 0xC040;
 pub const VIRTIO_PORT_FIRST: u16 = CONSOLE_BASE;
 pub const VSOCK_BASE: u16 = 0xC080;
-pub const VIRTIO_PORT_LAST: u16 = VSOCK_BASE + 0x3F;
+pub const BLK2_BASE: u16 = 0xC0C0;
+pub const VIRTIO_PORT_LAST: u16 = BLK2_BASE + 0x3F;
 
 /// Virtual IRQ vectors.
 pub const CONSOLE_IRQ: u8 = 0x41;
@@ -41,6 +42,8 @@ pub const GPU_IRQ: u8 = 0x44;
 pub const INPUT_IRQ: u8 = 0x45;
 /// Legacy vector reported for the virtio-net interrupt (GSI 15) in synthetic domains.
 pub const NET_IRQ: u8 = 0x46;
+/// Legacy vector reported for the secondary read-only virtio-blk (`/dev/vdb`, GSI 16).
+pub const BLK2_IRQ: u8 = 0x47;
 
 /// Ramdisk geometry: 128 sectors of 512 bytes = 64 KiB.
 pub const SECTOR_SIZE: usize = 512;
@@ -352,6 +355,11 @@ impl VirtioBlk {
 
     pub fn clear_dirty(&mut self) {
         self.engine.dirty_mut().clear();
+    }
+
+    /// True while the legacy PCI INTx line is asserted (guest has not yet read `ISR`).
+    pub fn isr_pending(&self) -> bool {
+        self.regs.isr_status != 0
     }
 
     /// The frame-backed image `(ptr, len)`, if any (card 22.1).
@@ -1322,10 +1330,152 @@ impl VirtioNet {
     }
 }
 
+/// Secondary read-only legacy `virtio-blk` (`/dev/vdb` on `00:07.0`, BAR0 `0xC0C0`, card 32.0)
+/// backed directly by the host read-only `gui-rootfs.ext4` image via [`crate::host_blk::gui_read`].
+pub struct VirtioBlkRo {
+    regs: Regs<1>,
+    sectors: u64,
+    enabled: bool,
+}
+
+impl VirtioBlkRo {
+    pub const fn new() -> Self {
+        Self {
+            regs: Regs::new(),
+            sectors: 0,
+            enabled: false,
+        }
+    }
+
+    pub fn enable(&mut self, sectors: u64) {
+        self.sectors = sectors;
+        self.enabled = true;
+    }
+
+    /// True while the legacy PCI INTx line is asserted (guest has not yet read `ISR`).
+    pub fn isr_pending(&self) -> bool {
+        self.enabled && self.regs.isr_status != 0
+    }
+
+    pub fn handle_io(
+        &mut self,
+        off: u16,
+        size: u8,
+        is_in: bool,
+        val: u32,
+        ram: &GuestRam,
+    ) -> (u32, Option<u8>) {
+        if !self.enabled {
+            return (if is_in { u32::MAX } else { 0 }, None);
+        }
+        if is_in {
+            if (VIRTIO_REG_DEVICE_FEATURES..VIRTIO_REG_DEVICE_FEATURES + 4).contains(&off) {
+                // Always advertise `VIRTIO_BLK_F_RO` (bit 5).
+                let f = (1u32 << 5) >> (8 * u32::from(off - VIRTIO_REG_DEVICE_FEATURES));
+                let mask = if size >= 4 {
+                    u32::MAX
+                } else {
+                    (1u32 << (8 * u32::from(size))) - 1
+                };
+                return (f & mask, None);
+            }
+            let cfg = self.sectors.to_le_bytes();
+            return (self.regs.read(off, size, &cfg), None);
+        }
+        match self.regs.write(off, val, ram) {
+            Some(0) => (0, self.process_req(ram)),
+            _ => (0, None),
+        }
+    }
+
+    fn process_req(&mut self, ram: &GuestRam) -> Option<u8> {
+        let sectors = self.sectors;
+        let vq = self.regs.queues[0].as_mut()?;
+        let mut done = false;
+        let mut tmp = [0u8; 4096];
+        while let Some(chain) = next_chain(vq, ram) {
+            let (status, written) = Self::serve_chain(sectors, ram, &chain.segs, &mut tmp);
+            let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
+                writable && len >= 1 && ram.write(addr, &[status]).is_some()
+            });
+            let written = if ok { written + 1 } else { 0 };
+            if vq.push_used(ram, chain.head, written).is_some() {
+                done = true;
+            }
+        }
+        if done {
+            self.regs.isr_status |= 1;
+            Some(BLK2_IRQ)
+        } else {
+            None
+        }
+    }
+
+    fn serve_chain(
+        sectors: u64,
+        ram: &GuestRam,
+        segs: &[(u64, u32, bool)],
+        tmp: &mut [u8; 4096],
+    ) -> (u8, u32) {
+        const S_OK: u8 = 0;
+        const S_IOERR: u8 = 1;
+        const S_UNSUPP: u8 = 2;
+        if segs.len() < 2 {
+            return (S_IOERR, 0);
+        }
+        let (hdr_addr, hdr_len, hdr_w) = segs[0];
+        if hdr_w || hdr_len < 16 {
+            return (S_IOERR, 0);
+        }
+        let mut hdr = [0u8; 16];
+        if ram.read(hdr_addr, &mut hdr).is_none() {
+            return (S_IOERR, 0);
+        }
+        let req_type = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let mut sector = u64::from_le_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        match req_type {
+            0 => {
+                // VIRTIO_BLK_T_IN
+                let mut written = 0u32;
+                for &(addr, len, writable) in &segs[1..segs.len() - 1] {
+                    let len_usize = len as usize;
+                    if !writable || len_usize % SECTOR_SIZE != 0 {
+                        return (S_IOERR, written);
+                    }
+                    let mut off = 0usize;
+                    while off < len_usize {
+                        let chunk = (len_usize - off).min(tmp.len());
+                        let n_sec = (chunk / SECTOR_SIZE) as u64;
+                        if sector.checked_add(n_sec).is_none_or(|end| end > sectors) {
+                            return (S_IOERR, written);
+                        }
+                        if crate::host_blk::gui_read(sector, &mut tmp[..chunk]).is_err() {
+                            return (S_IOERR, written);
+                        }
+                        if ram.write(addr + off as u64, &tmp[..chunk]).is_none() {
+                            return (S_IOERR, written);
+                        }
+                        sector += n_sec;
+                        off += chunk;
+                        written += chunk as u32;
+                    }
+                }
+                (S_OK, written)
+            }
+            4 => (S_OK, 0),     // VIRTIO_BLK_T_FLUSH (no-op on RO disk)
+            1 => (S_IOERR, 0),  // VIRTIO_BLK_T_OUT refused on RO disk
+            _ => (S_UNSUPP, 0), // e.g. T_GET_ID
+        }
+    }
+}
+
 /// All devices of one domain.
 pub struct VirtioDevices {
     pub console: VirtioConsole,
     pub blk: VirtioBlk,
+    pub blk2: VirtioBlkRo,
     pub vsock: VirtioVsock,
     pub gpu: VirtioGpu,
     pub input: VirtioInput,
@@ -1337,6 +1487,7 @@ impl VirtioDevices {
         Self {
             console: VirtioConsole::new(),
             blk: VirtioBlk::new(),
+            blk2: VirtioBlkRo::new(),
             vsock: VirtioVsock::new(),
             gpu: VirtioGpu::new(),
             input: VirtioInput::new(),
@@ -1344,7 +1495,7 @@ impl VirtioDevices {
         }
     }
 
-    /// Handle an `IN`/`OUT` of `size` bytes on `port` (`0xC000..=0xC0BF`). Returns the IN
+    /// Handle an `IN`/`OUT` of `size` bytes on `port` (`0xC000..=0xC0FF`). Returns the IN
     /// result (zero-extended) and the virtual IRQ to assert, if a device completed work.
     pub fn handle_io(
         &mut self,
@@ -1355,7 +1506,9 @@ impl VirtioDevices {
         val: u32,
         ram: &GuestRam,
     ) -> (u32, Option<u8>) {
-        if port >= VSOCK_BASE {
+        if port >= BLK2_BASE {
+            self.blk2.handle_io(port - BLK2_BASE, size, is_in, val, ram)
+        } else if port >= VSOCK_BASE {
             self.vsock
                 .handle_io(port - VSOCK_BASE, size, is_in, val, ram)
         } else if port >= BLK_BASE {

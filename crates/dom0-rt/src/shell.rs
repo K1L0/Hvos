@@ -17,7 +17,10 @@ mod virtio_input;
 use hv_abi::{
     DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
 };
-use hv_abi::{DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR, DISK_WRITE_SECTOR};
+use hv_abi::{
+    DISK_ATTACH_GUI_RO, DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR,
+    DISK_WRITE_SECTOR,
+};
 use hv_abi::{HOST_BLK_FLUSH, HOST_BLK_INFO, HOST_BLK_READ, HOST_BLK_WRITE};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 /// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
@@ -375,6 +378,7 @@ static LINUX_CMDLINE_GUI_PROFILE_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk
 static LINUX_CMDLINE_GUI_PROFILE_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=vault";
 static LINUX_CMDLINE_GUI_OPENBOX: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox";
 static LINUX_CMDLINE_GUI_OPENBOX_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_gui_live=1";
+static LINUX_CMDLINE_GUI_DISK_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_disk_test=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_WS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=gui";
 static LINUX_CMDLINE_GUI_WS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=vault";
@@ -1458,6 +1462,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-alpine-xorg-test",
         usage: "vm-alpine-xorg-test",
         help: "spawn a 256 MiB [GUI] tab at 1264x752 with hvos_gui=openbox, verify HVOS_XORG_OPENBOX_OK and non-zero desktop pixels blitted to Gpu2d, and tear down cleanly (HVOS_XORG_TAB_OK)",
+    },
+    CmdSpec {
+        name: "vm-gui-disk-test",
+        usage: "vm-gui-disk-test",
+        help: "spawn a 2-vCPU [GUI] tab with gui-rootfs.ext4 attached read-only on /dev/vdb, verify /mnt/gui mounts read-only with freedoom1.wad (HVOS_GUI_ROOTFS_MOUNT_OK), and tear down with zero leaked frames",
     },
     CmdSpec {
         name: "doom-tab",
@@ -9541,13 +9550,31 @@ impl Dom0Backend {
             )?;
             let mut slices = 0u32;
             let mut done = false;
-            while !done && slices < 1800 {
+            while !done && slices < REAL_MAX_SLICES {
                 if Self::is_dying(d_gui as i64)? {
                     done = true;
                 } else {
-                    let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
-                    if r < 0 {
-                        return Err(errmsg(r));
+                    let sub = hc(
+                        Hc::DomSmpRun,
+                        hv_abi::SMP_RUN_SUBMIT_SLICE,
+                        u64::from(d_gui),
+                    );
+                    if sub >= 0 {
+                        loop {
+                            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui));
+                            if p >= 0 {
+                                break;
+                            }
+                            if p != hv_abi::Errno::Busy as i64 {
+                                return Err(errmsg(p));
+                            }
+                            let _ = hc(Hc::SchedYield, 0, 0);
+                        }
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
                     }
                 }
                 slices += 1;
@@ -9570,6 +9597,79 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_XORG_TAB_OK dom=d{d_gui} ram=256MiB mode={tw}x{th} px={px}"
+        );
+        Ok(())
+    }
+
+    /// `vm-gui-disk-test` (card 32.0): spawns a `2-vCPU` `[GUI]` domain with `gui-rootfs.ext4`
+    /// attached read-only on `/dev/vdb`, verifies `/mnt/gui` mounts read-only with
+    /// `/mnt/gui/usr/share/doom/freedoom1.wad` (`HVOS_GUI_ROOTFS_MOUNT_OK`), and tears down cleanly.
+    fn vm_gui_disk_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u64), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_GUI_DISK_TEST),
+                Some((tw, th)),
+            )?;
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
+            if sectors <= 0 {
+                return Err(CmdError::Msg(
+                    "vm-gui-disk-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            let mut slices = 0u32;
+            let mut done = false;
+            while !done && slices < REAL_MAX_SLICES {
+                if Self::is_dying(d_gui as i64)? {
+                    done = true;
+                } else {
+                    let sub = hc(
+                        Hc::DomSmpRun,
+                        hv_abi::SMP_RUN_SUBMIT_SLICE,
+                        u64::from(d_gui),
+                    );
+                    if sub >= 0 {
+                        loop {
+                            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui));
+                            if p >= 0 {
+                                break;
+                            }
+                            if p != hv_abi::Errno::Busy as i64 {
+                                return Err(errmsg(p));
+                            }
+                            let _ = hc(Hc::SchedYield, 0, 0);
+                        }
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                slices += 1;
+            }
+            if !done {
+                return Err(CmdError::Msg("vm-gui-disk-test: guest timed out"));
+            }
+            Ok((d_gui, sectors as u64))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, sectors) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_GUI_DISK_TAB_OK dom=d{d_gui} vcpus=2 sectors={sectors}"
         );
         Ok(())
     }
@@ -11020,6 +11120,8 @@ impl DispVmPool {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(cap_r));
         }
+        // Card 32.0: attach read-only `gui-rootfs.ext4` as `/dev/vdb` on `[DISP]` domains when present.
+        let _ = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
         // Keep standby domain hidden until promoted into an active tab.
         let _ = Dom0Backend::set_viewport_vis(
             id,
@@ -11251,6 +11353,13 @@ impl TabSession {
         if cap_r < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(cap_r));
+        }
+        // Card 32.0: attach read-only `gui-rootfs.ext4` as `/dev/vdb` on `[GUI]` / `[DISP]` domains.
+        if matches!(
+            zone,
+            super::tabs::TrustZone::GuiWork | super::tabs::TrustZone::Disposable
+        ) {
+            let _ = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
         }
         if let Some(ref mut d) = pd {
             let r = Dom0Backend::attach_persist(d, id);
@@ -11862,6 +11971,7 @@ impl Backend for Dom0Backend {
             | "sys-net-restart"
             | "vm-gui-profile-test"
             | "vm-alpine-xorg-test"
+            | "vm-gui-disk-test"
             | "doom-tab"
             | "vm-doom-test"
             | "vm-madt-smp-test"
@@ -11883,6 +11993,7 @@ impl Backend for Dom0Backend {
             "sys-net-restart" => self.cmd_sys_net_restart(out),
             "vm-gui-profile-test" => self.vm_gui_profile_test(out),
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
+            "vm-gui-disk-test" => self.vm_gui_disk_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
             "vm-madt-smp-test" => self.vm_madt_smp_test(out),

@@ -267,7 +267,7 @@
 ## Batch 32 - Real Interactive Alpine X11 Apps & Playable freedoom1.wad
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 32.0 | Attach gui-rootfs.ext4 as /dev/vdb & mount /mnt/gui in guest /init | todo | card: docs/cards/32.0.md |
+| 32.0 | Attach gui-rootfs.ext4 as /dev/vdb & mount /mnt/gui in guest /init | done | gate-32.0 PASS (KVM -smp 4 -m 1536M, 18s) + gate-31.3 PASS (25s); host_blk GUI_DISK RO (VIRTIO_BLK_F_RO) + DISK_ATTACH_GUI_RO=9 + guest 00:07.0 VirtioBlkRo (/dev/vdb, BAR0 0xC0C1, BLK2_GSI=11) + IOAPIC unmask level-IRQ reassert + guest /init /mnt/gui RO mount & symlinks, vm-gui-disk-test -> HVOS_GUI_ROOTFS_MOUNT_OK dev=/dev/vdb mount=/mnt/gui wad=/mnt/gui/usr/share/doom/freedoom1.wad ro=1 nproc=2 + HVOS_GUI_DISK_TAB_OK dom=d2 vcpus=2 sectors=524288, free=370707 before/after | card: docs/cards/32.0.md |
 | 32.1 | Real interactive Xorg :0 + Openbox + xterm + PCManFM session | todo | card: docs/cards/32.1.md |
 | 32.2 | Real playable fbDOOM (freedoom1.wad) engine & input | todo | card: docs/cards/32.2.md |
 | 32.3 | Per-tab profile selector (tab-open <zone> [cli\|xorg\|doom]) & multi-app gate | todo | card: docs/cards/32.3.md |

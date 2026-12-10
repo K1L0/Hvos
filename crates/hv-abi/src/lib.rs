@@ -265,6 +265,10 @@ pub const DISK_READ_SECTOR: u64 = 7;
 /// `Hc::DomSetDisk` op (card 26.3): copy 512-byte sector from caller's GPA in `rdx` into sector
 /// `r10` of the target's frame-backed disk (used for NVMe persistence restore). Returns 512.
 pub const DISK_WRITE_SECTOR: u64 = 8;
+/// `Hc::DomSetDisk` op (card 32.0): attach the host read-only `gui-rootfs.ext4` image as the
+/// target domain's secondary `virtio-blk` device (`00:07.0` -> `/dev/vdb`, BAR0 `0xC0C1`, GSI 10,
+/// `VIRTIO_BLK_F_RO`). Returns the disk capacity in 512-byte sectors, or `NoEnt` if absent.
+pub const DISK_ATTACH_GUI_RO: u64 = 9;
 /// Size of the dirty bitset: 262144 sectors (128 MiB, the largest disk) / 8.
 pub const DISK_DIRTY_BITMAP_BYTES: usize = 32768;
 /// Maximum number of CPUs reported by `Hc::SmpInfo`.

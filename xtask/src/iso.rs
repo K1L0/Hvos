@@ -160,7 +160,12 @@ pub fn run(args: &[String]) -> i32 {
         if let Err(e) = build_alpine_guest_inner() {
             eprintln!("warning: alpine rootfs not built: {e}");
         }
-        // Card 30.1: auto-stage `gui-rootfs.ext4` into the ISO when present or requested.
+        // Card 30.1 / 32.0: auto-build `gui-rootfs.ext4` if missing and stage it into the ISO.
+        if gui_rootfs.is_none() && !Path::new(crate::alpine_gui::GUI_ROOTFS_OUT).exists() {
+            if let Err(e) = crate::alpine_gui::ensure_gui_rootfs() {
+                eprintln!("warning: gui-rootfs.ext4 not built: {e}");
+            }
+        }
         let gui_src = gui_rootfs
             .as_deref()
             .unwrap_or(crate::alpine_gui::GUI_ROOTFS_OUT);
@@ -1613,6 +1618,27 @@ for t in $(cat /proc/cmdline); do
 done
 case "$fscale" in 2) fscale="--scale 2" ;; *) fscale= ;; esac
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+# Card 32.0: when read-only gui-rootfs.ext4 (/dev/vdb) is attached, mount it at /mnt/gui and
+# expose binaries, libraries, /usr/share, and /etc entries seamlessly inside the guest.
+if [ -b /dev/vdb ]; then
+  mkdir -p /mnt/gui
+  if mount -t ext4 -o ro /dev/vdb /mnt/gui 2>/dev/null; then
+    export PATH="$PATH:/mnt/gui/usr/bin:/mnt/gui/bin"
+    export LD_LIBRARY_PATH="/mnt/gui/usr/lib:/mnt/gui/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    mkdir -p /lib /usr/bin /usr/share /etc/init.d 2>/dev/null || true
+    [ -e /mnt/gui/lib/ld-musl-x86_64.so.1 ] && [ ! -e /lib/ld-musl-x86_64.so.1 ] && ln -sf /mnt/gui/lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1 2>/dev/null || true
+    for b in Xorg openbox xterm pcmanfm dillo fbdoom xprop; do
+      [ -e "/mnt/gui/usr/bin/$b" ] && [ ! -e "/usr/bin/$b" ] && ln -sf "/mnt/gui/usr/bin/$b" "/usr/bin/$b" 2>/dev/null || true
+    done
+    for d in doom X11 fonts openbox; do
+      [ -d "/mnt/gui/usr/share/$d" ] && [ ! -e "/usr/share/$d" ] && ln -sf "/mnt/gui/usr/share/$d" "/usr/share/$d" 2>/dev/null || true
+    done
+    [ -e /mnt/gui/etc/xorg-hvos.conf ] && [ ! -e /etc/xorg-hvos.conf ] && ln -sf /mnt/gui/etc/xorg-hvos.conf /etc/xorg-hvos.conf 2>/dev/null || true
+    for s in hvos-openbox hvos-doom; do
+      [ -e "/mnt/gui/etc/init.d/$s" ] && [ ! -e "/etc/init.d/$s" ] && ln -sf "/mnt/gui/etc/init.d/$s" "/etc/init.d/$s" 2>/dev/null || true
+    done
+  fi
+fi
 case " $(cat /proc/cmdline) " in
   *" hvos_fbterm=2 "*)
     case " $(cat /proc/cmdline) " in
@@ -1903,6 +1929,25 @@ case " $(cat /proc/cmdline) " in
     echo HVOS_GUI_SMP_NVME_31_3 >/gui-smp-ws.txt && sync
     /bin/hvos-openbox-fb || { echo HVOS_GUI_SMP_WS_FAIL; exec sleep 3600; }
     echo "HVOS_GUI_SMP_NPROC_OK nproc=$ncpu online=$online"
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_gui_disk_test=1 "*)
+    # Card 32.0: verify read-only /dev/vdb (gui-rootfs.ext4) mounted at /mnt/gui with freedoom1.wad.
+    if ! grep -q '/dev/vdb /mnt/gui ext4 ro' /proc/mounts; then
+      echo HVOS_GUI_ROOTFS_MOUNT_FAIL
+      exec sleep 3600
+    fi
+    if [ ! -s /mnt/gui/usr/share/doom/freedoom1.wad ] || [ ! -s /usr/share/doom/freedoom1.wad ] || [ ! -r /mnt/gui/etc/xorg-hvos.conf ]; then
+      echo HVOS_GUI_ROOTFS_MOUNT_FAIL
+      exec sleep 3600
+    fi
+    if touch /mnt/gui/.ro_probe 2>/dev/null; then
+      echo HVOS_GUI_ROOTFS_MOUNT_FAIL
+      exec sleep 3600
+    fi
+    ncpu=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
+    echo "HVOS_GUI_ROOTFS_MOUNT_OK dev=/dev/vdb mount=/mnt/gui wad=/mnt/gui/usr/share/doom/freedoom1.wad ro=1 nproc=$ncpu"
     sync
     exec poweroff -f
     ;;

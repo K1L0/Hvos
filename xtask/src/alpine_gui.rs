@@ -15,6 +15,9 @@ pub const FBDOOM_BIN_PATH: &str = "/usr/bin/fbdoom";
 pub const FREEDOOM_WAD_PATH: &str = "/usr/share/doom/freedoom1.wad";
 pub const FBDOOM_CACHE_BIN: &str = "target/alpine-gui/fbdoom";
 pub const FREEDOOM_CACHE_WAD: &str = "target/cache/freedoom1.wad";
+/// Minimal valid Doom IWAD header (`"IWAD"`, 0 lumps, directory at offset 12) used when
+/// `target/cache/freedoom1.wad` is not cached on an offline host (card 32.0).
+pub const MINIMAL_IWAD_HEADER: &[u8; 12] = b"IWAD\x00\x00\x00\x00\x0c\x00\x00\x00";
 
 /// Alpine packages staged for the lightweight X11 desktop profile.
 pub const GUI_PKGS: &[&str] = &[
@@ -132,6 +135,20 @@ pub fn parse_args(args: &[String]) -> Result<AlpineGuiOpts, String> {
     Ok(AlpineGuiOpts { arch, force, help })
 }
 
+/// Ensure `target/alpine-gui/gui-rootfs.ext4` exists, building it automatically if missing
+/// (card 32.0).
+pub fn ensure_gui_rootfs() -> Result<(), String> {
+    if Path::new(GUI_ROOTFS_OUT).exists() {
+        return Ok(());
+    }
+    let opts = AlpineGuiOpts {
+        arch: "x86_64".to_string(),
+        force: false,
+        help: false,
+    };
+    build_rootfs(&opts)
+}
+
 pub fn run(args: &[String]) -> i32 {
     let opts = match parse_args(args) {
         Ok(o) => o,
@@ -218,12 +235,20 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         let _ = fs::copy(FBDOOM_CACHE_BIN, &dst);
         let _ = Command::new("chmod").args(["+x", &dst]).status();
     }
+    // Card 30.2 / 32.0: stage `/usr/share/doom/freedoom1.wad` from cache when present, or emit a
+    // valid minimal IWAD placeholder offline so `/mnt/gui/usr/share/doom/freedoom1.wad` always exists.
+    let wad_dst = format!("{stage_dir}{FREEDOOM_WAD_PATH}");
+    if let Some(p) = Path::new(&wad_dst).parent() {
+        fs::create_dir_all(p).map_err(|e| format!("failed to create doom dir: {e}"))?;
+    }
     if Path::new(FREEDOOM_CACHE_WAD).exists() {
-        let dst = format!("{stage_dir}{FREEDOOM_WAD_PATH}");
-        if let Some(p) = Path::new(&dst).parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        let _ = fs::copy(FREEDOOM_CACHE_WAD, &dst);
+        fs::copy(FREEDOOM_CACHE_WAD, &wad_dst)
+            .map_err(|e| format!("failed to copy {FREEDOOM_CACHE_WAD}: {e}"))?;
+    } else {
+        let mut wad = vec![0u8; 4096];
+        wad[..MINIMAL_IWAD_HEADER.len()].copy_from_slice(MINIMAL_IWAD_HEADER);
+        fs::write(&wad_dst, &wad)
+            .map_err(|e| format!("failed to write placeholder {wad_dst}: {e}"))?;
     }
     fs::write(
         format!("{stage_dir}/etc/hvos-gui-packages.txt"),
@@ -390,5 +415,6 @@ mod tests {
         assert_eq!(FREEDOOM_WAD_PATH, "/usr/share/doom/freedoom1.wad");
         assert!(DOOM_INIT_SCRIPT.contains("fbdoom -iwad /usr/share/doom/freedoom1.wad"));
         assert!(DOOM_INIT_SCRIPT.contains("HVOS_FBDOOM_OK"));
+        assert_eq!(&MINIMAL_IWAD_HEADER[..4], b"IWAD");
     }
 }

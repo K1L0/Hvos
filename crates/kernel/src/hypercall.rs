@@ -353,6 +353,12 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             d.virtio.blk.clear_dirty();
             Ok(n)
         }
+        hv_abi::DISK_ATTACH_GUI_RO => {
+            let sectors = crate::host_blk::gui_sectors().ok_or(Errno::NoEnt)?;
+            d.pci.enable_blk2();
+            d.virtio.blk2.enable(sectors);
+            Ok(sectors)
+        }
         _ => Err(Errno::Inval),
     }
 }

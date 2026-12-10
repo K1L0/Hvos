@@ -27,6 +27,11 @@ pub const INPUT_GSI: u8 = 14;
 /// IOAPIC GSI wired to virtio-net's INTA# line.
 pub const NET_GSI: u8 = 15;
 
+/// IOAPIC GSI wired to the secondary read-only virtio-blk (`/dev/vdb`, card 32.0).
+/// Uses GSI 11 (`CONSOLE_GSI`), which already has an active-low level MADT override and is idle
+/// in Linux guests (which use COM1 `ttyS0` on IRQ 4), avoiding GSI 10 contention with `/dev/vda`.
+pub const BLK2_GSI: u8 = CONSOLE_GSI;
+
 /// PCI device ID of the modern (non-transitional) virtio-gpu: 0x1040 + virtio type 16.
 const VIRTIO_DEV_GPU: u16 = 0x1050;
 
@@ -92,10 +97,11 @@ const VIRTIO_BLK: DevInfo = DevInfo {
     irq_line: 0x42,
 };
 
-/// Reset values of BAR0 for the two virtio devices.
+/// Reset values of BAR0 for the legacy virtio devices.
 const CONSOLE_BAR0: u32 = 0xC001;
 const BLK_BAR0: u32 = 0xC041;
 const VSOCK_BAR0: u32 = 0xC081;
+const BLK2_BAR0: u32 = 0xC0C1;
 
 const VIRTIO_VSOCK: DevInfo = DevInfo {
     vendor: VIRTIO_VENDOR_ID,
@@ -151,6 +157,10 @@ pub struct PciBus {
     pub blk_bar0: u32,
     /// BAR0 of `00:03.0` (virtio-vsock).
     pub vsock_bar0: u32,
+    /// BAR0 of `00:07.0` (secondary read-only virtio-blk `/dev/vdb`, card 32.0).
+    pub blk2_bar0: u32,
+    /// Whether `00:07.0` (`/dev/vdb` read-only `gui-rootfs.ext4`) is exposed on this domain's bus.
+    blk2_present: bool,
     /// BAR4 (low and high dword of the 64-bit memory BAR) of `00:04.0` (virtio-gpu).
     gpu_bar4: u32,
     gpu_bar5: u32,
@@ -160,8 +170,8 @@ pub struct PciBus {
     /// BAR4 of `00:06.0` (virtio-net).
     net_bar4: u32,
     net_bar5: u32,
-    /// Command register of each device (host bridge, console, blk, vsock, gpu, input, net).
-    command: [u16; 7],
+    /// Command register of each device (host bridge, console, blk, vsock, gpu, input, net, blk2).
+    command: [u16; 8],
     /// Linux-loaded domain: Interrupt Line (0x3C) reports the IOAPIC GSI (10/11/12) instead of the
     /// legacy vectors 0x41/0x42 that `pci-ls` (gate-9.4) pins for synthetic domains.
     linux_irq_lines: bool,
@@ -174,15 +184,22 @@ impl PciBus {
             console_bar0: CONSOLE_BAR0,
             blk_bar0: BLK_BAR0,
             vsock_bar0: VSOCK_BAR0,
+            blk2_bar0: BLK2_BAR0,
+            blk2_present: false,
             gpu_bar4: GPU_BAR4_RESET,
             gpu_bar5: 0,
             input_bar4: INPUT_BAR4_RESET,
             input_bar5: 0,
             net_bar4: NET_BAR4_RESET,
             net_bar5: 0,
-            command: [0; 7],
+            command: [0; 8],
             linux_irq_lines: false,
         }
+    }
+
+    /// Expose slot `00:07.0` (secondary read-only `virtio-blk` `/dev/vdb`, card 32.0).
+    pub fn enable_blk2(&mut self) {
+        self.blk2_present = true;
     }
 
     /// Report GSI numbers in the Interrupt Line register (used by `DomLoadLinux` domains).
@@ -201,11 +218,12 @@ impl PciBus {
             4 => GPU_GSI,
             5 => INPUT_GSI,
             6 => NET_GSI,
+            7 => BLK2_GSI,
             _ => d.irq_line,
         }
     }
 
-    fn device(dev: u8) -> Option<DevInfo> {
+    fn device(&self, dev: u8) -> Option<DevInfo> {
         match dev {
             0 => Some(HOST_BRIDGE),
             1 => Some(VIRTIO_CONSOLE),
@@ -214,6 +232,7 @@ impl PciBus {
             4 => Some(VIRTIO_GPU),
             5 => Some(VIRTIO_INPUT),
             6 => Some(VIRTIO_NET),
+            7 if self.blk2_present => Some(VIRTIO_BLK),
             _ => None,
         }
     }
@@ -224,7 +243,7 @@ impl PciBus {
         if bus != 0 || func != 0 {
             return None;
         }
-        Self::device(dev).map(|d| (dev, d, reg))
+        self.device(dev).map(|d| (dev, d, reg))
     }
 
     fn bar0(&self, dev: u8) -> u32 {
@@ -232,6 +251,7 @@ impl PciBus {
             1 => self.console_bar0,
             2 => self.blk_bar0,
             3 => self.vsock_bar0,
+            7 => self.blk2_bar0,
             _ => 0,
         }
     }
@@ -278,6 +298,7 @@ impl PciBus {
                     1 => self.console_bar0 = new,
                     2 => self.blk_bar0 = new,
                     3 => self.vsock_bar0 = new,
+                    7 => self.blk2_bar0 = new,
                     _ => {}
                 }
             }

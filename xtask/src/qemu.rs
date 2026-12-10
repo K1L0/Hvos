@@ -483,6 +483,18 @@ fn build_args(
     args.push("-device".into());
     args.push("virtio-blk-pci,drive=persist0,disable-modern=on".into());
 
+    // Secondary read-only GUI rootfs disk (card 32.0): exposed as `/dev/vdb` on `[GUI]` / `[DISP]`
+    // domains via `DISK_ATTACH_GUI_RO` without consuming guest or boot RAM.
+    if std::path::Path::new(crate::alpine_gui::GUI_ROOTFS_OUT).exists() {
+        args.push("-drive".into());
+        args.push(format!(
+            "file={},if=none,id=gui0,format=raw,readonly=on",
+            crate::alpine_gui::GUI_ROOTFS_OUT
+        ));
+        args.push("-device".into());
+        args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
+    }
+
     if opts.kvm {
         args.push("-accel".into());
         args.push("kvm".into());
@@ -685,6 +697,15 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
         "-device".into(),
         "nvme,serial=hvos0,drive=nvme0".into(),
     ];
+    if std::path::Path::new(crate::alpine_gui::GUI_ROOTFS_OUT).exists() {
+        args.push("-drive".into());
+        args.push(format!(
+            "file={},if=none,id=gui0,format=raw,readonly=on",
+            crate::alpine_gui::GUI_ROOTFS_OUT
+        ));
+        args.push("-device".into());
+        args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
+    }
     if opts.vnc {
         args.push("-vnc".into());
         args.push(":0".into());
@@ -731,6 +752,7 @@ pub fn run_live_gui(args: &[String]) -> i32 {
         println!("auto-cmd: {cmd_line}");
         return 0;
     }
+    let _ = crate::alpine_gui::ensure_gui_rootfs();
     let iso_path = std::path::Path::new("target/hvos.iso");
     let gui_rootfs_newer = match (
         fs::metadata(crate::alpine_gui::GUI_ROOTFS_OUT).and_then(|m| m.modified()),
@@ -803,6 +825,7 @@ pub fn run_live_gui(args: &[String]) -> i32 {
 }
 
 pub fn run(opts: &Opts) -> Result {
+    let _ = crate::alpine_gui::ensure_gui_rootfs();
     let log_dir = "target/qemu-test";
     fs::create_dir_all(log_dir).expect("failed to create target/qemu-test");
     let log_path = format!("{log_dir}/{}.log", opts.name);

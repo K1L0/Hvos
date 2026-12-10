@@ -628,7 +628,9 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     if let Some(raised) = irq {
                         // PCI INTx: blk on GSI 10, console on GSI 11, vsock on GSI 12. A masked pin is not
                         // delivered; the guest finds the work via ISR/used ring.
-                        let gsi = if raised == crate::virtio::VSOCK_IRQ {
+                        let gsi = if raised == crate::virtio::BLK2_IRQ {
+                            crate::pci::BLK2_GSI
+                        } else if raised == crate::virtio::VSOCK_IRQ {
                             crate::pci::VSOCK_GSI
                         } else if raised == crate::virtio::BLK_IRQ {
                             crate::pci::BLK_GSI
@@ -1097,6 +1099,19 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
     true
 }
 
+fn reassert_level_irqs(hhdm: u64, d: &mut Domain, off: u32, val: u32) {
+    // When Linux unmasks a level-triggered IOAPIC pin (IOWIN write with mask bit 16 clear),
+    // re-assert any virtio-blk device whose legacy INTx line is still high (`isr_status != 0`).
+    if off == 0x10 && (val & (1 << 16)) == 0 {
+        if d.virtio.blk.isr_pending() {
+            d.raise_gsi(hhdm, crate::pci::BLK_GSI);
+        }
+        if d.virtio.blk2.isr_pending() {
+            d.raise_gsi(hhdm, crate::pci::BLK2_GSI);
+        }
+    }
+}
+
 fn handle_ioapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
     let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
     let Some(buf) = fetch_insn(hhdm, d, rip) else {
@@ -1114,8 +1129,12 @@ fn handle_ioapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
         MovOp::Store { reg } => {
             let v = gpr_get(d, reg) as u32;
             d.ioapic.mmio_write(off, v);
+            reassert_level_irqs(hhdm, d, off, v);
         }
-        MovOp::StoreImm { imm } => d.ioapic.mmio_write(off, imm),
+        MovOp::StoreImm { imm } => {
+            d.ioapic.mmio_write(off, imm);
+            reassert_level_irqs(hhdm, d, off, imm);
+        }
     }
     d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
     true
@@ -1599,7 +1618,9 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         &ram,
                     );
                     if let Some(raised) = irq {
-                        let gsi = if raised == crate::virtio::VSOCK_IRQ {
+                        let gsi = if raised == crate::virtio::BLK2_IRQ {
+                            crate::pci::BLK2_GSI
+                        } else if raised == crate::virtio::VSOCK_IRQ {
                             crate::pci::VSOCK_GSI
                         } else if raised == crate::virtio::BLK_IRQ {
                             crate::pci::BLK_GSI
@@ -1689,8 +1710,12 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         MovOp::Store { reg } => {
                             let v = ap_gpr_get(&ap.vcpu, reg) as u32;
                             dom.ioapic.mmio_write(off, v);
+                            reassert_level_irqs(hhdm, dom, off, v);
                         }
-                        MovOp::StoreImm { imm } => dom.ioapic.mmio_write(off, imm),
+                        MovOp::StoreImm { imm } => {
+                            dom.ioapic.mmio_write(off, imm);
+                            reassert_level_irqs(hhdm, dom, off, imm);
+                        }
                     }
                     ap.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
                     continue;
