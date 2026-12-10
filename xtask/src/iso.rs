@@ -2156,6 +2156,10 @@ case " $(cat /proc/cmdline) " in
         mkdir -p /root/.local/share /root/.chocolate-doom /tmp/doom 2>/dev/null || true
         echo "HVOS_REAL_DOOM_WAD_OK wad=/usr/share/doom/freedoom1.wad bytes=$wad_sz"
         echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
+        if [ -c /dev/snd/pcmC0D0p ]; then
+          echo "HVOS_REAL_DOOM_AUDIO_ENABLED dev=/dev/snd/pcmC0D0p"
+          exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
+        fi
         exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad -nosound
       fi
     fi

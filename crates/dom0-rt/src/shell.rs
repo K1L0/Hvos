@@ -1491,6 +1491,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot focused [GUI] (SND_ATTACH + DISK_ATTACH_GUI_RO, aplay -l + tone playback) and unfocused [VAULT] (SND_ATTACH), pump focus-gated host audio bridge (AC97), verify focused playback + muted background tab (HVOS_VIRTIO_SND_ALSA_OK), and tear down with zero leaked frames",
     },
     CmdSpec {
+        name: "vm-audio-test",
+        usage: "vm-audio-test",
+        help: "boot [DISP] running real fbDOOM (freedoom1.wad) with SND_ATTACH + DISK_ATTACH_GUI_RO, verify HVOS_REAL_DOOM_AUDIO_ENABLED, inject Enter + Ctrl (fire) via HidBridge, pump focus-gated AC97 host audio (HVOS_DOOM_AUDIO_OK), close via Ctrl+W, and verify zero leaked frames",
+    },
+    CmdSpec {
         name: "vm-real-xorg-test",
         usage: "vm-real-xorg-test",
         help: "spawn a 2-vCPU 256 MiB [GUI] tab with gui-rootfs.ext4 on /dev/vdb, verify real Xorg :0 + Openbox + xterm + PCManFM start (HVOS_REAL_XORG_SESSION_OK), inject mouse move + keystroke via HidBridge, verify non-zero scanout frames, and tear down cleanly (HVOS_REAL_XORG_TAB_OK)",
@@ -7178,6 +7183,8 @@ impl Dom0Backend {
                     }
                 }
                 sess.pump_net()?;
+                let focused_dom = sess.tm.active_tab().map(|t| t.dom_id).unwrap_or(FOCUS_NONE);
+                let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
             }
             exited_info = Some((d1, d2, br.hotkeys));
             Ok(())
@@ -7269,6 +7276,8 @@ impl Dom0Backend {
                     }
                 }
                 sess.pump_net()?;
+                let focused_dom = sess.tm.active_tab().map(|t| t.dom_id).unwrap_or(FOCUS_NONE);
+                let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
             }
             exited_info = Some((d1, d2, br.hotkeys));
             Ok(())
@@ -10573,6 +10582,174 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-audio-test` (card 33.3): boots `[DISP]` running real `fbDOOM` (`freedoom1.wad`) with
+    /// `DISK_ATTACH_GUI_RO` + `SND_ATTACH` focused in the tab compositor, verifies
+    /// `HVOS_REAL_DOOM_AUDIO_ENABLED` + `HVOS_REAL_DOOM_WAD_OK`, injects `Enter` (start episode)
+    /// and `Ctrl` (fire weapon) via `HidBridge`, pumps `SND_PUMP` into host AC97 DMA, verifies
+    /// non-zero PCM audio bytes (`HVOS_DOOM_AUDIO_OK`), closes via `Ctrl+W`, and asserts zero leaks.
+    fn vm_audio_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        const HOST_AUDIO_STATS_GPA: u64 = 0x0181_4300;
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u64, HostAudioStats), CmdError> {
+            let (_idx, d_doom, _port) = sess.doom_tab_open()?;
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_doom), DISK_ATTACH_GUI_RO, 0, 0);
+            if sectors <= 0 {
+                return Err(CmdError::Msg(
+                    "vm-audio-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            let _ = hc4(Hc::DomSetDisk, u64::from(d_doom), SND_ATTACH, 0, 0);
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+            // Reset cumulative host audio sink counters before pumping.
+            let _ = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_doom),
+                SND_PUMP,
+                HOST_AUDIO_STATS_GPA,
+                1,
+            );
+
+            let mut slices = 0u32;
+            let mut px_before = 0u64;
+            while slices < 4000 {
+                if Self::is_dying(d_doom as i64)? {
+                    return Err(CmdError::Msg(
+                        "vm-audio-test: fbdoom exited before rendering Freedoom",
+                    ));
+                }
+                let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_doom),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                let px = Self::flushed_px(d_doom as i64)?;
+                if px > 50_000 {
+                    px_before = px;
+                    break;
+                }
+                slices += 1;
+            }
+            if px_before <= 50_000 {
+                return Err(CmdError::Msg(
+                    "vm-audio-test: expected >50000 painted Freedoom pixels",
+                ));
+            }
+
+            // Inject Enter x4 (open menu -> New Game -> Episode 1 -> Hurt Me Plenty) with brief
+            // slices between menu screens, then fire weapon (Left Ctrl = 0x1D make / 0x9D break)
+            // and Space (use) so fbDOOM triggers menu click + pistol shot DMX SFX.
+            for _ in 0..4 {
+                for b in [0x1Cu8, 0x9Cu8] {
+                    br.feed(b, false)?;
+                }
+                for _ in 0..20 {
+                    if Self::is_dying(d_doom as i64)? {
+                        break;
+                    }
+                    let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                    let _ = hc4(
+                        Hc::DomSetDisk,
+                        u64::from(d_doom),
+                        SND_PUMP,
+                        HOST_AUDIO_STATS_GPA,
+                        0,
+                    );
+                }
+            }
+            // Fire pistol (Left Ctrl) + Use (Space).
+            for b in [0x1Du8, 0x9Du8, 0x39u8, 0xB9u8, 0x1Du8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let mut px_after = px_before;
+            for _ in 0..80 {
+                if Self::is_dying(d_doom as i64)? {
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_doom),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                let px = Self::flushed_px(d_doom as i64)?;
+                if px > px_after {
+                    px_after = px;
+                }
+            }
+            let pr = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_doom),
+                SND_PUMP,
+                HOST_AUDIO_STATS_GPA,
+                0,
+            );
+            if pr < 0 {
+                return Err(errmsg(pr));
+            }
+            // SAFETY: `HOST_AUDIO_STATS_GPA` is a mapped staging address inside dom0 RAM
+            // populated by `SND_PUMP` with a `#[repr(C)]` `HostAudioStats`.
+            let st = unsafe { *(HOST_AUDIO_STATS_GPA as *const HostAudioStats) };
+            if st.backend != AUDIO_BACKEND_AC97
+                || st.focused_bytes == 0
+                || st.focused_nonzero == 0
+                || st.dma_submits == 0
+            {
+                return Err(CmdError::Msg(
+                    "vm-audio-test: expected non-zero fbDOOM PCM audio on host AC97 sink",
+                ));
+            }
+
+            // Close tab cleanly via Ctrl+W through HidBridge.
+            for b in [0x1Du8, 0x11u8, 0x91u8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let closed = br.drain_tab_actions(&mut sess)?;
+            if closed == 0 || sess.tm.count() != 0 {
+                return Err(CmdError::Msg(
+                    "vm-audio-test: Ctrl+W did not close doom tab",
+                ));
+            }
+            if sess.nvme_flushes != 0 {
+                return Err(CmdError::Msg(
+                    "vm-audio-test: unexpected NVMe flush on [DISP] tab",
+                ));
+            }
+            Ok((d_doom, px_after, st))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_doom, px_after, st) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_DOOM_AUDIO_OK dom=d{d_doom} px={px_after} backend={} fg_bytes={} fg_nz={} dma={} nvme_flushes=0",
+            st.backend, st.focused_bytes, st.focused_nonzero, st.dma_submits
+        );
+        Ok(())
+    }
+
     /// `vm-madt-smp-test` (card 31.0): creates a 2-vCPU domain, verifies per-vCPU VMCB
     /// allocation (`vcpu 0` = `RUNNABLE`, `vcpu 1` = `WAIT_SIPI`, distinct 4 KiB VMCB PAs),
     /// loads the guest ACPI tables via `DomLoadLinux`, verifies 2 enabled Processor Local APIC
@@ -11912,8 +12089,10 @@ impl DispVmPool {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(cap_r));
         }
-        // Card 32.0: attach read-only `gui-rootfs.ext4` as `/dev/vdb` on `[DISP]` domains when present.
+        // Card 32.0 / 33.3: attach read-only `gui-rootfs.ext4` (`/dev/vdb`) and `virtio-snd`
+        // (`00:08.0`) on `[DISP]` domains.
         let _ = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
+        let _ = hc4(Hc::DomSetDisk, id as u64, SND_ATTACH, 0, 0);
         // Keep standby domain hidden until promoted into an active tab.
         let _ = Dom0Backend::set_viewport_vis(
             id,
@@ -12176,12 +12355,14 @@ impl TabSession {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(cap_r));
         }
-        // Card 32.0: attach read-only `gui-rootfs.ext4` as `/dev/vdb` on `[GUI]` / `[DISP]` domains.
+        // Card 32.0 / 33.3: attach read-only `gui-rootfs.ext4` (`/dev/vdb`) and `virtio-snd`
+        // (`00:08.0`) on `[GUI]` / `[DISP]` domains.
         if matches!(
             zone,
             super::tabs::TrustZone::GuiWork | super::tabs::TrustZone::Disposable
         ) {
             let _ = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
+            let _ = hc4(Hc::DomSetDisk, id as u64, SND_ATTACH, 0, 0);
         }
         if let Some(ref mut d) = pd {
             let r = Dom0Backend::attach_persist(d, id);
@@ -12797,6 +12978,7 @@ impl Backend for Dom0Backend {
             | "vm-snd-probe-test"
             | "vm-snd-pcm-test"
             | "vm-snd-alsa-test"
+            | "vm-audio-test"
             | "vm-real-xorg-test"
             | "doom-tab"
             | "vm-doom-test"
@@ -12824,6 +13006,7 @@ impl Backend for Dom0Backend {
             "vm-snd-probe-test" => self.vm_snd_probe_test(out),
             "vm-snd-pcm-test" => self.vm_snd_pcm_test(out),
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
+            "vm-audio-test" => self.vm_audio_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),

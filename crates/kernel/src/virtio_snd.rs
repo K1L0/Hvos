@@ -163,9 +163,10 @@ impl VirtioSnd {
             return false;
         }
         let now = rdtsc();
-        // Pace period completions by >= 5 ms so Linux's `elapsed_period` workqueue observes
-        // each period cleanly before `hw_ptr` can wrap modulo `buffer_bytes`.
-        let min_gap = (crate::cpuid::tsc_khz() as u64).saturating_mul(5);
+        // Pace period completions by >= 15 ms (matching real 21.3 ms 48 kHz 1024-frame period
+        // cadence) so Linux's `elapsed_period` workqueue always observes each period before
+        // `hw_ptr` can wrap modulo `buffer_bytes`.
+        let min_gap = (crate::cpuid::tsc_khz() as u64).saturating_mul(15);
         if self.last_tx_tsc != 0 && now.saturating_sub(self.last_tx_tsc) < min_gap {
             return false;
         }
@@ -344,7 +345,7 @@ impl VirtioSnd {
                             && let Some(mut vq) = self.queues[VQ_TX].take()
                         {
                             let now = rdtsc();
-                            let min_gap = (crate::cpuid::tsc_khz() as u64).saturating_mul(5);
+                            let min_gap = (crate::cpuid::tsc_khz() as u64).saturating_mul(15);
                             let d = if self.last_tx_tsc == 0
                                 || now.saturating_sub(self.last_tx_tsc) >= min_gap
                             {
