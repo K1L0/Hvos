@@ -281,3 +281,12 @@
 | 33.2 | Host audio sink bridge (Intel HDA/AC97 + QEMU audiodev) & guest ALSA config | done | gate-33.2 PASS (KVM -smp 4 -m 1536M, 26s, hv-abi + xtask 22/22 PASS) + gate-33.1 PASS; bare-metal AC97 (8086:2415, 32-BDL 64 KiB DMA) + host_audio_pump (SND_PUMP=13, HostAudioStats 48B) + QEMU AC97 audiodev + VirtioSnd 5ms TSC period pacing (BSP+AP) + alsa-lib/alsa-utils/asound.conf in gui-rootfs.ext4 (160 pkgs), vm-snd-alsa-test -> [host-audio] ac97 00:05.0 + aplay -l VirtIO SoundCard + HVOS_VIRTIO_SND_ALSA_GUEST_OK aplay=1 + HVOS_VIRTIO_SND_ALSA_OK fg=d2 bg=d3 backend=1 fg_bytes=49152 fg_nz=23796 muted_bg_bytes=49152 muted_bg_samples=24576 dma=24, free=370541 before/after | card: docs/cards/33.2.md |
 | 33.3 | aplay + fbDOOM live audio playback gate (vm-audio-test, removing -nosound) | done | gate-33.3 PASS (KVM -smp 4 -m 1536M, 26s, hv-abi + xtask 22/22 PASS) + gate-33.2 PASS; SND_ATTACH on [GUI]/[DISP] + live SND_PUMP in run_alpine_{tabs,gui}_live + static fbDOOM ALSA DMX SFX mixer (i_sound_alsa.c) + hvos_gui=doom removing -nosound, vm-audio-test -> [host-audio] ac97 00:05.0 + HVOS_REAL_DOOM_WAD_OK (28.8 MiB) + HVOS_REAL_DOOM_AUDIO_ENABLED + HVOS_DOOM_AUDIO_OK dom=d2 px=78912000 backend=1 fg_bytes=69632 fg_nz=34648 dma=34 nvme_flushes=0, Ctrl+W close, free=370532 before/after | card: docs/cards/33.3.md |
 | 33.4 | Batch 33 docs, docs/BOOK.md Chapter 19 & parallel regression | done | gate-33.4 PASS (KVM, 118s): p320, p321, p322, p323, p330, p331, p332, p333 parallel pass with zero leaked frames; BOOK.md Chapter 19 (v2.4.0), README, USAGE, ABI updated; Batch 33 complete | card: docs/cards/33.4.md |
+
+## Batch 34 - Cyber-Druid Aesthetics, Workstation QOL & Compositor/VMEXIT Optimization
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 34.0 | Cyber-Druid compositor HUD & Openbox workstation theme | todo | card: docs/cards/34.0.md |
+| 34.1 | Dirty-rect virtio-gpu scanout optimization & fast-path APIC/TSC VMEXITs | todo | card: docs/cards/34.1.md |
+| 34.2 | Interactive tab launcher overlay (Ctrl+N / [+ TAB]), Ctrl+Shift+V paste & /home persistence | todo | card: docs/cards/34.2.md |
+| 34.3 | Full polished workstation showcase (vm-alpine-desktop --showcase-test) | todo | card: docs/cards/34.3.md |
+| 34.4 | Batch 34 docs, docs/BOOK.md Chapter 20 & parallel regression | todo | card: docs/cards/34.4.md |
