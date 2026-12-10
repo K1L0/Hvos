@@ -698,6 +698,14 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
     args
 }
 
+fn live_gui_auto_cmd(opts: &LiveGuiOpts) -> String {
+    let mode_flag = if opts.gui { "--gui" } else { "--tabs" };
+    format!(
+        "vm-alpine-desktop {mode_flag} --font-scale {}",
+        opts.font_scale
+    )
+}
+
 /// `cargo xtask live-gui [--gtk | --vnc] [--gui] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]`:
 /// launch the interactive tabbed Alpine Linux desktop (`--tabs` by default, or `--gui` for the
 /// 256 MiB Xorg/Openbox `[GUI]` + air-gapped `[VAULT]` workstation) with SLIRP uplink and NVMe.
@@ -716,11 +724,7 @@ pub fn run_live_gui(args: &[String]) -> i32 {
         return 0;
     }
     let _persist_flag = if opts.persist { " --persist" } else { "" };
-    let mode_flag = if opts.gui { "--gui" } else { "--tabs" };
-    let cmd_line = format!(
-        "vm-alpine-desktop {mode_flag} --font-scale {}",
-        opts.font_scale
-    );
+    let cmd_line = live_gui_auto_cmd(&opts);
     if opts.dry_run {
         let qargs = live_gui_qemu_args(&opts, 0, "target/qemu-test/livegui-persist.img");
         println!("qemu-system-x86_64 {}", qargs.join(" "));
@@ -988,6 +992,10 @@ mod tests {
         assert_eq!(def.font_scale, 1);
         assert!(def.persist);
         assert!(!def.dry_run);
+        assert_eq!(
+            super::live_gui_auto_cmd(&def),
+            "vm-alpine-desktop --tabs --font-scale 1"
+        );
 
         let vnc = super::parse_live_gui_args(&[
             "--vnc".into(),
@@ -1005,6 +1013,10 @@ mod tests {
         assert!(!vnc.persist);
         assert!(!vnc.kvm);
         assert!(vnc.dry_run);
+        assert_eq!(
+            super::live_gui_auto_cmd(&vnc),
+            "vm-alpine-desktop --gui --font-scale 2"
+        );
 
         assert!(super::parse_live_gui_args(&["--font-scale".into(), "3".into()]).is_err());
         assert!(super::parse_live_gui_args(&["--bogus".into()]).is_err());

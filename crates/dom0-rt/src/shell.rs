@@ -6929,6 +6929,7 @@ impl Dom0Backend {
     /// `Ctrl+Shift+T`, `Ctrl+W`, `Ctrl+Shift+C/V`, and `Ctrl+Alt+Q` exit with NVMe flush.
     fn run_alpine_tabs_live(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
+        let _ = Self::close_shell_tabs_if_any();
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
         let (fw, fh) = if info == ERR_NOENT || info < 0 {
             DESK_BASE_FB
@@ -6965,6 +6966,12 @@ impl Dom0Backend {
             let _ = br.sync_tab_focus_and_layout()?;
             while !br.exit && sess.tm.count() > 0 {
                 br.pump_host()?;
+                if br.exit {
+                    if let Some(tm) = br.tabs {
+                        sess.tm = tm;
+                    }
+                    break;
+                }
                 let _ = br.drain_tab_actions(&mut sess)?;
                 for slot in 0..super::tabs::MAX_TABS {
                     if let Some(tab) = sess.tm.tab(slot) {
@@ -6979,13 +6986,16 @@ impl Dom0Backend {
                 }
                 sess.pump_net()?;
             }
-            let _ = hc3(Hc::DomSetFocus, 0, 0, FOCUS_DRAW_CURSOR);
             exited_info = Some((d1, d2, br.hotkeys));
             Ok(())
         })();
+        // Clean teardown: hide cursor, destroy all active tab domains, release NVMe PersistDisk
+        // slots 0/1, reset Gpu2d scanout focus/tab bar, and drain any lingering exit break keys.
+        let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let close_res = sess.close_all();
         let flushes = sess.nvme_flushes;
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        while hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID) >= 0 {}
         res?;
         close_res?;
         if let Some((d1, d2, hotkeys)) = exited_info {
@@ -7003,6 +7013,11 @@ impl Dom0Backend {
     /// with `Ctrl+Shift+D` ready for `fbDOOM` and `Ctrl+Shift+Q` returning cleanly to `dom0>`.
     fn run_alpine_gui_live(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
+        let _ = writeln!(
+            out,
+            "alpine-gui: starting Tab 1 [GUI] (256 MiB) + Tab 2 [VAULT] (64 MiB)..."
+        );
+        let _ = Self::close_shell_tabs_if_any();
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
         let (fw, fh) = if info == ERR_NOENT || info < 0 {
             DESK_BASE_FB
@@ -7042,6 +7057,12 @@ impl Dom0Backend {
             let _ = br.sync_tab_focus_and_layout()?;
             while !br.exit && sess.tm.count() > 0 {
                 br.pump_host()?;
+                if br.exit {
+                    if let Some(tm) = br.tabs {
+                        sess.tm = tm;
+                    }
+                    break;
+                }
                 let _ = br.drain_tab_actions(&mut sess)?;
                 for slot in 0..super::tabs::MAX_TABS {
                     if let Some(tab) = sess.tm.tab(slot) {
@@ -7056,13 +7077,16 @@ impl Dom0Backend {
                 }
                 sess.pump_net()?;
             }
-            let _ = hc3(Hc::DomSetFocus, 0, 0, FOCUS_DRAW_CURSOR);
             exited_info = Some((d1, d2, br.hotkeys));
             Ok(())
         })();
+        // Clean teardown: hide cursor, destroy all active tab domains, release NVMe PersistDisk
+        // slots 0/1, reset Gpu2d scanout focus/tab bar, and drain any lingering exit break keys.
+        let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
         let close_res = sess.close_all();
         let flushes = sess.nvme_flushes;
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        while hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID) >= 0 {}
         res?;
         close_res?;
         if let Some((d1, d2, hotkeys)) = exited_info {
@@ -9384,6 +9408,17 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Closes and clears any lingering interactive `SHELL_TABS` session before launching a
+    /// full-screen workstation so NVMe slots and RAM start completely clean.
+    fn close_shell_tabs_if_any() -> Result<(), CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_TABS`.
+        let prev = unsafe { (*(&raw mut SHELL_TABS)).take() };
+        if let Some(mut sess) = prev {
+            sess.close_all()?;
+        }
+        Ok(())
+    }
+
     fn shell_tab_session_mut(default_mode: super::tabs::ViewMode) -> &'static mut TabSession {
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
         let (fw, fh) = if info == ERR_NOENT || info < 0 {
@@ -10592,7 +10627,7 @@ impl TabSession {
             let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
             let need = (u64::from(slot) + 1) * NVME_SLOT_STRIDE_SECTORS;
             let dirty = hc3(Hc::DomSetDisk, u64::from(entry.dom_id), DISK_DIRTY_COUNT, 0);
-            if host_cap >= 0 && (host_cap as u64) >= need && dirty > 0 {
+            if host_cap >= 0 && (host_cap as u64) >= need && dirty > 0 && (slot as usize) < 2 {
                 if Dom0Backend::nvme_flush_domain_slot(entry.dom_id as i64, slot as usize).is_ok() {
                     self.nvme_flushes += 1;
                 }
@@ -10617,6 +10652,15 @@ impl TabSession {
         let mut first_err: Option<CmdError> = None;
         while self.tm.count() > 0 {
             if let Err(e) = self.tab_close(Some(0))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        // Release any remaining PersistDisk slots so NVMe slots 0/1 are always unlocked.
+        for slot in self.persist.iter_mut() {
+            if let Some(d) = slot.take()
+                && let Err(e) = d.close()
                 && first_err.is_none()
             {
                 first_err = Some(e);
