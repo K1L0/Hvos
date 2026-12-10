@@ -4863,6 +4863,14 @@ impl Dom0Backend {
             if let (Some(tab), Some((rect, border, visible))) =
                 (tm.tab(slot), tm.compute_viewport(slot))
             {
+                if visible {
+                    let _ = hc3(
+                        Hc::DomGpuMode,
+                        u64::from(tab.dom_id),
+                        u64::from(rect.2),
+                        u64::from(rect.3),
+                    );
+                }
                 Self::set_viewport_vis(tab.dom_id as i64, rect, border, visible)?;
             }
         }
@@ -6888,7 +6896,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Split, false);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         match sess.net.enable_uplink() {
             Ok(()) => {
                 let _ = writeln!(out, "alpine-tabs: host uplink enabled");
@@ -6903,11 +6911,17 @@ impl Dom0Backend {
         } else {
             LINUX_CMDLINE_TERM_NET_PERSIST
         };
+        let (_, _, tab_w, tab_h) = sess.tm.tabbed_rect();
+        let tab_mode = Some((tab_w, tab_h));
+        let mut exited_info = None;
         let res = (|| -> Result<(), CmdError> {
             let (_i1, d1, _p1) =
-                sess.tab_open_custom(TrustZone::Work, true, Some(cmd_work), lay.mode)?;
+                sess.tab_open_custom(TrustZone::Work, true, Some(cmd_work), tab_mode)?;
             let (_i2, d2, _p2) =
-                sess.tab_open_custom(TrustZone::Vault, true, Some(cmd_work), lay.mode)?;
+                sess.tab_open_custom(TrustZone::Vault, true, Some(cmd_work), tab_mode)?;
+            // Start focused on Tab 1 [WORK] in full-tab 1:1 mode (1264x752 on 1280x800).
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
             let mut br = HidBridge::new_tabbed(sess.tm);
             let _ = br.sync_tab_focus_and_layout()?;
             while !br.exit && sess.tm.count() > 0 {
@@ -6927,17 +6941,20 @@ impl Dom0Backend {
                 sess.pump_net()?;
             }
             let _ = hc3(Hc::DomSetFocus, 0, 0, FOCUS_DRAW_CURSOR);
-            let _ = writeln!(
-                out,
-                "alpine-tabs: exited (work=d{d1} vault=d{d2} hotkeys={})",
-                br.hotkeys
-            );
+            exited_info = Some((d1, d2, br.hotkeys));
             Ok(())
         })();
         let close_res = sess.close_all();
+        let flushes = sess.nvme_flushes;
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         res?;
         close_res?;
+        if let Some((d1, d2, hotkeys)) = exited_info {
+            let _ = writeln!(
+                out,
+                "alpine-tabs: returned to dom0> (work=d{d1} vault=d{d2} nvme_flushed={flushes} hotkeys={hotkeys})"
+            );
+        }
         Ok(())
     }
 
@@ -9915,13 +9932,15 @@ impl TabSession {
         } else {
             LINUX_CMDLINE_TERM_NET
         });
+        let (_, _, tw, th) = self.tm.tabbed_rect();
+        let eff_gpu_mode = gpu_mode.or(Some((tw, th)));
         let id = Dom0Backend::spawn_linux_guest_sized(
             zone.label(),
             disk,
             cap_mib,
             cmdline,
             None,
-            gpu_mode,
+            eff_gpu_mode,
             ALPINE_DESK_PAGES,
         )?;
         let cap_r = hc3(
@@ -10270,7 +10289,10 @@ impl HidBridge {
                 self.hotkeys += 1;
                 self.tab_close_req = true;
             }
-            KeyAction::Exit => self.exit = true,
+            KeyAction::Exit | KeyAction::QuitDesktop => {
+                self.hotkeys += 1;
+                self.exit = true;
+            }
             KeyAction::ClipCopy => {
                 self.hotkeys += 1;
                 if let Some(dom_id) = self.focused_dom_id() {

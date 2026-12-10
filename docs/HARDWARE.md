@@ -93,9 +93,10 @@ sync
    - `[nvme] ... sectors=...`
    - `[e1000e] ... mac=... link=up`
    - `dom0> ` prompt ready.
-4. On motherboards without COM1, confirm the top status bar paints immediately on the monitor without hanging, then launch the tabbed workstation (`vm-alpine-desktop --tabs`).
+4. On motherboards without COM1, confirm the top status bar paints immediately on the monitor without hanging, then launch the tabbed workstation (`vm-alpine-desktop --tabs`, press `Ctrl+Shift+Q` or `Ctrl+Alt+Q` to flush NVMe and return to `dom0>`).
 5. Run quick hardware probes from `dom0>`:
    - `smp-probe` — verify all physical cores came online.
    - `host-nvme-probe` — verify NVMe read/write/flush (`HVOS_HOST_NVME_OK`).
    - `host-e1000e-probe` — verify Intel `e1000e` MAC and link-up (`HVOS_HOST_E1000E_OK`).
-   - `sys-net-restart` — hot-restart the `sys-net` driver domain and reacquire a LAN DHCP lease without interrupting running tabs.
+   - `sys-net-test` / `sys-net-dhcp-test` — verify unprivileged `sys-net` (`CAP_NET_DRV`) packet rings and RFC 2131 DHCPv4 lease acquisition.
+   - `sys-net-restart` / `vm-alpine-desktop --sysnet-test` — hot-restart the `sys-net` driver domain and reacquire a LAN DHCP lease without interrupting running tabs.

@@ -267,6 +267,8 @@ pub enum KeyAction {
     Cycle,
     /// `Ctrl+Alt+Q`: leave the live desktop; the Q make/break never reach a guest.
     Exit,
+    /// `Ctrl+Shift+Q`: cleanly exit the tabbed desktop back to `dom0>` (never forwarded).
+    QuitDesktop,
     /// `Ctrl+Shift+C`: pull focused domain's clipboard into `dom0` global staging buffer.
     ClipCopy,
     /// `Ctrl+Shift+V`: push `dom0` global staging clipboard into focused domain (one-shot).
@@ -342,6 +344,7 @@ impl Hotkeys {
             KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DispTabNew,
             KEY_W if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabClose,
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
+            KEY_Q if self.ctrl != 0 && self.shift != 0 && self.alt == 0 => KeyAction::QuitDesktop,
             KEY_C if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipCopy,
             KEY_V if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipPaste,
             _ => return KeyAction::Forward(ev),
@@ -734,6 +737,19 @@ mod tests {
         let _ = act(&mut h, KEY_LEFTCTRL, false);
         assert_eq!(act(&mut h, KEY_Q, false), KeyAction::Swallow);
         // Ctrl is released now: Alt+Q alone is a normal key again.
+        assert!(matches!(act(&mut h, KEY_Q, true), KeyAction::Forward(_)));
+    }
+
+    #[test]
+    fn ctrl_shift_q_quits_desktop_and_swallows_release() {
+        let mut h = Hotkeys::new();
+        let _ = act(&mut h, KEY_LEFTCTRL, true);
+        let _ = act(&mut h, 42, true); // KEY_LEFTSHIFT
+        assert_eq!(act(&mut h, KEY_Q, true), KeyAction::QuitDesktop);
+        assert_eq!(act(&mut h, KEY_Q, false), KeyAction::Swallow);
+        let _ = act(&mut h, 42, false);
+        let _ = act(&mut h, KEY_LEFTCTRL, false);
+        // Plain Q after releasing modifiers is forwarded again.
         assert!(matches!(act(&mut h, KEY_Q, true), KeyAction::Forward(_)));
     }
 

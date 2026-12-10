@@ -41,8 +41,9 @@ Gates check these strings on ttyS0. dom0 cannot read guest output, so the dom0 s
 - `cargo xtask live-gui [--gtk | --vnc] [--font-scale 1|2] [--no-persist] [--no-kvm] [--build] [--dry-run]` launches QEMU (`-display gtk,gl=off` or `-vnc :0`), starts `HttpResponder` + `livegui-persist.img`, and runs `vm-alpine-desktop --persist --font-scale <N>` automatically.
 - `vm-alpine-desktop --workstation-test` verifies `600x700` `1:1` HiDPI `hvos-fbterm --scale 2` panes (`tmux`/`htop` or offline fallback) flush non-zero pixels with zero leaked frames (`HVOS_ALPINE_WORKSTATION_OK`).
 
-## Batch 28: browser-style tabbed compositor & `@dispvm` (cards 28.0–28.4)
+## Batch 28–29: browser-style tabbed compositor, `@dispvm` & `sys-net` polish (cards 28.0–29.4)
 - `TabManager` (`MAX_TABS = 4`, `ViewMode::{Tabbed, Split}`) and `FOCUS_DRAW_TABS = 8` render numbered trust-zone tab pills (`[1: WORK] [2: VAULT] ... [TAB|SPLIT] [CLIP: ...]`) in the top bar.
-- Shortcuts: `Ctrl+1..4` (`TabSelect`), `Ctrl+Tab` (`ToggleViewMode`), `Ctrl+T` (`TabNew` / `tab-open`), `Ctrl+Shift+T` (`DispTabNew` / `dispvm-open` from pre-warmed `DispVmPool`), `Ctrl+W` (`TabClose` / `tab-close`), `Ctrl+Shift+C/V` (clipboard), and `Ctrl+Alt+Q` (exit).
+- Uniform 1:1 tab resolution: `vm-alpine-desktop --tabs` defaults to `ViewMode::Tabbed` (`1264x752` on `1280x800`, `font_scale = 1` crisp `8x16` VGA font) for Tab 1 (`WORK`), Tab 2 (`VAULT`), and dynamically opened Tab 3+ (`Ctrl+T`), updating `Hc::DomGpuMode` on visible tabs when `Ctrl+Tab` toggles `Tabbed` <-> `Split`.
+- Shortcuts: `Ctrl+1..4` (`TabSelect`), `Ctrl+Tab` (`ToggleViewMode`), `Ctrl+T` (`TabNew` / `tab-open`), `Ctrl+Shift+T` (`DispTabNew` / `dispvm-open` from pre-warmed `DispVmPool`), `Ctrl+W` (`TabClose` / `tab-close`), `Ctrl+Shift+C/V` (clipboard), and `Ctrl+Shift+Q` / `Ctrl+Alt+Q` (`QuitDesktop` / `Exit`, flushing NVMe and returning cleanly to `dom0>`).
 - `vm-open-dispvm <src_dom> <src_path>` enforces `RpcPolicyTable` (`hvos.OpenInDispVM`) to open an untrusted file in a fresh ephemeral `[DISP]` tab.
-- `cargo xtask live-gui` launches `vm-alpine-desktop --tabs --font-scale 2` on `-smp 4` + NVMe; `vm-tabs-test`, `vm-tab-lifecycle-test`, `vm-dispvm-test`, and `vm-alpine-desktop --tabs-test` verify all flows under KVM.
+- `cargo xtask live-gui` launches `vm-alpine-desktop --tabs --font-scale 1` on `-smp 4` + NVMe; `vm-tabs-test`, `vm-tab-lifecycle-test`, `vm-dispvm-test`, `vm-alpine-desktop --tabs-test`, and `vm-alpine-desktop --sysnet-test` verify all flows under KVM.

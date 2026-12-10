@@ -604,7 +604,7 @@ pub struct LiveGuiOpts {
 
 pub fn parse_live_gui_args(args: &[String]) -> Result2<LiveGuiOpts, String> {
     let mut vnc = false;
-    let mut font_scale = 2u8;
+    let mut font_scale = 1u8;
     let mut persist = true;
     let mut no_kvm = false;
     let mut build = false;
@@ -742,7 +742,9 @@ pub fn run_live_gui(args: &[String]) -> i32 {
         }
     };
     let qargs = live_gui_qemu_args(&opts, _responder.port, &persist_path);
-    println!("launching live-gui ({cmd_line}); Ctrl+Alt+Q exits desktop, Ctrl-A X stops QEMU");
+    println!(
+        "launching live-gui ({cmd_line}); Ctrl+Shift+Q / Ctrl+Alt+Q returns to dom0>, Ctrl-A X stops QEMU"
+    );
     let mut child = match Command::new("qemu-system-x86_64")
         .args(&qargs)
         .stdin(Stdio::piped())
@@ -965,21 +967,21 @@ mod tests {
     fn live_gui_parses_defaults_and_flags() {
         let def = super::parse_live_gui_args(&[]).unwrap();
         assert!(!def.vnc);
-        assert_eq!(def.font_scale, 2);
+        assert_eq!(def.font_scale, 1);
         assert!(def.persist);
         assert!(!def.dry_run);
 
         let vnc = super::parse_live_gui_args(&[
             "--vnc".into(),
             "--font-scale".into(),
-            "1".into(),
+            "2".into(),
             "--no-persist".into(),
             "--no-kvm".into(),
             "--dry-run".into(),
         ])
         .unwrap();
         assert!(vnc.vnc);
-        assert_eq!(vnc.font_scale, 1);
+        assert_eq!(vnc.font_scale, 2);
         assert!(!vnc.persist);
         assert!(!vnc.kvm);
         assert!(vnc.dry_run);

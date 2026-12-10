@@ -4,29 +4,29 @@
 
 ## Preface
 
-hvOS is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 29 milestone batches (Batches 0–28) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`), and runs full Alpine Linux / `term-rootfs` containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor (`Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+W`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2 virtual switching with QEMU SLIRP WAN/TLS uplink, and bare-metal PCIe NVMe persistence.
+hvOS `v2.0.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 30 milestone batches (Batches 0–29) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs full Alpine Linux / `term-rootfs` containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor (`Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
 |                 Host Hardware / QEMU-KVM (-M q35 -smp 4)                |
-| AMD SVM (BSP+APs, HSAVE, ASIDs) | Limine FB | i8042 | NVMe / VirtIO PCI |
-+---------------------------------+-----------+-------+-------------------+
-                                  |           |       | (host_net/nvme/blk)
-+---------------------------------v-----------v-------v-------------------+
+| AMD SVM (BSP+APs, HSAVE, ASIDs) | Limine FB | i8042 | NVMe | e1000e NIC |
++---------------------------------+-----------+-------+------+------------+
+                                  |           |       |      | (host_blk/net)
++---------------------------------v-----------v-------v------v------------+
 |                   hvOS Bare-Metal Kernel (Ring 0 / Host)                |
 |  GDT/TSS/IST | Bitmap PMM | Kernel Heap | IrqSpinLock | SMP AP Queue    |
-|  DomCaps + SecAudit Ring | vPCI (00:00..00:06) | vLAPIC/IOAPIC/PIC/ACPI |
+|  DomCaps (incl. CAP_NET_DRV) + SecAudit | vPCI (00:00..06) | vLAPIC/ACPI|
 +------------------------------------+------------------------------------+
                                      | VMMCALL (Hc 0..=45)
-        +----------------------------+----------------------------+
-        |                                                         |
-+-------v-----------------------------------+     +---------------v-------+
-|         dom0 (Domain 1, 32 MiB)           |     |   domU Guests (d2+)   |
-|  hvsh Shell | NetSwitch + NetFabric       |     |  WORK / VAULT Zones   |
-|  HidBridge  | GlobalClipboard + RpcPolicy |     |  Alpine 3.21.10       |
-|  DeskLayout | PersistDisk (NVMe Slots 0-1)|     |  hvos-fbterm / clip / |
-|             | hvos_epoch= CMOS RTC Sync   |     |  hvos-filexfer        |
-+-------------------------------------------+     +-----------------------+
+     +-------------------------------+-------------------------------+
+     |                               |                               |
++----v------------------------+ +----v------------------+ +----------v----+
+|     dom0 (Domain 1, 32 MiB) | | sys-net (CAP_NET_DRV) | | domU Tabs d2+ |
+| hvsh | NetSwitch L2/L3 NAT  | | Grant-backed hvchan   | | WORK / VAULT  |
+| TabManager (1264x752 1:1)   | | SPSC RX/TX Rings      | | DEV / @dispvm |
+| HidBridge | GlobalClipboard | | RFC 2131 DhcpClient   | | Alpine 3.21   |
+| RpcPolicy | PersistDisk     | | Crash-Isolated Restart| | hvos-fbterm   |
++-----------------------------+ +-----------------------+ +---------------+
 ```
 
 ---
@@ -284,3 +284,29 @@ Every hvOS batch is verified by deterministic, zero-leak regression gates:
 ### 14.4 `hvos.OpenInDispVM` & Tabbed Workstation (`vm-alpine-desktop --tabs`)
 - `RpcPolicyTable` supports the `DOM_DISPVM` (`dispvm`) sentinel destination for service `"hvos.OpenInDispVM"` (`vm-open-dispvm <src_dom> <src_path>`), enforcing default-deny policy + `CAP_FILE_XFER` before pulling via `VirtioVsock` port `1236`, opening a fresh `[DISP]` tab, and streaming the file into `/home/user/QubesIncoming/dom<src>/<filename>`.
 - `cargo xtask live-gui` launches `vm-alpine-desktop --tabs --font-scale 2` on `-smp 4` + NVMe (`[1: WORK]` + `[2: VAULT]`), and `vm-alpine-desktop --tabs-test` verifies the full end-to-end workflow under KVM (`HVOS_ALPINE_TABS_OK`).
+
+---
+
+## Chapter 15: Compartmentalized Driver Domains (`sys-net`) & Bare-Metal PCIe Ethernet (`e1000e`)
+
+### 15.1 Isolating Physical Network I/O (`CAP_NET_DRV` & `hvchan` Packet Rings)
+In Qubes-style architectures, parsing untrusted Ethernet frames directly inside `dom0` expands the trusted computing base. Batch 29 moves host NIC ownership into an unprivileged **`sys-net`** driver domain (`crates/dom0-rt/src/sys_net.rs`, `NetVmSession`):
+- `crates/hv-abi` defines **`CAP_NET_DRV = 1 << 6`** (excluded from default `CAP_ALL = 0x3F`).
+- `Hc::HostNetIo` (`37`) in `crates/kernel/src/hypercall.rs` authorizes any domain holding `CAP_NET_DRV` (while keeping `dom0` permitted for legacy diagnostic probes); any unprivileged domain without `CAP_NET_DRV` receives `-EPERM` and emits a `SEC_AUDIT` denial entry (`cap=0x40`).
+- `sys-net` offers a 4 KiB grant page (`Hc::GrantOffer` at GPA `0x80000`) formatted as a dual-ring **`hvchan::Channel`** (Ring A: `sys-net -> dom0` RX frames + initial 6-byte NIC MAC; Ring B: `dom0 -> sys-net` TX frames). `dom0` maps this page at `FOREIGN_GPA` (`0x0200_0000`) and exchanges frames exclusively through lock-free SPSC rings without touching `HostNetIo`.
+
+### 15.2 Bare-Metal PCIe Intel `e1000e` (`8086:10D3` / `8086:100E`) Driver
+To run on physical AMD Ryzen workstations beyond QEMU's `virtio-net-pci`, `crates/kernel/src/e1000e.rs` implements a bare-metal polled Ethernet driver for Intel 82574L (`8086:10D3`) and 82540EM (`8086:100E`):
+- Scans PCI buses `0..8` (`0x0CF8`/`0x0CFC`), enables Memory Space + Bus Master in PCI Command, and maps the 128 KiB BAR0 MMIO register window uncached (`P | RW | PWT | PCD | PS | NX`) through the HHDM.
+- Resets the controller (`CTRL.RST`), masks interrupts (`IMC = 0xFFFF_FFFF`), reads the hardware MAC from `RAL0`/`RAH0`, and raises link (`CTRL.SLU | CTRL.ASDE`).
+- Allocates permanent boot-time 32-entry RX and TX DMA descriptor rings (`16 B` descriptors) with `2048 B` packet buffers (`RCTL.EN`, `TCTL.EN`).
+- `crates/kernel/src/host_net.rs` probes `e1000e` first and automatically falls back to `virtio-net-pci` when absent (`host-e1000e-probe` verifies TX/RX ARP round-trip -> `HVOS_HOST_E1000E_OK`).
+
+### 15.3 Built-In RFC 2131 DHCPv4 Client, ARP Discovery & L3 SNAT/DNAT
+Real LANs do not use QEMU SLIRP's hard-coded `10.0.2.0/24` subnet. Batch 29 adds:
+- **`DhcpClient`** (`crates/dom0-rt/src/dhcp_client.rs`): executes `DHCPDISCOVER -> DHCPOFFER -> DHCPREQUEST -> DHCPACK` over `sys-net`'s `hvchan` rings, parses Options `1` (subnet mask), `3` (router), `6` (DNS), `51` (lease time), and `54` (server ID), and resolves the upstream router's Ethernet MAC dynamically via ARP.
+- **L3 SNAT/DNAT in `NetSwitch`** (`crates/virtio-modern/src/net_gw.rs`): `configure_uplink_l3(uplink_ip, dns_ip)` rewrites outbound guest IPv4 source addresses (`10.0.2.15..18`) to `sys-net`'s leased LAN IP (recomputing IPv4 and TCP/UDP checksums), translates inbound replies back to the owning guest port, and propagates upstream DNS Option 6 into every guest's DHCP lease (`sys-net-dhcp-test` on `192.168.76.0/24` -> `HVOS_SYSNET_DHCP_OK`).
+
+### 15.4 Crash-Isolated `sys-net` Hot-Restart & Bare-Metal Ryzen Hardening
+- **`NetVmSession::restart` & `sys-net-restart`**: cleanly unmaps `FOREIGN_GPA`, destroys the active `sys-net` domain, reclaims all frames, spawns a fresh `sys-net` (`CAP_NET_DRV`), re-runs `DhcpClient` + ARP discovery, and reattaches all active `TabSession` network ports (`NetFabric::attach_sysnet`) without interrupting running `WORK` or air-gapped `VAULT` tabs (`vm-alpine-desktop --sysnet-test` -> `HVOS_SYSNET_RECOVERY_OK`, zero leaked frames).
+- **Physical AMD Ryzen Boot Hardening**: `crates/arch-x86_64/src/serial.rs` detects absent legacy COM1 UARTs (`0x3FD` floating `0xFF`) and bounds TX LSR polling so modern Ryzen (`Zen 2`–`Zen 5`) motherboards never hang at early boot, falling back to an immediate Limine framebuffer status bar in `crates/kernel/src/main.rs`. Complete bare-metal BIOS/UEFI and USB flashing (`dd` / `Rufus`) instructions live in `docs/HARDWARE.md`.
