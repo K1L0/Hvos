@@ -4,19 +4,20 @@
 
 ## Preface
 
-hvOS `v2.3.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 33 milestone batches (Batches 0–32) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]`), real playable `fbDOOM` (`freedoom1.wad`), and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor with per-tab workload profiles (`tab-open <zone> [cli|xorg|doom]`, `Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
+hvOS `v2.4.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 34 milestone batches (Batches 0–33) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]`), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor with per-tab workload profiles (`tab-open <zone> [cli|xorg|doom]`, `Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices (including `virtio-snd` PCM audio routed through a focus-isolated host Intel AC97 DMA mixer), a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
 |              Host Hardware / QEMU-KVM (-M q35 -smp 4 -m 1536M)          |
-| AMD SVM (BSP+APs, HSAVE, ASIDs) | Limine FB | i8042 | NVMe | e1000e NIC |
+| AMD SVM (BSP+APs, HSAVE, ASIDs) | Limine FB | i8042 | NVMe | e1000e|AC97|
 | + Read-Only gui-rootfs.ext4 (512 MiB virtio-blk, VIRTIO_BLK_F_RO)       |
 +---------------------------------+-----------+-------+------+------------+
-                                  |           |       |      | (host_blk/net)
+                                  |           |       |      | (host_*)
 +---------------------------------v-----------v-------v------v------------+
 |                   hvOS Bare-Metal Kernel (Ring 0 / Host)                |
 |  GDT/TSS/IST | Bitmap PMM | Kernel Heap | DOM_DEV_LOCKS | SMP_VCPU_QUEUE|
-|  DomCaps (incl. CAP_NET_DRV) + SecAudit | vPCI (00:00..07) | vLAPIC/ACPI|
+|  DomCaps (incl. CAP_NET_DRV) + SecAudit | vPCI (00:00..08) | vLAPIC/ACPI|
+|  VirtioSnd (64 KiB PCM Ring) + Focus-Gated host_audio_pump (AC97 BDL)   |
 +------------------------------------+------------------------------------+
                                      | VMMCALL (Hc 0..=46)
      +-------------------------------+-------------------------------+
@@ -383,3 +384,25 @@ Staging 152 Alpine X11/Openbox/Mesa packages (`512 MiB` `target/alpine-gui/gui-r
 
 ### 18.4 Per-Tab Workload Profiles (`tab-open <zone> [cli|xorg|doom]`)
 `crates/dom0-rt/src/tabs.rs` defines `TabProfile` (`Cli`, `Xorg`, `Doom`) with `TrustZone::default_profile()` (`GuiWork -> Xorg`, `Disposable -> Doom`, `Work | Vault | Dev -> Cli`), and `tab-open [work|vault|dev|gui|disp] [cli|xorg|doom] [--persist]` attaches `/dev/vdb` automatically for `Xorg` and `Doom`. `vm-alpine-desktop --apps-test` verifies `Tab 1 [GUI]` (`2 vCPUs`, `256 MiB`, `Xorg`, NVMe slot 0), `Tab 2 [VAULT]` (`1 vCPU`, `64 MiB`, `Cli`, air-gapped, NVMe slot 1), and `Tab 3 [DISP]` (`1 vCPU`, `64 MiB`, `Doom`, pure RAM) running concurrently under `-smp 4 -m 1536M` with `qrexec` clipboard isolation, `Ctrl+W` disposable teardown, NVMe flushes, and zero leaked frames (`HVOS_REAL_APPS_WORKSTATION_OK`).
+
+---
+
+## Chapter 19: VirtIO-Sound PCM Audio, Focus-Isolated Tab Mixing & Host AC97 Bridge
+
+### 19.1 `virtio-snd` PCI Device (`00:08.0`, `1AF4:1019`) & Transitional VirtIO 1.0 Transport
+Upstream Linux 6.12 `sound/virtio/virtio_card.c` (`virtsnd_validate`) requires `VIRTIO_F_VERSION_1` (bit 32) and `virtsnd_find_vqs` probes all four virtqueues (`control = 0`, `event = 1`, `tx = 2`, `rx = 3`):
+- **PCI Slot & `SND_ATTACH = 10`**: `Hc::DomSetDisk` op `SND_ATTACH = 10` (`crates/hv-abi/src/lib.rs`, `crates/kernel/src/hypercall.rs`) exposes PCI slot `00:08.0` (`Vendor 0x1AF4`, `Device 0x1019`, `Subsystem 0x0019` = `VIRTIO_ID_SOUND`, Class `0x040100`, `SND_GSI = 12`) as a transitional VirtIO 1.0 device carrying both `BAR0 = 0xC0E1` (32-byte I/O window `0xC0E0..=0xC0FF`) and `BAR4 = 0xFE00_C004` (`16 KiB` MMIO `CommonCfg<4>` advertising `VIRTIO_F_VERSION_1`).
+- **Device Configuration & `control` Queue (`0`)**: `VirtioSnd` (`crates/kernel/src/virtio_snd.rs`) advertises `jacks = 1`, `streams = 1`, `chmaps = 1`, `controls = 0`, and answers `VIRTIO_SND_R_JACK_INFO`, `VIRTIO_SND_R_PCM_INFO` (playback stream 0 supporting `44.1 kHz` / `48 kHz`, `S16_LE`, 1–2 channels, without `VIRTIO_SND_PCM_F_EVT_PERIOD_ELAPSED` so ALSA advances `hw_ptr` directly on `tx` completions), and `VIRTIO_SND_R_CHMAP_INFO` (stereo `FL`/`FR`) (`vm-snd-probe-test` -> `HVOS_VIRTIO_SND_PROBE_OK`, `/dev/snd/pcmC0D0p`).
+
+### 19.2 PCM Stream State Machine, `15 ms` Period Pacing & `64 KiB` TX Ring Buffer
+- **State Machine & XRUN Recovery**: `VirtioSnd::build_control_resp` implements `SET_PARAMS` -> `PREPARE` -> `START` -> `STOP` -> `RELEASE`. Crucially, `handle_pcm_ctrl` permits `Idle -> Prepared` once stream parameters are negotiated (`rate_hz != 0`) so ALSA's `PCM_STOP -> PCM_RELEASE -> PCM_PREPARE` XRUN recovery succeeds without re-sending `SET_PARAMS`.
+- **TX Ring Drain & `15 ms` TSC Pacing**: `queue 2` (`tx`) strips the 4-byte `virtio_snd_pcm_xfer` header, copies raw `S16_LE` PCM samples into a heap-allocated `64 KiB` per-domain circular ring buffer (`SND_RING_CAP = 65536`), writes back `virtio_snd_pcm_status { status: VIRTIO_SND_S_OK, latency_bytes }`, and raises `SND_GSI` (`12`). Because `aplay` pre-fills all 4 periods (`start_threshold == buffer_size`), draining all chains immediately would wrap `hw_ptr` back to `0` before Linux's `elapsed_period` workqueue runs; `VirtioSnd::tick` / `service_tx` therefore complete at most 1 period per kick/tick with `15 ms` TSC pacing (`last_tx_tsc`) wired into both BSP (`run_until_switch`) and AP (`run_ap_vcpu_parallel`) scheduler loops in `crates/kernel/src/sched.rs`.
+- **`SND_STATS = 11` & `SND_DRAIN = 12`**: allow `dom0` to inspect `SndStats` (40 B: `total_tx_bytes`, `total_tx_frames`, `nonzero_samples`, `buffered_bytes`, `state`, `rate_hz`, `channels`) and drain buffered PCM bytes (`vm-snd-pcm-test` -> `HVOS_VIRTIO_SND_PCM_GUEST_OK`, `HVOS_VIRTIO_SND_PCM_OK`).
+
+### 19.3 Bare-Metal Host Intel AC97 Driver & Focus-Isolated Tab Mixer (`SND_PUMP = 13`)
+- **Host AC97 Controller (`crates/kernel/src/host_audio.rs`)**: probes PCI buses `0..8` at boot for Intel 82801AA AC97 (`8086:2415`, or Intel HDA `8086:2668` / null-sink fallback), enables Bus Master + I/O Space, resets the mixer to `48 kHz` 16-bit stereo `0 dB`, and allocates a 32-entry Buffer Descriptor List (`BDL_ENTRIES = 32`) + `64 KiB` DMA buffer once at boot (`zero` runtime frame allocations). `xtask/src/qemu.rs` attaches `-audiodev none,id=snd0 -device AC97,audiodev=snd0` in headless CI gates and auto-selects `pa`/`alsa`/`sdl`/`none` in `live-gui`.
+- **Focus-Gated `host_audio_pump`**: invoked via `Hc::DomSetDisk` op `SND_PUMP = 13` (returning 48-byte `HostAudioStats`), `host_audio_pump` drains every domain's `VirtioSnd` ring buffer, submitting **only** the active focused domain's PCM stream to AC97 DMA while silently discarding background domains' audio (`muted_bg_bytes` / `muted_bg_samples` tracked, zero audio leakage). `gui-rootfs.ext4` stages `alsa-lib`, `alsa-utils` (`aplay`), and `/etc/asound.conf` (`defaults.pcm.card 0` + `plug -> hw:0,0`) (`vm-snd-alsa-test` -> `HVOS_VIRTIO_SND_ALSA_OK`).
+
+### 19.4 Live `fbDOOM` ALSA SFX Playback (`vm-audio-test`, Removing `-nosound`)
+- `[GUI]` and `[DISP]` domains automatically attach `SND_ATTACH` (`00:08.0`), and live compositor loops (`run_alpine_tabs_live`, `run_alpine_gui_live`) pump `SND_PUMP` for the currently focused tab on every tick.
+- `xtask/src/alpine_gui.rs` compiles a pure Linux `<sound/asound.h>` ioctl 16-channel DMX SFX mixer (`FBDOOM_ALSA_SOUND_C` / `i_sound_alsa.c`, opening `/dev/snd/pcmC0D0p` non-blocking at `48 kHz` `S16_LE` stereo) statically into `/usr/bin/fbdoom`, and `hvos_gui=doom` in `xtask/src/iso.rs` removes `-nosound` whenever `/dev/snd/pcmC0D0p` exists (`vm-audio-test` -> `HVOS_REAL_DOOM_AUDIO_ENABLED`, `HVOS_DOOM_AUDIO_OK`, `Ctrl+W` clean close, zero leaked frames).
