@@ -214,23 +214,49 @@ impl Domain {
         }
     }
 
+    /// Return the `LDR` register of `vcpu_id`, accounting for `self.active_vcpu` swaps.
+    fn vcpu_ldr(&self, vcpu_id: u32) -> u32 {
+        if vcpu_id == self.active_vcpu {
+            self.vlapic.ldr
+        } else if vcpu_id == 0 {
+            self.ap_vcpus[(self.active_vcpu - 1) as usize].vlapic.ldr
+        } else {
+            self.ap_vcpus[(vcpu_id - 1) as usize].vlapic.ldr
+        }
+    }
+
+    /// Latch `vec` into `target`'s vLAPIC IRR and wake it, accounting for `self.active_vcpu`.
+    fn set_vcpu_irr(&mut self, target: u32, vec: u8) {
+        if target == self.active_vcpu {
+            self.vlapic.set_irr(vec);
+            self.halted = false;
+        } else if target == 0 {
+            let parked = &mut self.ap_vcpus[(self.active_vcpu - 1) as usize];
+            parked.vlapic.set_irr(vec);
+            parked.halted = false;
+        } else {
+            let ap = &mut self.ap_vcpus[(target - 1) as usize];
+            ap.vlapic.set_irr(vec);
+            ap.halted = false;
+            ap.irq_pending
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Route IOAPIC `gsi` to the target vCPU programmed in its redirection table entry
     /// (supporting both physical and flat-logical destination modes, card 31.2).
     pub fn raise_gsi(&mut self, hhdm: u64, gsi: u8) {
         let Some((vec, dest, dest_logical)) = self.ioapic.route_gsi_target(gsi) else {
             return;
         };
-        let target = if self.nr_vcpus <= 1 {
-            0
-        } else if dest_logical {
+        if self.nr_vcpus <= 1 {
+            self.raise_virq(vec);
+            return;
+        }
+        let target = if dest_logical {
             let mut chosen = 0u32;
             for v in 0..self.nr_vcpus {
-                let ldr = if v == 0 {
-                    self.vlapic.ldr
-                } else {
-                    self.ap_vcpus[(v - 1) as usize].vlapic.ldr
-                };
-                let bits = (ldr >> 24) as u8;
+                let bits = (self.vcpu_ldr(v) >> 24) as u8;
                 let hit = if bits != 0 {
                     (bits & dest) != 0
                 } else {
@@ -247,27 +273,19 @@ impl Domain {
         } else {
             0
         };
+        self.set_vcpu_irr(target, vec);
         if target == 0 {
-            if self.nr_vcpus <= 1 {
-                self.raise_virq(vec);
-            } else {
-                self.vlapic.set_irr(vec);
-                self.halted = false;
-                if self
-                    .ap_running_count
-                    .load(core::sync::atomic::Ordering::Relaxed)
-                    > 0
-                {
-                    crate::smp::kick_host_apic(hhdm, self.last_apic_id);
-                }
+            if self
+                .ap_running_count
+                .load(core::sync::atomic::Ordering::Relaxed)
+                > 0
+            {
+                crate::smp::kick_host_apic(hhdm, self.last_apic_id);
             }
         } else {
-            let ap = &mut self.ap_vcpus[(target - 1) as usize];
-            ap.vlapic.set_irr(vec);
-            ap.halted = false;
-            ap.irq_pending
-                .store(true, core::sync::atomic::Ordering::Release);
-            let host_apic = ap.host_apic_id.load(core::sync::atomic::Ordering::Acquire);
+            let host_apic = self.ap_vcpus[(target - 1) as usize]
+                .host_apic_id
+                .load(core::sync::atomic::Ordering::Acquire);
             if host_apic != u32::MAX {
                 crate::smp::kick_host_apic(hhdm, host_apic);
             }
@@ -542,13 +560,7 @@ impl Domain {
     pub fn deliver_ipi_from(&mut self, src: u32, req: vlapic::IpiRequest) {
         let nr = self.nr_vcpus;
         for target in 0..nr {
-            let target_ldr = if target == self.active_vcpu {
-                self.vlapic.ldr
-            } else if target == 0 {
-                self.ap_vcpus[(self.active_vcpu - 1) as usize].vlapic.ldr
-            } else {
-                self.ap_vcpus[(target - 1) as usize].vlapic.ldr
-            };
+            let target_ldr = self.vcpu_ldr(target);
             let matched = match req.shorthand {
                 vlapic::SHORTHAND_NONE => {
                     if req.dest_logical {
@@ -601,21 +613,7 @@ impl Domain {
                     ap.halted = false;
                 }
                 vlapic::DELIVERY_FIXED => {
-                    // Map `target` to its live slot (accounting for `swap_active_vcpu`).
-                    if target == self.active_vcpu {
-                        self.vlapic.set_irr(req.vector);
-                        self.halted = false;
-                    } else if target == 0 {
-                        let parked = &mut self.ap_vcpus[(self.active_vcpu - 1) as usize];
-                        parked.vlapic.set_irr(req.vector);
-                        parked.halted = false;
-                    } else {
-                        let ap = &mut self.ap_vcpus[(target - 1) as usize];
-                        ap.vlapic.set_irr(req.vector);
-                        ap.halted = false;
-                        ap.irq_pending
-                            .store(true, core::sync::atomic::Ordering::Release);
-                    }
+                    self.set_vcpu_irr(target, req.vector);
                 }
                 _ => {}
             }

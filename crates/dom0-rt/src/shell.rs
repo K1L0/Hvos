@@ -7332,7 +7332,7 @@ impl Dom0Backend {
             while (!Self::is_dying(d_gui as i64)?
                 || !Self::is_dying(d_vault as i64)?
                 || !Self::is_dying(d_doom as i64)?)
-                && rounds < 2500
+                && rounds < 5000
             {
                 let _ = Self::run_smp_dual_round([d_gui as i64, d_vault as i64])?;
                 if !Self::is_dying(d_doom as i64)? {
@@ -7511,7 +7511,7 @@ impl Dom0Backend {
             while (!Self::is_dying(d_gui as i64)?
                 || !Self::is_dying(d_vault as i64)?
                 || !Self::is_dying(d_doom as i64)?)
-                && rounds < 2500
+                && rounds < 5000
             {
                 let _ = Self::run_smp_dual_round([d_gui as i64, d_vault as i64])?;
                 if !Self::is_dying(d_doom as i64)? {
@@ -9456,7 +9456,7 @@ impl Dom0Backend {
             let mut gui_done = false;
             let mut vault_done = false;
             let mut dx_sign = 1i8;
-            while !(gui_done && vault_done) && slices < 1800 {
+            while !(gui_done && vault_done) && slices < 3600 {
                 if !gui_done {
                     if Self::is_dying(d_gui as i64)? {
                         gui_done = true;

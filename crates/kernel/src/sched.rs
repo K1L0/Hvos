@@ -350,7 +350,7 @@ const COM1_GSI: u8 = 4;
 
 /// Deliver `d.pending_virq` before `VMRUN`: inject through EVENT_INJ when the guest can take
 /// an interrupt now, otherwise arm `V_IRQ` + the VINTR intercept so it exits at `sti`.
-pub(crate) fn prepare_virq(d: &mut Domain) {
+pub(crate) fn prepare_virq(hhdm: u64, d: &mut Domain) {
     use svm_defs::*;
     if d.pending_virq.is_none() && !d.virq_backlog.is_empty() {
         d.pending_virq = Some(d.virq_backlog.remove(0));
@@ -374,40 +374,10 @@ pub(crate) fn prepare_virq(d: &mut Domain) {
         if d.uart.irq_pending() {
             if d.nr_vcpus <= 1 {
                 d.pending_virq = Some(d.ioapic.route_gsi(COM1_GSI).unwrap_or(COM1_LEGACY_VECTOR));
-            } else if let Some((vec, dest, dest_logical)) = d.ioapic.route_gsi_target(COM1_GSI) {
-                let target_is_bsp = if dest_logical {
-                    let bits = (d.vlapic.ldr >> 24) as u8;
-                    if bits != 0 {
-                        (bits & dest) != 0
-                    } else {
-                        (dest & 1) != 0
-                    }
-                } else {
-                    dest == 0 || (dest as u32) >= d.nr_vcpus
-                };
-                if target_is_bsp {
+            } else if d.ioapic.route_gsi(COM1_GSI).is_some() {
+                d.raise_gsi(hhdm, COM1_GSI);
+                if let Some(vec) = d.vlapic.pop_irr() {
                     d.pending_virq = Some(vec);
-                } else {
-                    let ap_idx = if dest_logical {
-                        (1..d.nr_vcpus)
-                            .find(|&v| {
-                                let bits = (d.ap_vcpus[(v - 1) as usize].vlapic.ldr >> 24) as u8;
-                                if bits != 0 {
-                                    (bits & dest) != 0
-                                } else {
-                                    ((1u8 << v) & dest) != 0
-                                }
-                            })
-                            .map(|v| (v - 1) as usize)
-                            .unwrap_or(0)
-                    } else {
-                        (dest - 1) as usize
-                    };
-                    let ap = &mut d.ap_vcpus[ap_idx];
-                    ap.vlapic.set_irr(vec);
-                    ap.halted = false;
-                    ap.irq_pending
-                        .store(true, core::sync::atomic::Ordering::Release);
                 }
             } else {
                 d.pending_virq = Some(COM1_LEGACY_VECTOR);
@@ -520,7 +490,7 @@ fn handle_xsetbv(d: &mut Domain) -> Outcome {
 
 fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
     loop {
-        prepare_virq(d);
+        prepare_virq(hhdm, d);
         let (asid, tlb_ctl) = crate::smp::prepare_asid(d);
         {
             let mut v = d.vcpu.view();

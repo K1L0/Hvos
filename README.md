@@ -1,6 +1,6 @@
 # hvOS
 
-A bare-metal x86_64 AMD SVM (AMD-V + NPT) hypervisor written in Rust (`v2.1.0`), featuring SMP multi-core execution (`INIT-SIPI-SIPI`, per-CPU `HSAVE`/ASIDs), an unprivileged crash-isolated **`sys-net`** driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings + RFC 2131 DHCPv4 + bare-metal PCIe Intel **`e1000e`**), Qubes-style zero-trust compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style tabbed compositor (`1264x752` 1:1 `Tabbed` / `Split`, `256 MiB` `[GUI]` Xorg/Openbox tabs, `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+Shift+Q`), bare-metal PCIe NVMe storage, and full Alpine Linux containers.
+A bare-metal x86_64 AMD SVM (AMD-V + NPT) hypervisor written in Rust (`v2.2.0`), featuring SMP multi-core execution (`INIT-SIPI-SIPI`, per-CPU `HSAVE`/ASIDs), multi-vCPU guest SMP (`nproc == 2` via virtual LAPIC `ICR` + dynamic ACPI MADT + parallel AP scheduling), an unprivileged crash-isolated **`sys-net`** driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings + RFC 2131 DHCPv4 + bare-metal PCIe Intel **`e1000e`**), Qubes-style zero-trust compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style tabbed compositor (`1264x752` 1:1 `Tabbed` / `Split`, `2-vCPU` `256 MiB` `[GUI]` Xorg/Openbox tabs, `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+Shift+Q`), bare-metal PCIe NVMe storage, and full Alpine Linux containers.
 
 ## 60-Second Quickstart
 
@@ -19,15 +19,15 @@ cargo xtask live-gui --gui
 # 3. Boot the interactive dom0> serial shell under QEMU/KVM
 cargo xtask dom0-shell
 
-# 4. Run the full multi-tab GUI workstation gate ([GUI] Openbox + [VAULT] + [DISP] fbDOOM)
-bash scripts/gate-30.3.sh
+# 4. Run the multi-vCPU tabbed GUI workstation gate (2-vCPU [GUI] Openbox + [VAULT] + [DISP] fbDOOM)
+bash scripts/gate-31.3.sh
 ```
 
 ## Documentation
 
-- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`live-gui`, `dom0-shell`, `test-qemu`), desktop/tab/clipboard hotkeys (`Ctrl+Shift+D`, `Ctrl+Shift+Q`), and complete `dom0>` command reference (`tab-open gui`, `doom-tab`, `vm-gui-profile-test`, `vm-alpine-xorg-test`, `vm-doom-test`, `vm-alpine-desktop --gui` / `--gui-test`, `sys-net-*`).
+- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`live-gui`, `dom0-shell`, `test-qemu`), desktop/tab/clipboard hotkeys (`Ctrl+Shift+D`, `Ctrl+Shift+Q`), and complete `dom0>` command reference (`tab-open gui`, `doom-tab`, `vm-madt-smp-test`, `vm-guest-ipi-test`, `vm-alpine-smp-test`, `vm-alpine-desktop --gui` / `--smp-test`, `sys-net-*`).
 - **[Bare-Metal AMD Ryzen Hardware Guide](docs/HARDWARE.md)** — `Zen 2`–`Zen 5` BIOS/UEFI settings (`SVM Mode`, `IOMMU`), supported physical hardware (`NVMe`, `Intel e1000e`, headless COM1 fallback), and USB flash imaging (`dd` / `Rufus`).
-- **[Architecture Book](docs/BOOK.md)** — 16-chapter technical deep dive covering boot, AMD SVM, VirtIO, Alpine containers, HiDPI compositor, SMP bring-up, bare-metal NVMe storage, Qubes-style zero-trust isolation, tabbed microVMs (`@dispvm`), compartmentalized `sys-net`/`e1000e`, and graphical `Xorg`/`Openbox` + `fbDOOM` microVMs.
+- **[Architecture Book](docs/BOOK.md)** — 17-chapter technical deep dive covering boot, AMD SVM, VirtIO, Alpine containers, HiDPI compositor, SMP bring-up, bare-metal NVMe storage, Qubes-style zero-trust isolation, tabbed microVMs (`@dispvm`), compartmentalized `sys-net`/`e1000e`, graphical `Xorg`/`Openbox` + `fbDOOM` microVMs, and multi-vCPU guest SMP.
 - **[v1.0.0 Release Guide](docs/RELEASE_v1.0.0.md)** — architecture, capabilities, verified KVM gate coverage, and bare-metal boundaries.
-- **[Project Progress](docs/PROGRESS.md)** — batch-by-batch milestone log and gate results (Batches 0–30).
+- **[Project Progress](docs/PROGRESS.md)** — batch-by-batch milestone log and gate results (Batches 0–31).
 - **[Hypervisor ABI](docs/ABI.md)** — hypercalls, structs, and memory layouts.

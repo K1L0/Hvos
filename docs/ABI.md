@@ -50,6 +50,7 @@ Offsets below are bytes; buffers in calls are guest-physical addresses, never ho
 | EventBindReq | 8 | peer_domid 0:u32, vector 4:u8, _pad 5:[u8;3] |
 | DomBuild | 32 | domid 0:u32, kind 4:u32, src_gpa 8:u64, src_len 16:u64, load_gpa 24:u64 |
 | LinuxLoadReq | 72 | dom_id 0:u32, disk_cap_mib 4:u32, bzimage_gpa 8:u64, bzimage_len 16:u64, initrd_gpa 24:u64, initrd_len 32:u64, cmdline_gpa 40:u64, cmdline_len 48:u64, disk_gpa 56:u64, disk_len 64:u64 |
+| VcpuInfo | 32 | vcpu_id 0:u32, apic_id 4:u32, state 8:u32, nr_vcpus 12:u32, vmcb_pa 16:u64, rip 24:u64 |
 
 ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
 Padding must be initialized before copying a structure to a guest.
@@ -227,3 +228,4 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
   - `VCPU_OP_READ_MADT = 2`: copies the guest's ACPI MADT from GPA `0xE0200` (`ACPI_BASE_GPA + MADT_OFF`) into `dom0` GPA `rdx` (up to `r10` bytes) and returns the MADT byte length.
 - `Hc::DomUnpause` (`rsi = vcpu_id`) and `Hc::DomSmpRun` (`rdx = vcpu_id`) validate `vcpu_id < nr_vcpus` (default `0` for BSP; returns `Busy` for `WAIT_SIPI` APs until SIPI bring-up in 31.1).
 - Guest ACPI MADT (`linux_boot::acpi::build_tables_for_vcpus`) emits `N` enabled `Processor Local APIC` entries (`type = 0`, `len = 8`, `acpi_id = 0..N-1`, `apic_id = 0..N-1`, `flags = 1`). `dom0` staging page `0x0181_4000` holds `VcpuInfo` (`+0x000`) and MADT read-back (`+0x100`).
+- Virtual LAPIC IPI & SMP (cards 31.1–31.3): xAPIC `ICR_LOW`/`ICR_HIGH` (`0x300`/`0x310`), `LDR`/`DFR` (`0x0D0`/`0x0E0`), and x2APIC `MSR 0x830` intercept `DELIVERY_INIT`, `DELIVERY_STARTUP` (waking `WAIT_SIPI -> RUNNABLE` at `(VV<<8):0`), and `DELIVERY_FIXED` (physical and flat-logical destinations, injecting via `VMCB.EVENTINJ`). `TrustZone::GuiWork` (`[GUI]`) defaults to `vcpus = 2` (`256 MiB` RAM).

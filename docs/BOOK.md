@@ -4,7 +4,7 @@
 
 ## Preface
 
-hvOS `v2.1.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 31 milestone batches (Batches 0–30) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs full Alpine Linux, `Xorg`/`Openbox` (`256 MiB` `[GUI]`), `fbDOOM`, and `term-rootfs` containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor (`Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
+hvOS `v2.2.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 32 milestone batches (Batches 0–31) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), `Xorg`/`Openbox` (`2 vCPUs`, `256 MiB` `[GUI]`), `fbDOOM`, and `term-rootfs` containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor (`Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
@@ -14,16 +14,16 @@ hvOS `v2.1.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no
                                   |           |       |      | (host_blk/net)
 +---------------------------------v-----------v-------v------v------------+
 |                   hvOS Bare-Metal Kernel (Ring 0 / Host)                |
-|  GDT/TSS/IST | Bitmap PMM | Kernel Heap | IrqSpinLock | SMP AP Queue    |
+|  GDT/TSS/IST | Bitmap PMM | Kernel Heap | DOM_DEV_LOCKS | SMP_VCPU_QUEUE|
 |  DomCaps (incl. CAP_NET_DRV) + SecAudit | vPCI (00:00..06) | vLAPIC/ACPI|
 +------------------------------------+------------------------------------+
-                                     | VMMCALL (Hc 0..=45)
+                                     | VMMCALL (Hc 0..=46)
      +-------------------------------+-------------------------------+
      |                               |                               |
 +----v------------------------+ +----v------------------+ +----------v----+
 |     dom0 (Domain 1, 32 MiB) | | sys-net (CAP_NET_DRV) | | domU Tabs d2+ |
-| hvsh | NetSwitch L2/L3 NAT  | | Grant-backed hvchan   | | GUI (256 MiB) |
-| TabManager (1264x752 1:1)   | | SPSC RX/TX Rings      | | Xorg/Openbox  |
+| hvsh | NetSwitch L2/L3 NAT  | | Grant-backed hvchan   | | GUI (2vCPU,   |
+| TabManager (1264x752 1:1)   | | SPSC RX/TX Rings      | |   256 MiB)    |
 | HidBridge | GlobalClipboard | | RFC 2131 DhcpClient   | | VAULT (64 MiB)|
 | RpcPolicy | PersistDisk     | | Crash-Isolated Restart| | DISP / fbDOOM |
 +-----------------------------+ +-----------------------+ +---------------+
@@ -106,6 +106,7 @@ Guests invoke hypercalls via `VMMCALL` at CPL 0 (`RAX` = number; `RDI, RSI, RDX,
 | `36..=37` | `DomNetIo`, `HostNetIo` | `dom0` | Guest `virtio-net` & host SLIRP NIC |
 | `38..=39` | `HostBlkIo`, `DomSetDisk` | `dom0` | Host `virtio-blk` & persistent disk slots |
 | `40` | `DomGpuMode` | `dom0` | Per-domain `virtio-gpu` scanout size |
+| `41..=46` | `SmpInfo`, `DomSmpRun`, `DomSetCaps`, `DomClipboard`, `DomFileXfer`, `DomSetVcpus` | `dom0` | Host SMP info, AP scheduling, caps/audit, clipboard/qrexec, guest vCPU table |
 
 ### 3.3 Grant Tables (`hvchan`) & Event Channels
 - `GrantOffer(gpa, flags)` publishes a 4 KiB page; `GrantMap` maps it into another domain's NPT outside its RAM (`FOREIGN_GPA`), tracked in `allocs` and reclaimed (`grant::reclaim_tables`) on unmap/destroy.
@@ -335,3 +336,26 @@ Full X11 desktop stacks (`Xorg` + `Openbox` + `PCManFM` + `Dillo`) require more 
 ### 16.4 Full Multi-Tab GUI Workstation (`vm-alpine-desktop --gui` & `--gui-test`)
 - `vm-alpine-desktop --gui` boots `Tab 1 [GUI]` (`256 MiB`, Openbox X11, NVMe slot 0) and `Tab 2 [VAULT]` (`64 MiB`, air-gapped, NVMe slot 1) in `ViewMode::Tabbed` at `1264x752`, with `Ctrl+Shift+D` ready for `fbDOOM` and `Ctrl+Shift+Q` returning cleanly to `dom0>`.
 - `vm-alpine-desktop --gui-test` verifies all three tabs (`[GUI]`, `[VAULT]`, `[DISP]`/`fbDOOM`) concurrently on `-smp 4 -m 1536M` + NVMe: `Ctrl+1..3` + `Ctrl+Tab` switching, `Ctrl+Shift+C/V` clipboard paste into `[GUI]`, `[VAULT]` air-gap enforcement, `Ctrl+W` zero-NVMe disposable teardown, NVMe dirty-sector flushes on `GUI` and `VAULT`, and zero leaked frames (`HVOS_ALPINE_GUI_WORKSTATION_OK`).
+
+---
+
+## Chapter 17: Multi-vCPU Guest SMP (`INIT-SIPI-SIPI`, Dynamic ACPI MADT & Parallel Host Scheduling)
+
+### 17.1 Per-Domain vCPU Table (`MAX_VCPUS_PER_DOM = 4` & `Hc::DomSetVcpus = 46`)
+Earlier batches gave every guest domain a single `SvmVcpu` (`vcpu 0`). Batch 31 extends `crates/kernel/src/domain.rs` and `crates/hv-abi/src/lib.rs` to support up to `4` vCPUs per domain:
+- **`ApVcpu` & `VcpuState`**: `vcpu 0` (BSP) starts in `VcpuState::Runnable`, while secondary vCPUs (`vcpu 1..N-1`) are allocated as `ApVcpu` structs in `Domain::ap_vcpus`, each owning a dedicated 4 KiB `VMCB` frame (plus host-save/IOPM/MSRPM frames tracked in `Domain::allocs` and freed by `Domain::destroy`), `Vlapic`, `GuestMsrs` (`IA32_APIC_BASE = 0xFEE0_0800` with BSP bit cleared), and XSAVE/FXSAVE area, initialized in `VcpuState::WaitSipi`.
+- **`Hc::DomSetVcpus = 46`**: `VCPU_OP_SET_COUNT` (`0`) configures `1..=4` vCPUs on a non-running domain; `VCPU_OP_QUERY` (`1`) returns `VcpuInfo` (32 B: `vcpu_id`, `apic_id`, `state`, `nr_vcpus`, `vmcb_pa`, `rip`); `VCPU_OP_READ_MADT` (`2`) reads back the guest's ACPI MADT (`0xE0200`) for verification (`vm-madt-smp-test` -> `HVOS_GUEST_MADT_SMP_OK`).
+
+### 17.2 Dynamic Guest ACPI MADT & Per-vCPU `CPUID`
+- `linux_boot::acpi::build_tables_for_vcpus` (`crates/linux-boot/src/acpi.rs`) emits `N` enabled `Processor Local APIC` entries (`type = 0`, `len = 8`, `acpi_id = 0..N-1`, `apic_id = 0..N-1`, `flags = 1`) in the guest ACPI MADT (`APIC`) with recomputed checksum.
+- `crates/kernel/src/cpuid.rs` populates Leaf `0x1` (`EBX[31:24]` = `vcpu_id`, `EBX[23:16]` = `nr_vcpus`, `EDX[28]` = `HTT`), masks x2APIC (`ECX[21]`) and `TopoExt`, zeroes Leaf `0x0B`, and sets AMD Leaf `0x8000_0008` `ECX[7:0] = nr_vcpus - 1` so Linux discovers `N` symmetric CPUs from ACPI MADT + CPUID.
+
+### 17.3 Virtual LAPIC `ICR` Emulation (`INIT-SIPI-SIPI` & Fixed IPIs)
+`crates/vlapic/src/lib.rs` and `crates/kernel/src/domain.rs` (`deliver_ipi` / `deliver_ipi_from`) emulate guest-to-guest AP bring-up and inter-processor interrupts across both xAPIC MMIO (`0xFEE0_0300`/`0xFEE0_0310`) and x2APIC MSR `0x830`:
+- **`DELIVERY_INIT` (`0b101`)**: resets target AP's VMCB to real-mode `WAIT_SIPI` state.
+- **`DELIVERY_STARTUP` (`0b110`, vector `VV`)**: sets target AP's `CS.selector = VV << 8`, `CS.base = (VV as u64) << 12`, `RIP = 0`, `RFLAGS = 0x2`, `CR0 = 0x6000_0010` (`EFER = 0x1000` keeping `SVME` set), and transitions `WAIT_SIPI -> RUNNABLE`.
+- **`DELIVERY_FIXED` (`0b000`)**: supports physical and flat-logical (`LDR`/`DFR`) destinations as well as self/all-excluding-self shorthands, latching `vector` into target `vlapic.irr` (`pop_irr` -> `VMCB.EVENTINJ` on `VMRUN` when `RFLAGS.IF == 1`) and kicking the host core (`vm-guest-ipi-test` -> `HVOS_GUEST_IPI_OK`).
+
+### 17.4 Parallel Physical-AP Scheduling & `2-vCPU` `[GUI]` Tabs
+- Under `-smp >= 2`, `sched::run_to_end` dispatches runnable `ApVcpu`s onto spare physical host APs via `SMP_VCPU_QUEUE` (`run_ap_vcpu_parallel` in `crates/kernel/src/sched.rs`), while `DOM_DEV_LOCKS` (`lock_dev`) serializes shared `uart`/`virtio`/`pci`/`ioapic`/`pit`/`pic` accesses and `Ioapic::route_gsi_target` + `Domain::raise_gsi` route device interrupts to the programmed destination vCPU (`CONFIG_SMP=y` Linux boots cleanly with `nproc == 2` in `vm-alpine-smp-test` -> `HVOS_LINUX_SMP_OK nproc=2`).
+- `TrustZone::GuiWork` (`[GUI]`) defaults to `guest_vcpus = 2` (`256 MiB` RAM) in `crates/dom0-rt/src/tabs.rs`, and `vm-alpine-desktop --smp-test` under `-smp 4 -m 1536M` verifies concurrent `2-vCPU` `[GUI]` Openbox (`nproc == 2`), `1-vCPU` air-gapped `[VAULT]`, and `1-vCPU` `[DISP]` `fbDOOM` with NVMe persistence and zero leaked frames (`HVOS_GUI_SMP_WORKSTATION_OK`).
