@@ -1,31 +1,32 @@
 # hvOS
 
-A bare-metal x86_64 AMD SVM (AMD-V + NPT) hypervisor written in Rust (`v2.0.0`), featuring SMP multi-core execution (`INIT-SIPI-SIPI`, per-CPU `HSAVE`/ASIDs), an unprivileged crash-isolated **`sys-net`** driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings + RFC 2131 DHCPv4 + bare-metal PCIe Intel **`e1000e`**), Qubes-style zero-trust compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style tabbed compositor (`1264x752` 1:1 `Tabbed` / `Split`, `@dispvm`, `Ctrl+Shift+Q`), bare-metal PCIe NVMe storage, and full Alpine Linux containers.
+A bare-metal x86_64 AMD SVM (AMD-V + NPT) hypervisor written in Rust (`v2.1.0`), featuring SMP multi-core execution (`INIT-SIPI-SIPI`, per-CPU `HSAVE`/ASIDs), an unprivileged crash-isolated **`sys-net`** driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings + RFC 2131 DHCPv4 + bare-metal PCIe Intel **`e1000e`**), Qubes-style zero-trust compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style tabbed compositor (`1264x752` 1:1 `Tabbed` / `Split`, `256 MiB` `[GUI]` Xorg/Openbox tabs, `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+Shift+Q`), bare-metal PCIe NVMe storage, and full Alpine Linux containers.
 
 ## 60-Second Quickstart
 
 **Prerequisites:** Linux with `/dev/kvm` (AMD-V), `qemu-system-x86_64`, `xorriso`, `mke2fs`/`debugfs`, `openssl`, `gcc`, and Rust `nightly` (`rustup target add x86_64-unknown-none`).
 
 ```bash
-# 1. Build guest Linux & Alpine rootfs images (cached after first run)
+# 1. Build guest Linux, Alpine, and optional Xorg/Openbox GUI rootfs images
 cargo xtask build-linux-guest
 cargo xtask build-alpine-guest
+cargo xtask build-alpine-gui
 
-# 2. Launch the interactive tabbed Alpine workstation (GTK by default, or --vnc)
+# 2. Launch the interactive tabbed Alpine workstation (GTK by default, or --vnc; -m 1536M)
 cargo xtask live-gui
 
 # 3. Boot the interactive dom0> serial shell under QEMU/KVM
 cargo xtask dom0-shell
 
-# 4. Run the end-to-end crash-isolated sys-net + e1000e + NVMe resilience gate
-bash scripts/gate-29.3.sh
+# 4. Run the full multi-tab GUI workstation gate ([GUI] Openbox + [VAULT] + [DISP] fbDOOM)
+bash scripts/gate-30.3.sh
 ```
 
 ## Documentation
 
-- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`live-gui`, `dom0-shell`, `test-qemu`), desktop/tab/clipboard hotkeys (`Ctrl+Shift+Q`), and complete `dom0>` command reference (`sys-net-test`, `host-e1000e-probe`, `sys-net-dhcp-test`, `sys-net-restart`, `vm-alpine-desktop --sysnet-test`).
+- **[Operator & Developer Usage Guide](docs/USAGE.md)** — prerequisites, ISO building, QEMU modes (`live-gui`, `dom0-shell`, `test-qemu`), desktop/tab/clipboard hotkeys (`Ctrl+Shift+D`, `Ctrl+Shift+Q`), and complete `dom0>` command reference (`tab-open gui`, `doom-tab`, `vm-gui-profile-test`, `vm-alpine-xorg-test`, `vm-doom-test`, `vm-alpine-desktop --gui` / `--gui-test`, `sys-net-*`).
 - **[Bare-Metal AMD Ryzen Hardware Guide](docs/HARDWARE.md)** — `Zen 2`–`Zen 5` BIOS/UEFI settings (`SVM Mode`, `IOMMU`), supported physical hardware (`NVMe`, `Intel e1000e`, headless COM1 fallback), and USB flash imaging (`dd` / `Rufus`).
-- **[Architecture Book](docs/BOOK.md)** — 15-chapter technical deep dive covering boot, AMD SVM, VirtIO, Alpine containers, HiDPI compositor, SMP bring-up, bare-metal NVMe storage, Qubes-style zero-trust isolation, tabbed microVMs (`@dispvm`), and compartmentalized `sys-net` / `e1000e` networking.
+- **[Architecture Book](docs/BOOK.md)** — 16-chapter technical deep dive covering boot, AMD SVM, VirtIO, Alpine containers, HiDPI compositor, SMP bring-up, bare-metal NVMe storage, Qubes-style zero-trust isolation, tabbed microVMs (`@dispvm`), compartmentalized `sys-net`/`e1000e`, and graphical `Xorg`/`Openbox` + `fbDOOM` microVMs.
 - **[v1.0.0 Release Guide](docs/RELEASE_v1.0.0.md)** — architecture, capabilities, verified KVM gate coverage, and bare-metal boundaries.
-- **[Project Progress](docs/PROGRESS.md)** — batch-by-batch milestone log and gate results (Batches 0–29).
+- **[Project Progress](docs/PROGRESS.md)** — batch-by-batch milestone log and gate results (Batches 0–30).
 - **[Hypervisor ABI](docs/ABI.md)** — hypercalls, structs, and memory layouts.

@@ -4,11 +4,11 @@
 
 ## Preface
 
-hvOS `v2.0.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 30 milestone batches (Batches 0–29) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs full Alpine Linux / `term-rootfs` containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor (`Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
+hvOS `v2.1.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 31 milestone batches (Batches 0–30) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs full Alpine Linux, `Xorg`/`Openbox` (`256 MiB` `[GUI]`), `fbDOOM`, and `term-rootfs` containers concurrently across physical cores with Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor (`Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices, a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
-|                 Host Hardware / QEMU-KVM (-M q35 -smp 4)                |
+|              Host Hardware / QEMU-KVM (-M q35 -smp 4 -m 1536M)          |
 | AMD SVM (BSP+APs, HSAVE, ASIDs) | Limine FB | i8042 | NVMe | e1000e NIC |
 +---------------------------------+-----------+-------+------+------------+
                                   |           |       |      | (host_blk/net)
@@ -22,10 +22,10 @@ hvOS `v2.0.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no
      |                               |                               |
 +----v------------------------+ +----v------------------+ +----------v----+
 |     dom0 (Domain 1, 32 MiB) | | sys-net (CAP_NET_DRV) | | domU Tabs d2+ |
-| hvsh | NetSwitch L2/L3 NAT  | | Grant-backed hvchan   | | WORK / VAULT  |
-| TabManager (1264x752 1:1)   | | SPSC RX/TX Rings      | | DEV / @dispvm |
-| HidBridge | GlobalClipboard | | RFC 2131 DhcpClient   | | Alpine 3.21   |
-| RpcPolicy | PersistDisk     | | Crash-Isolated Restart| | hvos-fbterm   |
+| hvsh | NetSwitch L2/L3 NAT  | | Grant-backed hvchan   | | GUI (256 MiB) |
+| TabManager (1264x752 1:1)   | | SPSC RX/TX Rings      | | Xorg/Openbox  |
+| HidBridge | GlobalClipboard | | RFC 2131 DhcpClient   | | VAULT (64 MiB)|
+| RpcPolicy | PersistDisk     | | Crash-Isolated Restart| | DISP / fbDOOM |
 +-----------------------------+ +-----------------------+ +---------------+
 ```
 
@@ -310,3 +310,28 @@ Real LANs do not use QEMU SLIRP's hard-coded `10.0.2.0/24` subnet. Batch 29 adds
 ### 15.4 Crash-Isolated `sys-net` Hot-Restart & Bare-Metal Ryzen Hardening
 - **`NetVmSession::restart` & `sys-net-restart`**: cleanly unmaps `FOREIGN_GPA`, destroys the active `sys-net` domain, reclaims all frames, spawns a fresh `sys-net` (`CAP_NET_DRV`), re-runs `DhcpClient` + ARP discovery, and reattaches all active `TabSession` network ports (`NetFabric::attach_sysnet`) without interrupting running `WORK` or air-gapped `VAULT` tabs (`vm-alpine-desktop --sysnet-test` -> `HVOS_SYSNET_RECOVERY_OK`, zero leaked frames).
 - **Physical AMD Ryzen Boot Hardening**: `crates/arch-x86_64/src/serial.rs` detects absent legacy COM1 UARTs (`0x3FD` floating `0xFF`) and bounds TX LSR polling so modern Ryzen (`Zen 2`–`Zen 5`) motherboards never hang at early boot, falling back to an immediate Limine framebuffer status bar in `crates/kernel/src/main.rs`. Complete bare-metal BIOS/UEFI and USB flashing (`dd` / `Rufus`) instructions live in `docs/HARDWARE.md`.
+
+---
+
+## Chapter 16: Graphical Linux Desktops (`Xorg`/`Openbox`) & Framebuffer Gaming (`fbDOOM`) in MicroVMs
+
+### 16.1 High-Memory GUI Tab Profile (`TrustZone::GuiWork`, `256 MiB` RAM)
+Full X11 desktop stacks (`Xorg` + `Openbox` + `PCManFM` + `Dillo`) require more RAM than lightweight `64 MiB` terminal containers. Batch 30 introduces per-tab memory profiles in `crates/dom0-rt/src/tabs.rs`:
+- **`TrustZone::GuiWork` (`[GUI]`)**: cyan/teal border (`0x0006_B6D4`), `guest_ram_mib = 256` (`65536` frames via `DomCreate`), capability mask `CAP_NET_WAN | CAP_CLIPBOARD_IN | CAP_CLIPBOARD_OUT | CAP_FILE_XFER` (`CAP_NET_PEER` revoked).
+- **`tab-open gui [--persist]`**: spawns a `256 MiB` `[GUI]` tab at native `1264x752` resolution; `cargo xtask live-gui` defaults to `-m 1536M` so `[GUI]` (`256 MiB`), `[VAULT]` (`64 MiB`), `[DISP]` (`64 MiB`), and NVMe slots run concurrently with generous headroom.
+- **Zero-Drift Pointer Scaling**: `screen_to_viewport_abs` in `crates/virtio-modern/src/input.rs` uses nearest-integer rounding across `1264x752` (`Tabbed`) and `600x752` (`Split`) viewports below the top tab bar (`vm-gui-profile-test` -> `HVOS_GUI_PROFILE_OK`).
+
+### 16.2 Reproducible `alpine-gui` Rootfs (`Xorg fbdev` + `Openbox` + `PCManFM` + `Dillo`)
+`xtask/src/alpine_gui.rs` (`cargo xtask build-alpine-gui [--arch x86_64] [--force]`) builds and caches `target/alpine-gui/gui-rootfs.ext4`:
+- Packages Alpine minirootfs with `xorg-server`, `xf86-video-fbdev`, `openbox`, `pcmanfm`, `xterm`, `dillo`, `ttf-dejavu`, `eudev`, and `xprop`.
+- Installs `/etc/xorg-hvos.conf` (`Driver "fbdev"`, `/dev/fb0`, `1264x752x32`) and `/etc/init.d/hvos-openbox` for `hvos_gui=openbox`.
+- `xtask/src/iso.rs` auto-stages `gui-rootfs.ext4` (or `--gui-rootfs <path>`) when present, while `TERM_INIT` provides a fast deterministic offline `fbdev` fallback so KVM gates verify `HVOS_XORG_OPENBOX_OK` and `Gpu2d` pixel blits (`vm-alpine-xorg-test` -> `HVOS_XORG_TAB_OK`) without requiring external network access.
+
+### 16.3 Framebuffer `fbDOOM` + Freedoom (`doom-tab` / `Ctrl+Shift+D`)
+- `xtask/src/alpine_gui.rs` bundles `/usr/bin/fbdoom`, `/usr/share/doom/freedoom1.wad`, and `/etc/init.d/hvos-doom`.
+- For offline/deterministic runs, `xtask/src/iso.rs` compiles a freestanding DRM/evdev Doom-engine harness (`/bin/hvos-doom`) that renders a 3D perspective corridor + HUD (`1264x752x32`, `950,528` pixels -> `HVOS_FBDOOM_OK`), responds to `Enter`/`Space` on `/dev/input/event0` with a muzzle-flash frame update (`1,901,056` pixels -> `HVOS_FBDOOM_INPUT_OK`), and exits cleanly.
+- `KeyAction::DoomTabNew` (`Ctrl+Shift+D`) and `doom-tab` launch an ephemeral pure-RAM `[DISP]` tab running `hvos_gui=doom` (`vm-doom-test` -> `HVOS_DOOM_TAB_OK`, zero NVMe writeback on `Ctrl+W`).
+
+### 16.4 Full Multi-Tab GUI Workstation (`vm-alpine-desktop --gui` & `--gui-test`)
+- `vm-alpine-desktop --gui` boots `Tab 1 [GUI]` (`256 MiB`, Openbox X11, NVMe slot 0) and `Tab 2 [VAULT]` (`64 MiB`, air-gapped, NVMe slot 1) in `ViewMode::Tabbed` at `1264x752`, with `Ctrl+Shift+D` ready for `fbDOOM` and `Ctrl+Shift+Q` returning cleanly to `dom0>`.
+- `vm-alpine-desktop --gui-test` verifies all three tabs (`[GUI]`, `[VAULT]`, `[DISP]`/`fbDOOM`) concurrently on `-smp 4 -m 1536M` + NVMe: `Ctrl+1..3` + `Ctrl+Tab` switching, `Ctrl+Shift+C/V` clipboard paste into `[GUI]`, `[VAULT]` air-gap enforcement, `Ctrl+W` zero-NVMe disposable teardown, NVMe dirty-sector flushes on `GUI` and `VAULT`, and zero leaked frames (`HVOS_ALPINE_GUI_WORKSTATION_OK`).
