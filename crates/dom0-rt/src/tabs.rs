@@ -63,14 +63,15 @@ pub enum TrustZone {
 }
 
 impl TrustZone {
-    /// Bright accent RGB (`0x00RRGGBB`) used in the top tab bar and focused borders.
+    /// Cyber-Druid trust-zone accent RGB (`0x00RRGGBB`) used in the top tab bar and focused borders
+    /// (card 34.0).
     pub const fn accent_rgb(self) -> u32 {
         match self {
-            Self::Work => 0x0038_BDF8,       // sky blue
-            Self::Vault => 0x00F4_3F5E,      // crimson red
-            Self::Dev => 0x0010_B981,        // emerald green
-            Self::Disposable => 0x00F5_9E0B, // amber orange
-            Self::GuiWork => 0x0006_B6D4,    // cyan/teal
+            Self::Work => 0x0000_FF00,       // terminal green #00FF00
+            Self::Vault => 0x00EF_4444,      // crimson #EF4444
+            Self::Dev => 0x00A8_55F7,        // purple #A855F7
+            Self::Disposable => 0x00F5_9E0B, // amber #F59E0B
+            Self::GuiWork => 0x0006_B6D4,    // cyan #06B6D4
         }
     }
 
@@ -146,6 +147,8 @@ pub struct TabEntry {
     pub is_disposable: bool,
     pub guest_ram_mib: u32,
     pub vcpus: u32,
+    /// True when `SND_ATTACH` (`virtio-snd`) is attached to this tab (card 34.0).
+    pub has_audio: bool,
 }
 
 impl TabEntry {
@@ -243,6 +246,7 @@ impl TabManager {
             is_disposable,
             guest_ram_mib: trust_zone.guest_ram_mib(),
             vcpus: trust_zone.guest_vcpus(),
+            has_audio: matches!(trust_zone, TrustZone::GuiWork | TrustZone::Disposable),
         });
         if focus_new || self.active.is_none() {
             self.active = Some(idx);
@@ -254,6 +258,13 @@ impl TabManager {
     pub fn set_tab_profile(&mut self, idx: usize, profile: TabProfile) {
         if let Some(Some(t)) = self.tabs.get_mut(idx) {
             t.profile = profile;
+        }
+    }
+
+    /// Record whether `SND_ATTACH` (`virtio-snd`) is active on tab slot `idx` (card 34.0).
+    pub fn set_tab_audio(&mut self, idx: usize, has_audio: bool) {
+        if let Some(Some(t)) = self.tabs.get_mut(idx) {
+            t.has_audio = has_audio;
         }
     }
 
@@ -425,6 +436,21 @@ impl TabManager {
 
     /// Builds the `hv_abi::TabBarReq` snapshot for `Hc::DomSetFocus(FOCUS_DRAW_TABS)`.
     pub fn build_bar_req(&self) -> TabBarReq {
+        self.build_bar_req_with_hud(None)
+    }
+
+    /// Builds `hv_abi::TabBarReq` with optional packed Cyber-Druid HUD telemetry (card 34.0).
+    pub fn build_bar_req_with_hud(&self, free_ram_mib: Option<u16>) -> TabBarReq {
+        let hud_telemetry = match free_ram_mib {
+            Some(free_mib) => {
+                let (active_vcpus, audio_on) = match self.active_tab() {
+                    Some(t) => (t.vcpus.min(u8::MAX as u32) as u8, t.has_audio),
+                    None => (0, false),
+                };
+                hv_abi::pack_tab_hud(active_vcpus, free_mib, audio_on)
+            }
+            None => 0,
+        };
         let mut req = TabBarReq {
             count: 0,
             active_idx: u32::MAX,
@@ -432,7 +458,7 @@ impl TabManager {
                 ViewMode::Tabbed => TAB_VIEW_TABBED,
                 ViewMode::Split => TAB_VIEW_SPLIT,
             },
-            _pad: 0,
+            hud_telemetry,
             tabs: [TabPillReq::default(); TAB_BAR_MAX],
         };
         let mut out_idx = 0usize;

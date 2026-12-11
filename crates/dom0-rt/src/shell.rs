@@ -4,8 +4,8 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_DRAW_TABS, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_INJECT,
-    FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, TabBarReq,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_INJECT, FOCUS_NONE,
+    FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
@@ -1499,6 +1499,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-real-xorg-test",
         usage: "vm-real-xorg-test",
         help: "spawn a 2-vCPU 256 MiB [GUI] tab with gui-rootfs.ext4 on /dev/vdb, verify real Xorg :0 + Openbox + xterm + PCManFM start (HVOS_REAL_XORG_SESSION_OK), inject mouse move + keystroke via HidBridge, verify non-zero scanout frames, and tear down cleanly (HVOS_REAL_XORG_TAB_OK)",
+    },
+    CmdSpec {
+        name: "vm-theme-hud-test",
+        usage: "vm-theme-hud-test",
+        help: "boot [GUI] (2 vCPUs, Xorg, SND_ATTACH) + [VAULT] (1 vCPU, Cli), verify Cyber-Druid Openbox theme (HVOS_CYBER_DRUID_THEME_OK) and 32px compositor telemetry HUD (vCPU/RAM/SND:ON|MUTE, HVOS_CYBER_DRUID_HUD_OK), and tear down with zero leaked frames",
     },
     CmdSpec {
         name: "doom-tab",
@@ -5041,19 +5046,11 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// Renders the browser-style multi-tab top bar from `tm` via `FOCUS_DRAW_TABS`.
+    /// Renders the Cyber-Druid `32px` multi-tab top bar with live telemetry HUD from `tm`.
     fn draw_tab_bar(tm: &super::tabs::TabManager) -> Result<u64, CmdError> {
-        let req = tm.build_bar_req();
-        // SAFETY: TABBAR_GPA is identity-mapped dom0 RAM reserved for this request.
-        unsafe { core::ptr::write_volatile(TABBAR_GPA as *mut TabBarReq, req) };
-        let r = hc(Hc::DomSetFocus, TABBAR_GPA, FOCUS_DRAW_TABS);
-        if r == ERR_NOENT {
-            return Ok(0);
-        }
-        if r < 0 {
-            return Err(errmsg(r));
-        }
-        Ok(r as u64)
+        let (px, _snap) =
+            super::compositor::draw_tab_bar_hud(tm, TABBAR_GPA, SYSINFO_GPA).map_err(errmsg)?;
+        Ok(px)
     }
 
     /// Applies compositor focus, per-tab viewports, and the top tab bar for `tm`.
@@ -10376,6 +10373,140 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-theme-hud-test` (card 34.0): boots `[GUI]` (`2 vCPUs`, `Xorg`, `SND_ATTACH`) and
+    /// `[VAULT]` (`1 vCPU`, `Cli`), verifies the `32px` Cyber-Druid compositor HUD (`vCPU`,
+    /// `RAM MiB`, `SND:ON` on `[GUI]` vs `SND:MUTE` on `[VAULT]`) and Openbox `CyberDruid` theme
+    /// (`px > 50_000`), and tears down all tabs with zero leaked frames.
+    fn vm_theme_hud_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u32, u16, u64, u64), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_REAL_XORG_TEST),
+                Some((tw, th)),
+            )?;
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
+            if sectors <= 0 {
+                return Err(CmdError::Msg(
+                    "vm-theme-hud-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                false,
+                Some(LINUX_CMDLINE_GUI_PROFILE_VAULT),
+                Some((tw, th)),
+            )?;
+
+            // Verify Cyber-Druid HUD on [VAULT] (1 vCPU, SND:MUTE).
+            let _ = sess.tm.select_tab(2);
+            let (bar_vault_px, snap_vault) =
+                super::compositor::draw_tab_bar_hud(&sess.tm, TABBAR_GPA, SYSINFO_GPA)
+                    .map_err(errmsg)?;
+            if bar_vault_px == 0
+                || snap_vault.active_vcpus != 1
+                || snap_vault.free_ram_mib == 0
+                || snap_vault.audio_on
+            {
+                return Err(CmdError::Msg(
+                    "vm-theme-hud-test: unexpected [VAULT] HUD telemetry",
+                ));
+            }
+
+            // Switch focus to [GUI] (2 vCPUs, SND:ON) and verify HUD + apply layout.
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let (bar_gui_px, snap_gui) =
+                super::compositor::draw_tab_bar_hud(&sess.tm, TABBAR_GPA, SYSINFO_GPA)
+                    .map_err(errmsg)?;
+            if bar_gui_px == 0
+                || snap_gui.active_vcpus != 2
+                || snap_gui.free_ram_mib == 0
+                || !snap_gui.audio_on
+            {
+                return Err(CmdError::Msg(
+                    "vm-theme-hud-test: unexpected [GUI] HUD telemetry",
+                ));
+            }
+
+            let mut slices = 0u32;
+            let mut gui_done = false;
+            let mut vault_done = false;
+            while (!gui_done || !vault_done) && slices < REAL_MAX_SLICES {
+                if !gui_done {
+                    if Self::is_dying(d_gui as i64)? {
+                        gui_done = true;
+                    } else {
+                        let sub = hc(
+                            Hc::DomSmpRun,
+                            hv_abi::SMP_RUN_SUBMIT_SLICE,
+                            u64::from(d_gui),
+                        );
+                        if sub >= 0 {
+                            loop {
+                                let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui));
+                                if p >= 0 {
+                                    break;
+                                }
+                                if p != hv_abi::Errno::Busy as i64 {
+                                    return Err(errmsg(p));
+                                }
+                                let _ = hc(Hc::SchedYield, 0, 0);
+                            }
+                        } else {
+                            let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                            if r < 0 {
+                                return Err(errmsg(r));
+                            }
+                        }
+                    }
+                }
+                if !vault_done {
+                    if Self::is_dying(d_vault as i64)? {
+                        vault_done = true;
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_vault), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                if slices % 50 == 0 {
+                    let _ = super::compositor::draw_tab_bar_hud(&sess.tm, TABBAR_GPA, SYSINFO_GPA);
+                }
+                slices += 1;
+            }
+            if !gui_done || !vault_done {
+                return Err(CmdError::Msg("vm-theme-hud-test: guest timed out"));
+            }
+            let px = Self::flushed_px(d_gui as i64)?;
+            if px <= 50_000 {
+                return Err(CmdError::Msg(
+                    "vm-theme-hud-test: expected >50000 painted desktop pixels in Gpu2d",
+                ));
+            }
+            Ok((d_gui, d_vault, snap_gui.free_ram_mib, bar_gui_px, px))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, d_vault, free_mib, bar_px, px) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_CYBER_DRUID_HUD_OK gui=d{d_gui}(2vcpu,SND:ON) vault=d{d_vault}(1vcpu,SND:MUTE) free_mib={free_mib} bar_px={bar_px} px={px}"
+        );
+        Ok(())
+    }
+
     /// `doom-tab` (card 30.2): spawns an ephemeral `1264x752` tab booting `hvos_gui=doom`
     /// (`fbDOOM` + `freedoom1.wad` or `/bin/hvos-doom` offline harness).
     fn cmd_doom_tab(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
@@ -12980,6 +13111,7 @@ impl Backend for Dom0Backend {
             | "vm-snd-alsa-test"
             | "vm-audio-test"
             | "vm-real-xorg-test"
+            | "vm-theme-hud-test"
             | "doom-tab"
             | "vm-doom-test"
             | "vm-real-doom-test"
@@ -13008,6 +13140,7 @@ impl Backend for Dom0Backend {
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-audio-test" => self.vm_audio_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
+            "vm-theme-hud-test" => self.vm_theme_hud_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
             "vm-real-doom-test" => self.vm_real_doom_test(out),

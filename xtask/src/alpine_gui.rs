@@ -116,27 +116,173 @@ Section "ServerLayout"
 EndSection
 "#;
 
-/// `/root/.config/openbox/autostart`: sets a visible dark slate root background (`#162436`)
-/// and launches `pcmanfm --desktop` and `xterm` inside `DISPLAY=:0` (cards 32.1 / 32.1b).
+/// `/usr/share/themes/CyberDruid/openbox-3/themerc`: high-contrast Cyber-Druid Openbox theme
+/// (midnight `#0B0F17` frames, `#00FF00` active border, `#06B6D4` active title, `#E2E8F0` text).
+pub const CYBER_DRUID_THEMERC_PATH: &str = "/usr/share/themes/CyberDruid/openbox-3/themerc";
+pub const CYBER_DRUID_THEMERC: &str = r#"# hvOS Cyber-Druid Openbox 3 theme (card 34.0)
+border.width: 2
+padding.width: 6
+padding.height: 4
+window.handle.width: 4
+window.client.padding.width: 0
+menu.border.width: 2
+menu.overlap.x: -2
+
+window.active.border.color: #00FF00
+window.inactive.border.color: #1E293B
+window.active.client.color: #0B0F17
+window.inactive.client.color: #0B0F17
+
+window.active.title.bg: Flat Solid
+window.active.title.bg.color: #0B0F17
+window.active.label.bg: Parentrelative
+window.active.label.text.color: #06B6D4
+window.active.label.text.font: shadow=n
+
+window.inactive.title.bg: Flat Solid
+window.inactive.title.bg.color: #0B0F17
+window.inactive.label.bg: Parentrelative
+window.inactive.label.text.color: #64748B
+
+window.active.button.unpressed.bg: Parentrelative
+window.active.button.unpressed.image.color: #06B6D4
+window.active.button.hover.bg: Flat Solid
+window.active.button.hover.bg.color: #1B2436
+window.active.button.hover.image.color: #A855F7
+window.active.button.pressed.bg: Flat Solid
+window.active.button.pressed.bg.color: #00FF00
+window.active.button.pressed.image.color: #0B0F17
+window.inactive.button.unpressed.bg: Parentrelative
+window.inactive.button.unpressed.image.color: #64748B
+
+window.active.handle.bg: Flat Solid
+window.active.handle.bg.color: #0B0F17
+window.active.grip.bg: Flat Solid
+window.active.grip.bg.color: #00FF00
+window.inactive.handle.bg: Flat Solid
+window.inactive.handle.bg.color: #0B0F17
+window.inactive.grip.bg: Flat Solid
+window.inactive.grip.bg.color: #1E293B
+
+menu.border.color: #00FF00
+menu.title.bg: Flat Solid
+menu.title.bg.color: #0B0F17
+menu.title.text.color: #06B6D4
+menu.items.bg: Flat Solid
+menu.items.bg.color: #0B0F17
+menu.items.text.color: #E2E8F0
+menu.items.disabled.text.color: #64748B
+menu.items.active.bg: Flat Solid
+menu.items.active.bg.color: #14222C
+menu.items.active.text.color: #00FF00
+menu.separator.color: #06B6D4
+
+osd.border.width: 2
+osd.border.color: #00FF00
+osd.bg: Flat Solid
+osd.bg.color: #0B0F17
+osd.label.bg: Parentrelative
+osd.label.text.color: #E2E8F0
+"#;
+
+/// `/root/.config/openbox/menu.xml`: hvOS Cyber-Druid root application menu (card 34.0).
+pub const OPENBOX_MENU_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="hvOS Cyber-Druid">
+    <item label="Terminal (xterm)">
+      <action name="Execute">
+        <command>/usr/bin/xterm -display :0 -fa 'DejaVu Sans Mono' -fs 11 -bg '#0B0F17' -fg '#E2E8F0' -cr '#00FF00' -geometry 90x28+40+40</command>
+      </action>
+    </item>
+    <item label="File Manager (PCManFM)">
+      <action name="Execute">
+        <command>/usr/bin/pcmanfm --display=:0</command>
+      </action>
+    </item>
+    <item label="Freedoom (E1M1)">
+      <action name="Execute">
+        <command>/usr/bin/xterm -display :0 -bg '#0B0F17' -fg '#00FF00' -e /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad</command>
+      </action>
+    </item>
+    <separator/>
+    <item label="Reconfigure Openbox">
+      <action name="Reconfigure"/>
+    </item>
+  </menu>
+</openbox_menu>
+"#;
+
+/// `/root/.config/openbox/rc.xml`: minimal hvOS Openbox config defaulting to `CyberDruid`
+/// and `/root/.config/openbox/menu.xml` (card 34.0).
+pub const OPENBOX_RC_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <theme>
+    <name>CyberDruid</name>
+    <titleLayout>NLIMC</titleLayout>
+    <keepBorder>yes</keepBorder>
+    <font place="ActiveWindow"><name>DejaVu Sans Mono</name><size>10</size><weight>Bold</weight></font>
+    <font place="InactiveWindow"><name>DejaVu Sans Mono</name><size>10</size><weight>Normal</weight></font>
+    <font place="MenuHeader"><name>DejaVu Sans Mono</name><size>10</size><weight>Bold</weight></font>
+    <font place="MenuItem"><name>DejaVu Sans Mono</name><size>10</size><weight>Normal</weight></font>
+  </theme>
+  <desktops>
+    <number>1</number>
+    <firstdesk>1</firstdesk>
+    <names><name>hvOS</name></names>
+  </desktops>
+  <menu>
+    <file>/root/.config/openbox/menu.xml</file>
+    <hideDelay>200</hideDelay>
+  </menu>
+  <mouse>
+    <context name="Root">
+      <mousebind button="Right" action="Press">
+        <action name="ShowMenu"><menu>root-menu</menu></action>
+      </mousebind>
+    </context>
+    <context name="Desktop">
+      <mousebind button="Right" action="Press">
+        <action name="ShowMenu"><menu>root-menu</menu></action>
+      </mousebind>
+    </context>
+    <context name="Titlebar">
+      <mousebind button="Left" action="Drag"><action name="Move"/></mousebind>
+      <mousebind button="Left" action="DoubleClick"><action name="ToggleMaximize"/></mousebind>
+    </context>
+    <context name="Close">
+      <mousebind button="Left" action="Click"><action name="Close"/></mousebind>
+    </context>
+    <context name="Maximize">
+      <mousebind button="Left" action="Click"><action name="ToggleMaximize"/></mousebind>
+    </context>
+    <context name="Iconify">
+      <mousebind button="Left" action="Click"><action name="Iconify"/></mousebind>
+    </context>
+  </mouse>
+</openbox_config>
+"#;
+
+/// `/root/.config/openbox/autostart`: sets the Cyber-Druid midnight root backdrop (`#0B0F17`)
+/// and launches `pcmanfm --desktop` and `xterm` inside `DISPLAY=:0` (cards 32.1 / 34.0).
 pub const OPENBOX_AUTOSTART: &str = r#"#!/bin/sh
-# hvOS Openbox autostart (cards 32.1 / 32.1b)
+# hvOS Openbox autostart (cards 32.1 / 34.0)
 export DISPLAY=:0
 export HOME=/root
 export XDG_CONFIG_HOME=/root/.config
 export XDG_RUNTIME_DIR=/tmp
-[ -x /usr/bin/xsetroot ] && /usr/bin/xsetroot -display :0 -solid '#162436' >>/tmp/xorg-apps.log 2>&1 || true
+[ -x /usr/bin/xsetroot ] && /usr/bin/xsetroot -display :0 -solid '#0B0F17' >>/tmp/xorg-apps.log 2>&1 || true
 [ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --display=:0 --desktop >>/tmp/xorg-apps.log 2>&1 &
-[ -x /usr/bin/xterm ] && /usr/bin/xterm -display :0 -fa 'DejaVu Sans Mono' -fs 11 -bg '#0f172a' -fg '#e2e8f0' -geometry 90x28+40+40 >>/tmp/xorg-apps.log 2>&1 &
+[ -x /usr/bin/xterm ] && /usr/bin/xterm -display :0 -fa 'DejaVu Sans Mono' -fs 11 -bg '#0B0F17' -fg '#E2E8F0' -cr '#00FF00' -geometry 90x28+40+40 >>/tmp/xorg-apps.log 2>&1 &
 "#;
 
-/// `/root/.config/pcmanfm/default/desktop-items-0.conf`: visible dark slate `#162436` desktop
-/// background so PCManFM never paints a pure-black root window (card 32.1b).
+/// `/root/.config/pcmanfm/default/desktop-items-0.conf`: Cyber-Druid midnight `#0B0F17` desktop
+/// background with Openbox root menu enabled on desktop right-click (card 34.0).
 pub const PCMANFM_DESKTOP_CONF: &str = r#"[*]
 wallpaper_mode=color
-desktop_bg=#162436
-desktop_fg=#e2e8f0
-desktop_shadow=#0b1220
-show_wm_menu=0
+desktop_bg=#0B0F17
+desktop_fg=#E2E8F0
+desktop_shadow=#000000
+show_wm_menu=1
 "#;
 
 /// `/etc/init.d/hvos-openbox`: launches real `Xorg :0` + `openbox-session` + `pcmanfm` + `xterm`
@@ -302,11 +448,75 @@ pub fn parse_args(args: &[String]) -> Result<AlpineGuiOpts, String> {
     Ok(AlpineGuiOpts { arch, force, help })
 }
 
+/// Inject the Cyber-Druid Openbox theme, `menu.xml`, `rc.xml`, `autostart`, and PCManFM config
+/// into an existing `gui-rootfs.ext4` via `debugfs -w` when `/usr/share/themes/CyberDruid` is
+/// absent (card 34.0), avoiding a slow network rebuild of the 512 MiB Alpine package image.
+pub fn sync_cyber_druid_theme(img_path: &str) -> Result<(), String> {
+    let check = Command::new("debugfs")
+        .args(["-R", &format!("stat {CYBER_DRUID_THEMERC_PATH}"), img_path])
+        .output();
+    if let Ok(out) = check
+        && String::from_utf8_lossy(&out.stdout).contains("Inode:")
+    {
+        return Ok(());
+    }
+    let tmp_dir = format!("{GUI_ROOTFS_DIR}/cyber-druid-sync");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create {tmp_dir}: {e}"))?;
+    let p_theme = format!("{tmp_dir}/themerc");
+    let p_menu = format!("{tmp_dir}/menu.xml");
+    let p_rc = format!("{tmp_dir}/rc.xml");
+    let p_auto = format!("{tmp_dir}/autostart");
+    let p_fm = format!("{tmp_dir}/desktop-items-0.conf");
+    fs::write(&p_theme, CYBER_DRUID_THEMERC).map_err(|e| format!("write {p_theme}: {e}"))?;
+    fs::write(&p_menu, OPENBOX_MENU_XML).map_err(|e| format!("write {p_menu}: {e}"))?;
+    fs::write(&p_rc, OPENBOX_RC_XML).map_err(|e| format!("write {p_rc}: {e}"))?;
+    fs::write(&p_auto, OPENBOX_AUTOSTART).map_err(|e| format!("write {p_auto}: {e}"))?;
+    let _ = Command::new("chmod").args(["+x", &p_auto]).status();
+    fs::write(&p_fm, PCMANFM_DESKTOP_CONF).map_err(|e| format!("write {p_fm}: {e}"))?;
+
+    let script = format!(
+        "mkdir /usr/share/themes\n\
+         mkdir /usr/share/themes/CyberDruid\n\
+         mkdir /usr/share/themes/CyberDruid/openbox-3\n\
+         rm /usr/share/themes/CyberDruid/openbox-3/themerc\n\
+         write {p_theme} /usr/share/themes/CyberDruid/openbox-3/themerc\n\
+         mkdir /root/.config\n\
+         mkdir /root/.config/openbox\n\
+         rm /root/.config/openbox/menu.xml\n\
+         write {p_menu} /root/.config/openbox/menu.xml\n\
+         rm /root/.config/openbox/rc.xml\n\
+         write {p_rc} /root/.config/openbox/rc.xml\n\
+         rm /root/.config/openbox/autostart\n\
+         write {p_auto} /root/.config/openbox/autostart\n\
+         set_inode_field /root/.config/openbox/autostart mode 0100755\n\
+         mkdir /root/.config/pcmanfm\n\
+         mkdir /root/.config/pcmanfm/default\n\
+         rm /root/.config/pcmanfm/default/desktop-items-0.conf\n\
+         write {p_fm} /root/.config/pcmanfm/default/desktop-items-0.conf\n"
+    );
+    let script_path = format!("{tmp_dir}/cmds.txt");
+    fs::write(&script_path, &script).map_err(|e| format!("write {script_path}: {e}"))?;
+    let out = Command::new("debugfs")
+        .args(["-w", "-f", &script_path, img_path])
+        .output()
+        .map_err(|e| format!("failed to spawn debugfs: {e}"))?;
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if !out.status.success() {
+        return Err(format!(
+            "debugfs failed syncing CyberDruid theme into {img_path}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    println!("build-alpine-gui: synced CyberDruid Openbox theme & menu into {img_path}");
+    Ok(())
+}
+
 /// Ensure `target/alpine-gui/gui-rootfs.ext4` exists, building it automatically if missing
-/// (card 32.0).
+/// (card 32.0 / 34.0).
 pub fn ensure_gui_rootfs() -> Result<(), String> {
     if Path::new(GUI_ROOTFS_OUT).exists() {
-        return Ok(());
+        return sync_cyber_druid_theme(GUI_ROOTFS_OUT);
     }
     let opts = AlpineGuiOpts {
         arch: "x86_64".to_string(),
@@ -329,6 +539,10 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     if !opts.force && Path::new(GUI_ROOTFS_OUT).exists() {
+        if let Err(e) = sync_cyber_druid_theme(GUI_ROOTFS_OUT) {
+            eprintln!("error: build-alpine-gui: {e}");
+            return 1;
+        }
         println!("build-alpine-gui: {GUI_ROOTFS_OUT} already exists (pass --force to rebuild)");
         return 0;
     }
@@ -393,6 +607,16 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     fs::write(&ob_auto, OPENBOX_AUTOSTART)
         .map_err(|e| format!("failed to write openbox autostart: {e}"))?;
     let _ = Command::new("chmod").args(["+x", &ob_auto]).status();
+    fs::write(format!("{ob_dir}/menu.xml"), OPENBOX_MENU_XML)
+        .map_err(|e| format!("failed to write openbox menu.xml: {e}"))?;
+    fs::write(format!("{ob_dir}/rc.xml"), OPENBOX_RC_XML)
+        .map_err(|e| format!("failed to write openbox rc.xml: {e}"))?;
+    let theme_path = format!("{stage_dir}{CYBER_DRUID_THEMERC_PATH}");
+    if let Some(p) = Path::new(&theme_path).parent() {
+        fs::create_dir_all(p).map_err(|e| format!("failed to create theme dir: {e}"))?;
+    }
+    fs::write(&theme_path, CYBER_DRUID_THEMERC)
+        .map_err(|e| format!("failed to write CyberDruid themerc: {e}"))?;
     let fm_dir = format!("{stage_dir}/root/.config/pcmanfm/default");
     fs::create_dir_all(&fm_dir).map_err(|e| format!("failed to create {fm_dir}: {e}"))?;
     fs::write(
@@ -476,12 +700,11 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
             );
         }
     }
-    // Stage `/root/.config/openbox/rc.xml` from `/etc/xdg/openbox/rc.xml` when present.
-    let xdg_rc = format!("{stage_dir}/etc/xdg/openbox/rc.xml");
-    let root_rc = format!("{stage_dir}/root/.config/openbox/rc.xml");
-    if Path::new(&xdg_rc).exists() && !Path::new(&root_rc).exists() {
-        let _ = fs::copy(&xdg_rc, &root_rc);
-    }
+    // Always stage hvOS Cyber-Druid `/root/.config/openbox/rc.xml` and `menu.xml` after apk add.
+    let ob_dir_post = format!("{stage_dir}/root/.config/openbox");
+    let _ = fs::create_dir_all(&ob_dir_post);
+    let _ = fs::write(format!("{ob_dir_post}/rc.xml"), OPENBOX_RC_XML);
+    let _ = fs::write(format!("{ob_dir_post}/menu.xml"), OPENBOX_MENU_XML);
 
     // Build deterministic ext4 image (`256 MiB`) populated from `stage_dir`.
     let tmp_img = format!("{GUI_ROOTFS_OUT}.tmp");
@@ -1007,8 +1230,27 @@ mod tests {
         assert!(XORG_HVOS_CONF.contains("\"AutoAddDevices\" \"false\""));
         assert!(OPENBOX_AUTOSTART.contains("pcmanfm --display=:0 --desktop"));
         assert!(OPENBOX_AUTOSTART.contains("xterm -display :0"));
-        assert!(OPENBOX_AUTOSTART.contains("#162436"));
-        assert!(PCMANFM_DESKTOP_CONF.contains("desktop_bg=#162436"));
+        assert!(OPENBOX_AUTOSTART.contains("#0B0F17"));
+        assert!(PCMANFM_DESKTOP_CONF.contains("desktop_bg=#0B0F17"));
+        assert!(PCMANFM_DESKTOP_CONF.contains("show_wm_menu=1"));
+    }
+
+    #[test]
+    fn cyber_druid_theme_and_openbox_menu_configured() {
+        assert_eq!(
+            CYBER_DRUID_THEMERC_PATH,
+            "/usr/share/themes/CyberDruid/openbox-3/themerc"
+        );
+        assert!(CYBER_DRUID_THEMERC.contains("#0B0F17"));
+        assert!(CYBER_DRUID_THEMERC.contains("#00FF00"));
+        assert!(CYBER_DRUID_THEMERC.contains("#06B6D4"));
+        assert!(CYBER_DRUID_THEMERC.contains("#E2E8F0"));
+        assert!(OPENBOX_RC_XML.contains("<name>CyberDruid</name>"));
+        assert!(OPENBOX_RC_XML.contains("/root/.config/openbox/menu.xml"));
+        assert!(OPENBOX_MENU_XML.contains("Terminal (xterm)"));
+        assert!(OPENBOX_MENU_XML.contains("File Manager (PCManFM)"));
+        assert!(OPENBOX_MENU_XML.contains("Freedoom (E1M1)"));
+        assert!(OPENBOX_MENU_XML.contains("Reconfigure Openbox"));
     }
 
     #[test]

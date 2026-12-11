@@ -641,8 +641,8 @@ fn blit(
 // Compositor top status bar (17.2): pure 8x16 bitmap text + bar renderer on the host framebuffer.
 // ---------------------------------------------------------------------------------------------
 
-/// Height of the top status bar in pixels (`y = 0..36`).
-pub const BAR_H: u32 = 36;
+/// Height of the Cyber-Druid top status bar in pixels (`y = 0..32`, card 34.0).
+pub const BAR_H: u32 = 32;
 /// First row tiled viewports may use; the bar renderer never touches `y >= BAR_H`, and rows
 /// `BAR_H..BAR_GUARD_Y` are a gap that stays untouched as well.
 pub const BAR_GUARD_Y: u32 = 44;
@@ -653,11 +653,17 @@ pub const BAR_LEFT_RGB: u32 = 0x0022_AAFF;
 pub const BAR_RIGHT_RGB: u32 = 0x0000_A86B;
 const BAR_LEFT_RGB_FOCUS: u32 = 0x0099_DDFF;
 const BAR_RIGHT_RGB_FOCUS: u32 = 0x0066_FFB8;
-const BAR_BG: u32 = 0x0010_1820;
-const BAR_BADGE_BG: u32 = 0x001C_2733;
-const BAR_TEXT: u32 = 0x00FF_FFFF;
-const BAR_TEXT_DIM: u32 = 0x008A_94A0;
-const BAR_RULE: u32 = 0x0040_4C5C;
+// Cyber-Druid top bar palette (card 34.0).
+const BAR_BG: u32 = 0x000B_0F17; // midnight black #0B0F17
+const BAR_BADGE_BG: u32 = 0x0014_1B29; // deep slate pill
+const BAR_ACTIVE_BG: u32 = 0x001B_2436; // active tab surface
+const BAR_TEXT: u32 = 0x00E2_E8F0; // crisp typography #E2E8F0
+const BAR_TEXT_DIM: u32 = 0x0064_748B; // muted slate
+const BAR_RULE: u32 = 0x001E_293B; // subtle midnight divider
+const HUD_CYAN: u32 = 0x0006_B6D4; // cyan #06B6D4
+const HUD_GREEN: u32 = 0x0000_FF00; // terminal green #00FF00
+const HUD_CRIMSON: u32 = 0x00EF_4444; // crimson #EF4444
+const HUD_AMBER: u32 = 0x00F5_9E0B; // amber #F59E0B
 
 /// 8x16 glyphs for ASCII 0x20..=0x7E (one byte per row, MSB = leftmost pixel); IBM VGA ROM
 /// shapes as shipped in the console-setup `Lat15-VGA16` font.
@@ -888,7 +894,7 @@ pub fn render_status_bar_with_clip(
     let mut p = BarPainter { fb, written: 0 };
     p.rect(0, 0, width, BAR_H, BAR_BG);
     p.rect(0, BAR_H - 1, width, 1, BAR_RULE);
-    p.text(12, 10, b"HVOS DESKTOP", BAR_TEXT);
+    p.text(12, 8, b"HVOS DESKTOP", HUD_GREEN);
     let slots = [
         (
             st.left,
@@ -915,16 +921,16 @@ pub fn render_status_bar_with_clip(
         l.num(id);
         l.s(post);
         let w = 8 + 16 + 8 + l.len as u32 * FONT_W + 8;
-        p.rect(x, 4, w, 28, BAR_BADGE_BG);
-        p.rect(x + 8, 10, 16, 16, if focused { rgb_focus } else { rgb });
+        p.rect(x, 3, w, 26, BAR_BADGE_BG);
+        p.rect(x + 8, 8, 16, 16, if focused { rgb_focus } else { rgb });
         p.text(
             x + 32,
-            10,
+            8,
             l.bytes(),
             if focused { BAR_TEXT } else { BAR_TEXT_DIM },
         );
         if focused {
-            p.outline(x, 4, w, 28, 2, rgb_focus);
+            p.outline(x, 3, w, 26, 2, rgb_focus);
         }
     }
     if let Some((src_id, bytes)) = clip
@@ -938,11 +944,19 @@ pub fn render_status_bar_with_clip(
         l.s(b"B]");
         let w = 16 + l.len as u32 * FONT_W;
         let x = width.saturating_sub(w + 12);
-        p.rect(x, 4, w, 28, BAR_BADGE_BG);
-        p.text(x + 8, 10, l.bytes(), BAR_TEXT);
-        p.outline(x, 4, w, 28, 2, 0x00F5_9E0B);
+        p.rect(x, 3, w, 26, BAR_BADGE_BG);
+        p.text(x + 8, 8, l.bytes(), BAR_TEXT);
+        p.outline(x, 3, w, 26, 2, HUD_AMBER);
     }
     p.written
+}
+
+/// Live right-aligned telemetry HUD state for the Cyber-Druid top bar (card 34.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudTelemetry {
+    pub active_vcpus: u8,
+    pub free_ram_mib: u16,
+    pub audio_on: bool,
 }
 
 /// One browser-style tab pill in the top bar (card 28.0).
@@ -954,23 +968,25 @@ pub struct TabPill<'a> {
     pub is_disposable: bool,
 }
 
-/// State of the browser-style multi-tab top bar (card 28.0).
+/// State of the Cyber-Druid multi-tab top bar (cards 28.0 / 34.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabBarState<'a> {
     pub tabs: &'a [TabPill<'a>],
     pub active_idx: Option<usize>,
     pub split_mode: bool,
+    pub hud: Option<HudTelemetry>,
 }
 
-/// Render the browser-style multi-tab top bar (`[1: WORK] [2: VAULT] ... [TAB|SPLIT] [CLIP: ...]`)
-/// into rows `0..BAR_H` of `fb`, highlighting the active tab in its trust-zone accent color.
-/// Rows `>= BAR_H` are never touched. Returns the number of non-zero pixels written.
+/// Render the Cyber-Druid multi-tab top bar (`HVOS [1: GUI] [2: VAULT] [+ TAB] [TAB|SPLIT] ...
+/// vCPU:2 | RAM:1448MiB | SND:ON`) into rows `0..BAR_H` (32 px) of `fb`, highlighting the active
+/// tab with a crisp 2 px trust-zone focus outline. Rows `>= BAR_H` are never touched.
+/// Returns the number of non-zero pixels written.
 pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u32, u32)>) -> u32 {
     let width = fb.width;
     let mut p = BarPainter { fb, written: 0 };
     p.rect(0, 0, width, BAR_H, BAR_BG);
     p.rect(0, BAR_H - 1, width, 1, BAR_RULE);
-    let mut x = p.text(12, 10, b"HVOS", BAR_TEXT) + 14;
+    let mut x = p.text(10, 8, b"HVOS", HUD_GREEN) + 12;
 
     for (i, tab) in st.tabs.iter().enumerate() {
         let active = st.active_idx == Some(i);
@@ -988,53 +1004,89 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
             l.s(b"*");
         }
         l.s(b"]");
-        let w = 8 + 12 + 6 + l.len as u32 * FONT_W + 8;
-        let bg = if active { 0x0026_2E3D } else { BAR_BADGE_BG };
+        let w = 6 + 10 + 6 + l.len as u32 * FONT_W + 6;
+        let bg = if active { BAR_ACTIVE_BG } else { BAR_BADGE_BG };
         let swatch = if active {
             tab.accent_rgb
         } else {
             (tab.accent_rgb >> 1) & 0x007F_7F7F
         };
-        p.rect(x, 4, w, 28, bg);
-        p.rect(x + 8, 10, 12, 16, swatch);
+        p.rect(x, 3, w, 26, bg);
+        p.rect(x + 6, 8, 10, 16, swatch);
         p.text(
-            x + 26,
-            10,
+            x + 22,
+            8,
             l.bytes(),
             if active { BAR_TEXT } else { BAR_TEXT_DIM },
         );
         if active {
-            p.outline(x, 4, w, 28, 2, tab.accent_rgb);
+            p.outline(x, 3, w, 26, 2, tab.accent_rgb);
         }
-        x = x.saturating_add(w + 8);
+        x = x.saturating_add(w + 6);
     }
+
+    // [+ TAB] launcher button pill (card 34.0).
+    let add_text: &[u8] = b"[+ TAB]";
+    let aw = 12 + add_text.len() as u32 * FONT_W;
+    p.rect(x, 3, aw, 26, BAR_BADGE_BG);
+    p.text(x + 6, 8, add_text, HUD_GREEN);
+    p.outline(x, 3, aw, 26, 1, HUD_CYAN);
+    x = x.saturating_add(aw + 6);
 
     // Layout mode badge: [SPLIT] or [TAB].
     let mode_text: &[u8] = if st.split_mode { b"[SPLIT]" } else { b"[TAB]" };
-    let mode_accent = if st.split_mode {
-        0x0034_D399
-    } else {
-        0x0038_BDF8
-    };
-    let mw = 16 + mode_text.len() as u32 * FONT_W;
-    p.rect(x, 4, mw, 28, BAR_BADGE_BG);
-    p.text(x + 8, 10, mode_text, BAR_TEXT);
-    p.outline(x, 4, mw, 28, 2, mode_accent);
+    let mode_accent = if st.split_mode { HUD_GREEN } else { HUD_CYAN };
+    let mw = 12 + mode_text.len() as u32 * FONT_W;
+    p.rect(x, 3, mw, 26, BAR_BADGE_BG);
+    p.text(x + 6, 8, mode_text, BAR_TEXT);
+    p.outline(x, 3, mw, 26, 2, mode_accent);
+    let left_end = x.saturating_add(mw);
+
+    // Right-aligned live telemetry HUD (never collides with left-side tab pills).
+    let mut right_edge = width.saturating_sub(10);
+    if let Some(hud) = st.hud {
+        let mut s_vcpu = Line::new();
+        s_vcpu.s(b"vCPU:");
+        s_vcpu.num(u32::from(hud.active_vcpus));
+        let mut s_ram = Line::new();
+        s_ram.s(b"RAM:");
+        s_ram.num(u32::from(hud.free_ram_mib));
+        s_ram.s(b"MiB");
+        let s_snd: &[u8] = if hud.audio_on { b"SND:ON" } else { b"SND:MUTE" };
+        let sep: &[u8] = b" | ";
+        let total_chars = s_vcpu.len + sep.len() + s_ram.len + sep.len() + s_snd.len();
+        let hw = 16 + total_chars as u32 * FONT_W;
+        let hx = right_edge.saturating_sub(hw);
+        if hx > left_end.saturating_add(6) {
+            p.rect(hx, 3, hw, 26, BAR_BADGE_BG);
+            p.outline(hx, 3, hw, 26, 1, HUD_CYAN);
+            let mut tx = hx + 8;
+            tx = p.text(tx, 8, s_vcpu.bytes(), HUD_CYAN);
+            tx = p.text(tx, 8, sep, BAR_TEXT_DIM);
+            tx = p.text(tx, 8, s_ram.bytes(), BAR_TEXT);
+            tx = p.text(tx, 8, sep, BAR_TEXT_DIM);
+            let snd_color = if hud.audio_on { HUD_GREEN } else { HUD_CRIMSON };
+            let _ = p.text(tx, 8, s_snd, snd_color);
+            right_edge = hx.saturating_sub(8);
+        }
+    }
 
     if let Some((src_id, bytes)) = clip
         && bytes > 0
     {
         let mut l = Line::new();
-        l.s(b"[CLIP: dom");
+        l.s(b"[CLIP: d");
         l.num(src_id);
         l.s(b" ");
         l.num(bytes);
         l.s(b"B]");
-        let w = 16 + l.len as u32 * FONT_W;
-        let cx = width.saturating_sub(w + 12);
-        p.rect(cx, 4, w, 28, BAR_BADGE_BG);
-        p.text(cx + 8, 10, l.bytes(), BAR_TEXT);
-        p.outline(cx, 4, w, 28, 2, 0x00F5_9E0B);
+        let w = 12 + l.len as u32 * FONT_W;
+        let cx = right_edge.saturating_sub(w);
+        if cx > left_end.saturating_add(6) {
+            p.rect(cx, 3, w, 26, BAR_BADGE_BG);
+            p.text(cx + 6, 8, l.bytes(), BAR_TEXT);
+            p.outline(cx, 3, w, 26, 2, HUD_AMBER);
+        }
     }
     p.written
 }
@@ -1736,6 +1788,7 @@ mod tests {
             tabs: &pills,
             active_idx: Some(0),
             split_mode: true,
+            hud: None,
         };
         let written = render_status_bar_tabs(&mut fb_a, &st_split, None);
         assert!(written > 0);
@@ -1746,6 +1799,7 @@ mod tests {
             tabs: &pills,
             active_idx: Some(1),
             split_mode: true,
+            hud: None,
         };
         render_status_bar_tabs(&mut fb_a, &st_split_tab1, None);
         let sum_split_tab1 = checksum_rows(&fb_a, 0);
@@ -1755,6 +1809,7 @@ mod tests {
             tabs: &pills,
             active_idx: Some(1),
             split_mode: false,
+            hud: None,
         };
         render_status_bar_tabs(&mut fb_a, &st_tabbed, None);
         let sum_tabbed_tab1 = checksum_rows(&fb_a, 0);
@@ -1764,5 +1819,72 @@ mod tests {
         let sum_with_clip = checksum_rows(&fb_a, 0);
         assert_ne!(sum_tabbed_tab1, sum_with_clip);
         assert_eq!(checksum_rows(&fb_a, BAR_H), below_before);
+    }
+
+    #[test]
+    fn cyber_druid_hud_renders_telemetry_without_colliding_with_four_tabs() {
+        let pills = [
+            TabPill {
+                dom_id: 2,
+                label: b"GUI",
+                accent_rgb: 0x0006_B6D4,
+                is_disposable: false,
+            },
+            TabPill {
+                dom_id: 3,
+                label: b"VAULT",
+                accent_rgb: 0x00EF_4444,
+                is_disposable: false,
+            },
+            TabPill {
+                dom_id: 4,
+                label: b"DEV",
+                accent_rgb: 0x00A8_55F7,
+                is_disposable: false,
+            },
+            TabPill {
+                dom_id: 5,
+                label: b"DISP",
+                accent_rgb: 0x00F5_9E0B,
+                is_disposable: true,
+            },
+        ];
+        let mut buf = vec![0x5Au8; (FULL_W * 64 * 4) as usize];
+        let mut fb = HostFb {
+            pixels: &mut buf,
+            width: FULL_W,
+            height: 64,
+            pitch: FULL_W * 4,
+        };
+        let below_before = checksum_rows(&fb, BAR_H);
+        let st_on = TabBarState {
+            tabs: &pills,
+            active_idx: Some(0),
+            split_mode: false,
+            hud: Some(HudTelemetry {
+                active_vcpus: 2,
+                free_ram_mib: 1448,
+                audio_on: true,
+            }),
+        };
+        let written_on = render_status_bar_tabs(&mut fb, &st_on, Some((2, 30)));
+        assert!(written_on > 35_000);
+        assert_eq!(checksum_rows(&fb, BAR_H), below_before);
+        let sum_on = checksum_rows(&fb, 0);
+
+        let st_mute = TabBarState {
+            tabs: &pills,
+            active_idx: Some(1),
+            split_mode: false,
+            hud: Some(HudTelemetry {
+                active_vcpus: 1,
+                free_ram_mib: 1448,
+                audio_on: false,
+            }),
+        };
+        let written_mute = render_status_bar_tabs(&mut fb, &st_mute, Some((2, 30)));
+        assert!(written_mute > 35_000);
+        assert_ne!(sum_on, checksum_rows(&fb, 0));
+        assert_eq!(checksum_rows(&fb, BAR_H), below_before);
     }
 }

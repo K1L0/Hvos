@@ -6,6 +6,8 @@ use core::arch::{asm, global_asm};
 use hv_abi::{ABI_VERSION, HV_VERSION, Hc, ImageKind, SysInfo, split_version};
 
 #[cfg(feature = "shell")]
+mod compositor;
+#[cfg(feature = "shell")]
 mod dhcp_client;
 #[cfg(feature = "shell")]
 mod shell;

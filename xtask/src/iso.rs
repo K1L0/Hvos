@@ -1814,6 +1814,8 @@ if [ -b /dev/vdb ]; then
     for d in doom X11 fonts openbox glib-2.0 icons mime pixmaps terminfo alsa; do
       [ -d "/mnt/gui/usr/share/$d" ] && [ ! -e "/usr/share/$d" ] && ln -sf "/mnt/gui/usr/share/$d" "/usr/share/$d" 2>/dev/null || true
     done
+    mkdir -p /usr/share/themes 2>/dev/null || true
+    [ -d /mnt/gui/usr/share/themes/CyberDruid ] && [ ! -e /usr/share/themes/CyberDruid ] && ln -sf /mnt/gui/usr/share/themes/CyberDruid /usr/share/themes/CyberDruid 2>/dev/null || true
     for e in xorg-hvos.conf xdg fonts X11 asound.conf; do
       [ -e "/mnt/gui/etc/$e" ] && [ ! -e "/etc/$e" ] && ln -sf "/mnt/gui/etc/$e" "/etc/$e" 2>/dev/null || true
     done
@@ -2087,8 +2089,8 @@ case " $(cat /proc/cmdline) " in
         tail -30 /var/log/Xorg.0.log 2>/dev/null || true
         exec poweroff -f
       fi
-      # Paint a dark slate root background immediately so the display is visibly active.
-      [ -x /usr/bin/xsetroot ] && /usr/bin/xsetroot -display :0 -solid '#162436' >>/tmp/xorg-apps.log 2>&1 || true
+      # Paint Cyber-Druid midnight #0B0F17 root background immediately (card 34.0).
+      [ -x /usr/bin/xsetroot ] && /usr/bin/xsetroot -display :0 -solid '#0B0F17' >>/tmp/xorg-apps.log 2>&1 || true
       ob_rc="/root/.config/openbox/rc.xml"
       [ -r "$ob_rc" ] || ob_rc="/etc/xdg/openbox/rc.xml"
       /usr/bin/openbox --config-file "$ob_rc" --startup /root/.config/openbox/autostart >/var/log/openbox.log 2>&1 &
@@ -2110,7 +2112,7 @@ case " $(cat /proc/cmdline) " in
         fi
         if [ $j -eq 2 ]; then
           [ $fm_ok -eq 0 ] && [ -x /usr/bin/pcmanfm ] && /usr/bin/pcmanfm --display=:0 --desktop >>/tmp/xorg-apps.log 2>&1 &
-          [ $xterm_ok -eq 0 ] && [ -x /usr/bin/xterm ] && /usr/bin/xterm -display :0 -fa 'DejaVu Sans Mono' -fs 11 -bg '#0f172a' -fg '#e2e8f0' -geometry 90x28+40+40 >>/tmp/xorg-apps.log 2>&1 &
+          [ $xterm_ok -eq 0 ] && [ -x /usr/bin/xterm ] && /usr/bin/xterm -display :0 -fa 'DejaVu Sans Mono' -fs 11 -bg '#0B0F17' -fg '#E2E8F0' -cr '#00FF00' -geometry 90x28+40+40 >>/tmp/xorg-apps.log 2>&1 &
         fi
         j=$((j+1)); sleep 1
       done
@@ -2119,6 +2121,9 @@ case " $(cat /proc/cmdline) " in
         tail -20 /var/log/openbox.log /tmp/xorg-apps.log 2>/dev/null || true
         [ $gui_live -eq 1 ] && wait "$xorg_pid"
         exec poweroff -f
+      fi
+      if [ -r /usr/share/themes/CyberDruid/openbox-3/themerc ] && [ -r /root/.config/openbox/menu.xml ] && grep -q "CyberDruid" "$ob_rc" 2>/dev/null; then
+        echo "HVOS_CYBER_DRUID_THEME_OK theme=CyberDruid menu=1"
       fi
       echo "HVOS_REAL_XORG_SESSION_OK display=:0 ob=$ob_ok xterm=$xterm_ok pcmanfm=$fm_ok"
       echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=modesetting"

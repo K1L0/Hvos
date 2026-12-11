@@ -333,8 +333,8 @@ pub const FOCUS_DRAW_CURSOR: u64 = 6;
 /// `Hc::DomSetFocus` op (dom0-only): host framebuffer size, returned as `(width << 32) | height`
 /// (`NoEnt` without a host framebuffer).
 pub const FOCUS_FB_INFO: u64 = 7;
-/// `Hc::DomSetFocus` op (card 28.0, dom0-only): render the browser-style multi-tab top bar
-/// (rows 0..36) from a `TabBarReq` at `dom0` GPA `rdi`. Returns non-zero pixels written, or
+/// `Hc::DomSetFocus` op (card 28.0 / 34.0, dom0-only): render the Cyber-Druid multi-tab top bar
+/// (rows 0..32) from a `TabBarReq` at `dom0` GPA `rdi`. Returns non-zero pixels written, or
 /// `NoEnt` without a host framebuffer.
 pub const FOCUS_DRAW_TABS: u64 = 8;
 /// Maximum number of active browser-style tabs rendered in the top bar (card 28.0).
@@ -361,6 +361,31 @@ pub struct TabPillReq {
     pub _pad: [u8; 2],
 }
 
+/// Bit 31 of `TabBarReq.hud_telemetry` marks live Cyber-Druid HUD fields as valid (card 34.0).
+pub const TAB_HUD_VALID: u32 = 1 << 31;
+/// Bit 24 of `TabBarReq.hud_telemetry` indicates focused-tab audio is active (`SND:ON`).
+pub const TAB_HUD_AUDIO_ON: u32 = 1 << 24;
+
+/// Pack live compositor HUD telemetry into `TabBarReq.hud_telemetry` (card 34.0).
+pub const fn pack_tab_hud(active_vcpus: u8, free_ram_mib: u16, audio_on: bool) -> u32 {
+    TAB_HUD_VALID
+        | if audio_on { TAB_HUD_AUDIO_ON } else { 0 }
+        | ((active_vcpus as u32) << 16)
+        | (free_ram_mib as u32)
+}
+
+/// Unpack `TabBarReq.hud_telemetry` into `(active_vcpus, free_ram_mib, audio_on)`.
+/// Returns `None` when `TAB_HUD_VALID` is clear (legacy callers).
+pub const fn unpack_tab_hud(word: u32) -> Option<(u8, u16, bool)> {
+    if word & TAB_HUD_VALID == 0 {
+        return None;
+    }
+    let active_vcpus = ((word >> 16) & 0xFF) as u8;
+    let free_ram_mib = (word & 0xFFFF) as u16;
+    let audio_on = (word & TAB_HUD_AUDIO_ON) != 0;
+    Some((active_vcpus, free_ram_mib, audio_on))
+}
+
 /// Request struct for `Hc::DomSetFocus` op `FOCUS_DRAW_TABS = 8` (112 bytes, `#[repr(C)]`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -371,7 +396,8 @@ pub struct TabBarReq {
     pub active_idx: u32,
     /// `TAB_VIEW_TABBED` (0) or `TAB_VIEW_SPLIT` (1).
     pub view_mode: u32,
-    pub _pad: u32,
+    /// Packed live telemetry (`pack_tab_hud`); `0` omits the HUD strip.
+    pub hud_telemetry: u32,
     pub tabs: [TabPillReq; TAB_BAR_MAX],
 }
 /// `Hc::DomNetIo` op (dom0-only; rdi = dom_id, rdx = GPA of a dom0 buffer): pop the oldest
@@ -723,5 +749,14 @@ mod linux_abi_tests {
     fn linux_load_req_layout() {
         assert_eq!(core::mem::size_of::<LinuxLoadReq>(), 72);
         assert_eq!(core::mem::size_of::<NetStats>(), 64);
+    }
+
+    #[test]
+    fn tab_hud_telemetry_pack_unpack() {
+        assert_eq!(unpack_tab_hud(0), None);
+        let on = pack_tab_hud(2, 1448, true);
+        assert_eq!(unpack_tab_hud(on), Some((2, 1448, true)));
+        let mute = pack_tab_hud(1, 512, false);
+        assert_eq!(unpack_tab_hud(mute), Some((1, 512, false)));
     }
 }

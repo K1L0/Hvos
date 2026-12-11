@@ -285,7 +285,7 @@
 ## Batch 34 - Cyber-Druid Aesthetics, Workstation QOL & Compositor/VMEXIT Optimization
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 34.0 | Cyber-Druid compositor HUD & Openbox workstation theme | todo | card: docs/cards/34.0.md |
+| 34.0 | Cyber-Druid compositor HUD & Openbox workstation theme | done | gate-34.0 PASS (KVM -smp 4 -m 1536M, 44s, hv-abi 17/17 + virtio-modern 111/111 + xtask 23/23 PASS) + gate-33.3 PASS (23s); 32px Cyber-Druid top bar (#0B0F17, trust-zone palette, 2px focus border, [+ TAB], right-aligned vCPU/RAM/SND:ON|MUTE HUD via compositor.rs + TabBarReq.hud_telemetry) + Openbox CyberDruid theme/menu.xml/rc.xml/autostart + /usr/share/themes/CyberDruid symlink, vm-theme-hud-test -> HVOS_CYBER_DRUID_THEME_OK theme=CyberDruid menu=1 + HVOS_REAL_XORG_SESSION_OK + HVOS_CYBER_DRUID_HUD_OK gui=d2(2vcpu,SND:ON) vault=d3(1vcpu,SND:MUTE) free_mib=1094 bar_px=60625 px=1901002, free=370539 before/after | card: docs/cards/34.0.md |
 | 34.1 | Dirty-rect virtio-gpu scanout optimization & fast-path APIC/TSC VMEXITs | todo | card: docs/cards/34.1.md |
 | 34.2 | Interactive tab launcher overlay (Ctrl+N / [+ TAB]), Ctrl+Shift+V paste & /home persistence | todo | card: docs/cards/34.2.md |
 | 34.3 | Full polished workstation showcase (vm-alpine-desktop --showcase-test) | todo | card: docs/cards/34.3.md |

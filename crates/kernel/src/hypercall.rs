@@ -735,10 +735,18 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 let idx = req.active_idx as usize;
                 if idx < count { Some(idx) } else { None }
             };
+            let hud = hv_abi::unpack_tab_hud(req.hud_telemetry).map(
+                |(active_vcpus, free_ram_mib, audio_on)| gpu2d::HudTelemetry {
+                    active_vcpus,
+                    free_ram_mib,
+                    audio_on,
+                },
+            );
             let st = gpu2d::TabBarState {
                 tabs: &pills[..count],
                 active_idx,
                 split_mode: req.view_mode == hv_abi::TAB_VIEW_SPLIT,
+                hud,
             };
             let packed = CLIP_BAR_INFO.load(Ordering::Relaxed);
             let clip = if (packed & 0xFFFF_FFFF) > 0 {
