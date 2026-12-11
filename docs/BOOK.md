@@ -4,7 +4,7 @@
 
 ## Preface
 
-hvOS `v2.4.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 34 milestone batches (Batches 0–33) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]`), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `dom0`-mediated clipboard, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style multi-tab compositor with per-tab workload profiles (`tab-open <zone> [cli|xorg|doom]`, `Ctrl+1..4`, `Ctrl+Tab`, `Ctrl+T`, `Ctrl+Shift+T` `@dispvm`, `Ctrl+Shift+D` `fbDOOM`, `Ctrl+W`, `Ctrl+Shift+Q`), paravirtualized VirtIO 1.0 PCI devices (including `virtio-snd` PCM audio routed through a focus-isolated host Intel AC97 DMA mixer), a 2D HiDPI framebuffer compositor, L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
+hvOS `v2.5.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 35 milestone batches (Batches 0–34) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` (`CyberDruid` theme + root menu + pre-warmed fontconfig) + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]` with persistent `/home` on NVMe), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard with `Ctrl+Shift+V` policy-gated paste, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style Cyber-Druid `32px` HUD multi-tab compositor with dirty-rect `virtio-gpu` scanout blits, `Ctrl+N` / `[+ TAB]` launcher overlay, lock-free xAPIC `EOI`/`TPR` & `RDTSC` VMEXIT fast-paths, paravirtualized VirtIO 1.0 PCI devices (`virtio-snd` PCM audio -> focus-isolated host Intel AC97 DMA mixer), L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
@@ -16,8 +16,8 @@ hvOS `v2.4.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no
 +---------------------------------v-----------v-------v------v------------+
 |                   hvOS Bare-Metal Kernel (Ring 0 / Host)                |
 |  GDT/TSS/IST | Bitmap PMM | Kernel Heap | DOM_DEV_LOCKS | SMP_VCPU_QUEUE|
-|  DomCaps (incl. CAP_NET_DRV) + SecAudit | vPCI (00:00..08) | vLAPIC/ACPI|
-|  VirtioSnd (64 KiB PCM Ring) + Focus-Gated host_audio_pump (AC97 BDL)   |
+|  Fast-Path xAPIC EOI/TPR & RDTSC | Dirty-Rect Gpu2d | 32px Cyber-Druid  |
+|  DomCaps + SecAudit | vPCI (00:00..08) | VirtioSnd + AC97 host_audio    |
 +------------------------------------+------------------------------------+
                                      | VMMCALL (Hc 0..=46)
      +-------------------------------+-------------------------------+
@@ -25,9 +25,9 @@ hvOS `v2.4.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no
 +----v------------------------+ +----v------------------+ +----------v----+
 |     dom0 (Domain 1, 32 MiB) | | sys-net (CAP_NET_DRV) | | domU Tabs d2+ |
 | hvsh | NetSwitch L2/L3 NAT  | | Grant-backed hvchan   | | GUI (2vCPU,   |
-| TabManager (cli|xorg|doom)  | | SPSC RX/TX Rings      | |   256M, Xorg) |
-| HidBridge | GlobalClipboard | | RFC 2131 DhcpClient   | | VAULT (64 MiB)|
-| RpcPolicy | PersistDisk     | | Crash-Isolated Restart| | DISP (fbDOOM) |
+| TabManager + CyberDruid HUD | | SPSC RX/TX Rings      | |  Xorg, /home) |
+| HidBridge + [+ TAB] Launcher| | RFC 2131 DhcpClient   | | VAULT (64 MiB)|
+| GlobalClipboard + RpcPolicy | | Crash-Isolated Restart| | DISP (fbDOOM) |
 +-----------------------------+ +-----------------------+ +---------------+
 ```
 
@@ -406,3 +406,21 @@ Upstream Linux 6.12 `sound/virtio/virtio_card.c` (`virtsnd_validate`) requires `
 ### 19.4 Live `fbDOOM` ALSA SFX Playback (`vm-audio-test`, Removing `-nosound`)
 - `[GUI]` and `[DISP]` domains automatically attach `SND_ATTACH` (`00:08.0`), and live compositor loops (`run_alpine_tabs_live`, `run_alpine_gui_live`) pump `SND_PUMP` for the currently focused tab on every tick.
 - `xtask/src/alpine_gui.rs` compiles a pure Linux `<sound/asound.h>` ioctl 16-channel DMX SFX mixer (`FBDOOM_ALSA_SOUND_C` / `i_sound_alsa.c`, opening `/dev/snd/pcmC0D0p` non-blocking at `48 kHz` `S16_LE` stereo) statically into `/usr/bin/fbdoom`, and `hvos_gui=doom` in `xtask/src/iso.rs` removes `-nosound` whenever `/dev/snd/pcmC0D0p` exists (`vm-audio-test` -> `HVOS_REAL_DOOM_AUDIO_ENABLED`, `HVOS_DOOM_AUDIO_OK`, `Ctrl+W` clean close, zero leaked frames).
+
+---
+
+## Chapter 20: Cyber-Druid Aesthetics, Dirty-Rect Scanout Blits & Workstation QOL
+
+### 20.1 Cyber-Druid `32px` Telemetry HUD & Openbox `CyberDruid` Theme
+Batch 34 unifies the `hvOS` top bar and Openbox desktop under a high-contrast **Cyber-Druid** palette (`#0B0F17` midnight background, `#00FF00` terminal green, `#06B6D4` cyan, `#A855F7` purple, `#EF4444` crimson, `#F59E0B` amber):
+- **32px Compositor Bar & Live HUD (`crates/virtio-modern/src/gpu2d.rs`, `crates/dom0-rt/src/compositor.rs`)**: `BAR_H = 32` renders trust-zone tab pills (`GuiWork` `#06B6D4`, `Vault` `#EF4444`, `Dev` `#A855F7`, `Work` `#00FF00`, `Disposable` `#F59E0B`) with a crisp `2px` active focus outline, `[+ TAB]` button pill, and a collision-guarded right-aligned live telemetry strip (`vCPU:<n> | RAM:<m>MiB | SND:ON|MUTE`) packed via `pack_tab_hud` / `unpack_tab_hud` inside `TabBarReq.hud_telemetry` (`112 B` struct unchanged).
+- **Openbox `CyberDruid` Theme & Root Menu (`xtask/src/alpine_gui.rs`, `xtask/src/iso.rs`)**: `gui-rootfs.ext4` stages `/usr/share/themes/CyberDruid/openbox-3/themerc`, `/root/.config/openbox/menu.xml` (`Terminal (xterm)`, `File Manager (PCManFM)`, `Freedoom (E1M1)`, `Reconfigure Openbox`), `/root/.config/openbox/rc.xml`, `/root/.config/openbox/autostart` (`xsetroot -display :0 -solid '#0B0F17'`), and pre-warmed `/var/cache/fontconfig` (`CACHEDIR.TAG` + host `fc-cache`), symlinked in guest `/init` (`vm-theme-hud-test` -> `HVOS_CYBER_DRUID_THEME_OK`, `HVOS_CYBER_DRUID_HUD_OK`).
+
+### 20.2 Dirty-Rect `virtio-gpu` Scanout Optimization & Fast-Path VMEXITs
+- **Dirty-Rect Accumulation & Row-Diff Skipping (`crates/virtio-modern/src/gpu2d.rs`)**: `Gpu2d` accumulates `DirtyRect` bounds across `TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH`. Incremental updates in `blit_tiled` copy only changed scanout spans and skip identical 1:1 rows against the host framebuffer, while initial attach, viewport resize, and `FOCUS_SET` tab switches call `mark_full_dirty()` for a clean full-viewport repaint (`FOCUS_BLIT_SURFACE = 9`, `FOCUS_PERF_STATS = 10`, 48-byte `PerfStats`).
+- **Lock-Free xAPIC `EOI`/`TPR` & `RDTSC` Passthrough (`crates/kernel/src/sched.rs`, `crates/arch-x86_64/src/svm/vmcb.rs`)**: xAPIC `EOI` (`0xFEE0_00B0`) and `TPR` (`0xFEE0_0080`) MMIO accesses execute inline on both BSP and AP without `vlapic_sync` or `DOM_DEV_LOCKS` (`FAST_APIC_EXITS`), and `SvmVcpu::enable_rdtsc_passthrough` clears `W3_RDTSC` and MSRPM `RDMSR 0x10` while keeping `WRMSR 0x10` trapped. `vm-perf-bench` verifies `blit_reduction_pct >= 50` (65% in microbench, 92% in 3-tab showcase) and fast-path exits (`HVOS_PERF_OPT_OK`).
+
+### 20.3 `HidBridge` Shift Release, `[+ TAB]` Launcher, `Ctrl+Shift+V` Paste & `/home` Persistence
+- **Guaranteed Modifier Release (`crates/kernel/src/virtio.rs`, `crates/dom0-rt/src/shell.rs`)**: `VirtioInput::release_modifiers` (on `FOCUS_SET`) and `HidBridge::release_held_modifiers` (on compositor hotkeys) emit `EV_KEY value=0` for held `Shift`/`Ctrl`/`Alt`, preventing stuck-Shift inverted keys in `Xorg`/`xterm` (`HVOS_PERF_SHIFT_OK`).
+- **Interactive `[+ TAB]` Launcher (`FOCUS_DRAW_LAUNCHER = 11`)**: pressing `Ctrl+N` or clicking `[+ TAB]` renders a centered `#0B0F17` modal (`render_tab_launcher`) with `[1] Work (CLI)`, `[2] Vault (Air-Gapped)`, `[3] Gui (X11 Desktop)`, `[4] Disp (Freedoom)`, and `[Esc] Cancel`, spawning tabs directly without leaving the desktop.
+- **Policy-Gated `Ctrl+Shift+V` Paste & Persistent `/home`**: `Ctrl+Shift+V` checks `qrexec` policy + `CAP_CLIPBOARD_IN` (`0x4`), logs `[sec-audit]` allow/deny, and types sanitized ASCII into the focused guest's `HidBridge` keyboard stream. Persistent `[GUI]` tabs bind-mount `/mnt/nvme/home` onto `/home` (`vm-qol-test` -> `HVOS_WORKSTATION_QOL_OK`, `vm-alpine-desktop --showcase-test` -> `HVOS_SHOWCASE_WORKSTATION_OK`, zero leaked frames).

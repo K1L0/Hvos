@@ -117,11 +117,12 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
   - `Ctrl+T`: dynamically open a new `WORK` AppVM tab (up to 4 tabs, auto-assigning free IP `10.0.2.15..18` and `NetSwitch` port).
   - `Ctrl+Shift+T`: instantaneously open a pre-warmed ephemeral disposable tab (`@dispvm` / `[DISP]`, amber border, `CAP_NET_PEER` revoked, zero NVMe persistence).
   - `Ctrl+Shift+D`: open a dedicated ephemeral `1264x752` `fbDOOM` tab (`doom-tab`).
+  - `Ctrl+N` / `[+ TAB]` click: open the centered Cyber-Druid `[+ TAB]` launcher overlay (`[1] Work`, `[2] Vault`, `[3] Gui`, `[4] Disp`, `[Esc] Cancel`) to spawn a new tab directly from the desktop.
   - `Ctrl+W`: cleanly close the currently focused AppVM tab, flushing dirty NVMe sectors if persistent (or destroying immediately with zero writeback for `[DISP]` tabs) and releasing its `NetSwitch` port and frames.
   - **Mouse click**: clicking inside a pane focuses it and forwards pointer coordinates.
 - **Secure Clipboard (`dom0`-mediated)**:
   - `Ctrl+Shift+C`: pull the focused domain's staged clipboard (`hvos-clip put`) into `dom0`'s 4 KiB `GlobalClipboard` (enforcing `CAP_CLIPBOARD_OUT` and displaying `[CLIP: dom<id> <len>B]` on the status bar).
-  - `Ctrl+Shift+V`: push `dom0`'s `GlobalClipboard` one-shot into the focused domain (enforcing `CAP_CLIPBOARD_IN` and clearing `GlobalClipboard` + the status-bar badge).
+  - `Ctrl+Shift+V`: policy-gated clipboard paste (`qrexec` + `CAP_CLIPBOARD_IN = 0x4`, `[sec-audit]` logged on allow/deny) typing sanitized clipboard text into the focused domain's `HidBridge` keyboard stream with guaranteed Shift release.
 - **Detach & Exit Keys**:
   - `Ctrl+Shift+Q` or `Ctrl+Alt+Q`: cleanly flush NVMe dirty sectors, close active tabs, and return from the live graphical desktop back to the `dom0>` shell prompt (never forwarded to guests and never shuts down QEMU).
   - `Ctrl-]`: detach from `vm-linux-live` back to `dom0>`.
