@@ -1032,6 +1032,24 @@ fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
             crate::host_blk::flush()?;
             Ok(0)
         }
+        hv_abi::HOST_BLK_SAFEGUARD_STATUS => Ok(crate::host_blk::safeguard_status()),
+        hv_abi::HOST_BLK_NVME_FORMAT => {
+            if sector != hv_abi::HOST_BLK_FORMAT_CONFIRM_MAGIC {
+                return Err(Errno::Perm);
+            }
+            crate::host_blk::nvme_format_hvos()?;
+            Ok(0)
+        }
+        hv_abi::HOST_BLK_NVME_SET_SAFE_RO => {
+            let enable = match sector {
+                0 => false,
+                1 => true,
+                _ => return Err(Errno::Inval),
+            };
+            let unsafe_override = count == hv_abi::HOST_BLK_UNSAFE_OVERRIDE_MAGIC;
+            crate::host_blk::nvme_set_safe_ro(enable, unsafe_override)?;
+            Ok(0)
+        }
         _ => Err(Errno::Inval),
     }
 }

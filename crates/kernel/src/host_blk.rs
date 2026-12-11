@@ -173,6 +173,21 @@ pub fn flush() -> Result<(), Errno> {
     d.request(T_FLUSH, 0, 0)
 }
 
+/// Query NVMe safe-probe guard status flags (returns `0` for non-NVMe `virtio-blk` backends).
+pub fn safeguard_status() -> u64 {
+    crate::nvme::safeguard_status().unwrap_or(0)
+}
+
+/// Format LBA 0 of the attached NVMe namespace with the `HVOSNVME` signature header and unlock writes.
+pub fn nvme_format_hvos() -> Result<(), Errno> {
+    crate::nvme::format_hvos()
+}
+
+/// Toggle `safe_ro` on the attached NVMe namespace.
+pub fn nvme_set_safe_ro(enable: bool, unsafe_override: bool) -> Result<(), Errno> {
+    crate::nvme::set_safe_ro(enable, unsafe_override)
+}
+
 impl HostBlk {
     fn check(&self, sector: u64, len: usize) -> Result<(), Errno> {
         let n = (len / SECTOR) as u64;

@@ -246,3 +246,10 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 - `Hc::DomSetFocus = 34` op `FOCUS_PERF_STATS = 10` (dom0-only, card 34.1): `rdi = dom_id`, `rdx = dom0 GPA` -> writes 48-byte `PerfStats` (`flushes`, `dirty_flushes`, `full_equiv_px`, `actual_blitted_px`, `fast_apic_exits`, `rdtsc_passthrough`) and returns `0`. `dom0` staging page `0x0181_5000` holds `PerfStats`.
 - `FOCUS_SET` releases any held `Shift`/`Ctrl`/`Alt` modifiers on the previous and newly focused domains (`VirtioInput::release_modifiers`) and marks the newly focused domain for a full-viewport repaint.
 - `Hc::DomSetFocus = 34` op `FOCUS_DRAW_LAUNCHER = 11` (dom0-only, card 34.2): `rdi = selected_row` (`0..=3` or `u64::MAX`) -> renders the centered Cyber-Druid `[+ TAB]` launcher modal overlay (`[1] Work`, `[2] Vault`, `[3] Gui`, `[4] Disp`, `[Esc] Cancel`) on the host framebuffer and returns non-zero pixels written.
+
+## Batch 35 (card 35.0): Physical NVMe Safe-Probe Guard (`Hc::HostBlkIo = 38`)
+- On bare-metal NVMe attach (`crates/kernel/src/nvme.rs`), LBA 0 is inspected for `HVOS_NVME_MAGIC = b"HVOSNVME"` (8 bytes at offset 0). If absent (except blank zeroed QEMU CI test disks with `serial=hvos*`), the namespace is mounted read-only (`safe_ro = true`) and `HOST_BLK_WRITE` returns `-EPERM` (`Errno::Perm`) while logging `HVOS_NVME_SAFEGUARD_BLOCKED`.
+- New `Hc::HostBlkIo` ops (dom0-only):
+  - `HOST_BLK_SAFEGUARD_STATUS = 4`: returns bitflags (`HOST_BLK_FLAG_IS_NVME = 1<<0`, `HOST_BLK_FLAG_SAFE_RO = 1<<1`, `HOST_BLK_FLAG_HAS_MAGIC = 1<<2`; `0` on non-NVMe `virtio-blk`).
+  - `HOST_BLK_NVME_FORMAT = 5`: requires `rdx == HOST_BLK_FORMAT_CONFIRM_MAGIC` (`0x4856_4F53_4E56_4D45`, else `Perm`). Writes the 512-byte `HVOSNVME` header (magic, version `1`, sectors, FNV-1a checksum) to LBA 0, flushes, clears `safe_ro`, and returns `0`.
+  - `HOST_BLK_NVME_SET_SAFE_RO = 6`: `rdx = 1` enables `safe_ro`; `rdx = 0` clears `safe_ro` only if `HVOSNVME` magic is present or `r10 == HOST_BLK_UNSAFE_OVERRIDE_MAGIC` (`0x554E_5341_4645_4E56`), else `Perm`.

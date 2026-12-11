@@ -462,6 +462,29 @@ pub const HOST_BLK_READ: u64 = 1;
 pub const HOST_BLK_WRITE: u64 = 2;
 /// `Hc::HostBlkIo` op: flush the host disk's write cache (rsi/rdx/r10 ignored). Returns 0.
 pub const HOST_BLK_FLUSH: u64 = 3;
+/// `Hc::HostBlkIo` op (card 35.0): query NVMe safe-probe guard status bitflags.
+/// Bit 0 = `HOST_BLK_FLAG_IS_NVME`, bit 1 = `HOST_BLK_FLAG_SAFE_RO`, bit 2 = `HOST_BLK_FLAG_HAS_MAGIC`.
+pub const HOST_BLK_SAFEGUARD_STATUS: u64 = 4;
+/// `Hc::HostBlkIo` op (card 35.0): write the 512-byte `HVOSNVME` signature header to LBA 0 and
+/// unlock writes on the physical NVMe namespace. Requires `rdx == HOST_BLK_FORMAT_CONFIRM_MAGIC`,
+/// else returns `Perm`.
+pub const HOST_BLK_NVME_FORMAT: u64 = 5;
+/// `Hc::HostBlkIo` op (card 35.0): toggle `safe_ro` on the NVMe namespace (`rdx = 1` enables
+/// read-only safeguard; `rdx = 0` unlocks only if `HVOSNVME` magic is present or
+/// `r10 == HOST_BLK_UNSAFE_OVERRIDE_MAGIC`, else returns `Perm`).
+pub const HOST_BLK_NVME_SET_SAFE_RO: u64 = 6;
+/// Status flag bit 0: active host block backend is bare-metal NVMe.
+pub const HOST_BLK_FLAG_IS_NVME: u64 = 1 << 0;
+/// Status flag bit 1: NVMe safe-probe guard is active (`safe_ro = true`, writes blocked with `-EPERM`).
+pub const HOST_BLK_FLAG_SAFE_RO: u64 = 1 << 1;
+/// Status flag bit 2: LBA 0 carries the `HVOSNVME` signature header.
+pub const HOST_BLK_FLAG_HAS_MAGIC: u64 = 1 << 2;
+/// Confirmation magic (`"HVOSNVME"` big-endian) required by `HOST_BLK_NVME_FORMAT`.
+pub const HOST_BLK_FORMAT_CONFIRM_MAGIC: u64 = 0x4856_4F53_4E56_4D45;
+/// Explicit override magic (`"UNSAFENV"` big-endian) for `--unsafe-nvme` unlock.
+pub const HOST_BLK_UNSAFE_OVERRIDE_MAGIC: u64 = 0x554E_5341_4645_4E56;
+/// 8-byte signature magic written at LBA 0 offset 0 by `nvme-format-hvos --confirm`.
+pub const HVOS_NVME_MAGIC: [u8; 8] = *b"HVOSNVME";
 /// Most sectors one `HOST_BLK_READ` / `HOST_BLK_WRITE` moves.
 pub const HOST_BLK_MAX_SECTORS: u64 = 8;
 /// Largest Ethernet frame `Hc::DomNetIo` moves.

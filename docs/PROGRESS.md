@@ -294,7 +294,7 @@
 ## Batch 35 - Bootable USB/ISO Image, Q35/OVMF UEFI & AMD Ryzen Bare-Metal
 | ID | Task | Status | Notes |
 |---|---|---|---|
-| 35.0 | Bootable hybrid UEFI/BIOS USB & ISO builder (cargo xtask build-usb) + NVMe safe-probe guard | todo | card: docs/cards/35.0.md |
+| 35.0 | Bootable hybrid UEFI/BIOS USB & ISO builder (cargo xtask build-usb) + NVMe safe-probe guard | done | gate-35.0 PASS (KVM, hv-abi + xtask 24/24 PASS) + gate-34.3 PASS (58s); xtask/src/usb.rs pure-Rust GPT + FAT32 ESP (`\EFI\BOOT\BOOTX64.EFI`, `limine.conf` timeout=2, `hvos-kernel`, `dom0.elf`) + `EF02` BIOS Boot (`limine bios-install`) -> target/hvos-usb.img (66 MiB, sgdisk clean, OVMF UEFI boot verified); nvme.rs LBA 0 `HVOSNVME` safe-probe guard (`safe_ro=1`, `-EPERM` + `HVOS_NVME_SAFEGUARD_BLOCKED`), `HOST_BLK_{SAFEGUARD_STATUS,NVME_FORMAT,NVME_SET_SAFE_RO}`, `nvme-format-hvos --confirm`, `vm-nvme-safeguard-test` -> `HVOS_NVME_SAFEGUARD_OK` + `HVOS_NVME_SAFEGUARD_TEST_OK`, free=108295 before/after | card: docs/cards/35.0.md |
 | 35.1 | Physical ACPI/HPET/TSC calibration & AMD Zen PCIe MSI/INTx hardening | todo | card: docs/cards/35.1.md |
 | 35.2 | Live hardware diagnostics command (hw-report) | todo | card: docs/cards/35.2.md |
 | 35.3 | Q35 + OVMF UEFI full workstation gate (gate-35.3.sh) | todo | card: docs/cards/35.3.md |

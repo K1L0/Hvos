@@ -101,6 +101,11 @@ struct NvmeCtrl {
     lba_bytes: usize,
     /// Namespace 1 capacity expressed in 512-byte sectors.
     sectors_512: u64,
+    /// Safe-probe read-only guard (card 35.0): blocks writes with `-EPERM` unless LBA 0 carries
+    /// `HVOSNVME` magic (or was explicitly unlocked).
+    safe_ro: bool,
+    /// Whether LBA 0 carries the `HVOSNVME` signature header.
+    has_hvos_magic: bool,
     admin: QueuePair,
     io: QueuePair,
     /// 4 KiB DMA bounce buffer (virtual and physical).
@@ -163,32 +168,77 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
     let mut g = NVME.lock();
     let c = g.as_mut().ok_or(Errno::NoSys)?;
     c.check(sector, buf.len())?;
-    if c.lba_bytes == SECTOR {
-        let nlb = (buf.len() / SECTOR) as u32;
-        // SAFETY: `data_va` is a 4 KiB DMA page owned by `NvmeCtrl` and idle between requests.
-        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), c.data_va, buf.len()) };
-        c.io_rw(NVM_WRITE, sector, nlb)
-    } else if c.lba_bytes == PAGE {
-        let count = buf.len() / SECTOR;
-        for i in 0..count {
-            let s = sector + i as u64;
-            let lba = s / 8;
-            let off = ((s % 8) as usize) * SECTOR;
-            c.io_rw(NVM_READ, lba, 1)?;
-            // SAFETY: `off + SECTOR <= PAGE`, `i * SECTOR + SECTOR <= buf.len()`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buf.as_ptr().add(i * SECTOR),
-                    c.data_va.add(off),
-                    SECTOR,
-                );
-            }
-            c.io_rw(NVM_WRITE, lba, 1)?;
-        }
-        Ok(())
-    } else {
-        Err(Errno::NoSys)
+    if c.safe_ro {
+        arch_x86_64::serial_println!(
+            "[nvme] HVOS_NVME_SAFEGUARD_BLOCKED lba={} count={} (safe_ro=1; run nvme-format-hvos --confirm)",
+            sector,
+            buf.len() / SECTOR
+        );
+        return Err(Errno::Perm);
     }
+    c.write_raw(sector, buf)
+}
+
+/// Query safe-probe guard status bitflags for the NVMe namespace, or `None` if no NVMe controller.
+pub fn safeguard_status() -> Option<u64> {
+    let g = NVME.lock();
+    let c = g.as_ref()?;
+    let mut flags = hv_abi::HOST_BLK_FLAG_IS_NVME;
+    if c.safe_ro {
+        flags |= hv_abi::HOST_BLK_FLAG_SAFE_RO;
+    }
+    if c.has_hvos_magic {
+        flags |= hv_abi::HOST_BLK_FLAG_HAS_MAGIC;
+    }
+    Some(flags)
+}
+
+/// Write the 512-byte `HVOSNVME` signature header to LBA 0, flush, and clear `safe_ro`.
+pub fn format_hvos() -> Result<(), Errno> {
+    let mut g = NVME.lock();
+    let c = g.as_mut().ok_or(Errno::NoSys)?;
+    let mut hdr = [0u8; SECTOR];
+    hdr[0..8].copy_from_slice(&hv_abi::HVOS_NVME_MAGIC);
+    hdr[8..12].copy_from_slice(&1u32.to_le_bytes()); // format version 1
+    hdr[12..16].copy_from_slice(&0u32.to_le_bytes()); // flags
+    hdr[16..24].copy_from_slice(&c.sectors_512.to_le_bytes());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &hdr[0..24] {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hdr[24..32].copy_from_slice(&hash.to_le_bytes());
+
+    c.write_raw(0, &hdr)?;
+    let sqe = NvmeSqe {
+        cdw0: u32::from(NVM_FLUSH),
+        nsid: 1,
+        ..Default::default()
+    };
+    c.submit_io(sqe)?;
+    c.has_hvos_magic = true;
+    c.safe_ro = false;
+    arch_x86_64::serial_println!(
+        "[nvme] formatted LBA 0 with HVOSNVME header (sectors={}, safe_ro=0)",
+        c.sectors_512
+    );
+    Ok(())
+}
+
+/// Toggle `safe_ro` on the NVMe namespace. Clearing `safe_ro` requires either the `HVOSNVME`
+/// signature on LBA 0 or an explicit `unsafe_override` (`--unsafe-nvme`).
+pub fn set_safe_ro(enable: bool, unsafe_override: bool) -> Result<(), Errno> {
+    let mut g = NVME.lock();
+    let c = g.as_mut().ok_or(Errno::NoSys)?;
+    if enable {
+        c.safe_ro = true;
+        return Ok(());
+    }
+    if c.has_hvos_magic || unsafe_override {
+        c.safe_ro = false;
+        return Ok(());
+    }
+    Err(Errno::Perm)
 }
 
 /// Flush the NVMe controller volatile write cache on Namespace 1.
@@ -299,6 +349,42 @@ impl NvmeCtrl {
         Ok(())
     }
 
+    fn write_raw(&mut self, sector: u64, buf: &[u8]) -> Result<(), Errno> {
+        if self.lba_bytes == SECTOR {
+            let nlb = (buf.len() / SECTOR) as u32;
+            // SAFETY: `data_va` is a 4 KiB DMA page owned by `NvmeCtrl` and idle between requests.
+            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), self.data_va, buf.len()) };
+            self.io_rw(NVM_WRITE, sector, nlb)
+        } else if self.lba_bytes == PAGE {
+            let count = buf.len() / SECTOR;
+            for i in 0..count {
+                let s = sector + i as u64;
+                let lba = s / 8;
+                let off = ((s % 8) as usize) * SECTOR;
+                self.io_rw(NVM_READ, lba, 1)?;
+                // SAFETY: `off + SECTOR <= PAGE`, `i * SECTOR + SECTOR <= buf.len()`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        buf.as_ptr().add(i * SECTOR),
+                        self.data_va.add(off),
+                        SECTOR,
+                    );
+                }
+                self.io_rw(NVM_WRITE, lba, 1)?;
+            }
+            Ok(())
+        } else {
+            Err(Errno::NoSys)
+        }
+    }
+
+    fn read_lba0_raw(&mut self, out: &mut [u8; SECTOR]) -> Result<(), Errno> {
+        self.io_rw(NVM_READ, 0, 1)?;
+        // SAFETY: `data_va` is a 4 KiB DMA page owned by `NvmeCtrl` and `io_rw` completed.
+        unsafe { core::ptr::copy_nonoverlapping(self.data_va, out.as_mut_ptr(), SECTOR) };
+        Ok(())
+    }
+
     fn io_rw(&mut self, opcode: u8, slba: u64, nlb: u32) -> Result<(), Errno> {
         let sqe = NvmeSqe {
             cdw0: u32::from(opcode),
@@ -356,6 +442,8 @@ pub fn init(hhdm: u64) -> bool {
         dstrd_bytes: 4,
         lba_bytes: SECTOR,
         sectors_512: 0,
+        safe_ro: true,
+        has_hvos_magic: false,
         admin: QueuePair {
             qid: 0,
             depth: ADMIN_Q_DEPTH,
@@ -424,6 +512,13 @@ pub fn init(hhdm: u64) -> bool {
         arch_x86_64::serial_println!("[nvme] identify controller failed: {:?}", e);
         return false;
     }
+    let mut ctrl_sn = [0u8; 20];
+    let mut ctrl_mn = [0u8; 40];
+    // SAFETY: `ctrl.data_va` holds the 4 KiB Identify Controller response (SN @ 4..24, MN @ 24..64).
+    unsafe {
+        core::ptr::copy_nonoverlapping(ctrl.data_va.add(4), ctrl_sn.as_mut_ptr(), ctrl_sn.len());
+        core::ptr::copy_nonoverlapping(ctrl.data_va.add(24), ctrl_mn.as_mut_ptr(), ctrl_mn.len());
+    }
 
     // 4. Identify Namespace 1 (NSID = 1, CNS = 0x00).
     // SAFETY: zero bounce buffer before Identify Namespace.
@@ -489,8 +584,31 @@ pub fn init(hhdm: u64) -> bool {
         return false;
     }
 
+    // 7. Physical NVMe Safe-Probe Guard (card 35.0): inspect LBA 0 for `HVOSNVME` signature.
+    let mut lba0 = [0u8; SECTOR];
+    if ctrl.read_lba0_raw(&mut lba0).is_ok() {
+        if lba0[0..8] == hv_abi::HVOS_NVME_MAGIC {
+            ctrl.has_hvos_magic = true;
+            ctrl.safe_ro = false;
+        } else {
+            let is_qemu_ci = ctrl_mn.starts_with(b"QEMU NVMe")
+                && ctrl_sn.starts_with(b"hvos")
+                && lba0.iter().all(|&b| b == 0);
+            if is_qemu_ci {
+                ctrl.has_hvos_magic = false;
+                ctrl.safe_ro = false;
+            } else {
+                ctrl.has_hvos_magic = false;
+                ctrl.safe_ro = true;
+                arch_x86_64::serial_println!(
+                    "[nvme] safe-probe guard active (no HVOSNVME magic on LBA 0): mounted read-only (safe_ro=1)"
+                );
+            }
+        }
+    }
+
     arch_x86_64::serial_println!(
-        "[nvme] {:02x}:{:02x}.{} bar0={:#x} vs={:#x} dstrd={} lba={}B sectors={}",
+        "[nvme] {:02x}:{:02x}.{} bar0={:#x} vs={:#x} dstrd={} lba={}B sectors={} safe_ro={}",
         bus,
         dev,
         func,
@@ -498,7 +616,8 @@ pub fn init(hhdm: u64) -> bool {
         vs,
         ctrl.dstrd_bytes,
         ctrl.lba_bytes,
-        ctrl.sectors_512
+        ctrl.sectors_512,
+        u8::from(ctrl.safe_ro)
     );
     *NVME.lock() = Some(ctrl);
     true

@@ -22,7 +22,12 @@ use hv_abi::{
 use hv_abi::{
     DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
 };
-use hv_abi::{HOST_BLK_FLUSH, HOST_BLK_INFO, HOST_BLK_READ, HOST_BLK_WRITE};
+use hv_abi::{
+    HOST_BLK_FLAG_HAS_MAGIC, HOST_BLK_FLAG_IS_NVME, HOST_BLK_FLAG_SAFE_RO, HOST_BLK_FLUSH,
+    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_INFO, HOST_BLK_NVME_FORMAT, HOST_BLK_NVME_SET_SAFE_RO,
+    HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS, HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE,
+    HVOS_NVME_MAGIC,
+};
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 /// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
 /// includes the file by path like `virtio_input`.
@@ -1758,6 +1763,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "host-nvme-probe",
         usage: "host-nvme-probe",
         help: "verify bare-metal NVMe/host block backend by writing, flushing, reading back, and restoring scratch LBAs 16..18 (HVOS_HOST_NVME_OK)",
+    },
+    CmdSpec {
+        name: "nvme-format-hvos",
+        usage: "nvme-format-hvos --confirm | --unsafe-nvme",
+        help: "write the HVOSNVME signature header to NVMe LBA 0 and unlock writes (or unlock without formatting via --unsafe-nvme)",
+    },
+    CmdSpec {
+        name: "vm-nvme-safeguard-test",
+        usage: "vm-nvme-safeguard-test",
+        help: "verify physical NVMe safe-probe guard blocks writes on an unformatted drive (HVOS_NVME_SAFEGUARD_OK), formats LBA 0 with HVOSNVME, and verifies writes succeed afterward",
     },
     CmdSpec {
         name: "vm-blk-persist-test",
@@ -14049,6 +14064,172 @@ impl Backend for Dom0Backend {
                     return Err(e);
                 }
                 let _ = writeln!(out, "HVOS_HOST_NVME_OK sectors={cap}");
+                Ok(())
+            }
+            "nvme-format-hvos" => {
+                if args.len() != 1 {
+                    let _ = writeln!(
+                        out,
+                        "nvme-format-hvos: refusing to touch NVMe LBA 0 without --confirm (or --unsafe-nvme)"
+                    );
+                    return Err(CmdError::Usage);
+                }
+                match args[0] {
+                    "--confirm" => {
+                        let r = hc4(
+                            Hc::HostBlkIo,
+                            HOST_BLK_NVME_FORMAT,
+                            0,
+                            HOST_BLK_FORMAT_CONFIRM_MAGIC,
+                            0,
+                        );
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                        let _ = writeln!(
+                            out,
+                            "nvme-format-hvos: wrote HVOSNVME signature header to LBA 0 (safe_ro=0)"
+                        );
+                        Ok(())
+                    }
+                    "--unsafe-nvme" => {
+                        let r = hc4(
+                            Hc::HostBlkIo,
+                            HOST_BLK_NVME_SET_SAFE_RO,
+                            0,
+                            0,
+                            HOST_BLK_UNSAFE_OVERRIDE_MAGIC,
+                        );
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                        let _ = writeln!(
+                            out,
+                            "nvme-format-hvos: unlocked NVMe writes via --unsafe-nvme (safe_ro=0)"
+                        );
+                        Ok(())
+                    }
+                    _ => Err(CmdError::Usage),
+                }
+            }
+            "vm-nvme-safeguard-test" => {
+                if !args.is_empty() {
+                    return Err(CmdError::Usage);
+                }
+                let cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+                if cap == -38 {
+                    return Err(CmdError::Msg("no host NVMe disk attached"));
+                }
+                if cap < 0 {
+                    return Err(errmsg(cap));
+                }
+                if cap < 20 {
+                    return Err(CmdError::Msg("NVMe disk too small for safeguard test"));
+                }
+                let st0 = hc4(Hc::HostBlkIo, HOST_BLK_SAFEGUARD_STATUS, 0, 0, 0);
+                if st0 < 0 {
+                    return Err(errmsg(st0));
+                }
+                let f0 = st0 as u64;
+                if f0 & HOST_BLK_FLAG_IS_NVME == 0 {
+                    return Err(CmdError::Msg("host block backend is not NVMe"));
+                }
+                if f0 & HOST_BLK_FLAG_SAFE_RO == 0 {
+                    return Err(CmdError::Msg(
+                        "expected safe_ro=1 on unformatted NVMe drive before format",
+                    ));
+                }
+
+                // 1. Attempt a write to LBA 16 while safe_ro=1; must be rejected with -EPERM (-1).
+                let mut pat = [0u8; 512];
+                for (i, b) in pat.iter_mut().enumerate() {
+                    *b = ((i * 11 + 0x35) & 0xFF) as u8;
+                }
+                // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(pat.as_ptr(), SECTOR_A_GPA as *mut u8, 512);
+                }
+                let wr_blocked = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, 16, 1);
+                if wr_blocked != -1 {
+                    return Err(CmdError::Msg(
+                        "expected -EPERM (-1) when writing to safe_ro NVMe drive",
+                    ));
+                }
+                // Also verify format without confirmation magic is rejected with -EPERM (-1).
+                let fmt_no_confirm = hc4(Hc::HostBlkIo, HOST_BLK_NVME_FORMAT, 0, 0, 0);
+                if fmt_no_confirm != -1 {
+                    return Err(CmdError::Msg(
+                        "expected -EPERM (-1) for HOST_BLK_NVME_FORMAT without confirmation magic",
+                    ));
+                }
+                let _ = writeln!(out, "HVOS_NVME_SAFEGUARD_OK blocked={wr_blocked}");
+
+                // 2. Format LBA 0 with `HVOSNVME` header (`nvme-format-hvos --confirm`).
+                let fmt = hc4(
+                    Hc::HostBlkIo,
+                    HOST_BLK_NVME_FORMAT,
+                    0,
+                    HOST_BLK_FORMAT_CONFIRM_MAGIC,
+                    0,
+                );
+                if fmt < 0 {
+                    return Err(errmsg(fmt));
+                }
+                let st1 = hc4(Hc::HostBlkIo, HOST_BLK_SAFEGUARD_STATUS, 0, 0, 0);
+                if st1 < 0 {
+                    return Err(errmsg(st1));
+                }
+                let f1 = st1 as u64;
+                if (f1 & HOST_BLK_FLAG_SAFE_RO != 0) || (f1 & HOST_BLK_FLAG_HAS_MAGIC == 0) {
+                    return Err(CmdError::Msg(
+                        "expected safe_ro=0 and has_magic=1 after nvme-format-hvos --confirm",
+                    ));
+                }
+
+                // 3. Read back LBA 0 and verify `HVOSNVME` signature magic.
+                // SAFETY: zero SECTOR_B_GPA before reading LBA 0.
+                unsafe { core::ptr::write_bytes(SECTOR_B_GPA as *mut u8, 0, 512) };
+                let rd0 = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, 0, 1);
+                if rd0 < 0 {
+                    return Err(errmsg(rd0));
+                }
+                // SAFETY: SECTOR_B_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                let lba0 = unsafe { core::slice::from_raw_parts(SECTOR_B_GPA as *const u8, 512) };
+                if lba0[0..8] != HVOS_NVME_MAGIC {
+                    return Err(CmdError::Msg("LBA 0 missing HVOSNVME magic after format"));
+                }
+
+                // 4. Verify writes to LBA 16 now succeed, flush, read back, and match byte-for-byte.
+                // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(pat.as_ptr(), SECTOR_A_GPA as *mut u8, 512);
+                }
+                let wr_ok = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, 16, 1);
+                if wr_ok < 0 {
+                    return Err(errmsg(wr_ok));
+                }
+                let fl = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+                if fl < 0 {
+                    return Err(errmsg(fl));
+                }
+                // SAFETY: zero SECTOR_B_GPA before reading back LBA 16.
+                unsafe { core::ptr::write_bytes(SECTOR_B_GPA as *mut u8, 0, 512) };
+                let rd16 = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, 16, 1);
+                if rd16 < 0 {
+                    return Err(errmsg(rd16));
+                }
+                // SAFETY: SECTOR_B_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                let got16 = unsafe { core::slice::from_raw_parts(SECTOR_B_GPA as *const u8, 512) };
+                if got16 != &pat[..] {
+                    return Err(CmdError::Msg(
+                        "NVMe write/read-back mismatch after nvme-format-hvos",
+                    ));
+                }
+
+                let _ = writeln!(
+                    out,
+                    "HVOS_NVME_SAFEGUARD_TEST_OK sectors={cap} lba0=HVOSNVME"
+                );
                 Ok(())
             }
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),

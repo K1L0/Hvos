@@ -3,6 +3,7 @@ mod iso;
 mod qemu;
 mod selftest;
 mod shell;
+mod usb;
 mod verdict;
 
 fn main() {
@@ -10,7 +11,7 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("--help") | Some("help") => {
             println!(
-                "usage: cargo xtask <iso|build-linux-guest|build-alpine-guest|build-alpine-gui|test-qemu|shell|dom0-shell|live-gui>"
+                "usage: cargo xtask <iso|build-usb|build-linux-guest|build-alpine-guest|build-alpine-gui|test-qemu|shell|dom0-shell|live-gui>"
             );
         }
         Some("test-qemu") => {
@@ -43,6 +44,10 @@ fn main() {
         }
         Some("iso") => {
             let code = iso::run(&args[1..]);
+            std::process::exit(code);
+        }
+        Some("build-usb") => {
+            let code = usb::run(&args[1..]);
             std::process::exit(code);
         }
         Some(other) => {
