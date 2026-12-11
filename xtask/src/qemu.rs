@@ -5,12 +5,54 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::result::Result as Result2;
+use std::result::Result as StdResult;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::verdict;
+
+/// Standard OVMF UEFI firmware paths to search.
+const OVMF_CODE_PATHS: &[&str] = &[
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+    "/usr/share/ovmf/OVMF.fd",
+];
+
+/// Locate the OVMF UEFI firmware (OVMF_CODE.fd) on the host.
+/// Returns the path if found, or an error message if not found and cannot be installed.
+fn find_ovmf_code() -> StdResult<String, String> {
+    for path in OVMF_CODE_PATHS {
+        if std::path::Path::new(path).exists() {
+            return Ok(path.to_string());
+        }
+    }
+    // Try to install ovmf on Debian/Ubuntu/WSL2.
+    if std::path::Path::new("/etc/debian_version").exists()
+        || std::path::Path::new("/etc/ubuntu_version").exists()
+    {
+        eprintln!("OVMF firmware not found, attempting to install via apt-get...");
+        let output = Command::new("apt-get")
+            .args(["update", "&&", "apt-get", "install", "-y", "ovmf"])
+            .output()
+            .map_err(|e| format!("failed to spawn apt-get: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("apt-get install ovmf failed: {stderr}"));
+        }
+        // Re-check paths after installation.
+        for path in OVMF_CODE_PATHS {
+            if std::path::Path::new(path).exists() {
+                return Ok(path.to_string());
+            }
+        }
+    }
+    Err(
+        "OVMF UEFI firmware not found. Install ovmf package (e.g., 'sudo apt-get install ovmf')"
+            .to_string(),
+    )
+}
 
 /// APK package name for the test package.
 const APK_PKG_NAME: &str = "hvos-hello";
@@ -386,7 +428,7 @@ pub struct Result {
 
 /// Decode the escapes `\r`, `\n` and `\\` in `--input` text.
 /// Any other escape (or a trailing backslash) is an error.
-pub fn decode_input(text: &str) -> Result2<Vec<u8>, String> {
+pub fn decode_input(text: &str) -> StdResult<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -636,7 +678,7 @@ pub struct LiveGuiOpts {
     pub help: bool,
 }
 
-pub fn parse_live_gui_args(args: &[String]) -> Result2<LiveGuiOpts, String> {
+pub fn parse_live_gui_args(args: &[String]) -> StdResult<LiveGuiOpts, String> {
     let mut vnc = false;
     let mut gui = false;
     let mut font_scale = 1u8;
@@ -940,6 +982,172 @@ pub fn run(opts: &Opts) -> Result {
     // Child exited OR timeout. Do a final check, then always kill + wait.
     let log = read_log(&log_path);
     let v = verdict::check(&log, &opts.expects, &opts.nots);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    Result {
+        ok: v.ok && !timed_out,
+        missing: v.missing,
+        forbidden: v.forbidden,
+        log_path,
+    }
+}
+
+/// Run QEMU with OVMF UEFI firmware on Q35 machine type.
+/// This is used for the UEFI boot test (gate-35.3).
+pub fn run_uefi_q35(
+    image: &str,
+    expects: &[String],
+    nots: &[String],
+    timeout_secs: u64,
+    name: &str,
+    input: Option<Vec<u8>>,
+    extra_args: &[String],
+) -> Result {
+    let _ = crate::alpine_gui::ensure_gui_rootfs();
+    let log_dir = "target/qemu-test";
+    fs::create_dir_all(log_dir).expect("failed to create target/qemu-test");
+    let log_path = format!("{log_dir}/{name}.log");
+    let _ = fs::remove_file(&log_path); // delete old log first
+
+    let in_path = input.as_ref().map(|bytes| {
+        let p = format!("{log_dir}/{name}.in");
+        fs::write(&p, bytes).expect("failed to write scripted input file");
+        p
+    });
+    let persist_path = format!("{log_dir}/{name}-persist.img");
+    create_persist_image(&persist_path).expect("failed to create persistence disk image");
+    let responder = HttpResponder::start().expect("failed to bind host HTTP responder");
+
+    // Find OVMF firmware
+    let ovmf_code = find_ovmf_code().expect("OVMF firmware not found");
+
+    let mut args: Vec<String> = vec![
+        "-display".into(),
+        "none".into(),
+        "-no-reboot".into(),
+        "-rtc".into(),
+        "base=utc".into(),
+        "-M".into(),
+        "q35".into(),
+        "-m".into(),
+        "2048M".into(),
+        "-smp".into(),
+        "4".into(),
+        "-drive".into(),
+        format!("if=pflash,format=raw,readonly=on,file={ovmf_code}"),
+        "-drive".into(),
+        format!("format=raw,file={image}"),
+    ];
+
+    // Serial
+    match in_path {
+        Some(inp) => {
+            args.push("-chardev".into());
+            args.push(format!("file,id=ser0,path={log_path},input-path={inp}"));
+            args.push("-serial".into());
+            args.push("chardev:ser0".into());
+        }
+        None => {
+            args.push("-serial".into());
+            args.push(format!("file:{log_path}"));
+        }
+    }
+
+    args.push("-device".into());
+    args.push("isa-debug-exit,iobase=0xf4,iosize=0x04".into());
+
+    // Host uplink NIC (SLIRP with guestfwd for HTTP/APK)
+    args.push("-netdev".into());
+    args.push(format!(
+        "user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:[IP_ADDRESS]:{}",
+        responder.port
+    ));
+    args.push("-device".into());
+    args.push("virtio-net-pci,netdev=net0,disable-modern=on".into());
+
+    // Host persistence disk (virtio-blk)
+    args.push("-drive".into());
+    args.push(format!(
+        "file={persist_path},if=none,id=persist0,format=raw"
+    ));
+    args.push("-device".into());
+    args.push("virtio-blk-pci,drive=persist0,disable-modern=on".into());
+
+    // GUI rootfs disk (read-only virtio-blk)
+    if std::path::Path::new(crate::alpine_gui::GUI_ROOTFS_OUT).exists() {
+        args.push("-drive".into());
+        args.push(format!(
+            "file={},if=none,id=gui0,format=raw,readonly=on",
+            crate::alpine_gui::GUI_ROOTFS_OUT
+        ));
+        args.push("-device".into());
+        args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
+    }
+
+    // Audio (AC97 with none backend for headless CI)
+    args.push("-audiodev".into());
+    args.push("none,id=snd0".into());
+    args.push("-device".into());
+    args.push("AC97,audiodev=snd0".into());
+
+    // KVM acceleration
+    args.push("-accel".into());
+    args.push("kvm".into());
+    args.push("-cpu".into());
+    args.push("host".into());
+
+    // Extra user-provided args
+    args.extend(extra_args.iter().cloned());
+
+    let mut child = Command::new("qemu-system-x86_64")
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn qemu-system-x86_64");
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+
+    loop {
+        // 1. Did the child exit?
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("error waiting for qemu: {e}");
+                break;
+            }
+        }
+
+        // 2. Did we run out of time?
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+
+        // 3. Poll the log and check the verdict.
+        let log = read_log(&log_path);
+        let v = verdict::check(&log, expects, nots);
+        if v.ok {
+            // Success: kill the child and return pass.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Result {
+                ok: true,
+                missing: Vec::new(),
+                forbidden: Vec::new(),
+                log_path,
+            };
+        }
+
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Child exited OR timeout. Do a final check, then always kill + wait.
+    let log = read_log(&log_path);
+    let v = verdict::check(&log, expects, nots);
     let _ = child.kill();
     let _ = child.wait();
 
