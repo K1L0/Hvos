@@ -183,6 +183,22 @@ impl SvmVcpu {
         v.set_u64(defs::OFF_CLEAN, 0);
     }
 
+    /// Disable `INTERCEPT_RDTSC` (W3 bit 14) and allow unintercepted `RDMSR 0x10` (`IA32_TSC`)
+    /// while keeping `WRMSR 0x10` intercepted so guest timing loops avoid VMEXITs (card 34.1).
+    pub fn enable_rdtsc_passthrough(&mut self) {
+        const W3_RDTSC: u32 = 1 << 14;
+        let mut v = self.view();
+        let w3 = v.u32_at(defs::OFF_INTERCEPT_W3) & !W3_RDTSC;
+        v.set_u32(defs::OFF_INTERCEPT_W3, w3);
+        // MSRPM layout for MSRs 0x0000_0000..0x0000_1FFF: 2 bits per MSR (bit 0 = RDMSR, bit 1 = WRMSR).
+        // MSR 0x10 -> byte offset 0x10 / 4 = 4, RDMSR bit = (0x10 % 4) * 2 = 0.
+        // SAFETY: `self.msrpm.va` points to the 8 KiB MSRPM allocated in `new`; offset 4 is in bounds.
+        unsafe {
+            let p = self.msrpm.va.add(4);
+            *p &= !0x01;
+        }
+    }
+
     /// Fill the VMCB state-save area with a flat 64-bit guest state.
     ///
     /// First snapshots the host's FS/GS/TR/LDTR/KernelGsBase/STAR/LSTAR/CSTAR/

@@ -337,6 +337,30 @@ pub const FOCUS_FB_INFO: u64 = 7;
 /// (rows 0..32) from a `TabBarReq` at `dom0` GPA `rdi`. Returns non-zero pixels written, or
 /// `NoEnt` without a host framebuffer.
 pub const FOCUS_DRAW_TABS: u64 = 8;
+/// `Hc::DomSetFocus` op (card 34.1, dom0-only): flush `dom_id`'s accumulated dirty bounding box
+/// (or full viewport when `rdx != 0`) to the host framebuffer. Returns blitted pixels.
+pub const FOCUS_BLIT_SURFACE: u64 = 9;
+/// `Hc::DomSetFocus` op (card 34.1, dom0-only): write `PerfStats` (48 bytes) for `dom_id` (`rdi`)
+/// to `dom0` GPA `rdx`. Returns `0` on success.
+pub const FOCUS_PERF_STATS: u64 = 10;
+
+/// Per-domain compositor & VMEXIT performance counters returned by `FOCUS_PERF_STATS` (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfStats {
+    /// Total `RESOURCE_FLUSH` calls processed on this domain's scanout.
+    pub flushes: u64,
+    /// Partial/dirty-rect `RESOURCE_FLUSH` calls.
+    pub dirty_flushes: u64,
+    /// Equivalent cumulative pixels if every flush had blitted the entire viewport.
+    pub full_equiv_px: u64,
+    /// Exact cumulative pixels actually copied/blitted into the host framebuffer.
+    pub actual_blitted_px: u64,
+    /// Cumulative fast-path xAPIC EOI/TPR MMIO VMEXITs handled without `DOM_DEV_LOCKS`.
+    pub fast_apic_exits: u64,
+    /// Non-zero when invariant `RDTSC` passthrough (`INTERCEPT_RDTSC = 0`) is active.
+    pub rdtsc_passthrough: u64,
+}
 /// Maximum number of active browser-style tabs rendered in the top bar (card 28.0).
 pub const TAB_BAR_MAX: usize = 4;
 /// `TabBarReq.view_mode` value for maximized single-tab view (`[TAB]`).
@@ -723,6 +747,9 @@ mod linux_abi_tests {
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);
         assert_eq!(core::mem::size_of::<TabPillReq>(), 24);
         assert_eq!(core::mem::size_of::<TabBarReq>(), 112);
+        assert_eq!(FOCUS_BLIT_SURFACE, 9);
+        assert_eq!(FOCUS_PERF_STATS, 10);
+        assert_eq!(core::mem::size_of::<PerfStats>(), 48);
     }
 
     #[test]

@@ -941,6 +941,15 @@ pub struct VirtioInput {
     /// Compositor gate: false while another domain holds the focus (refreshed by the scheduler
     /// before every register write, so a stale value never outlives one access).
     pub allowed: bool,
+    /// Bitmask of currently held modifier keys (`LShift=0, RShift=1, LCtrl=2, RCtrl=3, LAlt=4, RAlt=5`)
+    /// so focus switches can release stuck modifiers cleanly (card 34.1).
+    held_mods: u8,
+}
+
+const MOD_CODES: [u16; 6] = [42, 54, 29, 97, 56, 100];
+
+fn mod_bit(code: u16) -> Option<u8> {
+    MOD_CODES.iter().position(|&c| c == code).map(|i| 1u8 << i)
 }
 
 impl VirtioInput {
@@ -955,6 +964,7 @@ impl VirtioInput {
             injected: false,
             delivered: 0,
             allowed: true,
+            held_mods: 0,
         }
     }
 
@@ -967,6 +977,7 @@ impl VirtioInput {
         self.pending.clear();
         self.injected = false;
         self.delivered = 0;
+        self.held_mods = 0;
     }
 
     /// Read `size` bytes at BAR offset `off`.
@@ -1067,7 +1078,52 @@ impl VirtioInput {
     /// Compositor injection: queue `evs` and deliver them into armed event queue buffers.
     /// Returns true when at least one event reached the driver (the caller raises the vIRQ).
     pub fn inject(&mut self, evs: &[InputEvent], ram: &GuestRam) -> bool {
+        for ev in evs {
+            if ev.ty == virtio_modern::input::EV_KEY
+                && let Some(bit) = mod_bit(ev.code)
+            {
+                if ev.value != 0 {
+                    self.held_mods |= bit;
+                } else {
+                    self.held_mods &= !bit;
+                }
+            }
+        }
         self.pending.extend(evs.iter().copied());
+        let done = self.deliver(ram);
+        if done {
+            self.isr |= 1;
+        }
+        done
+    }
+
+    /// Release any currently held modifier keys (`Shift`/`Ctrl`/`Alt` -> `value = 0`) so a
+    /// focus switch or compositor shortcut never leaves a stuck modifier in `Xorg` (card 34.1).
+    pub fn release_modifiers(&mut self, ram: &GuestRam) -> bool {
+        let mask = self.held_mods;
+        if mask == 0 {
+            return false;
+        }
+        self.held_mods = 0;
+        let mut released = false;
+        for (i, &code) in MOD_CODES.iter().enumerate() {
+            if mask & (1u8 << i) != 0 {
+                self.pending.push_back(InputEvent {
+                    ty: virtio_modern::input::EV_KEY,
+                    code,
+                    value: 0,
+                });
+                released = true;
+            }
+        }
+        if !released {
+            return false;
+        }
+        self.pending.push_back(InputEvent {
+            ty: virtio_modern::input::EV_SYN,
+            code: virtio_modern::input::SYN_REPORT,
+            value: 0,
+        });
         let done = self.deliver(ram);
         if done {
             self.isr |= 1;

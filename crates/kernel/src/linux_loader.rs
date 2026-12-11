@@ -241,8 +241,10 @@ pub fn load_linux_guest(
         v.set_seg(d::OFF_SS, 0x18, d::ATTR_DATA, 0xFFFF_FFFF, 0);
     }
     dom.vcpu.regs.rsi = GUEST_BOOT_PARAMS_GPA;
+    dom.vcpu.enable_rdtsc_passthrough();
     for ap in &mut dom.ap_vcpus {
         ap.vcpu.view().set_u32(svm_defs::OFF_INTERCEPT_EXC, 0);
+        ap.vcpu.enable_rdtsc_passthrough();
     }
     Ok(())
 }

@@ -196,6 +196,76 @@ impl Default for ScanoutViewport {
     }
 }
 
+/// Per-domain dirty bounding box accumulated across guest `RESOURCE_FLUSH` calls (card 34.1).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl DirtyRect {
+    pub const EMPTY: Self = Self {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+
+    pub const fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    pub const fn area(&self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+
+    const fn from_rect(r: &Rect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        }
+    }
+
+    const fn to_rect(self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Bounding-box union of two dirty rectangles.
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self
+            .x
+            .saturating_add(self.w)
+            .max(other.x.saturating_add(other.w));
+        let y1 = self
+            .y
+            .saturating_add(self.h)
+            .max(other.y.saturating_add(other.h));
+        Self {
+            x: x0,
+            y: y0,
+            w: x1.saturating_sub(x0),
+            h: y1.saturating_sub(y0),
+        }
+    }
+}
+
 /// Counters of what the scanout has displayed.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Stats {
@@ -211,6 +281,23 @@ pub struct Stats {
     pub checksum: u32,
     /// Host pixels written by flushes through a non-fullscreen viewport.
     pub tiled_px: u64,
+    /// Partial/dirty-rect flushes (smaller than full scanout, card 34.1).
+    pub dirty_flushes: u64,
+    /// Cumulative full-viewport pixel count equivalent across all flushes (card 34.1).
+    pub full_equiv_px: u64,
+    /// Exact cumulative pixels actually copied/flushed into the host framebuffer (card 34.1).
+    pub actual_blitted_px: u64,
+}
+
+impl Stats {
+    /// Percentage reduction in blitted pixels vs. full-viewport blits (`0..=100`, card 34.1).
+    pub const fn blit_reduction_pct(&self) -> u32 {
+        if self.full_equiv_px == 0 {
+            return 0;
+        }
+        let saved = self.full_equiv_px.saturating_sub(self.actual_blitted_px);
+        ((saved.saturating_mul(100)) / self.full_equiv_px) as u32
+    }
 }
 
 const FNV_BASIS: u32 = 0x811c_9dc5;
@@ -221,6 +308,8 @@ pub struct Gpu2d {
     scanout_res: u32,
     scanout: Rect,
     pub viewport: ScanoutViewport,
+    pub dirty: DirtyRect,
+    pub force_full_blit: bool,
     pub stats: Stats,
 }
 
@@ -242,6 +331,8 @@ impl Gpu2d {
                 h: 0,
             },
             viewport: ScanoutViewport::FULL,
+            dirty: DirtyRect::EMPTY,
+            force_full_blit: true,
             stats: Stats {
                 flushes: 0,
                 transfers: 0,
@@ -249,6 +340,9 @@ impl Gpu2d {
                 nonzero_px: 0,
                 checksum: FNV_BASIS,
                 tiled_px: 0,
+                dirty_flushes: 0,
+                full_equiv_px: 0,
+                actual_blitted_px: 0,
             },
         }
     }
@@ -258,6 +352,58 @@ impl Gpu2d {
         self.resources = Vec::new();
         self.scanout_res = 0;
         self.scanout = Rect::default();
+        self.dirty = DirtyRect::EMPTY;
+        self.force_full_blit = true;
+    }
+
+    /// Mark the viewport as requiring a full repaint on the next flush or `blit_dirty_or_full`
+    /// (called on initial attach, viewport change, or tab switch, card 34.1).
+    pub fn mark_full_dirty(&mut self) {
+        self.force_full_blit = true;
+        if self.scanout.w > 0 && self.scanout.h > 0 {
+            self.dirty = DirtyRect::from_rect(&self.scanout);
+        }
+    }
+
+    /// Explicitly blit either the accumulated `dirty` bounding box or the full scanout
+    /// (`force_full || self.force_full_blit`) to `fb`. Returns pixels blitted.
+    pub fn blit_dirty_or_full(
+        &mut self,
+        mem: &dyn GuestMem,
+        fb: Option<&mut HostFb>,
+        force_full: bool,
+    ) -> u64 {
+        let Some(r) = self.find(self.scanout_res) else {
+            return 0;
+        };
+        if r.backing.is_empty() || self.scanout.w == 0 || self.scanout.h == 0 {
+            return 0;
+        }
+        let do_full = force_full || self.force_full_blit;
+        let rect = if do_full {
+            self.scanout
+        } else if !self.dirty.is_empty() {
+            self.dirty.to_rect()
+        } else {
+            return 0;
+        };
+        let Some(vis) = rect.intersect(&self.scanout) else {
+            return 0;
+        };
+        let vp = self.viewport;
+        let mut stats = self.stats;
+        let before = stats.actual_blitted_px;
+        if !vp.visible || !vp.is_fullscreen() {
+            if vp.visible {
+                blit_tiled(r, &vis, &self.scanout, &vp, do_full, mem, fb, &mut stats);
+            }
+        } else {
+            blit(r, &vis, &self.scanout, mem, fb, &mut stats);
+        }
+        self.stats = stats;
+        self.dirty = DirtyRect::EMPTY;
+        self.force_full_blit = false;
+        stats.actual_blitted_px.saturating_sub(before)
     }
 
     pub fn resource_count(&self) -> usize {
@@ -390,6 +536,9 @@ impl Gpu2d {
                 return RESP_ERR_INVALID_PARAMETER;
             }
         }
+        if id == self.scanout_res && rect.w > 0 && rect.h > 0 {
+            self.dirty = self.dirty.union(DirtyRect::from_rect(&rect));
+        }
         self.stats.transfers += 1;
         RESP_OK_NODATA
     }
@@ -460,12 +609,39 @@ impl Gpu2d {
         let mut stats = self.stats;
         stats.flushes += 1;
         let vp = self.viewport;
+        let scanout_area = self.scanout.w as u64 * self.scanout.h as u64;
         if !vp.visible || !vp.is_fullscreen() {
             if vp.visible
                 && !r.backing.is_empty()
                 && let Some(vis) = rect.intersect(&self.scanout)
             {
-                blit_tiled(r, &vis, &self.scanout, &vp, mem, fb, &mut stats);
+                let full_equiv = vp.w as u64 * vp.h as u64;
+                stats.full_equiv_px = stats.full_equiv_px.saturating_add(full_equiv);
+                let blit_vis = if self.force_full_blit {
+                    self.scanout
+                } else if !self.dirty.is_empty() {
+                    vis.intersect(&self.dirty.to_rect()).unwrap_or(vis)
+                } else {
+                    vis
+                };
+                let do_full = self.force_full_blit;
+                let before_actual = stats.actual_blitted_px;
+                blit_tiled(
+                    r,
+                    &blit_vis,
+                    &self.scanout,
+                    &vp,
+                    do_full,
+                    mem,
+                    fb,
+                    &mut stats,
+                );
+                let delta_actual = stats.actual_blitted_px.saturating_sub(before_actual);
+                if !do_full && delta_actual < full_equiv {
+                    stats.dirty_flushes += 1;
+                }
+                self.dirty = DirtyRect::EMPTY;
+                self.force_full_blit = false;
             }
             self.stats = stats;
             return RESP_OK_NODATA;
@@ -473,22 +649,29 @@ impl Gpu2d {
         if let Some(vis) = rect.intersect(&self.scanout)
             && !r.backing.is_empty()
         {
+            stats.full_equiv_px = stats.full_equiv_px.saturating_add(scanout_area);
+            if vis.w < self.scanout.w || vis.h < self.scanout.h {
+                stats.dirty_flushes += 1;
+            }
             blit(r, &vis, &self.scanout, mem, fb, &mut stats);
+            self.dirty = DirtyRect::EMPTY;
+            self.force_full_blit = false;
         }
         self.stats = stats;
         RESP_OK_NODATA
     }
 }
 
-/// Nearest-neighbour scale the scanout into `vp` on the host framebuffer and draw the trust
-/// border just outside it. Only destination pixels whose source pixel lies in `vis` (resource
-/// coordinates) are rewritten, so a partial flush costs a partial redraw; everything is clipped
-/// to the host framebuffer and nothing outside `vp` plus its border is touched.
+/// Nearest-neighbour scale (or 1:1 fast-copy) the dirty rectangle `vis` of `scanout` into `vp`
+/// on the host framebuffer. Only destination rows and columns inside `vis` are read from guest
+/// RAM and written to `fb`; trust border + letterbox bars are painted on full blits (card 34.1).
+#[allow(clippy::too_many_arguments)]
 fn blit_tiled(
     r: &Resource,
     vis: &Rect,
     scanout: &Rect,
     vp: &ScanoutViewport,
+    draw_chrome: bool,
     mem: &dyn GuestMem,
     mut fb: Option<&mut HostFb>,
     stats: &mut Stats,
@@ -502,7 +685,7 @@ fn blit_tiled(
         Some(f) => (f.width as u64, f.height as u64),
         None => (u64::MAX, u64::MAX),
     };
-    if let Some(f) = fb.as_deref_mut() {
+    if draw_chrome && let Some(f) = fb.as_deref_mut() {
         draw_border(f, vp);
     }
     // Preserve aspect ratio when a wide scanout (e.g. 1264x752) is blitted into a narrower
@@ -513,50 +696,121 @@ fn blit_tiled(
     } else {
         (0, vh)
     };
+    // 1:1 native viewport fast-path (e.g. 1264x752 Tabbed mode): copy only dirty rect spans.
+    if sw == vw && sh == vh && fit_y == 0 {
+        let ox = vis.x.saturating_sub(scanout.x) as u64;
+        let oy = vis.y.saturating_sub(scanout.y) as u64;
+        let hx0 = vp.x as u64 + ox;
+        let hy0 = vp.y as u64 + oy;
+        if hx0 >= max_w || hy0 >= max_h {
+            return;
+        }
+        let cols = (vis.w as u64).min(max_w - hx0).min(ROW_PX as u64) as usize;
+        let rows = (vis.h as u64).min(max_h - hy0);
+        let mut row = [0u8; ROW_PX * 4];
+        let buf = &mut row[..cols * 4];
+        for ry in 0..rows {
+            let src = (vis.y as u64 + ry) * r.stride() + vis.x as u64 * 4;
+            if r.read(mem, src, buf).is_none() {
+                continue;
+            }
+            let dst = (hy0 + ry) as usize * fb.as_deref().map_or(0, |f| f.pitch as usize)
+                + hx0 as usize * 4;
+            if !draw_chrome
+                && let Some(f) = fb.as_deref()
+                && f.pixels.get(dst..dst + cols * 4) == Some(buf)
+            {
+                continue;
+            }
+            for px in buf.chunks_exact(4) {
+                let rgb = u32_at(px, 0) & 0x00FF_FFFF;
+                stats.blit_px += 1;
+                stats.tiled_px += 1;
+                stats.actual_blitted_px += 1;
+                if rgb != 0 {
+                    stats.nonzero_px += 1;
+                }
+                stats.checksum = (stats.checksum ^ rgb).wrapping_mul(0x0100_0193);
+            }
+            if let Some(f) = fb.as_deref_mut() {
+                if let Some(d) = f.pixels.get_mut(dst..dst + cols * 4) {
+                    d.copy_from_slice(buf);
+                }
+            }
+        }
+        return;
+    }
+
+    if draw_chrome
+        && fit_y > 0
+        && let Some(f) = fb.as_deref_mut()
+    {
+        let bg = 0x000B_0F17u32.to_le_bytes();
+        for dy in (0..fit_y).chain((fit_y + fit_h)..vh) {
+            let hy = vp.y as u64 + dy;
+            if hy >= max_h {
+                break;
+            }
+            for dx in 0..vw {
+                let hx = vp.x as u64 + dx;
+                if hx >= max_w {
+                    break;
+                }
+                let dst = hy as usize * f.pitch as usize + hx as usize * 4;
+                if let Some(d) = f.pixels.get_mut(dst..dst + 4) {
+                    d.copy_from_slice(&bg);
+                }
+            }
+        }
+    }
+
+    // Scaled dirty-rect bounds in destination viewport coordinates.
+    let vis_y0 = vis.y as u64;
+    let vis_y1 = vis_y0 + vis.h as u64;
+    let vis_x0 = vis.x as u64;
+    let vis_x1 = vis_x0 + vis.w as u64;
+    let rel_y0 = vis_y0.saturating_sub(scanout.y as u64);
+    let rel_y1 = vis_y1.saturating_sub(scanout.y as u64);
+    let dy_start = fit_y + (rel_y0 * fit_h) / sh;
+    let dy_end = (fit_y + (rel_y1 * fit_h).div_ceil(sh)).min(fit_y + fit_h);
+    let rel_x0 = vis_x0.saturating_sub(scanout.x as u64);
+    let rel_x1 = vis_x1.saturating_sub(scanout.x as u64);
+    let dx_start = (rel_x0 * vw) / sw;
+    let dx_end = (rel_x1 * vw).div_ceil(sw).min(vw);
+    let span_cols = vis.w as usize;
+    if span_cols == 0 || span_cols > ROW_PX {
+        return;
+    }
     let mut row = [0u8; ROW_PX * 4];
-    let buf = &mut row[..sw as usize * 4];
-    for dy in 0..vh {
+    let buf = &mut row[..span_cols * 4];
+    for dy in dy_start..dy_end {
         let hy = vp.y as u64 + dy;
         if hy >= max_h {
             break;
         }
-        if dy < fit_y || dy >= fit_y + fit_h {
-            if let Some(f) = fb.as_deref_mut() {
-                let bg = 0x000F_172Au32.to_le_bytes();
-                for dx in 0..vw {
-                    let hx = vp.x as u64 + dx;
-                    if hx >= max_w {
-                        break;
-                    }
-                    let dst = hy as usize * f.pitch as usize + hx as usize * 4;
-                    if let Some(d) = f.pixels.get_mut(dst..dst + 4) {
-                        d.copy_from_slice(&bg);
-                    }
-                }
-            }
-            continue;
-        }
         let sy = scanout.y as u64 + (dy - fit_y) * sh / fit_h;
-        if sy < vis.y as u64 || sy >= vis.y as u64 + vis.h as u64 {
+        if sy < vis_y0 || sy >= vis_y1 {
             continue;
         }
-        let src = sy * r.stride() + scanout.x as u64 * 4;
+        let src = sy * r.stride() + vis_x0 * 4;
         if r.read(mem, src, buf).is_none() {
             continue; // unreadable guest page: skip the row
         }
-        for dx in 0..vw {
+        for dx in dx_start..dx_end {
             let hx = vp.x as u64 + dx;
             if hx >= max_w {
                 break;
             }
             let sxo = dx * sw / vw;
             let sx = scanout.x as u64 + sxo;
-            if sx < vis.x as u64 || sx >= vis.x as u64 + vis.w as u64 {
+            if sx < vis_x0 || sx >= vis_x1 {
                 continue;
             }
-            let rgb = u32_at(buf, sxo as usize * 4) & 0x00FF_FFFF;
+            let local_x = (sx - vis_x0) as usize;
+            let rgb = u32_at(buf, local_x * 4) & 0x00FF_FFFF;
             stats.blit_px += 1;
             stats.tiled_px += 1;
+            stats.actual_blitted_px += 1;
             if rgb != 0 {
                 stats.nonzero_px += 1;
             }
@@ -623,6 +877,7 @@ fn blit(
         for px in buf.chunks_exact(4) {
             let rgb = u32_at(px, 0) & 0x00FF_FFFF;
             stats.blit_px += 1;
+            stats.actual_blitted_px += 1;
             if rgb != 0 {
                 stats.nonzero_px += 1;
             }
@@ -1886,5 +2141,103 @@ mod tests {
         assert!(written_mute > 35_000);
         assert_ne!(sum_on, checksum_rows(&fb, 0));
         assert_eq!(checksum_rows(&fb, BAR_H), below_before);
+    }
+
+    #[test]
+    fn dirty_rect_partial_flushes_reduce_blitted_pixels_by_over_50_pct() {
+        let a = DirtyRect {
+            x: 10,
+            y: 20,
+            w: 30,
+            h: 40,
+        };
+        let b = DirtyRect {
+            x: 25,
+            y: 10,
+            w: 50,
+            h: 20,
+        };
+        assert_eq!(
+            a.union(b),
+            DirtyRect {
+                x: 10,
+                y: 10,
+                w: 65,
+                h: 50
+            }
+        );
+
+        let mut g = Gpu2d::new();
+        g.viewport = ScanoutViewport {
+            x: 8,
+            y: 40,
+            w: 128,
+            h: 64,
+            border_argb: 0xFF06_B6D4,
+            visible: true,
+        };
+        let mem = Ram(vec![0x55u8; 128 * 64 * 4]);
+        let mut fb_buf = vec![0u8; 256 * 128 * 4];
+        let mut fb = HostFb {
+            pixels: &mut fb_buf,
+            width: 256,
+            height: 128,
+            pitch: 256 * 4,
+        };
+        let mut out = [0u8; DISPLAY_INFO_LEN];
+        let n = g.handle_ctrl(
+            &cmd(CMD_RESOURCE_CREATE_2D, &[1, 1, 128, 64]),
+            &mem,
+            None,
+            &mut out,
+        );
+        assert_eq!(u32_at(&out[..n], 0), RESP_OK_NODATA);
+        let mut att = vec![];
+        att.extend_from_slice(&1u32.to_le_bytes());
+        att.extend_from_slice(&1u32.to_le_bytes());
+        att.extend_from_slice(&0u64.to_le_bytes());
+        att.extend_from_slice(&((128 * 64 * 4) as u32).to_le_bytes());
+        att.extend_from_slice(&0u32.to_le_bytes());
+        let mut att_req = Vec::with_capacity(HDR_LEN + att.len());
+        att_req.extend_from_slice(&CMD_RESOURCE_ATTACH_BACKING.to_le_bytes());
+        att_req.extend_from_slice(&[0u8; HDR_LEN - 4]);
+        att_req.extend_from_slice(&att);
+        g.handle_ctrl(&att_req, &mem, None, &mut out);
+        g.handle_ctrl(
+            &cmd(CMD_SET_SCANOUT, &[0, 0, 128, 64, 0, 1]),
+            &mem,
+            None,
+            &mut out,
+        );
+
+        // Initial flush triggers full-viewport blit (force_full_blit = true).
+        g.handle_ctrl(
+            &cmd(CMD_RESOURCE_FLUSH, &[0, 0, 128, 64, 1, 0]),
+            &mem,
+            Some(&mut fb),
+            &mut out,
+        );
+        assert_eq!(g.stats.actual_blitted_px, 128 * 64);
+
+        // 8 small cursor/terminal dirty-rect flushes (16x16 each = 256 px vs 8192 px full).
+        for i in 0..8u32 {
+            g.handle_ctrl(
+                &cmd(CMD_RESOURCE_FLUSH, &[i * 8, 8, 16, 16, 1, 0]),
+                &mem,
+                Some(&mut fb),
+                &mut out,
+            );
+        }
+        assert_eq!(g.stats.dirty_flushes, 8);
+        assert!(
+            g.stats.blit_reduction_pct() >= 80,
+            "expected >= 80% blit reduction, got {}%",
+            g.stats.blit_reduction_pct()
+        );
+
+        // Tab switch marks full dirty -> next explicit blit copies full viewport.
+        g.mark_full_dirty();
+        let full_px = g.blit_dirty_or_full(&mem, Some(&mut fb), false);
+        assert_eq!(full_px, 128 * 64);
     }
 }

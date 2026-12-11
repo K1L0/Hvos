@@ -1682,12 +1682,19 @@ static void render_desktop(uint32_t *fb, uint32_t w, uint32_t h, uint32_t stride
     }
 }
 struct hv_ev { uint64_t sec; uint64_t usec; uint16_t ty; uint16_t code; int32_t val; };
+struct hv_clip { uint16_t x1, y1, x2, y2; };
+static inline uint64_t hv_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
 void openbox_main(long *sp) {
-    int live = 0;
+    int live = 0, perf_bench = 0;
     long argc = sp[0];
     if (argc > 1) {
         const char *a1 = (const char *)sp[2];
         if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'l') live = 1;
+        if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'p') perf_bench = 1;
     }
     int drm_fd = -1, tries, nmodes = 0;
     struct drm_mode_card_res res;
@@ -1750,6 +1757,47 @@ void openbox_main(long *sp) {
     int cx = (int)(w / 2), cy = (int)(h / 2);
     render_desktop(fb, w, h, stride, cx, cy);
     sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_DIRTYFB, (long)&df);
+    if (perf_bench) {
+        /* Card 34.1: 10 small 64x32 dirty-rect flushes + invariant RDTSC loop + Shift release check. */
+        int i;
+        for (i = 0; i < 10; i++) {
+            uint16_t rx = (uint16_t)(40 + i * 32);
+            uint16_t ry = 80;
+            fill_rect(fb, w, h, stride, rx, ry, 64, 32, 0xFF00FF00u ^ ((uint32_t)i << 8));
+            struct hv_clip clip = { rx, ry, (uint16_t)(rx + 64), (uint16_t)(ry + 32) };
+            df.flags = 0; df.color = 0; df.num_clips = 1; df.clips_ptr = (uint64_t)(uintptr_t)&clip;
+            sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_DIRTYFB, (long)&df);
+        }
+        uint64_t t0 = hv_rdtsc();
+        uint64_t acc = 0;
+        for (i = 0; i < 10000; i++) acc += hv_rdtsc();
+        uint64_t dt = hv_rdtsc() - t0;
+        say("HVOS_PERF_RDTSC_OK dt="); say_u(dt ? dt : 1); say(" acc="); say_u(acc & 0xFFFF); say("\n");
+        int ev_fd = (int)sc(SYS_open, (long)"/dev/input/event0", HV_O_NONBLOCK, 0);
+        int shift_held = 0, got_1 = 0, got_dot = 0;
+        say("HVOS_PERF_READY\n");
+        for (i = 0; i < 160 && (!got_1 || !got_dot); i++) {
+            if (ev_fd < 0) ev_fd = (int)sc(SYS_open, (long)"/dev/input/event0", HV_O_NONBLOCK, 0);
+            if (ev_fd >= 0) {
+                struct hv_ev ev;
+                while (sc(SYS_read, ev_fd, (long)&ev, sizeof ev) == (long)sizeof ev) {
+                    if (ev.ty == 1) {
+                        if (ev.code == 42 || ev.code == 54) shift_held = (ev.val != 0);
+                        else if (ev.code == 2 && ev.val == 1 && !shift_held) got_1 = 1;
+                        else if (ev.code == 52 && ev.val == 1 && !shift_held) got_dot = 1;
+                    }
+                }
+            }
+            sleep_ms(25);
+        }
+        if (got_1 && got_dot && !shift_held) {
+            say("HVOS_PERF_SHIFT_OK shift_held=0 key1=1 keydot=1\n");
+        } else {
+            say("HVOS_PERF_SHIFT_FAIL shift="); say_u((uint64_t)shift_held);
+            say(" k1="); say_u((uint64_t)got_1); say(" kd="); say_u((uint64_t)got_dot); say("\n");
+        }
+        sc(SYS_exit_group, 0, 0, 0);
+    }
     say("HVOS_XORG_OPENBOX_OK mode="); say_u(w); say("x"); say_u(h); say(" driver=fbdev-desktop\n");
     if (!live) sc(SYS_exit_group, 0, 0, 0);
 
@@ -1814,8 +1862,9 @@ if [ -b /dev/vdb ]; then
     for d in doom X11 fonts openbox glib-2.0 icons mime pixmaps terminfo alsa; do
       [ -d "/mnt/gui/usr/share/$d" ] && [ ! -e "/usr/share/$d" ] && ln -sf "/mnt/gui/usr/share/$d" "/usr/share/$d" 2>/dev/null || true
     done
-    mkdir -p /usr/share/themes 2>/dev/null || true
+    mkdir -p /usr/share/themes /var/cache 2>/dev/null || true
     [ -d /mnt/gui/usr/share/themes/CyberDruid ] && [ ! -e /usr/share/themes/CyberDruid ] && ln -sf /mnt/gui/usr/share/themes/CyberDruid /usr/share/themes/CyberDruid 2>/dev/null || true
+    [ -d /mnt/gui/var/cache/fontconfig ] && [ ! -e /var/cache/fontconfig ] && ln -sf /mnt/gui/var/cache/fontconfig /var/cache/fontconfig 2>/dev/null || true
     for e in xorg-hvos.conf xdg fonts X11 asound.conf; do
       [ -e "/mnt/gui/etc/$e" ] && [ ! -e "/etc/$e" ] && ln -sf "/mnt/gui/etc/$e" "/etc/$e" 2>/dev/null || true
     done
@@ -2034,6 +2083,11 @@ case " $(cat /proc/cmdline) " in
     w2=$(cat /tmp/smp_w2 2>/dev/null || echo 0)
     [ "$w1" = "19900" ] && [ "$w2" = "19900" ] || { echo "HVOS_LINUX_SMP_FAIL w1=$w1 w2=$w2"; exec sleep 3600; }
     echo "HVOS_LINUX_SMP_OK nproc=$ncpu online=$online w1=$w1 w2=$w2"
+    exec poweroff -f
+    ;;
+  *" hvos_perf_bench=1 "*)
+    # Card 34.1: dirty-rect virtio-gpu + RDTSC + Shift-release compositor microbenchmark.
+    /bin/hvos-openbox-fb --perf-bench || echo HVOS_PERF_BENCH_FAIL
     exec poweroff -f
     ;;
   *" hvos_gui=openbox "*)

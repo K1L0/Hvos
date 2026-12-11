@@ -5,10 +5,31 @@
 //! `Hc::DomSetFocus(FOCUS_DRAW_TABS)` to paint the `32px` Cyber-Druid top bar.
 #![allow(dead_code)]
 
-use hv_abi::{FOCUS_DRAW_TABS, Hc, SysInfo, TabBarReq};
+use hv_abi::{
+    FOCUS_BLIT_SURFACE, FOCUS_DRAW_TABS, FOCUS_PERF_STATS, Hc, PerfStats, SysInfo, TabBarReq,
+};
 
 use crate::hc;
 use crate::tabs::TabManager;
+
+/// Issue a 3-argument hypercall (`rax = n, rdi = a0, rsi = a1, rdx = a2`).
+fn hc3(n: Hc, a0: u64, a1: u64, a2: u64) -> i64 {
+    let mut rax = n as u64;
+    // SAFETY: VMMCALL follows the hv-abi hypercall convention (docs/ABI.md).
+    unsafe {
+        core::arch::asm!(
+            "vmmcall",
+            inout("rax") rax,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") 0u64,
+            in("r8") 0u64,
+            options(nostack)
+        );
+    }
+    rax as i64
+}
 
 /// Live Cyber-Druid HUD telemetry snapshot rendered on the right side of the top `32px` bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,4 +89,35 @@ pub fn draw_tab_bar_hud(
         return Err(r);
     }
     Ok((r as u64, snap))
+}
+
+/// Explicitly blit a domain's accumulated dirty bounding box (or full viewport when
+/// `force_full == true`) to the host framebuffer via `FOCUS_BLIT_SURFACE` (card 34.1).
+pub fn blit_surface(dom_id: u32, force_full: bool) -> Result<u64, i64> {
+    let r = hc3(
+        Hc::DomSetFocus,
+        u64::from(dom_id),
+        FOCUS_BLIT_SURFACE,
+        u64::from(force_full),
+    );
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(r as u64)
+}
+
+/// Query per-domain dirty-rect blit and fast-path VMEXIT counters via `FOCUS_PERF_STATS`
+/// (card 34.1).
+pub fn query_perf_stats(dom_id: u32, perf_gpa: u64) -> Result<PerfStats, i64> {
+    let r = hc3(
+        Hc::DomSetFocus,
+        u64::from(dom_id),
+        FOCUS_PERF_STATS,
+        perf_gpa,
+    );
+    if r < 0 {
+        return Err(r);
+    }
+    // SAFETY: `perf_gpa` is identity-mapped dom0 RAM populated by `FOCUS_PERF_STATS`.
+    Ok(unsafe { core::ptr::read_volatile(perf_gpa as *const PerfStats) })
 }

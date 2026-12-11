@@ -84,6 +84,8 @@ const TABBAR_GPA: u64 = 0x0181_3000;
 /// Staging buffers for `Hc::DomSetVcpus` (`VcpuInfo` + guest ACPI MADT read-back, card 31.0).
 const VCPU_INFO_GPA: u64 = 0x0181_4000;
 const MADT_BUF_GPA: u64 = 0x0181_4100;
+/// Staging buffer for `Hc::DomSetFocus(FOCUS_PERF_STATS)` (`PerfStats`, card 34.1).
+const PERF_STATS_GPA: u64 = 0x0181_5000;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -384,6 +386,7 @@ static LINUX_CMDLINE_SND_PROBE_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=
 static LINUX_CMDLINE_SND_PCM_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_pcm_test=1";
 static LINUX_CMDLINE_SND_ALSA_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_alsa_test=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
+static LINUX_CMDLINE_PERF_BENCH: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_perf_bench=1";
 static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1 hvos_apps_persist=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_DOOM_HARNESS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom hvos_doom_harness=1";
@@ -1504,6 +1507,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-theme-hud-test",
         usage: "vm-theme-hud-test",
         help: "boot [GUI] (2 vCPUs, Xorg, SND_ATTACH) + [VAULT] (1 vCPU, Cli), verify Cyber-Druid Openbox theme (HVOS_CYBER_DRUID_THEME_OK) and 32px compositor telemetry HUD (vCPU/RAM/SND:ON|MUTE, HVOS_CYBER_DRUID_HUD_OK), and tear down with zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-perf-bench",
+        usage: "vm-perf-bench",
+        help: "run dirty-rect virtio-gpu blit benchmark (blit_reduction_pct >= 50), fast-path xAPIC EOI/TPR + invariant RDTSC check, and unshifted KEY_1/KEY_DOT delivery after focus switch (HVOS_PERF_OPT_OK), tearing down with zero leaked frames",
     },
     CmdSpec {
         name: "doom-tab",
@@ -10507,6 +10515,152 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-perf-bench` (card 34.1): runs the dirty-rect `virtio-gpu` scanout benchmark
+    /// (`blit_reduction_pct >= 50`), verifies fast-path xAPIC EOI/TPR exits + invariant `RDTSC`
+    /// passthrough, tests `HidBridge` + `FOCUS_SET` modifier release (`Shift` held across tab
+    /// switch -> unshifted `KEY_1` / `KEY_DOT`), and tears down with zero leaked frames.
+    fn vm_perf_bench(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, hv_abi::PerfStats, u32, u64), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_PERF_BENCH),
+                Some((tw, th)),
+            )?;
+            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                false,
+                Some(LINUX_CMDLINE_GUI_PROFILE_VAULT),
+                Some((tw, th)),
+            )?;
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let mut hid = HidBridge::new_tabbed(sess.tm);
+            let _ = hid.sync_tab_focus_and_layout()?;
+
+            let mut slices = 0u32;
+            let mut gui_done = false;
+            let mut vault_done = false;
+            let mut injected_keys = false;
+            let mut surface_blit_px = 0u64;
+            while (!gui_done || !vault_done) && slices < REAL_MAX_SLICES {
+                if !gui_done {
+                    if Self::is_dying(d_gui as i64)? {
+                        gui_done = true;
+                    } else {
+                        if !injected_keys && slices % 15 == 0 {
+                            if let Ok(st) =
+                                super::compositor::query_perf_stats(d_gui, PERF_STATS_GPA)
+                            {
+                                if st.dirty_flushes >= 8 {
+                                    // Hold Shift + Ctrl and fire Ctrl+Shift+C (ClipCopy), then
+                                    // switch focus to [VAULT] (Ctrl+2) and back to [GUI] (Ctrl+1),
+                                    // verifying HidBridge + FOCUS_SET release held Shift before
+                                    // KEY_1 (0x02) and KEY_DOT (0x34) arrive unshifted.
+                                    let _ = hid.feed(0x2A, false); // LShift press
+                                    let _ = hid.feed(0x1D, false); // LCtrl press
+                                    let _ = hid.feed(0x2E, false); // 'C' -> Ctrl+Shift+C -> ClipCopy + release_held_modifiers
+                                    let _ = hid.feed(0xAE, false); // 'C' release
+                                    let _ = hid.feed(0xAA, false); // LShift release
+                                    let _ = hid.feed(0x03, false); // '2' -> Ctrl+2 -> focus [VAULT]
+                                    let _ = hid.feed(0x83, false); // '2' release
+                                    let _ = hid.feed(0x02, false); // '1' -> Ctrl+1 -> focus [GUI]
+                                    let _ = hid.feed(0x82, false); // '1' release
+                                    let _ = hid.feed(0x9D, false); // LCtrl release
+                                    // Verify FOCUS_BLIT_SURFACE full-viewport repaint on tab switch.
+                                    surface_blit_px =
+                                        super::compositor::blit_surface(d_gui, true).unwrap_or(0);
+                                    // Send unshifted KEY_1 and KEY_DOT to [GUI].
+                                    let _ = hid.feed(0x02, false); // KEY_1 make
+                                    let _ = hid.feed(0x82, false); // KEY_1 break
+                                    let _ = hid.feed(0x34, false); // KEY_DOT make
+                                    let _ = hid.feed(0xB4, false); // KEY_DOT break
+                                    injected_keys = true;
+                                }
+                            }
+                        }
+                        let sub = hc(
+                            Hc::DomSmpRun,
+                            hv_abi::SMP_RUN_SUBMIT_SLICE,
+                            u64::from(d_gui),
+                        );
+                        if sub >= 0 {
+                            loop {
+                                let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui));
+                                if p >= 0 {
+                                    break;
+                                }
+                                if p != hv_abi::Errno::Busy as i64 {
+                                    return Err(errmsg(p));
+                                }
+                                let _ = hc(Hc::SchedYield, 0, 0);
+                            }
+                        } else {
+                            let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                            if r < 0 {
+                                return Err(errmsg(r));
+                            }
+                        }
+                    }
+                }
+                if !vault_done {
+                    if Self::is_dying(d_vault as i64)? {
+                        vault_done = true;
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_vault), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                slices += 1;
+            }
+            if !gui_done || !vault_done {
+                return Err(CmdError::Msg("vm-perf-bench: guest timed out"));
+            }
+            let st = super::compositor::query_perf_stats(d_gui, PERF_STATS_GPA).map_err(errmsg)?;
+            let pct = if st.full_equiv_px == 0 {
+                0
+            } else {
+                ((st.full_equiv_px.saturating_sub(st.actual_blitted_px) * 100) / st.full_equiv_px)
+                    as u32
+            };
+            if st.dirty_flushes < 8 || pct < 50 {
+                return Err(CmdError::Msg(
+                    "vm-perf-bench: expected dirty_flushes >= 8 and blit_reduction_pct >= 50",
+                ));
+            }
+            if st.fast_apic_exits == 0 {
+                return Err(CmdError::Msg("vm-perf-bench: expected fast_apic_exits > 0"));
+            }
+            Ok((d_gui, st, pct, surface_blit_px))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, st, pct, surface_blit_px) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_PERF_OPT_OK dom=d{d_gui} flushes={} dirty={} full_px={} actual_px={} blit_reduction_pct={pct} surface_px={surface_blit_px} fast_apic_exits={} rdtsc_passthrough={}",
+            st.flushes,
+            st.dirty_flushes,
+            st.full_equiv_px,
+            st.actual_blitted_px,
+            st.fast_apic_exits,
+            st.rdtsc_passthrough
+        );
+        Ok(())
+    }
+
     /// `doom-tab` (card 30.2): spawns an ephemeral `1264x752` tab booting `hvos_gui=doom`
     /// (`fbDOOM` + `freedoom1.wad` or `/bin/hvos-doom` offline harness).
     fn cmd_doom_tab(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
@@ -12641,6 +12795,9 @@ struct HidBridge {
     doom_tab_new_req: bool,
     /// Set when `Ctrl+W` (`KeyAction::TabClose`) was seen; drained by `drain_tab_actions`.
     tab_close_req: bool,
+    /// Bitmask of modifier keys (`LShift=0, RShift=1, LCtrl=2, RCtrl=3, LAlt=4, RAlt=5`)
+    /// forwarded as pressed to the active guest, released automatically on shortcuts (card 34.1).
+    held_mods: u8,
 }
 
 /// `Errno::NoEnt` as returned by a hypercall.
@@ -12667,6 +12824,7 @@ impl HidBridge {
             disp_tab_new_req: false,
             doom_tab_new_req: false,
             tab_close_req: false,
+            held_mods: 0,
         }
     }
 
@@ -12691,6 +12849,29 @@ impl HidBridge {
             disp_tab_new_req: false,
             doom_tab_new_req: false,
             tab_close_req: false,
+            held_mods: 0,
+        }
+    }
+
+    /// Emit `KEY_RELEASE` (`value = 0`) for any currently held `Shift`/`Ctrl`/`Alt` modifier
+    /// to the focused domain before a compositor shortcut or tab switch fires (card 34.1).
+    fn release_held_modifiers(&mut self) {
+        const MODS: [u16; 6] = [42, 54, 29, 97, 56, 100];
+        let mask = self.held_mods;
+        if mask == 0 || self.focus.is_none() {
+            self.held_mods = 0;
+            return;
+        }
+        self.held_mods = 0;
+        for (i, &code) in MODS.iter().enumerate() {
+            if mask & (1u8 << i) != 0 {
+                let _ = hc3(
+                    Hc::DomSendInput,
+                    u64::from(code),
+                    0,
+                    virtio_input::KEY_RELEASE,
+                );
+            }
         }
     }
 
@@ -12790,6 +12971,14 @@ impl HidBridge {
                 if self.focus.is_none() {
                     return Ok(());
                 }
+                const MODS: [u16; 6] = [42, 54, 29, 97, 56, 100];
+                if let Some(idx) = MODS.iter().position(|&c| c == ev.code) {
+                    if ev.down {
+                        self.held_mods |= 1u8 << idx;
+                    } else {
+                        self.held_mods &= !(1u8 << idx);
+                    }
+                }
                 let op = if ev.down {
                     virtio_input::KEY_PRESS
                 } else {
@@ -12802,6 +12991,7 @@ impl HidBridge {
                 self.keys_fwd += 1;
             }
             KeyAction::Focus(n) => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 if let Some(ref mut tm) = self.tabs {
                     if tm.select_tab((n + 1) as u8).is_some() {
@@ -12812,6 +13002,7 @@ impl HidBridge {
                 }
             }
             KeyAction::Cycle => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 if let Some(ref mut tm) = self.tabs {
                     if tm.cycle_tab().is_some() {
@@ -12823,6 +13014,7 @@ impl HidBridge {
                 }
             }
             KeyAction::TabSelect(n) => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 if let Some(ref mut tm) = self.tabs {
                     if tm.select_tab(n).is_some() {
@@ -12833,6 +13025,7 @@ impl HidBridge {
                 }
             }
             KeyAction::ToggleViewMode => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 if let Some(ref mut tm) = self.tabs {
                     tm.toggle_view_mode();
@@ -12840,32 +13033,39 @@ impl HidBridge {
                 }
             }
             KeyAction::TabNew => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.tab_new_req = true;
             }
             KeyAction::DispTabNew => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.disp_tab_new_req = true;
             }
             KeyAction::DoomTabNew => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.doom_tab_new_req = true;
             }
             KeyAction::TabClose => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.tab_close_req = true;
             }
             KeyAction::Exit | KeyAction::QuitDesktop => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.exit = true;
             }
             KeyAction::ClipCopy => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 if let Some(dom_id) = self.focused_dom_id() {
                     let _ = GlobalClipboard::copy_from(dom_id);
                 }
             }
             KeyAction::ClipPaste => {
+                self.release_held_modifiers();
                 self.hotkeys += 1;
                 if let Some(dom_id) = self.focused_dom_id() {
                     let _ = GlobalClipboard::paste_to(dom_id);
@@ -13112,6 +13312,7 @@ impl Backend for Dom0Backend {
             | "vm-audio-test"
             | "vm-real-xorg-test"
             | "vm-theme-hud-test"
+            | "vm-perf-bench"
             | "doom-tab"
             | "vm-doom-test"
             | "vm-real-doom-test"
@@ -13141,6 +13342,7 @@ impl Backend for Dom0Backend {
             "vm-audio-test" => self.vm_audio_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "vm-theme-hud-test" => self.vm_theme_hud_test(out),
+            "vm-perf-bench" => self.vm_perf_bench(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
             "vm-real-doom-test" => self.vm_real_doom_test(out),

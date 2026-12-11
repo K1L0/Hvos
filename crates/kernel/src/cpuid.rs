@@ -3,7 +3,7 @@
 #[cfg(not(test))]
 use core::arch::x86_64::_rdtsc;
 use core::arch::x86_64::{__cpuid, __cpuid_count, CpuidResult};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(not(test))]
 use crate::domain::Domain;
@@ -14,6 +14,8 @@ use crate::hypercall::Outcome;
 pub const TSC_KHZ_FALLBACK: u32 = 2_500_000;
 /// Calibrated host TSC frequency in kHz (also the guest-visible one, leaf `0x4000_0010` EAX).
 static TSC_KHZ_CAL: AtomicU32 = AtomicU32::new(TSC_KHZ_FALLBACK);
+/// True when host CPUID `0x8000_0007` EDX[8] advertises Invariant TSC (card 34.1).
+static HOST_INVARIANT_TSC: AtomicBool = AtomicBool::new(false);
 /// XCR0 the host runs with (0 = XSAVE unavailable/unused; guests then stay on FXSAVE).
 static HOST_XCR0: AtomicU64 = AtomicU64::new(0);
 /// XSAVE area size for `HOST_XCR0` (512 without XSAVE).
@@ -24,6 +26,11 @@ const XCR0_GUEST_BITS: u64 = 0b111;
 /// Calibrated host TSC frequency in kHz.
 pub fn tsc_khz() -> u32 {
     TSC_KHZ_CAL.load(Ordering::Relaxed)
+}
+
+/// True when the host advertises invariant TSC (`CPUID 0x8000_0007 EDX[8]`, card 34.1).
+pub fn has_invariant_tsc() -> bool {
+    HOST_INVARIANT_TSC.load(Ordering::Relaxed)
 }
 
 /// XCR0 value the host runs with (0 when XSAVE is not in use).
@@ -199,6 +206,10 @@ pub fn host_init() {
         _ => (TSC_KHZ_FALLBACK, "fallback"),
     };
     TSC_KHZ_CAL.store(khz, Ordering::Relaxed);
+    // SAFETY: CPUID is available on every x86-64 CPU and has no side effects.
+    let ext_max = unsafe { __cpuid(0x8000_0000) }.eax;
+    let inv_tsc = ext_max >= 0x8000_0007 && (unsafe { __cpuid(0x8000_0007) }.edx & (1 << 8)) != 0;
+    HOST_INVARIANT_TSC.store(inv_tsc, Ordering::Relaxed);
     arch_x86_64::serial_println!("HVOS_TSC_CAL_OK khz={} source={}", khz, source);
 
     // SAFETY: CPUID is available on every x86-64 CPU and has no side effects.

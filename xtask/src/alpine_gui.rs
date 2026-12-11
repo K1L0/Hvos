@@ -448,15 +448,24 @@ pub fn parse_args(args: &[String]) -> Result<AlpineGuiOpts, String> {
     Ok(AlpineGuiOpts { arch, force, help })
 }
 
-/// Inject the Cyber-Druid Openbox theme, `menu.xml`, `rc.xml`, `autostart`, and PCManFM config
-/// into an existing `gui-rootfs.ext4` via `debugfs -w` when `/usr/share/themes/CyberDruid` is
-/// absent (card 34.0), avoiding a slow network rebuild of the 512 MiB Alpine package image.
+/// Deterministic `/var/cache/fontconfig/CACHEDIR.TAG` marker staged into `gui-rootfs.ext4`
+/// (alongside `fc-cache -f` output when available on the host, card 34.1).
+pub const FONTCONFIG_CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by hvOS build-alpine-gui (card 34.1).\n";
+
+/// Inject the Cyber-Druid Openbox theme, `menu.xml`, `rc.xml`, `autostart`, PCManFM config,
+/// and pre-warmed `/var/cache/fontconfig` into an existing `gui-rootfs.ext4` via `debugfs -w`
+/// when absent (cards 34.0 / 34.1).
 pub fn sync_cyber_druid_theme(img_path: &str) -> Result<(), String> {
-    let check = Command::new("debugfs")
+    let check_theme = Command::new("debugfs")
         .args(["-R", &format!("stat {CYBER_DRUID_THEMERC_PATH}"), img_path])
         .output();
-    if let Ok(out) = check
-        && String::from_utf8_lossy(&out.stdout).contains("Inode:")
+    let check_fc = Command::new("debugfs")
+        .args(["-R", "stat /var/cache/fontconfig/CACHEDIR.TAG", img_path])
+        .output();
+    if let (Ok(out_t), Ok(out_f)) = (check_theme, check_fc)
+        && String::from_utf8_lossy(&out_t.stdout).contains("Inode:")
+        && String::from_utf8_lossy(&out_f.stdout).contains("Inode:")
     {
         return Ok(());
     }
@@ -468,14 +477,16 @@ pub fn sync_cyber_druid_theme(img_path: &str) -> Result<(), String> {
     let p_rc = format!("{tmp_dir}/rc.xml");
     let p_auto = format!("{tmp_dir}/autostart");
     let p_fm = format!("{tmp_dir}/desktop-items-0.conf");
+    let p_fc_tag = format!("{tmp_dir}/CACHEDIR.TAG");
     fs::write(&p_theme, CYBER_DRUID_THEMERC).map_err(|e| format!("write {p_theme}: {e}"))?;
     fs::write(&p_menu, OPENBOX_MENU_XML).map_err(|e| format!("write {p_menu}: {e}"))?;
     fs::write(&p_rc, OPENBOX_RC_XML).map_err(|e| format!("write {p_rc}: {e}"))?;
     fs::write(&p_auto, OPENBOX_AUTOSTART).map_err(|e| format!("write {p_auto}: {e}"))?;
     let _ = Command::new("chmod").args(["+x", &p_auto]).status();
     fs::write(&p_fm, PCMANFM_DESKTOP_CONF).map_err(|e| format!("write {p_fm}: {e}"))?;
+    fs::write(&p_fc_tag, FONTCONFIG_CACHEDIR_TAG).map_err(|e| format!("write {p_fc_tag}: {e}"))?;
 
-    let script = format!(
+    let mut script = format!(
         "mkdir /usr/share/themes\n\
          mkdir /usr/share/themes/CyberDruid\n\
          mkdir /usr/share/themes/CyberDruid/openbox-3\n\
@@ -493,8 +504,36 @@ pub fn sync_cyber_druid_theme(img_path: &str) -> Result<(), String> {
          mkdir /root/.config/pcmanfm\n\
          mkdir /root/.config/pcmanfm/default\n\
          rm /root/.config/pcmanfm/default/desktop-items-0.conf\n\
-         write {p_fm} /root/.config/pcmanfm/default/desktop-items-0.conf\n"
+         write {p_fm} /root/.config/pcmanfm/default/desktop-items-0.conf\n\
+         mkdir /var/cache\n\
+         mkdir /var/cache/fontconfig\n\
+         rm /var/cache/fontconfig/CACHEDIR.TAG\n\
+         write {p_fc_tag} /var/cache/fontconfig/CACHEDIR.TAG\n"
     );
+    // If host `fc-cache` is available, pre-warm DejaVu font cache files into `/var/cache/fontconfig`.
+    let fc_dir = format!("{tmp_dir}/fc");
+    let _ = fs::create_dir_all(&fc_dir);
+    let host_fc = Command::new("fc-cache")
+        .args(["-f", "--really-force", "-y", "/"])
+        .status();
+    if host_fc.is_ok()
+        && let Ok(entries) = fs::read_dir("/var/cache/fontconfig")
+    {
+        for entry in entries.flatten().take(12) {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.ends_with(".cache-8")
+                && let Some(src) = path.to_str()
+            {
+                let dst = format!("{fc_dir}/{name}");
+                if fs::copy(src, &dst).is_ok() {
+                    script.push_str(&format!(
+                        "rm /var/cache/fontconfig/{name}\nwrite {dst} /var/cache/fontconfig/{name}\n"
+                    ));
+                }
+            }
+        }
+    }
     let script_path = format!("{tmp_dir}/cmds.txt");
     fs::write(&script_path, &script).map_err(|e| format!("write {script_path}: {e}"))?;
     let out = Command::new("debugfs")
@@ -504,11 +543,11 @@ pub fn sync_cyber_druid_theme(img_path: &str) -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp_dir);
     if !out.status.success() {
         return Err(format!(
-            "debugfs failed syncing CyberDruid theme into {img_path}: {}",
+            "debugfs failed syncing CyberDruid theme/fontconfig into {img_path}: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    println!("build-alpine-gui: synced CyberDruid Openbox theme & menu into {img_path}");
+    println!("build-alpine-gui: synced CyberDruid theme & fontconfig cache into {img_path}");
     Ok(())
 }
 
@@ -705,6 +744,16 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     let _ = fs::create_dir_all(&ob_dir_post);
     let _ = fs::write(format!("{ob_dir_post}/rc.xml"), OPENBOX_RC_XML);
     let _ = fs::write(format!("{ob_dir_post}/menu.xml"), OPENBOX_MENU_XML);
+    // Pre-warm `/var/cache/fontconfig` inside `stage_dir` (card 34.1).
+    let fc_cache_dir = format!("{stage_dir}/var/cache/fontconfig");
+    let _ = fs::create_dir_all(&fc_cache_dir);
+    let _ = fs::write(
+        format!("{fc_cache_dir}/CACHEDIR.TAG"),
+        FONTCONFIG_CACHEDIR_TAG,
+    );
+    let _ = Command::new("fc-cache")
+        .args(["-f", "-y", &stage_dir])
+        .status();
 
     // Build deterministic ext4 image (`256 MiB`) populated from `stage_dir`.
     let tmp_img = format!("{GUI_ROOTFS_OUT}.tmp");
@@ -1251,6 +1300,7 @@ mod tests {
         assert!(OPENBOX_MENU_XML.contains("File Manager (PCManFM)"));
         assert!(OPENBOX_MENU_XML.contains("Freedoom (E1M1)"));
         assert!(OPENBOX_MENU_XML.contains("Reconfigure Openbox"));
+        assert!(FONTCONFIG_CACHEDIR_TAG.contains("Signature: 8a477f597d28d172789f06886806bc55"));
     }
 
     #[test]

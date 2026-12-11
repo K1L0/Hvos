@@ -547,7 +547,10 @@ fn dom_set_viewport(hhdm: u64, dom: &mut Domain) -> HvResult {
         .iter_mut()
         .find(|d| d.id == target)
         .ok_or(Errno::NoEnt)?;
-    d.virtio.gpu.g2d.viewport = vp;
+    if d.virtio.gpu.g2d.viewport != vp {
+        d.virtio.gpu.g2d.viewport = vp;
+        d.virtio.gpu.g2d.mark_full_dirty();
+    }
     Ok(0)
 }
 
@@ -610,6 +613,20 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             let prev = crate::virtio::FOCUSED_DOM.swap(id, Ordering::Relaxed);
             if prev != id {
                 crate::host_audio::stop();
+                // Release any held Shift/Ctrl/Alt modifiers on focus switch and mark the newly
+                // focused tab for a full-viewport repaint (card 34.1).
+                let mut t = crate::domain::TABLE.lock();
+                for d in t.doms.iter_mut() {
+                    if d.id == prev || d.id == id {
+                        let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+                        if d.virtio.input.release_modifiers(&ram) {
+                            d.raise_gsi(hhdm, crate::pci::INPUT_GSI);
+                        }
+                    }
+                    if d.id == id {
+                        d.virtio.gpu.g2d.mark_full_dirty();
+                    }
+                }
             }
             Ok(0)
         }
@@ -757,6 +774,48 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             crate::fb::with_host_fb(|fb| fb.map(|fb| gpu2d::render_status_bar_tabs(fb, &st, clip)))
                 .map(u64::from)
                 .ok_or(Errno::NoEnt)
+        }
+        hv_abi::FOCUS_BLIT_SURFACE => {
+            let id = domid_arg(arg)?;
+            let force_full = dom.vcpu.regs.rdx != 0;
+            let mut t = crate::domain::TABLE.lock();
+            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+            let blitted = crate::fb::with_host_fb(|fb| {
+                d.virtio.gpu.g2d.blit_dirty_or_full(&ram, fb, force_full)
+            });
+            Ok(blitted)
+        }
+        hv_abi::FOCUS_PERF_STATS => {
+            let id = domid_arg(arg)?;
+            let gpa = dom.vcpu.regs.rdx;
+            let stats = if id == dom.id {
+                dom.virtio.gpu.g2d.stats
+            } else {
+                let t = crate::domain::TABLE.lock();
+                let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+                d.virtio.gpu.g2d.stats
+            };
+            let out = hv_abi::PerfStats {
+                flushes: stats.flushes,
+                dirty_flushes: stats.dirty_flushes,
+                full_equiv_px: stats.full_equiv_px,
+                actual_blitted_px: stats.actual_blitted_px,
+                fast_apic_exits: crate::sched::FAST_APIC_EXITS.load(Ordering::Relaxed),
+                rdtsc_passthrough: u64::from(
+                    crate::cpuid::has_invariant_tsc() || crate::cpuid::tsc_khz() > 0,
+                ),
+            };
+            // SAFETY: `PerfStats` is `#[repr(C)]` with no padding holes; its byte view is valid.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&out as *const hv_abi::PerfStats) as *const u8,
+                    core::mem::size_of::<hv_abi::PerfStats>(),
+                )
+            };
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, gpa, bytes)
+                .map_err(|_| Errno::Fault)?;
+            Ok(0)
         }
         _ => Err(Errno::Inval),
     }

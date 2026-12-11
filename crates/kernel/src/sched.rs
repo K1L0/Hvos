@@ -1006,7 +1006,58 @@ pub(crate) fn vlapic_sync(d: &mut Domain) {
     }
 }
 
+/// Cumulative fast-path xAPIC EOI/TPR MMIO VMEXITs handled without `DOM_DEV_LOCKS` (card 34.1).
+pub static FAST_APIC_EXITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Fast-path handler for xAPIC `EOI` (`0xFEE0_00B0`) and `TPR` (`0xFEE0_0080`) MMIO writes
+/// (card 34.1): skips `vlapic_sync` and never acquires `DOM_DEV_LOCKS`.
+#[inline]
+fn handle_vlapic_fast_eoi_tpr(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
+    let off = (gpa - vlapic::VLAPIC_BASE_GPA) as u32;
+    if off != vlapic::REG_EOI && off != vlapic::REG_TPR {
+        return false;
+    }
+    let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
+    let Some(buf) = fetch_insn(hhdm, d, rip) else {
+        return false;
+    };
+    let Some((op, len)) = decode_mov(&buf) else {
+        return false;
+    };
+    match op {
+        MovOp::Store { reg } => {
+            let v = gpr_get(d, reg) as u32;
+            if off == vlapic::REG_EOI {
+                d.vlapic.ack_eoi();
+            } else {
+                d.vlapic.tpr = v & 0xFF;
+            }
+        }
+        MovOp::StoreImm { imm } => {
+            if off == vlapic::REG_EOI {
+                d.vlapic.ack_eoi();
+            } else {
+                d.vlapic.tpr = imm & 0xFF;
+            }
+        }
+        MovOp::Load { reg } => {
+            let v = if off == vlapic::REG_TPR {
+                d.vlapic.tpr
+            } else {
+                0
+            };
+            gpr_set(d, reg, v as u64);
+        }
+    }
+    d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
+    FAST_APIC_EXITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
 fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
+    if handle_vlapic_fast_eoi_tpr(hhdm, d, gpa) {
+        return true;
+    }
     vlapic_sync(d);
     let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
     let Some(buf) = fetch_insn(hhdm, d, rip) else {
@@ -1697,7 +1748,11 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                 if (vlapic::VLAPIC_BASE_GPA..vlapic::VLAPIC_BASE_GPA + vlapic::VLAPIC_PAGE_SIZE)
                     .contains(&n.gpa)
                 {
-                    ap_vlapic_sync(ap);
+                    let off = (n.gpa - vlapic::VLAPIC_BASE_GPA) as u32;
+                    let is_fast = off == vlapic::REG_EOI || off == vlapic::REG_TPR;
+                    if !is_fast {
+                        ap_vlapic_sync(ap);
+                    }
                     let Some(buf) = ap_fetch_insn(hhdm, &dom.extents, &ap.vcpu, rip) else {
                         dom.ap_fatal.store(true, Release);
                         ap.state = crate::domain::VcpuState::Dead;
@@ -1708,19 +1763,47 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         ap.state = crate::domain::VcpuState::Dead;
                         break;
                     };
-                    let off = (n.gpa - vlapic::VLAPIC_BASE_GPA) as u32;
                     let mut ipi = None;
-                    match op {
-                        MovOp::Load { reg } => {
-                            let v = ap.vlapic.mmio_read(off);
-                            ap_gpr_set(&mut ap.vcpu, reg, v as u64);
+                    if is_fast {
+                        match op {
+                            MovOp::Store { reg } => {
+                                let v = ap_gpr_get(&ap.vcpu, reg) as u32;
+                                if off == vlapic::REG_EOI {
+                                    ap.vlapic.ack_eoi();
+                                } else {
+                                    ap.vlapic.tpr = v & 0xFF;
+                                }
+                            }
+                            MovOp::StoreImm { imm } => {
+                                if off == vlapic::REG_EOI {
+                                    ap.vlapic.ack_eoi();
+                                } else {
+                                    ap.vlapic.tpr = imm & 0xFF;
+                                }
+                            }
+                            MovOp::Load { reg } => {
+                                let v = if off == vlapic::REG_TPR {
+                                    ap.vlapic.tpr
+                                } else {
+                                    0
+                                };
+                                ap_gpr_set(&mut ap.vcpu, reg, v as u64);
+                            }
                         }
-                        MovOp::Store { reg } => {
-                            let v = ap_gpr_get(&ap.vcpu, reg) as u32;
-                            ipi = ap.vlapic.mmio_write_icr(off, v);
-                        }
-                        MovOp::StoreImm { imm } => {
-                            ipi = ap.vlapic.mmio_write_icr(off, imm);
+                        FAST_APIC_EXITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        match op {
+                            MovOp::Load { reg } => {
+                                let v = ap.vlapic.mmio_read(off);
+                                ap_gpr_set(&mut ap.vcpu, reg, v as u64);
+                            }
+                            MovOp::Store { reg } => {
+                                let v = ap_gpr_get(&ap.vcpu, reg) as u32;
+                                ipi = ap.vlapic.mmio_write_icr(off, v);
+                            }
+                            MovOp::StoreImm { imm } => {
+                                ipi = ap.vlapic.mmio_write_icr(off, imm);
+                            }
                         }
                     }
                     ap.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
