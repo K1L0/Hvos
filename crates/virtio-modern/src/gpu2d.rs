@@ -1346,6 +1346,127 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
     p.written
 }
 
+/// Centered Cyber-Druid `[+ TAB]` launcher modal bounding box `(x, y, w, h)` (card 34.2).
+pub const fn launcher_modal_rect(fb_w: u32, fb_h: u32) -> (u32, u32, u32, u32) {
+    let w = 420u32;
+    let h = 232u32;
+    let x = fb_w.saturating_sub(w) / 2;
+    let y = fb_h.saturating_sub(h) / 2;
+    (x, y, w, h)
+}
+
+/// Hit-test a pointer coordinate `(mx, my)` against the 4 selectable rows of the centered
+/// `[+ TAB]` launcher modal (`Some(0..=3)` on hit, `None` otherwise, card 34.2).
+pub const fn launcher_row_at(fb_w: u32, fb_h: u32, mx: u32, my: u32) -> Option<usize> {
+    let (x, y, w, _h) = launcher_modal_rect(fb_w, fb_h);
+    if mx < x + 16 || mx >= x + w - 16 {
+        return None;
+    }
+    let rows_y0 = y + 52;
+    if my < rows_y0 {
+        return None;
+    }
+    let idx = (my - rows_y0) / 36;
+    if idx < 4 && (my - rows_y0) % 36 < 30 {
+        Some(idx as usize)
+    } else {
+        None
+    }
+}
+
+/// Render the centered Cyber-Druid `[+ TAB]` launcher modal overlay into `fb` (card 34.2).
+/// Returns the number of non-zero pixels written.
+pub fn render_tab_launcher(fb: &mut HostFb, selected: Option<usize>) -> u32 {
+    struct ModalPainter<'a, 'b> {
+        fb: &'a mut HostFb<'b>,
+        written: u32,
+    }
+    impl ModalPainter<'_, '_> {
+        fn put(&mut self, x: u32, y: u32, rgb: u32) {
+            if x >= self.fb.width || y >= self.fb.height {
+                return;
+            }
+            let off = y as usize * self.fb.pitch as usize + x as usize * 4;
+            if let Some(px) = self.fb.pixels.get_mut(off..off + 4) {
+                px.copy_from_slice(&rgb.to_le_bytes());
+                if rgb != 0 {
+                    self.written += 1;
+                }
+            }
+        }
+        fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgb: u32) {
+            for yy in y..y.saturating_add(h).min(self.fb.height) {
+                for xx in x..x.saturating_add(w).min(self.fb.width) {
+                    self.put(xx, yy, rgb);
+                }
+            }
+        }
+        fn outline(&mut self, x: u32, y: u32, w: u32, h: u32, t: u32, rgb: u32) {
+            self.rect(x, y, w, t, rgb);
+            self.rect(x, y.saturating_add(h).saturating_sub(t), w, t, rgb);
+            self.rect(x, y, t, h, rgb);
+            self.rect(x.saturating_add(w).saturating_sub(t), y, t, h, rgb);
+        }
+        fn text(&mut self, x: u32, y: u32, s: &[u8], rgb: u32) {
+            let mut cx = x;
+            for &c in s {
+                for (row, bits) in glyph(c).iter().enumerate() {
+                    for col in 0..FONT_W {
+                        if bits & (0x80 >> col) != 0 {
+                            self.put(cx + col, y + row as u32, rgb);
+                        }
+                    }
+                }
+                cx = cx.saturating_add(FONT_W);
+            }
+        }
+    }
+
+    let (mx, my, mw, mh) = launcher_modal_rect(fb.width, fb.height);
+    let mut p = ModalPainter { fb, written: 0 };
+    // Midnight modal panel with #00FF00 outer border and #06B6D4 header divider.
+    p.rect(mx, my, mw, mh, BAR_BG);
+    p.outline(mx, my, mw, mh, 2, HUD_GREEN);
+    p.outline(mx + 2, my + 2, mw - 4, mh - 4, 1, HUD_CYAN);
+    p.text(mx + 20, my + 16, b"HVOS // NEW TAB LAUNCHER", HUD_GREEN);
+    p.rect(mx + 16, my + 40, mw - 32, 1, HUD_CYAN);
+
+    const ITEMS: [(&[u8], u32); 4] = [
+        (b"[1] Work (CLI)", HUD_GREEN),
+        (b"[2] Vault (Air-Gapped)", HUD_CRIMSON),
+        (b"[3] Gui (X11 Desktop)", HUD_CYAN),
+        (b"[4] Disp (Freedoom)", HUD_AMBER),
+    ];
+    for (i, (label, accent)) in ITEMS.iter().enumerate() {
+        let ry = my + 52 + (i as u32) * 36;
+        let is_sel = selected == Some(i);
+        p.rect(
+            mx + 16,
+            ry,
+            mw - 32,
+            30,
+            if is_sel { BAR_ACTIVE_BG } else { BAR_BADGE_BG },
+        );
+        p.rect(mx + 24, ry + 7, 10, 16, *accent);
+        p.text(
+            mx + 42,
+            ry + 7,
+            label,
+            if is_sel { BAR_TEXT } else { BAR_TEXT_DIM },
+        );
+        if is_sel {
+            p.outline(mx + 16, ry, mw - 32, 30, 2, *accent);
+        }
+    }
+    p.text(
+        mx + 20,
+        my + mh - 28,
+        b"[1-4] Launch   [Esc] Cancel",
+        BAR_TEXT_DIM,
+    );
+    p.written
+}
+
 /// FNV-1a over the pixel bytes of rows `y0..height` (visible `width` pixels per row); lets a
 /// caller prove a region was not touched. Folded to 32 bits.
 pub fn checksum_rows(fb: &HostFb, y0: u32) -> u32 {
@@ -2239,5 +2360,24 @@ mod tests {
         g.mark_full_dirty();
         let full_px = g.blit_dirty_or_full(&mem, Some(&mut fb), false);
         assert_eq!(full_px, 128 * 64);
+    }
+
+    #[test]
+    fn tab_launcher_modal_renders_and_hit_tests_rows() {
+        let mut buf = vec![0u8; (1280 * 800 * 4) as usize];
+        let mut fb = HostFb {
+            pixels: &mut buf,
+            width: 1280,
+            height: 800,
+            pitch: 1280 * 4,
+        };
+        let px = render_tab_launcher(&mut fb, Some(3));
+        assert!(px > 50_000);
+        let (mx, my, _mw, _mh) = launcher_modal_rect(1280, 800);
+        assert_eq!(launcher_row_at(1280, 800, mx + 30, my + 60), Some(0));
+        assert_eq!(launcher_row_at(1280, 800, mx + 30, my + 96), Some(1));
+        assert_eq!(launcher_row_at(1280, 800, mx + 30, my + 132), Some(2));
+        assert_eq!(launcher_row_at(1280, 800, mx + 30, my + 168), Some(3));
+        assert_eq!(launcher_row_at(1280, 800, 10, 10), None);
     }
 }

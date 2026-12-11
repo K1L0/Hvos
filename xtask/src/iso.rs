@@ -2090,6 +2090,32 @@ case " $(cat /proc/cmdline) " in
     /bin/hvos-openbox-fb --perf-bench || echo HVOS_PERF_BENCH_FAIL
     exec poweroff -f
     ;;
+  *" hvos_qol_home=write "*)
+    # Card 34.2: bind-mount /mnt/nvme/home -> /home on writable NVMe slot 0 (/dev/vda) and write
+    # /home/persist.txt, then stay ready briefly for Ctrl+Shift+V clipboard paste check.
+    mount -o remount,rw / 2>/dev/null || true
+    mkdir -p /mnt/nvme/home /home 2>/dev/null || true
+    mount --bind /mnt/nvme/home /home 2>/dev/null || true
+    echo HVOS_HOME_NVME_34_2 >/home/persist.txt && sync
+    echo "HVOS_QOL_HOME_WRITE_OK file=/home/persist.txt"
+    sleep 1
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_qol_home=verify "*)
+    # Card 34.2: reopen [GUI] on NVMe slot 0, bind-mount /mnt/nvme/home -> /home, and verify
+    # /home/persist.txt survived the tab restart.
+    mount -o remount,rw / 2>/dev/null || true
+    mkdir -p /mnt/nvme/home /home 2>/dev/null || true
+    mount --bind /mnt/nvme/home /home 2>/dev/null || true
+    val=$(cat /home/persist.txt 2>/dev/null || true)
+    if [ "$val" = "HVOS_HOME_NVME_34_2" ]; then
+      echo "HVOS_QOL_HOME_PERSIST_OK file=/home/persist.txt val=$val"
+    else
+      echo "HVOS_QOL_HOME_PERSIST_FAIL val=$val"
+    fi
+    exec poweroff -f
+    ;;
   *" hvos_gui=openbox "*)
     # Card 30.1 / 32.1: real Xorg :0 + Openbox + xterm + PCManFM session via /mnt/gui,
     # keeping /bin/hvos-openbox-fb only as an offline fallback when X11 binaries are absent.
@@ -2113,6 +2139,12 @@ case " $(cat /proc/cmdline) " in
       mount -o remount,rw / || true
       echo HVOS_APPS_GUI_NVME_32_3 >/gui-apps.txt && sync
       [ -x /bin/hvos-clip ] && /bin/hvos-clip put HVOS_APPS_CLIP_32_3 || true
+    fi
+    # Card 34.2: bind-mount persistent /mnt/nvme/home onto /home when /dev/vda is writable.
+    if [ $gui_live -eq 1 ] || [ $gui_apps_persist -eq 1 ]; then
+      mount -o remount,rw / 2>/dev/null || true
+      mkdir -p /mnt/nvme/home /home 2>/dev/null || true
+      mount --bind /mnt/nvme/home /home 2>/dev/null || true
     fi
     if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
       export HOME=/root

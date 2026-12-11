@@ -6,7 +6,8 @@
 #![allow(dead_code)]
 
 use hv_abi::{
-    FOCUS_BLIT_SURFACE, FOCUS_DRAW_TABS, FOCUS_PERF_STATS, Hc, PerfStats, SysInfo, TabBarReq,
+    FOCUS_BLIT_SURFACE, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_TABS, FOCUS_PERF_STATS, Hc, PerfStats,
+    SysInfo, TabBarReq,
 };
 
 use crate::hc;
@@ -120,4 +121,21 @@ pub fn query_perf_stats(dom_id: u32, perf_gpa: u64) -> Result<PerfStats, i64> {
     }
     // SAFETY: `perf_gpa` is identity-mapped dom0 RAM populated by `FOCUS_PERF_STATS`.
     Ok(unsafe { core::ptr::read_volatile(perf_gpa as *const PerfStats) })
+}
+
+/// Render the centered Cyber-Druid `[+ TAB]` launcher modal overlay via `FOCUS_DRAW_LAUNCHER`
+/// (card 34.2). Returns pixels written.
+pub fn draw_tab_launcher(selected: Option<usize>) -> Result<u64, i64> {
+    let arg = match selected {
+        Some(i) if i <= 3 => i as u64,
+        _ => u64::MAX,
+    };
+    let r = hc(Hc::DomSetFocus, arg, FOCUS_DRAW_LAUNCHER);
+    if r == hv_abi::Errno::NoEnt as i64 {
+        return Ok(0);
+    }
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(r as u64)
 }

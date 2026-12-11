@@ -284,6 +284,8 @@ pub enum KeyAction {
     DispTabNew,
     /// `Ctrl+Shift+D`: open a dedicated `fbDOOM` tab (`doom-tab`, card 30.2).
     DoomTabNew,
+    /// `Ctrl+N`: open the centered Cyber-Druid `[+ TAB]` launcher overlay (card 34.2).
+    TabLauncher,
     /// `Ctrl+W`: close the currently focused AppVM tab in `dom0`.
     TabClose,
     /// The release of a hotkey that was handled by dom0; dropped.
@@ -316,6 +318,7 @@ impl Hotkeys {
         const KEY_D: u16 = 32;
         const KEY_C: u16 = 46;
         const KEY_V: u16 = 47;
+        const KEY_N: u16 = 49;
         let bit = if ev.code < 128 { 1u128 << ev.code } else { 0 };
         match ev.code {
             KEY_LEFTALT => self.alt = (self.alt & !1) | u8::from(ev.down),
@@ -347,6 +350,7 @@ impl Hotkeys {
             KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabNew,
             KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DispTabNew,
             KEY_D if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DoomTabNew,
+            KEY_N if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabLauncher,
             KEY_W if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabClose,
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
             KEY_Q if self.ctrl != 0 && self.shift != 0 && self.alt == 0 => KeyAction::QuitDesktop,
@@ -801,6 +805,23 @@ mod tests {
         let _ = act(&mut h, 42, false);
         let _ = act(&mut h, KEY_LEFTCTRL, false);
         assert!(matches!(act(&mut h, 32, true), KeyAction::Forward(_)));
+    }
+
+    #[test]
+    fn ctrl_n_opens_tab_launcher_and_swallows_release() {
+        let mut h = Hotkeys::new();
+        let _ = act(&mut h, KEY_LEFTCTRL, true);
+        assert_eq!(act(&mut h, 49, true), KeyAction::TabLauncher); // KEY_N
+        assert_eq!(act(&mut h, 49, false), KeyAction::Swallow);
+        // Shift release is never swallowed.
+        let _ = act(&mut h, 42, true);
+        assert_eq!(
+            act(&mut h, 42, false),
+            KeyAction::Forward(KeyEvent {
+                code: 42,
+                down: false
+            })
+        );
     }
 
     #[test]

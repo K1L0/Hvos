@@ -817,6 +817,12 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 .map_err(|_| Errno::Fault)?;
             Ok(0)
         }
+        hv_abi::FOCUS_DRAW_LAUNCHER => {
+            let sel = if arg <= 3 { Some(arg as usize) } else { None };
+            crate::fb::with_host_fb(|fb| fb.map(|fb| gpu2d::render_tab_launcher(fb, sel)))
+                .map(u64::from)
+                .ok_or(Errno::NoEnt)
+        }
         _ => Err(Errno::Inval),
     }
 }

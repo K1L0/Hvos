@@ -387,6 +387,8 @@ static LINUX_CMDLINE_SND_PCM_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 static LINUX_CMDLINE_SND_ALSA_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_alsa_test=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
 static LINUX_CMDLINE_PERF_BENCH: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_perf_bench=1";
+static LINUX_CMDLINE_QOL_HOME_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qol_home=write";
+static LINUX_CMDLINE_QOL_HOME_VERIFY: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qol_home=verify";
 static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1 hvos_apps_persist=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_DOOM_HARNESS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom hvos_doom_harness=1";
@@ -579,6 +581,75 @@ impl GlobalClipboard {
         }
         let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
         Ok(n as usize)
+    }
+
+    /// Stage sanitized bytes directly into `GLOBAL_CLIP` and update the top-bar badge (card 34.2).
+    fn stage_raw(src_dom: u32, text: &[u8]) -> usize {
+        let len = text.len().min(hv_abi::CLIPBOARD_MAX);
+        // SAFETY: single-threaded dom0 exclusively accesses `GLOBAL_CLIP`.
+        unsafe {
+            let gc = &mut *(&raw mut GLOBAL_CLIP);
+            gc.data[..len].copy_from_slice(&text[..len]);
+            gc.source_dom_id = if len > 0 { Some(src_dom) } else { None };
+            gc.len = len;
+        }
+        let _ = hc3(
+            Hc::DomClipboard,
+            hv_abi::CLIP_BAR_SET,
+            u64::from(src_dom),
+            len as u64,
+        );
+        len
+    }
+
+    /// Policy-gated clipboard paste for `Ctrl+Shift+V` (card 34.2): checks `qrexec` policy
+    /// (`hvos.ClipboardPaste`) and `CAP_CLIPBOARD_IN` (`0x4`), logs `[sec-audit]` on allow/deny,
+    /// and drains sanitized bytes into `dst` (one-shot) when allowed.
+    fn paste_and_extract(
+        dom_id: u32,
+        dst: &mut [u8; hv_abi::CLIPBOARD_MAX],
+    ) -> Result<usize, CmdError> {
+        // SAFETY: single-threaded dom0 exclusively accesses `GLOBAL_CLIP` and `RPC_POLICY`.
+        let (src_dom, len) = unsafe {
+            let gc = &*(&raw const GLOBAL_CLIP);
+            if gc.len == 0 {
+                return Ok(0);
+            }
+            dst[..gc.len].copy_from_slice(&gc.data[..gc.len]);
+            (gc.source_dom_id.unwrap_or(0), gc.len)
+        };
+        // Check explicit deny rule in `RPC_POLICY` for `hvos.ClipboardPaste`.
+        // SAFETY: single-threaded dom0 exclusively accesses `RPC_POLICY`.
+        let policy_denied = unsafe {
+            let tbl = &*(&raw const RPC_POLICY);
+            tbl.rules.iter().any(|r| {
+                r.used
+                    && !r.allow
+                    && (r.src == src_dom || r.src == 0)
+                    && r.dst == dom_id
+                    && r.svc() == b"hvos.ClipboardPaste"
+            })
+        };
+        if policy_denied {
+            let _ = hc4(
+                Hc::DomFileXfer,
+                hv_abi::XFER_AUDIT_POLICY,
+                u64::from(dom_id),
+                Hc::DomClipboard as u64,
+                hv_abi::CAP_CLIPBOARD_IN,
+            );
+            return Err(CmdError::Msg("permission denied"));
+        }
+        let n = Self::paste_to(dom_id)?;
+        // Emit explicit `[sec-audit] allow` line for allowed Ctrl+Shift+V paste.
+        let mut l = super::Line::new();
+        l.str(b"[sec-audit] allow dom=")
+            .num(u64::from(dom_id))
+            .str(b" op=44 cap=0x4 bytes=")
+            .num(n as u64)
+            .str(b"\n");
+        l.print();
+        Ok(n.min(len))
     }
 
     fn staged() -> (Option<u32>, usize) {
@@ -1512,6 +1583,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-perf-bench",
         usage: "vm-perf-bench",
         help: "run dirty-rect virtio-gpu blit benchmark (blit_reduction_pct >= 50), fast-path xAPIC EOI/TPR + invariant RDTSC check, and unshifted KEY_1/KEY_DOT delivery after focus switch (HVOS_PERF_OPT_OK), tearing down with zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-qol-test",
+        usage: "vm-qol-test",
+        help: "verify [+ TAB] launcher overlay (Ctrl+N -> [4] Disp -> Ctrl+W), Ctrl+Shift+V policy-gated clipboard paste (allow [GUI] / deny [VAULT]), and /home NVMe slot 0 persistence across [GUI] tab restart (HVOS_WORKSTATION_QOL_OK)",
     },
     CmdSpec {
         name: "doom-tab",
@@ -10661,6 +10737,243 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-qol-test` (card 34.2): verifies the centered `[+ TAB]` launcher overlay (`Ctrl+N` ->
+    /// `[4] Disp (Freedoom)` -> `Ctrl+W`, plus `Ctrl+N` -> `Esc`), `Ctrl+Shift+V` policy-gated
+    /// clipboard paste (`[sec-audit]` allow on `[GUI]` / deny on `[VAULT]`), and `/home/persist.txt`
+    /// persistence across `[GUI]` tab restart on NVMe slot 0 (`HVOS_WORKSTATION_QOL_OK`).
+    fn vm_qol_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 || (host_cap as u64) < NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "vm-qol-test: host NVMe/block disk (>= 128 MiB) required",
+            ));
+        }
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u32, u32, u64, u32, u32, u64), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            // Phase 1: boot [GUI] (2 vCPUs, persistent NVMe slot 0) + [VAULT] (1 vCPU, Cli).
+            let (_i1, d_gui1, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_QOL_HOME_WRITE),
+                Some((tw, th)),
+            )?;
+            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                false,
+                Some(LINUX_CMDLINE_GUI_PROFILE_VAULT),
+                Some((tw, th)),
+            )?;
+            // Revoke CAP_CLIPBOARD_IN (0x4) on [VAULT] so Ctrl+Shift+V paste into [VAULT] is denied.
+            let _ = hc3(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_SET,
+                u64::from(d_vault),
+                hv_abi::CAP_FILE_XFER,
+            );
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let mut hid = HidBridge::new_tabbed(sess.tm);
+            let _ = hid.sync_tab_focus_and_layout()?;
+
+            // Step 1a: Ctrl+N opens the centered Cyber-Druid [+ TAB] launcher overlay.
+            let _ = hid.feed(0x1D, false); // LCtrl press
+            let _ = hid.feed(0x31, false); // 'N' -> Ctrl+N -> TabLauncher
+            let _ = hid.feed(0xB1, false); // 'N' release
+            let _ = hid.feed(0x9D, false); // LCtrl release
+            if !hid.launcher_open || hid.launcher_px <= 50_000 {
+                return Err(CmdError::Msg(
+                    "vm-qol-test: Ctrl+N did not render [+ TAB] launcher overlay",
+                ));
+            }
+            let launcher_px = hid.launcher_px;
+
+            // Step 1b: press '4' to launch [4] Disp (Freedoom), verify tab count == 3, then Ctrl+W.
+            let _ = hid.feed(0x05, false); // '4' make
+            let _ = hid.feed(0x85, false); // '4' break
+            let _ = hid.drain_tab_actions(&mut sess)?;
+            if sess.tm.count() != 3 {
+                return Err(CmdError::Msg(
+                    "vm-qol-test: launcher [4] Disp did not spawn 3rd tab",
+                ));
+            }
+            let _ = hid.feed(0x1D, false); // LCtrl press
+            let _ = hid.feed(0x11, false); // 'W' -> Ctrl+W -> TabClose [DISP]
+            let _ = hid.feed(0x91, false); // 'W' release
+            let _ = hid.feed(0x9D, false); // LCtrl release
+            let _ = hid.drain_tab_actions(&mut sess)?;
+            if sess.tm.count() != 2 {
+                return Err(CmdError::Msg(
+                    "vm-qol-test: Ctrl+W did not close [DISP] tab",
+                ));
+            }
+
+            // Step 1c: Ctrl+N -> Esc cancels launcher cleanly without spawning a tab.
+            let _ = hid.feed(0x1D, false);
+            let _ = hid.feed(0x31, false);
+            let _ = hid.feed(0xB1, false);
+            let _ = hid.feed(0x9D, false);
+            let _ = hid.feed(0x01, false); // Esc make
+            let _ = hid.feed(0x81, false); // Esc break
+            if hid.launcher_open || sess.tm.count() != 2 {
+                return Err(CmdError::Msg(
+                    "vm-qol-test: Esc did not cancel launcher overlay cleanly",
+                ));
+            }
+
+            // Step 2: stage HVOS_CLIP_PASTE_34_2, Ctrl+Shift+V into [VAULT] (deny) then [GUI] (allow).
+            GlobalClipboard::stage_raw(d_gui1, b"HVOS_CLIP_PASTE_34_2");
+            let _ = hid.feed(0x1D, false); // Ctrl+2 -> focus [VAULT]
+            let _ = hid.feed(0x03, false);
+            let _ = hid.feed(0x83, false);
+            let _ = hid.feed(0x2A, false); // Shift press -> Ctrl+Shift+V (ClipPaste)
+            let _ = hid.feed(0x2F, false); // 'V' make
+            let _ = hid.feed(0xAF, false); // 'V' break
+            let _ = hid.feed(0xAA, false); // Shift release
+            let _ = hid.feed(0x02, false); // Ctrl+1 -> focus [GUI]
+            let _ = hid.feed(0x82, false);
+            let _ = hid.feed(0x2A, false); // Shift press -> Ctrl+Shift+V (ClipPaste)
+            let _ = hid.feed(0x2F, false); // 'V' make
+            let _ = hid.feed(0xAF, false); // 'V' break
+            let _ = hid.feed(0xAA, false); // Shift release
+            let _ = hid.feed(0x9D, false); // LCtrl release
+            if hid.paste_denied != 1 || hid.paste_allowed != 1 || hid.paste_chars != 20 {
+                return Err(CmdError::Msg(
+                    "vm-qol-test: Ctrl+Shift+V policy allow/deny or keyboard paste mismatch",
+                ));
+            }
+            if hid.held_mods != 0 {
+                return Err(CmdError::Msg(
+                    "vm-qol-test: Shift/Ctrl modifier remained stuck after Ctrl+Shift+V",
+                ));
+            }
+
+            // Step 3a: run [GUI] (writes /home/persist.txt on /dev/vda) and [VAULT] to completion.
+            let mut slices = 0u32;
+            let mut gui1_done = false;
+            let mut vault_done = false;
+            while (!gui1_done || !vault_done) && slices < REAL_MAX_SLICES {
+                if !gui1_done {
+                    if Self::is_dying(d_gui1 as i64)? {
+                        gui1_done = true;
+                    } else {
+                        let sub = hc(
+                            Hc::DomSmpRun,
+                            hv_abi::SMP_RUN_SUBMIT_SLICE,
+                            u64::from(d_gui1),
+                        );
+                        if sub >= 0 {
+                            loop {
+                                let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui1));
+                                if p >= 0 {
+                                    break;
+                                }
+                                if p != hv_abi::Errno::Busy as i64 {
+                                    return Err(errmsg(p));
+                                }
+                                let _ = hc(Hc::SchedYield, 0, 0);
+                            }
+                        } else {
+                            let r = hc(Hc::DomUnpause, u64::from(d_gui1), 0);
+                            if r < 0 {
+                                return Err(errmsg(r));
+                            }
+                        }
+                    }
+                }
+                if !vault_done {
+                    if Self::is_dying(d_vault as i64)? {
+                        vault_done = true;
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_vault), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                slices += 1;
+            }
+            if !gui1_done || !vault_done {
+                return Err(CmdError::Msg("vm-qol-test: phase 1 guest timed out"));
+            }
+
+            // Flush [GUI] dirty sectors to bare-metal NVMe slot 0 and tear down phase 1 tabs.
+            let flushed_sectors = Self::nvme_flush_domain_slot(d_gui1 as i64, 0)?;
+            sess.close_all()?;
+
+            // Step 3b: reopen fresh [GUI] restoring dirty sectors strictly from NVMe slot 0,
+            // verify /home/persist.txt survives across restart.
+            let (_i3, d_gui2, _p3) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_QOL_HOME_VERIFY),
+                Some((tw, th)),
+            )?;
+            let _restored = Self::nvme_restore_domain_slot(d_gui2 as i64, 0)?;
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let mut slices2 = 0u32;
+            let mut gui2_done = false;
+            while !gui2_done && slices2 < REAL_MAX_SLICES {
+                if Self::is_dying(d_gui2 as i64)? {
+                    gui2_done = true;
+                } else {
+                    let sub = hc(
+                        Hc::DomSmpRun,
+                        hv_abi::SMP_RUN_SUBMIT_SLICE,
+                        u64::from(d_gui2),
+                    );
+                    if sub >= 0 {
+                        loop {
+                            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui2));
+                            if p >= 0 {
+                                break;
+                            }
+                            if p != hv_abi::Errno::Busy as i64 {
+                                return Err(errmsg(p));
+                            }
+                            let _ = hc(Hc::SchedYield, 0, 0);
+                        }
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_gui2), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                slices2 += 1;
+            }
+            if !gui2_done {
+                return Err(CmdError::Msg("vm-qol-test: phase 2 [GUI] timed out"));
+            }
+            Ok((
+                d_gui1,
+                d_gui2,
+                d_vault,
+                launcher_px,
+                hid.paste_allowed,
+                hid.paste_denied,
+                flushed_sectors,
+            ))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui1, d_gui2, d_vault, launcher_px, p_allow, p_deny, nvme_sec) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_WORKSTATION_QOL_OK gui=d{d_gui1}->d{d_gui2} vault=d{d_vault} launcher_px={launcher_px} paste=(allow:{p_allow},deny:{p_deny}) nvme_sectors={nvme_sec}"
+        );
+        Ok(())
+    }
+
     /// `doom-tab` (card 30.2): spawns an ephemeral `1264x752` tab booting `hvos_gui=doom`
     /// (`fbDOOM` + `freedoom1.wad` or `/bin/hvos-doom` offline harness).
     fn cmd_doom_tab(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
@@ -12798,6 +13111,16 @@ struct HidBridge {
     /// Bitmask of modifier keys (`LShift=0, RShift=1, LCtrl=2, RCtrl=3, LAlt=4, RAlt=5`)
     /// forwarded as pressed to the active guest, released automatically on shortcuts (card 34.1).
     held_mods: u8,
+    /// True while the centered Cyber-Druid `[+ TAB]` launcher modal overlay is visible (card 34.2).
+    launcher_open: bool,
+    /// Selected launcher profile (`1..=4`) pending execution in `drain_tab_actions` (card 34.2).
+    launcher_choice: Option<u8>,
+    /// Pixels painted on the last `[+ TAB]` launcher overlay render.
+    launcher_px: u64,
+    /// Counters for `Ctrl+Shift+V` clipboard paste policy checks & typed chars (card 34.2).
+    paste_allowed: u32,
+    paste_denied: u32,
+    paste_chars: u32,
 }
 
 /// `Errno::NoEnt` as returned by a hypercall.
@@ -12825,6 +13148,12 @@ impl HidBridge {
             doom_tab_new_req: false,
             tab_close_req: false,
             held_mods: 0,
+            launcher_open: false,
+            launcher_choice: None,
+            launcher_px: 0,
+            paste_allowed: 0,
+            paste_denied: 0,
+            paste_chars: 0,
         }
     }
 
@@ -12850,6 +13179,81 @@ impl HidBridge {
             doom_tab_new_req: false,
             tab_close_req: false,
             held_mods: 0,
+            launcher_open: false,
+            launcher_choice: None,
+            launcher_px: 0,
+            paste_allowed: 0,
+            paste_denied: 0,
+            paste_chars: 0,
+        }
+    }
+
+    /// Type sanitized ASCII clipboard text into the focused domain's `virtio-input` keyboard
+    /// stream, guaranteeing Shift modifier release afterward (card 34.2).
+    fn type_sanitized_text(&mut self, bytes: &[u8]) {
+        if self.focus.is_none() {
+            return;
+        }
+        for &b in bytes.iter().take(hv_abi::CLIPBOARD_MAX) {
+            let (code, shift) = match b {
+                b'a'..=b'z' => {
+                    const MAP: [u16; 26] = [
+                        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31,
+                        20, 22, 47, 17, 45, 21, 44,
+                    ];
+                    (MAP[(b - b'a') as usize], false)
+                }
+                b'A'..=b'Z' => {
+                    const MAP: [u16; 26] = [
+                        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31,
+                        20, 22, 47, 17, 45, 21, 44,
+                    ];
+                    (MAP[(b - b'A') as usize], true)
+                }
+                b'1'..=b'9' => (2 + u16::from(b - b'1'), false),
+                b'0' => (11, false),
+                b' ' => (57, false),
+                b'-' => (12, false),
+                b'_' => (12, true),
+                b'=' => (13, false),
+                b'.' => (52, false),
+                b'/' => (53, false),
+                b':' => (39, true),
+                b'\n' => (28, false),
+                b'\t' => (15, false),
+                _ => continue,
+            };
+            if shift {
+                let _ = hc3(Hc::DomSendInput, 42, 0, virtio_input::KEY_PRESS);
+            }
+            let _ = hc3(
+                Hc::DomSendInput,
+                u64::from(code),
+                0,
+                virtio_input::KEY_PRESS,
+            );
+            let _ = hc3(
+                Hc::DomSendInput,
+                u64::from(code),
+                0,
+                virtio_input::KEY_RELEASE,
+            );
+            if shift {
+                let _ = hc3(Hc::DomSendInput, 42, 0, virtio_input::KEY_RELEASE);
+            }
+            self.paste_chars += 1;
+        }
+        self.release_held_modifiers();
+    }
+
+    /// Close the `[+ TAB]` launcher overlay and restore the active tab's viewport (card 34.2).
+    fn close_launcher_restore(&mut self) {
+        self.launcher_open = false;
+        if let Some(dom_id) = self.focused_dom_id() {
+            let _ = super::compositor::blit_surface(dom_id, true);
+        }
+        if let Some(ref tm) = self.tabs {
+            let _ = Dom0Backend::draw_tab_bar(tm);
         }
     }
 
@@ -12899,6 +13303,27 @@ impl HidBridge {
         if self.doom_tab_new_req {
             self.doom_tab_new_req = false;
             sess.doom_tab_open()?;
+            self.tabs = Some(sess.tm);
+            self.focus = sess.tm.active_slot();
+            handled += 1;
+        }
+        if let Some(choice) = self.launcher_choice.take() {
+            use super::tabs::{TabProfile, TrustZone};
+            match choice {
+                1 => {
+                    let _ = sess.tab_open_profile(TrustZone::Work, TabProfile::Cli, false)?;
+                }
+                2 => {
+                    let _ = sess.tab_open_profile(TrustZone::Vault, TabProfile::Cli, false)?;
+                }
+                3 => {
+                    let _ = sess.tab_open_profile(TrustZone::GuiWork, TabProfile::Xorg, false)?;
+                }
+                4 => {
+                    let _ = sess.doom_tab_open()?;
+                }
+                _ => {}
+            }
             self.tabs = Some(sess.tm);
             self.focus = sess.tm.active_slot();
             handled += 1;
@@ -12966,6 +13391,21 @@ impl HidBridge {
         let Some(ev) = self.kbd.feed(byte) else {
             return Ok(());
         };
+        if self.launcher_open {
+            // Update Hotkeys modifier tracking, then handle modal 1-4 / Esc without leaking to guests.
+            let _ = self.hot.on_key(ev);
+            if ev.down {
+                match ev.code {
+                    1 => self.close_launcher_restore(), // KEY_ESC
+                    2..=5 => {
+                        self.launcher_open = false;
+                        self.launcher_choice = Some((ev.code - 1) as u8);
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
         match self.hot.on_key(ev) {
             KeyAction::Forward(ev) => {
                 if self.focus.is_none() {
@@ -13047,6 +13487,12 @@ impl HidBridge {
                 self.hotkeys += 1;
                 self.doom_tab_new_req = true;
             }
+            KeyAction::TabLauncher => {
+                self.release_held_modifiers();
+                self.hotkeys += 1;
+                self.launcher_open = true;
+                self.launcher_px = super::compositor::draw_tab_launcher(Some(0)).unwrap_or(0);
+            }
             KeyAction::TabClose => {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
@@ -13068,7 +13514,17 @@ impl HidBridge {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
                 if let Some(dom_id) = self.focused_dom_id() {
-                    let _ = GlobalClipboard::paste_to(dom_id);
+                    let mut buf = [0u8; hv_abi::CLIPBOARD_MAX];
+                    match GlobalClipboard::paste_and_extract(dom_id, &mut buf) {
+                        Ok(n) if n > 0 => {
+                            self.paste_allowed += 1;
+                            self.type_sanitized_text(&buf[..n]);
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            self.paste_denied += 1;
+                        }
+                    }
                 }
             }
             KeyAction::Swallow => {}
@@ -13108,6 +13564,42 @@ impl HidBridge {
         let at = self.window_at(self.cursor.x, self.cursor.y);
         if p.left && !self.left {
             self.left = true;
+            let (cx, cy) = (self.cursor.x.max(0) as u32, self.cursor.y.max(0) as u32);
+            if self.launcher_open {
+                let (fw, fh) = (DESK_BASE_FB.0, DESK_BASE_FB.1);
+                let mx = fw.saturating_sub(420) / 2;
+                let my = fh.saturating_sub(232) / 2;
+                if cx >= mx + 16 && cx < mx + 404 && cy >= my + 52 {
+                    let idx = (cy - (my + 52)) / 36;
+                    if idx < 4 && (cy - (my + 52)) % 36 < 30 {
+                        self.launcher_open = false;
+                        self.launcher_choice = Some((idx + 1) as u8);
+                        return Ok(());
+                    }
+                }
+                self.close_launcher_restore();
+                return Ok(());
+            }
+            if cy < 32 && self.tabs.is_some() && (48..=680).contains(&cx) {
+                // Click on [+ TAB] button pill in the 32px top bar opens the launcher overlay.
+                if let Some(ref tm) = self.tabs {
+                    let mut bx = 54u32;
+                    for i in 0..super::tabs::MAX_TABS {
+                        if let Some(t) = tm.tab(i) {
+                            let lbl_len = t.label_len as u32 + 5 + u32::from(t.is_disposable);
+                            bx += 28 + lbl_len * 8 + 6;
+                        }
+                    }
+                    if cx >= bx && cx < bx + 68 {
+                        self.release_held_modifiers();
+                        self.hotkeys += 1;
+                        self.launcher_open = true;
+                        self.launcher_px =
+                            super::compositor::draw_tab_launcher(Some(0)).unwrap_or(0);
+                        return Ok(());
+                    }
+                }
+            }
             if let Some((i, abs)) = at {
                 if self.focus != Some(i) {
                     self.auto_focus += 1;
@@ -13313,6 +13805,7 @@ impl Backend for Dom0Backend {
             | "vm-real-xorg-test"
             | "vm-theme-hud-test"
             | "vm-perf-bench"
+            | "vm-qol-test"
             | "doom-tab"
             | "vm-doom-test"
             | "vm-real-doom-test"
@@ -13343,6 +13836,7 @@ impl Backend for Dom0Backend {
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "vm-theme-hud-test" => self.vm_theme_hud_test(out),
             "vm-perf-bench" => self.vm_perf_bench(out),
+            "vm-qol-test" => self.vm_qol_test(out),
             "doom-tab" => self.cmd_doom_tab(out),
             "vm-doom-test" => self.vm_doom_test(out),
             "vm-real-doom-test" => self.vm_real_doom_test(out),

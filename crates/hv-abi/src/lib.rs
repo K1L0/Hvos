@@ -343,6 +343,9 @@ pub const FOCUS_BLIT_SURFACE: u64 = 9;
 /// `Hc::DomSetFocus` op (card 34.1, dom0-only): write `PerfStats` (48 bytes) for `dom_id` (`rdi`)
 /// to `dom0` GPA `rdx`. Returns `0` on success.
 pub const FOCUS_PERF_STATS: u64 = 10;
+/// `Hc::DomSetFocus` op (card 34.2, dom0-only): render the centered Cyber-Druid `[+ TAB]`
+/// launcher modal overlay (`rdi = selected row 0..=3` or `u64::MAX` for none). Returns pixels written.
+pub const FOCUS_DRAW_LAUNCHER: u64 = 11;
 
 /// Per-domain compositor & VMEXIT performance counters returned by `FOCUS_PERF_STATS` (48 bytes).
 #[repr(C)]
@@ -749,6 +752,7 @@ mod linux_abi_tests {
         assert_eq!(core::mem::size_of::<TabBarReq>(), 112);
         assert_eq!(FOCUS_BLIT_SURFACE, 9);
         assert_eq!(FOCUS_PERF_STATS, 10);
+        assert_eq!(FOCUS_DRAW_LAUNCHER, 11);
         assert_eq!(core::mem::size_of::<PerfStats>(), 48);
     }
 
