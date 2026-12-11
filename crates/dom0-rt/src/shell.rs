@@ -4,8 +4,10 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_INJECT,
-    FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, HwInfo,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT,
+    FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, HW_CPU_AVIC,
+    HW_CPU_INVARIANT_TSC, HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM, HW_NIC_E1000E, HW_NIC_PCI_OTHER,
+    HW_NIC_VIRTIO, HwInfo, HwReport,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
@@ -1778,6 +1780,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-q35-boot-test",
         usage: "vm-q35-boot-test",
         help: "verify ACPI RSDP/MADT/MCFG discovery, calibrated TSC, host PCIe scan, and post-GUI dom0 PS/2 input reset/AUX-discard (HVOS_Q35_ACPI_TSC_OK)",
+    },
+    CmdSpec {
+        name: "hw-report",
+        usage: "hw-report",
+        help: "print a live bare-metal hardware readiness report (CPU/SVM, RAM, ACPI/PCIe ECAM, NVMe safe_ro, and NIC link/MAC -> HVOS_HW_REPORT_OK)",
     },
     CmdSpec {
         name: "vm-blk-persist-test",
@@ -14328,6 +14335,136 @@ impl Backend for Dom0Backend {
                 );
                 Ok(())
             }
+            "hw-report" => {
+                if !args.is_empty() {
+                    return Err(CmdError::Usage);
+                }
+                const HWREPORT_GPA: u64 = 0x0181_6000;
+                let si = sysinfo()?;
+                // SAFETY: HWREPORT_GPA is identity-mapped 4 KiB dom0 scratch RAM.
+                unsafe {
+                    core::ptr::write_bytes(
+                        HWREPORT_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<HwReport>(),
+                    );
+                }
+                let r = hc(Hc::DomSetFocus, HWREPORT_GPA, FOCUS_HW_REPORT);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                // SAFETY: kernel copied a valid repr(C) HwReport struct into HWREPORT_GPA.
+                let rep = unsafe { core::ptr::read_volatile(HWREPORT_GPA as *const HwReport) };
+
+                let vendor = trim_cstr(&si.vendor);
+                let brand = trim_cstr(&si.brand);
+                let src = match rep.tsc_source {
+                    3 => "cpuid",
+                    2 => "hpet",
+                    1 => "pit",
+                    _ => "fallback",
+                };
+                let svm = u8::from((rep.cpu_flags & HW_CPU_SVM) != 0);
+                let npt = u8::from((rep.cpu_flags & HW_CPU_NPT) != 0);
+                let nrips = u8::from((rep.cpu_flags & HW_CPU_NRIPS) != 0);
+                let avic = u8::from((rep.cpu_flags & HW_CPU_AVIC) != 0);
+                let inv_tsc = u8::from((rep.cpu_flags & HW_CPU_INVARIANT_TSC) != 0);
+
+                let _ = writeln!(out, "=== hvOS Hardware Readiness Report ===");
+                let _ = writeln!(
+                    out,
+                    "CPU: vendor={} brand=\"{}\" cores={} svm={} npt={} nrips={} avic={} asids={} inv_tsc={} tsc_khz={} ({})",
+                    vendor,
+                    brand,
+                    rep.nr_cpus,
+                    svm,
+                    npt,
+                    nrips,
+                    avic,
+                    rep.svm_asids,
+                    inv_tsc,
+                    rep.tsc_khz,
+                    src,
+                );
+                let _ = writeln!(
+                    out,
+                    "RAM: free={} MiB / total={} MiB",
+                    rep.free_ram_mib, rep.total_ram_mib
+                );
+                let _ = writeln!(
+                    out,
+                    "ACPI/PCIe: rsdp=0x{:x} (rev={}) mcfg=0x{:x} ioapic=0x{:x} hpet=0x{:x} lapics={} bridge={:04x}:{:04x} pci_devs={}",
+                    rep.rsdp_phys,
+                    rep.rsdp_rev,
+                    rep.mcfg_base,
+                    rep.ioapic_phys,
+                    rep.hpet_phys,
+                    rep.lapic_count,
+                    rep.bridge_vendor,
+                    rep.bridge_device,
+                    rep.pci_devices,
+                );
+                if rep.nvme_present != 0 {
+                    let nvme_mib = rep.nvme_sectors / 2048;
+                    let safe_ro = u8::from((rep.nvme_safeguard_flags & HOST_BLK_FLAG_SAFE_RO) != 0);
+                    let has_magic =
+                        u8::from((rep.nvme_safeguard_flags & HOST_BLK_FLAG_HAS_MAGIC) != 0);
+                    let _ = writeln!(
+                        out,
+                        "NVMe: {:02x}:{:02x}.{} {:04x}:{:04x} sectors={} ({} MiB) safe_ro={} hvos_magic={}",
+                        rep.nvme_bus,
+                        rep.nvme_dev,
+                        rep.nvme_func,
+                        rep.nvme_vendor,
+                        rep.nvme_device,
+                        rep.nvme_sectors,
+                        nvme_mib,
+                        safe_ro,
+                        has_magic,
+                    );
+                } else {
+                    let _ = writeln!(out, "NVMe: none");
+                }
+                if rep.nic_present != 0 {
+                    let drv = match rep.nic_backend {
+                        HW_NIC_E1000E => "e1000e",
+                        HW_NIC_VIRTIO => "virtio-net",
+                        HW_NIC_PCI_OTHER => "pci-other",
+                        _ => "none",
+                    };
+                    let link = if rep.nic_link_up != 0 { "up" } else { "down" };
+                    let m = rep.nic_mac;
+                    let _ = writeln!(
+                        out,
+                        "NIC: {:02x}:{:02x}.{} {:04x}:{:04x} driver={} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+                        rep.nic_bus,
+                        rep.nic_dev,
+                        rep.nic_func,
+                        rep.nic_vendor,
+                        rep.nic_device,
+                        drv,
+                        m[0],
+                        m[1],
+                        m[2],
+                        m[3],
+                        m[4],
+                        m[5],
+                        link,
+                    );
+                } else {
+                    let _ = writeln!(out, "NIC: none");
+                }
+                let _ = writeln!(
+                    out,
+                    "HVOS_HW_REPORT_OK cpus={} ram_mib={}/{} nvme={} nic={}",
+                    rep.nr_cpus,
+                    rep.free_ram_mib,
+                    rep.total_ram_mib,
+                    rep.nvme_present,
+                    rep.nic_present,
+                );
+                Ok(())
+            }
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "desktop-layout-test" => Self::desktop_layout_test(args, out),
             "vm-scanout-resize-test" => self.vm_scanout_resize_test(args, out),
@@ -14825,6 +14962,12 @@ impl Backend for Dom0Backend {
             _ => Err(CmdError::Usage),
         }
     }
+}
+
+/// Decode a NUL- or space-padded ASCII byte array from `SysInfo` into a trimmed `&str`.
+fn trim_cstr(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    core::str::from_utf8(&bytes[..end]).unwrap_or("?").trim()
 }
 
 /// Drain up to 256 pending bytes from the host i8042 output buffer (`FOCUS_POLL_HID`).

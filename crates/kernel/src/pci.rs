@@ -461,9 +461,110 @@ static HOST_HW_INFO: crate::smp::IrqSpinLock<hv_abi::HwInfo> =
         _pad2: 0,
     });
 
+#[derive(Clone, Copy, Default)]
+struct PciDevLoc {
+    present: bool,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    vendor: u16,
+    device: u16,
+}
+
+static HOST_NVME_PCI: crate::smp::IrqSpinLock<PciDevLoc> =
+    crate::smp::IrqSpinLock::new(PciDevLoc {
+        present: false,
+        bus: 0,
+        dev: 0,
+        func: 0,
+        vendor: 0,
+        device: 0,
+    });
+static HOST_NIC_PCI: crate::smp::IrqSpinLock<PciDevLoc> = crate::smp::IrqSpinLock::new(PciDevLoc {
+    present: false,
+    bus: 0,
+    dev: 0,
+    func: 0,
+    vendor: 0,
+    device: 0,
+});
+
 /// Return the boot-time platform hardware summary (ACPI RSDP/MADT/MCFG/HPET, TSC, host PCIe).
 pub fn hw_info() -> hv_abi::HwInfo {
     *HOST_HW_INFO.lock()
+}
+
+/// Assemble a live 128-byte bare-metal hardware diagnostics report (`HwReport`, card 35.2).
+pub fn hw_report() -> hv_abi::HwReport {
+    let hw = *HOST_HW_INFO.lock();
+    let nvme_pci = *HOST_NVME_PCI.lock();
+    let nic_pci = *HOST_NIC_PCI.lock();
+    let (cpu_flags, svm_asids) = crate::cpuid::svm_caps();
+    let (free_pages, total_pages) = {
+        let g = crate::memory::FRAMES.lock();
+        match g.as_ref() {
+            Some(f) => (f.free_frames() as u64, f.total_frames() as u64),
+            None => (0, 0),
+        }
+    };
+    let nvme_online = crate::nvme::present();
+    let nvme_sectors = crate::nvme::sectors().unwrap_or(0);
+    let nvme_safeguard_flags = crate::nvme::safeguard_status().unwrap_or(0);
+
+    let (nic_backend, nic_link_up, nic_mac) = if crate::e1000e::present() {
+        (
+            hv_abi::HW_NIC_E1000E,
+            u8::from(crate::e1000e::link_up()),
+            crate::e1000e::mac_addr().unwrap_or([0; 6]),
+        )
+    } else if crate::host_net::present() {
+        (
+            hv_abi::HW_NIC_VIRTIO,
+            1u8,
+            crate::host_net::mac().unwrap_or([0; 6]),
+        )
+    } else if nic_pci.present {
+        (hv_abi::HW_NIC_PCI_OTHER, 0u8, [0; 6])
+    } else {
+        (hv_abi::HW_NIC_NONE, 0u8, [0; 6])
+    };
+
+    hv_abi::HwReport {
+        cpu_flags,
+        svm_asids,
+        tsc_khz: crate::cpuid::tsc_khz(),
+        tsc_source: crate::cpuid::tsc_source(),
+        rsdp_rev: hw.rsdp_rev,
+        nr_cpus: crate::smp::online_cpus() as u16,
+        total_ram_mib: (total_pages * 4) / 1024,
+        free_ram_mib: (free_pages * 4) / 1024,
+        mcfg_base: hw.mcfg_base,
+        pci_devices: hw.pci_devices,
+        bridge_vendor: hw.bridge_vendor,
+        bridge_device: hw.bridge_device,
+        lapic_count: hw.lapic_count,
+        nvme_present: u8::from(nvme_online || nvme_pci.present),
+        nvme_bus: nvme_pci.bus,
+        nvme_dev: nvme_pci.dev,
+        nvme_func: nvme_pci.func,
+        nvme_vendor: nvme_pci.vendor,
+        nvme_device: nvme_pci.device,
+        nvme_sectors,
+        nvme_safeguard_flags,
+        nic_present: u8::from(nic_backend != hv_abi::HW_NIC_NONE),
+        nic_bus: nic_pci.bus,
+        nic_dev: nic_pci.dev,
+        nic_func: nic_pci.func,
+        nic_vendor: nic_pci.vendor,
+        nic_device: nic_pci.device,
+        nic_mac,
+        nic_link_up,
+        nic_backend,
+        rsdp_phys: hw.rsdp_phys,
+        hpet_phys: hw.hpet_phys,
+        ioapic_phys: hw.ioapic_phys,
+        _reserved: [0; 16],
+    }
 }
 
 fn host_cf8_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
@@ -500,6 +601,8 @@ pub fn host_init(hhdm: u64, acpi: arch_x86_64::acpi::AcpiHwInfo) {
     };
 
     let mut count = 0u16;
+    let mut nvme_loc = PciDevLoc::default();
+    let mut nic_loc = PciDevLoc::default();
     let bridge_id = read_cfg(0, 0, 0, 0x00);
     let bridge_vendor = (bridge_id & 0xFFFF) as u16;
     let bridge_device = (bridge_id >> 16) as u16;
@@ -515,6 +618,35 @@ pub fn host_init(hhdm: u64, acpi: arch_x86_64::acpi::AcpiHwInfo) {
                     continue;
                 }
                 count = count.saturating_add(1);
+                let vendor = (id & 0xFFFF) as u16;
+                let device = (id >> 16) as u16;
+                let class_reg = read_cfg(bus, dev, func, 0x08);
+                let class = (class_reg >> 24) & 0xFF;
+                let subclass = (class_reg >> 16) & 0xFF;
+                let prog_if = (class_reg >> 8) & 0xFF;
+                if class == 0x01 && subclass == 0x08 && prog_if == 0x02 && !nvme_loc.present {
+                    nvme_loc = PciDevLoc {
+                        present: true,
+                        bus,
+                        dev,
+                        func,
+                        vendor,
+                        device,
+                    };
+                }
+                if class == 0x02 {
+                    let is_e1000e = vendor == 0x8086 && (device == 0x10D3 || device == 0x100E);
+                    if !nic_loc.present || is_e1000e {
+                        nic_loc = PciDevLoc {
+                            present: true,
+                            bus,
+                            dev,
+                            func,
+                            vendor,
+                            device,
+                        };
+                    }
+                }
                 if func == 0 {
                     let hdr = (read_cfg(bus, dev, 0, 0x0C) >> 16) & 0xFF;
                     if hdr & 0x80 == 0 {
@@ -524,6 +656,8 @@ pub fn host_init(hhdm: u64, acpi: arch_x86_64::acpi::AcpiHwInfo) {
             }
         }
     }
+    *HOST_NVME_PCI.lock() = nvme_loc;
+    *HOST_NIC_PCI.lock() = nic_loc;
 
     let info = hv_abi::HwInfo {
         rsdp_phys: acpi.rsdp_phys,

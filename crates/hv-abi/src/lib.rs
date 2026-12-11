@@ -369,6 +369,69 @@ pub const TAB_BAR_MAX: usize = 4;
 /// `Hc::DomSetFocus` op (card 35.1): copy 64-byte `HwInfo` (ACPI RSDP/MADT/MCFG/HPET,
 /// calibrated TSC frequency/source, and host PCIe scan counts) into `dom0` GPA `rdi`. Returns 0.
 pub const FOCUS_HW_INFO: u64 = 12;
+/// `Hc::DomSetFocus` op (card 35.2): copy 128-byte `HwReport` (CPU/SVM capability flags, RAM,
+/// ACPI/PCIe ECAM, NVMe controller + safeguard status, and NIC controller + MAC/link) into
+/// `dom0` GPA `rdi`. Returns 0.
+pub const FOCUS_HW_REPORT: u64 = 13;
+
+/// `HwReport.cpu_flags` bit 0: AMD SVM supported (`CPUID 0x8000_0001 ECX[2]`).
+pub const HW_CPU_SVM: u32 = 1 << 0;
+/// `HwReport.cpu_flags` bit 1: Nested Page Tables (`CPUID 0x8000_000A EDX[0]`).
+pub const HW_CPU_NPT: u32 = 1 << 1;
+/// `HwReport.cpu_flags` bit 2: NextRIP save (`CPUID 0x8000_000A EDX[3]`).
+pub const HW_CPU_NRIPS: u32 = 1 << 2;
+/// `HwReport.cpu_flags` bit 3: Invariant TSC (`CPUID 0x8000_0007 EDX[8]`).
+pub const HW_CPU_INVARIANT_TSC: u32 = 1 << 3;
+/// `HwReport.cpu_flags` bit 4: AMD AVIC (`CPUID 0x8000_000A EDX[13]`).
+pub const HW_CPU_AVIC: u32 = 1 << 4;
+
+/// `HwReport.nic_backend` codes.
+pub const HW_NIC_NONE: u8 = 0;
+pub const HW_NIC_VIRTIO: u8 = 1;
+pub const HW_NIC_E1000E: u8 = 2;
+pub const HW_NIC_PCI_OTHER: u8 = 3;
+
+/// Live bare-metal hardware diagnostics report returned by `FOCUS_HW_REPORT` (128 bytes,
+/// `#[repr(C)]`, card 35.2).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HwReport {
+    pub cpu_flags: u32,
+    pub svm_asids: u32,
+    pub tsc_khz: u32,
+    /// `0` = fallback, `1` = pit, `2` = hpet, `3` = cpuid.
+    pub tsc_source: u8,
+    pub rsdp_rev: u8,
+    pub nr_cpus: u16,
+    pub total_ram_mib: u64,
+    pub free_ram_mib: u64,
+    pub mcfg_base: u64,
+    pub pci_devices: u16,
+    pub bridge_vendor: u16,
+    pub bridge_device: u16,
+    pub lapic_count: u16,
+    pub nvme_present: u8,
+    pub nvme_bus: u8,
+    pub nvme_dev: u8,
+    pub nvme_func: u8,
+    pub nvme_vendor: u16,
+    pub nvme_device: u16,
+    pub nvme_sectors: u64,
+    pub nvme_safeguard_flags: u64,
+    pub nic_present: u8,
+    pub nic_bus: u8,
+    pub nic_dev: u8,
+    pub nic_func: u8,
+    pub nic_vendor: u16,
+    pub nic_device: u16,
+    pub nic_mac: [u8; 6],
+    pub nic_link_up: u8,
+    pub nic_backend: u8,
+    pub rsdp_phys: u64,
+    pub hpet_phys: u64,
+    pub ioapic_phys: u64,
+    pub _reserved: [u8; 16],
+}
 
 /// Platform hardware discovery report returned by `FOCUS_HW_INFO` (64 bytes, `#[repr(C)]`, card 35.1).
 #[repr(C)]
@@ -804,8 +867,10 @@ mod linux_abi_tests {
         assert_eq!(FOCUS_PERF_STATS, 10);
         assert_eq!(FOCUS_DRAW_LAUNCHER, 11);
         assert_eq!(FOCUS_HW_INFO, 12);
+        assert_eq!(FOCUS_HW_REPORT, 13);
         assert_eq!(core::mem::size_of::<PerfStats>(), 48);
         assert_eq!(core::mem::size_of::<HwInfo>(), 64);
+        assert_eq!(core::mem::size_of::<HwReport>(), 128);
     }
 
     #[test]

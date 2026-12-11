@@ -40,6 +40,43 @@ pub fn tsc_source() -> u8 {
     TSC_SOURCE.load(Ordering::Relaxed) as u8
 }
 
+/// Query host CPU virtualization capability bitflags (`hv_abi::HW_CPU_*`) and SVM ASID count.
+pub fn svm_caps() -> (u32, u32) {
+    let mut flags = 0u32;
+    let mut asids = 0u32;
+    // SAFETY: CPUID is available on every x86-64 CPU and has no side effects.
+    let ext_max = unsafe { __cpuid(0x8000_0000) }.eax;
+    if ext_max >= 0x8000_0001 {
+        // SAFETY: as above.
+        let ext1 = unsafe { __cpuid(0x8000_0001) };
+        if (ext1.ecx & (1 << 2)) != 0 {
+            flags |= hv_abi::HW_CPU_SVM;
+        }
+    }
+    if ext_max >= 0x8000_0007 {
+        // SAFETY: as above.
+        let ext7 = unsafe { __cpuid(0x8000_0007) };
+        if (ext7.edx & (1 << 8)) != 0 {
+            flags |= hv_abi::HW_CPU_INVARIANT_TSC;
+        }
+    }
+    if (flags & hv_abi::HW_CPU_SVM) != 0 && ext_max >= 0x8000_000A {
+        // SAFETY: as above.
+        let exta = unsafe { __cpuid(0x8000_000A) };
+        asids = exta.ebx;
+        if (exta.edx & (1 << 0)) != 0 {
+            flags |= hv_abi::HW_CPU_NPT;
+        }
+        if (exta.edx & (1 << 3)) != 0 {
+            flags |= hv_abi::HW_CPU_NRIPS;
+        }
+        if (exta.edx & (1 << 13)) != 0 {
+            flags |= hv_abi::HW_CPU_AVIC;
+        }
+    }
+    (flags, asids)
+}
+
 /// XCR0 value the host runs with (0 when XSAVE is not in use).
 pub fn host_xcr0() -> u64 {
     HOST_XCR0.load(Ordering::Relaxed)
