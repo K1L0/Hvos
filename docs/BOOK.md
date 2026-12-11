@@ -4,7 +4,7 @@
 
 ## Preface
 
-hvOS `v2.5.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 35 milestone batches (Batches 0–34) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` (`CyberDruid` theme + root menu + pre-warmed fontconfig) + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]` with persistent `/home` on NVMe), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard with `Ctrl+Shift+V` policy-gated paste, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style Cyber-Druid `32px` HUD multi-tab compositor with dirty-rect `virtio-gpu` scanout blits, `Ctrl+N` / `[+ TAB]` launcher overlay, lock-free xAPIC `EOI`/`TPR` & `RDTSC` VMEXIT fast-paths, paravirtualized VirtIO 1.0 PCI devices (`virtio-snd` PCM audio -> focus-isolated host Intel AC97 DMA mixer), L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
+hvOS `v2.6.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 35 milestone batches (Batches 0–35) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` (`CyberDruid` theme + root menu + pre-warmed fontconfig) + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]` with persistent `/home` on NVMe), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard with `Ctrl+Shift+V` policy-gated paste, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style Cyber-Druid `32px` HUD multi-tab compositor with dirty-rect `virtio-gpu` scanout blits, `Ctrl+N` / `[+ TAB]` launcher overlay, lock-free xAPIC `EOI`/`TPR` & `RDTSC` VMEXIT fast-paths, paravirtualized VirtIO 1.0 PCI devices (`virtio-snd` PCM audio -> focus-isolated host Intel AC97 DMA mixer), L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
 
 ```
 +-------------------------------------------------------------------------+
@@ -424,3 +424,19 @@ Batch 34 unifies the `hvOS` top bar and Openbox desktop under a high-contrast **
 - **Guaranteed Modifier Release (`crates/kernel/src/virtio.rs`, `crates/dom0-rt/src/shell.rs`)**: `VirtioInput::release_modifiers` (on `FOCUS_SET`) and `HidBridge::release_held_modifiers` (on compositor hotkeys) emit `EV_KEY value=0` for held `Shift`/`Ctrl`/`Alt`, preventing stuck-Shift inverted keys in `Xorg`/`xterm` (`HVOS_PERF_SHIFT_OK`).
 - **Interactive `[+ TAB]` Launcher (`FOCUS_DRAW_LAUNCHER = 11`)**: pressing `Ctrl+N` or clicking `[+ TAB]` renders a centered `#0B0F17` modal (`render_tab_launcher`) with `[1] Work (CLI)`, `[2] Vault (Air-Gapped)`, `[3] Gui (X11 Desktop)`, `[4] Disp (Freedoom)`, and `[Esc] Cancel`, spawning tabs directly without leaving the desktop.
 - **Policy-Gated `Ctrl+Shift+V` Paste & Persistent `/home`**: `Ctrl+Shift+V` checks `qrexec` policy + `CAP_CLIPBOARD_IN` (`0x4`), logs `[sec-audit]` allow/deny, and types sanitized ASCII into the focused guest's `HidBridge` keyboard stream. Persistent `[GUI]` tabs bind-mount `/mnt/nvme/home` onto `/home` (`vm-qol-test` -> `HVOS_WORKSTATION_QOL_OK`, `vm-alpine-desktop --showcase-test` -> `HVOS_SHOWCASE_WORKSTATION_OK`, zero leaked frames).
+
+---
+
+## Chapter 21: Bootable UEFI/BIOS USB Packaging, Q35/OVMF Bring-Up & Bare-Metal Safeguards
+
+### 21.1 Hybrid UEFI + Legacy BIOS USB Image Builder (`cargo xtask build-usb`)
+Pure-Rust GPT + FAT32 ESP writer (`xtask/src/usb.rs`) packaging `BOOTX64.EFI`, `limine.conf`, `hvos-kernel`, `dom0.elf`, and `gui-rootfs.ext4` alongside a 1 MiB `limine bios-install` BIOS Boot Partition.
+
+### 21.2 LBA 0 `HVOSNVME` Safe-Probe Guard (`nvme-format-hvos`)
+Fail-safe LBA 0 signature check (`crates/kernel/src/nvme.rs`) locking unformatted physical NVMe drives read-only (`safe_ro = true`, `-EPERM`) until unlocked via `nvme-format-hvos --confirm`.
+
+### 21.3 UEFI `XSDP` / ACPI `MCFG` PCIe ECAM, HPET/CPUID TSC Calibration & Post-GUI `i8042` Recovery
+Parses ACPI 2.0 `XSDP`/`MADT`/`MCFG`/`HPET`, scans PCIe buses `0..8` via ECAM MMIO, calibrates invariant TSC via CPUID `0x15`/`0x16` -> HPET -> PIT (`HVOS_TSC_CAL_OK`), and resets PS/2 state on return from `alpine-gui`.
+
+### 21.4 Live Hardware Diagnostics (`hw-report`) & Q35 + OVMF UEFI Gate
+`hw-report` (`FOCUS_HW_REPORT = 13`) and `scripts/gate-35.3.sh` validate OVMF UEFI boot on QEMU Q35 (`-smp 4 -m 2048M`) with `[GUI]` + `[VAULT]` + `fbDOOM` and zero leaked frames.
