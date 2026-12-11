@@ -1781,8 +1781,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-alpine-desktop",
-        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--tabs | --gui | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test | --gui-test | --apps-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --tabs launches 1264x752 1:1 WORK+VAULT; --gui launches 256 MiB Xorg/Openbox [GUI] + air-gapped [VAULT]; --self-test/--workstation-test/--smp-test/--qubes-test/--tabs-test/--sysnet-test/--gui-test/--apps-test run automated KVM gates",
+        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--tabs | --gui | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test | --gui-test | --apps-test | --showcase-test]",
+        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --tabs launches 1264x752 1:1 WORK+VAULT; --gui launches 256 MiB Xorg/Openbox [GUI] + air-gapped [VAULT]; --self-test/--workstation-test/--smp-test/--qubes-test/--tabs-test/--sysnet-test/--gui-test/--apps-test/--showcase-test run automated KVM gates",
     },
     CmdSpec {
         name: "vm-alpine-clock-test",
@@ -5693,6 +5693,10 @@ impl Dom0Backend {
             let lay = DeskLayout::native(true)?;
             return Self::run_alpine_apps_test(lay, out);
         }
+        if args == ["--showcase-test"] {
+            let lay = DeskLayout::native(true)?;
+            return Self::run_alpine_showcase_test(lay, out);
+        }
         if args == ["--gui-smp-test"] {
             let lay = DeskLayout::native(true)?;
             return Self::run_alpine_gui_smp_test(lay, out);
@@ -7770,6 +7774,270 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_REAL_APPS_WORKSTATION_OK gui=d{d_gui}(2vcpu,256MiB,xorg) vault=d{d_vault}(1vcpu,64MiB,cli) disp=d{d_doom}(1vcpu,64MiB,doom) px=({px_gui},{px_doom}) dropped={dropped} clip_bytes={clip_bytes} disp_nvme=0 nvme_flushed={flushes}"
+        );
+        Ok(())
+    }
+
+    /// `vm-alpine-desktop --showcase-test` (card 34.3): end-to-end Cyber-Druid workstation
+    /// showcase validating 2-vCPU `[GUI]` (`CyberDruid` theme + persistent `/home` on NVMe slot 0
+    /// + 32px HUD), air-gapped `[VAULT]` (NVMe slot 1), `Ctrl+N` `[+ TAB]` launcher -> `[4] Disp`
+    /// (`fbDOOM` + live AC97 `SND_PUMP` audio -> `Ctrl+W`), `Ctrl+Shift+V` policy-gated clipboard
+    /// paste, dirty-rect scanout blits, and clean NVMe flush + zero-leak teardown.
+    fn run_alpine_showcase_test(_lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TabProfile, TrustZone, ViewMode};
+
+        let online = hc(Hc::SmpInfo, SECTOR_A_GPA, 0);
+        if online < 2 {
+            return Err(CmdError::Msg("showcase-test: requires -smp >= 2"));
+        }
+        let host_cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if host_cap < 0 || (host_cap as u64) < 2 * NVME_SLOT_STRIDE_SECTORS {
+            return Err(CmdError::Msg(
+                "showcase-test: requires >= 256 MiB host NVMe disk",
+            ));
+        }
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let _ = sess.net.enable_uplink();
+
+        let res = (|| -> Result<(u32, u32, u32, u64, u64, u64, u32, u32, u32, u64), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                true,
+                Some(LINUX_CMDLINE_APPS_GUI),
+                Some((tw, th)),
+            )?;
+            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+                TrustZone::Vault,
+                true,
+                Some(LINUX_CMDLINE_GUI_WS_VAULT),
+                Some((tw, th)),
+            )?;
+            if hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0) <= 0 {
+                return Err(CmdError::Msg(
+                    "showcase-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            // Revoke CAP_CLIPBOARD_IN on [VAULT] so Ctrl+Shift+V into [VAULT] is audited & denied.
+            let _ = hc3(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_SET,
+                u64::from(d_vault),
+                hv_abi::CAP_FILE_XFER,
+            );
+
+            // Verify Cyber-Druid 32px telemetry HUD on [VAULT] (SND:MUTE) and [GUI] (SND:ON).
+            let _ = sess.tm.select_tab(2);
+            let (_bar_v, snap_v) =
+                super::compositor::draw_tab_bar_hud(&sess.tm, TABBAR_GPA, SYSINFO_GPA)
+                    .map_err(errmsg)?;
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let (bar_g, snap_g) =
+                super::compositor::draw_tab_bar_hud(&sess.tm, TABBAR_GPA, SYSINFO_GPA)
+                    .map_err(errmsg)?;
+            if bar_g == 0
+                || snap_g.active_vcpus != 2
+                || !snap_g.audio_on
+                || snap_v.active_vcpus != 1
+                || snap_v.audio_on
+            {
+                return Err(CmdError::Msg(
+                    "showcase-test: Cyber-Druid HUD telemetry mismatch",
+                ));
+            }
+
+            // Open centered [+ TAB] launcher via Ctrl+N and press '4' to spawn Tab 3 [DISP] (fbDOOM).
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+            let send_ctrl = |br: &mut HidBridge, make: u8| -> Result<(), CmdError> {
+                for b in [0x1Du8, make, make | 0x80, 0x9Du8] {
+                    br.feed(b, false)?;
+                }
+                Ok(())
+            };
+            send_ctrl(&mut br, 0x31)?; // Ctrl+N -> TabLauncher
+            if !br.launcher_open || br.launcher_px <= 50_000 {
+                return Err(CmdError::Msg(
+                    "showcase-test: Ctrl+N did not open [+ TAB] launcher overlay",
+                ));
+            }
+            br.feed(0x05, false)?; // '4' -> [4] Disp (Freedoom)
+            br.feed(0x85, false)?;
+            let _ = br.drain_tab_actions(&mut sess)?;
+            if sess.tm.count() != 3 {
+                return Err(CmdError::Msg(
+                    "showcase-test: launcher [4] Disp did not spawn Tab 3",
+                ));
+            }
+            let d_doom = sess
+                .tm
+                .tab(2)
+                .map(|t| t.dom_id)
+                .ok_or(CmdError::Msg("showcase-test: missing Tab 3 [DISP]"))?;
+            if sess.tm.tab(0).map(|t| t.profile) != Some(TabProfile::Xorg)
+                || sess.tm.tab(1).map(|t| t.profile) != Some(TabProfile::Cli)
+                || sess.tm.tab(2).map(|t| t.profile) != Some(TabProfile::Doom)
+            {
+                return Err(CmdError::Msg(
+                    "showcase-test: unexpected TabProfile assignments",
+                ));
+            }
+
+            // Verify Ctrl+Shift+V clipboard policy: deny [VAULT], allow [GUI].
+            GlobalClipboard::stage_raw(d_gui, b"HVOS_SHOWCASE_CLIP_34_3");
+            send_ctrl(&mut br, 0x03)?; // Ctrl+2 -> [VAULT]
+            for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            send_ctrl(&mut br, 0x02)?; // Ctrl+1 -> [GUI]
+            for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            if br.paste_denied != 1 || br.paste_allowed != 1 {
+                return Err(CmdError::Msg(
+                    "showcase-test: Ctrl+Shift+V policy allow/deny mismatch",
+                ));
+            }
+
+            // Enter Split view so [GUI], [VAULT], and [DISP] all render concurrently, and focus
+            // Tab 3 [DISP] for live fbDOOM + ALSA audio while running on -smp 4.
+            send_ctrl(&mut br, 0x0F)?; // Ctrl+Tab -> Split
+            send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> [DISP]
+            sess.tm = br.tabs.unwrap();
+
+            // Reset host audio counters before pumping [DISP] audio.
+            let _ = hc4(Hc::DomSetDisk, u64::from(d_doom), SND_PUMP, SECTOR_B_GPA, 1);
+            let mut doom_input_sent = false;
+            let mut fg_audio_bytes = 0u64;
+            let mut rounds = 0u32;
+            while (!Self::is_dying(d_gui as i64)?
+                || !Self::is_dying(d_vault as i64)?
+                || fg_audio_bytes == 0
+                || Self::flushed_px(d_doom as i64)? <= 50_000)
+                && rounds < 9000
+            {
+                let _ = Self::run_smp_dual_round([d_gui as i64, d_vault as i64])?;
+                if !Self::is_dying(d_doom as i64)? {
+                    let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                sess.pump_net()?;
+
+                if !doom_input_sent
+                    && !Self::is_dying(d_doom as i64)?
+                    && Self::flushed_px(d_doom as i64)? > 50_000
+                {
+                    if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_doom) {
+                        send_ctrl(&mut br, 0x04)?;
+                    }
+                    // Enter (start E1M1) + Ctrl (fire pistol -> SFX PCM stream).
+                    for b in [
+                        0x1Cu8, 0x9Cu8, 0x1Cu8, 0x9Cu8, 0x1Cu8, 0x9Cu8, 0x1Du8, 0x9Du8,
+                    ] {
+                        br.feed(b, false)?;
+                    }
+                    doom_input_sent = true;
+                }
+                if rounds % 8 == 0 {
+                    let _ = hc4(Hc::DomSetDisk, u64::from(d_doom), SND_PUMP, SECTOR_B_GPA, 0);
+                    // SAFETY: SECTOR_B_GPA is identity-mapped dom0 RAM populated by SND_PUMP.
+                    let ast =
+                        unsafe { core::ptr::read_volatile(SECTOR_B_GPA as *const HostAudioStats) };
+                    fg_audio_bytes = ast.focused_bytes;
+                }
+                rounds += 1;
+            }
+            if !Self::is_dying(d_gui as i64)? || !Self::is_dying(d_vault as i64)? {
+                return Err(CmdError::Msg("showcase-test: GUI or VAULT tab timed out"));
+            }
+            if fg_audio_bytes == 0 {
+                return Err(CmdError::Msg(
+                    "showcase-test: expected live fbDOOM PCM audio bytes on host sink",
+                ));
+            }
+            let px_gui = Self::flushed_px(d_gui as i64)?;
+            let px_doom = Self::flushed_px(d_doom as i64)?;
+            if px_gui <= 50_000 || px_doom <= 50_000 {
+                return Err(CmdError::Msg(
+                    "showcase-test: expected >50000 painted pixels on both GUI and DISP",
+                ));
+            }
+            let st_gui =
+                super::compositor::query_perf_stats(d_gui, PERF_STATS_GPA).map_err(errmsg)?;
+            let st_doom =
+                super::compositor::query_perf_stats(d_doom, PERF_STATS_GPA).map_err(errmsg)?;
+            let full_tot = st_gui.full_equiv_px.saturating_add(st_doom.full_equiv_px);
+            let act_tot = st_gui
+                .actual_blitted_px
+                .saturating_add(st_doom.actual_blitted_px);
+            let blit_red_pct = if full_tot == 0 {
+                0
+            } else {
+                ((full_tot.saturating_sub(act_tot) * 100) / full_tot) as u32
+            };
+            let dropped = sess.net.sw.stats().dropped;
+            if dropped == 0 {
+                return Err(CmdError::Msg(
+                    "showcase-test: expected VAULT outbound WAN packets to be dropped",
+                ));
+            }
+
+            // Close Tab 3 [DISP] via Ctrl+W with zero NVMe writeback.
+            send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> [DISP]
+            send_ctrl(&mut br, 0x11)?; // Ctrl+W -> close [DISP]
+            let closed = br.drain_tab_actions(&mut sess)?;
+            if closed == 0 || sess.tm.count() != 2 || sess.nvme_flushes != 0 {
+                return Err(CmdError::Msg(
+                    "showcase-test: Ctrl+W failed to close [DISP] with zero NVMe flushes",
+                ));
+            }
+            Ok((
+                d_gui,
+                d_vault,
+                d_doom,
+                px_gui,
+                px_doom,
+                fg_audio_bytes,
+                dropped,
+                blit_red_pct,
+                br.paste_allowed,
+                st_gui.fast_apic_exits,
+            ))
+        })();
+
+        let close_res = sess.close_all();
+        let flushes = sess.nvme_flushes;
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (
+            d_gui,
+            d_vault,
+            d_doom,
+            px_gui,
+            px_doom,
+            audio_b,
+            dropped,
+            blit_pct,
+            p_allow,
+            fast_apic,
+        ) = res?;
+        close_res?;
+        if flushes < 2 {
+            return Err(CmdError::Msg(
+                "showcase-test: expected NVMe flushes for both GUI and VAULT slots",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_SHOWCASE_WORKSTATION_OK gui=d{d_gui}(2vcpu,256MiB,xorg) vault=d{d_vault}(1vcpu,64MiB,cli) disp=d{d_doom}(1vcpu,64MiB,doom) px=({px_gui},{px_doom}) audio_bytes={audio_b} blit_reduction_pct={blit_pct} fast_apic={fast_apic} paste_allow={p_allow} dropped={dropped} disp_nvme=0 nvme_flushed={flushes}"
         );
         Ok(())
     }

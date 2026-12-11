@@ -2140,11 +2140,14 @@ case " $(cat /proc/cmdline) " in
       echo HVOS_APPS_GUI_NVME_32_3 >/gui-apps.txt && sync
       [ -x /bin/hvos-clip ] && /bin/hvos-clip put HVOS_APPS_CLIP_32_3 || true
     fi
-    # Card 34.2: bind-mount persistent /mnt/nvme/home onto /home when /dev/vda is writable.
+    # Card 34.2 / 34.3: bind-mount persistent /mnt/nvme/home onto /home when /dev/vda is writable.
     if [ $gui_live -eq 1 ] || [ $gui_apps_persist -eq 1 ]; then
       mount -o remount,rw / 2>/dev/null || true
       mkdir -p /mnt/nvme/home /home 2>/dev/null || true
       mount --bind /mnt/nvme/home /home 2>/dev/null || true
+      if [ $gui_apps_persist -eq 1 ]; then
+        echo HVOS_SHOWCASE_HOME_34_3 >/home/showcase.txt && sync
+      fi
     fi
     if [ -x /usr/bin/Xorg ] && [ -x /usr/bin/openbox ]; then
       export HOME=/root
