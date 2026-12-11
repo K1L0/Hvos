@@ -290,3 +290,12 @@
 | 34.2 | Interactive tab launcher overlay (Ctrl+N / [+ TAB]), Ctrl+Shift+V paste & /home persistence | done | gate-34.2 PASS (KVM -smp 4 -m 1536M + 280 MiB NVMe, 36s, hv-abi 17/17 + virtio-modern 114/114 + xtask 23/23 PASS) + gate-34.1 PASS (24s); FOCUS_DRAW_LAUNCHER=11 + render_tab_launcher/launcher_row_at + KeyAction::TabLauncher (Ctrl+N) + [+ TAB] top-bar click + HidBridge modal 1-4/Esc handling + Ctrl+Shift+V policy-gated keyboard paste ([sec-audit] allow/deny + guaranteed Shift release) + /mnt/nvme/home -> /home bind-mount in guest /init, vm-qol-test -> [sec-audit] deny dom=3 + [sec-audit] allow dom=2 bytes=20 + HVOS_QOL_HOME_WRITE_OK + HVOS_QOL_HOME_PERSIST_OK val=HVOS_HOME_NVME_34_2 + HVOS_WORKSTATION_QOL_OK gui=d2->d5 vault=d3 launcher_px=153861 paste=(allow:1,deny:1) nvme_sectors=248, free=370440 before/after | card: docs/cards/34.2.md |
 | 34.3 | Full polished workstation showcase (vm-alpine-desktop --showcase-test) | done | gate-34.3 PASS (KVM -smp 4 -m 1536M + 280 MiB NVMe, 67s) + gate-34.2 PASS (33s); vm-alpine-desktop --showcase-test (run_alpine_showcase_test): Tab 1 [GUI] (2vcpu, 256MiB, Xorg, CyberDruid theme, SND_ATTACH, /home NVMe slot 0) + Tab 2 [VAULT] (1vcpu, 64MiB, air-gapped, NVMe slot 1) + Ctrl+N [+ TAB] launcher -> [4] Tab 3 [DISP] (fbDOOM + live AC97 SND_PUMP -> Ctrl+W disp_nvme=0) + Ctrl+Shift+V policy allow/deny ([sec-audit]) + dirty-rect blits + nvme_flushed=2, HVOS_SHOWCASE_WORKSTATION_OK px=(308394,7877760) audio_bytes=12288 blit_reduction_pct=92 fast_apic=17893 paste_allow=1 dropped=2, free=370432 before/after | card: docs/cards/34.3.md |
 | 34.4 | Batch 34 docs, docs/BOOK.md Chapter 20 & parallel regression | done | gate-34.4 PASS (KVM, 138s): p330, p331, p332, p333, p340, p341, p342, p343 parallel pass with zero leaked frames; BOOK.md Chapter 20 (v2.5.0), README, USAGE, ABI updated; Batch 34 complete | card: docs/cards/34.4.md |
+
+## Batch 35 - Bootable USB/ISO Image, Q35/OVMF UEFI & AMD Ryzen Bare-Metal
+| ID | Task | Status | Notes |
+|---|---|---|---|
+| 35.0 | Bootable hybrid UEFI/BIOS USB & ISO builder (cargo xtask build-usb) + NVMe safe-probe guard | todo | card: docs/cards/35.0.md |
+| 35.1 | Physical ACPI/HPET/TSC calibration & AMD Zen PCIe MSI/INTx hardening | todo | card: docs/cards/35.1.md |
+| 35.2 | Live hardware diagnostics command (hw-report) | todo | card: docs/cards/35.2.md |
+| 35.3 | Q35 + OVMF UEFI full workstation gate (gate-35.3.sh) | todo | card: docs/cards/35.3.md |
+| 35.4 | docs/HARDWARE.md, docs/BOOK.md Chapter 21 & parallel regression | todo | card: docs/cards/35.4.md |
