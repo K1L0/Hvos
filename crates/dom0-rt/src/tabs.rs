@@ -107,19 +107,20 @@ impl TrustZone {
         }
     }
 
-    /// Default guest RAM allocation in MiB for this tab profile (card 30.0).
+    /// Default guest RAM allocation in MiB for this tab profile (card 30.0 / 34.4b).
     pub const fn guest_ram_mib(self) -> u32 {
         match self {
-            Self::GuiWork => 256,
-            Self::Work | Self::Vault | Self::Dev | Self::Disposable => 64,
+            Self::GuiWork => 512,
+            Self::Disposable | Self::Dev | Self::Work => 256,
+            Self::Vault => 128,
         }
     }
 
-    /// Default guest vCPU count for this tab profile (card 31.3).
+    /// Default guest vCPU count for this tab profile (card 31.3 / 34.4b).
     pub const fn guest_vcpus(self) -> u32 {
         match self {
-            Self::GuiWork => 2,
-            Self::Work | Self::Vault | Self::Dev | Self::Disposable => 1,
+            Self::GuiWork | Self::Disposable | Self::Dev | Self::Work => 2,
+            Self::Vault => 1,
         }
     }
 
@@ -265,6 +266,14 @@ impl TabManager {
     pub fn set_tab_audio(&mut self, idx: usize, has_audio: bool) {
         if let Some(Some(t)) = self.tabs.get_mut(idx) {
             t.has_audio = has_audio;
+        }
+    }
+
+    /// Override the recorded RAM/vCPU budget on tab slot `idx` (for explicit test overrides).
+    pub fn set_tab_budget(&mut self, idx: usize, guest_ram_mib: u32, vcpus: u32) {
+        if let Some(Some(t)) = self.tabs.get_mut(idx) {
+            t.guest_ram_mib = guest_ram_mib;
+            t.vcpus = vcpus;
         }
     }
 

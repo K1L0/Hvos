@@ -408,14 +408,20 @@ pub fn decode_input(text: &str) -> Result2<Vec<u8>, String> {
 
 /// Size of the per-run host persistence disk (card 22.2).
 pub const PERSIST_DISK_BYTES: u64 = 32 * 1024 * 1024;
+/// Default NVMe persistence disk size for interactive `cargo xtask live-gui` (2048 MiB / 2 GiB).
+pub const LIVE_GUI_PERSIST_DISK_BYTES: u64 = 2048 * 1024 * 1024;
 
 /// Create (or truncate back to zeros) the per-run persistence disk image `path`: a sparse raw
 /// file of `PERSIST_DISK_BYTES` zero bytes. The name embeds `--name`, so parallel workers never
 /// share an image.
 fn create_persist_image(path: &str) -> std::io::Result<()> {
+    create_persist_image_sized(path, PERSIST_DISK_BYTES)
+}
+
+fn create_persist_image_sized(path: &str, bytes: u64) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
     let f = fs::File::create(path)?;
-    f.set_len(PERSIST_DISK_BYTES)
+    f.set_len(bytes)
 }
 
 fn build_args(
@@ -685,7 +691,7 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
         "-M".into(),
         "q35".into(),
         "-m".into(),
-        "1536M".into(),
+        "4096M".into(),
         "-rtc".into(),
         "base=utc".into(),
         "-smp".into(),
@@ -806,7 +812,7 @@ pub fn run_live_gui(args: &[String]) -> i32 {
         return 1;
     }
     let persist_path = format!("{log_dir}/livegui-persist.img");
-    if let Err(e) = create_persist_image(&persist_path) {
+    if let Err(e) = create_persist_image_sized(&persist_path, LIVE_GUI_PERSIST_DISK_BYTES) {
         eprintln!("failed to create {persist_path}: {e}");
         return 1;
     }
@@ -1052,6 +1058,9 @@ mod tests {
             super::live_gui_auto_cmd(&def),
             "vm-alpine-desktop --tabs --font-scale 1"
         );
+        let qargs = super::live_gui_qemu_args(&def, 12345, "target/qemu-test/livegui-persist.img");
+        assert!(qargs.windows(2).any(|w| w == ["-m", "4096M"]));
+        assert_eq!(super::LIVE_GUI_PERSIST_DISK_BYTES, 2048 * 1024 * 1024);
 
         let vnc = super::parse_live_gui_args(&[
             "--vnc".into(),

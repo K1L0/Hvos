@@ -2252,9 +2252,14 @@ case " $(cat /proc/cmdline) " in
         echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
         if [ -c /dev/snd/pcmC0D0p ]; then
           echo "HVOS_REAL_DOOM_AUDIO_ENABLED dev=/dev/snd/pcmC0D0p"
-          exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
+          /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
+          rc=$?
+        else
+          /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad -nosound
+          rc=$?
         fi
-        exec /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad -nosound
+        echo "HVOS_DOOM_EXIT code=$rc"
+        exec poweroff -f
       fi
     fi
     /bin/hvos-doom || { echo HVOS_FBDOOM_FAIL; exec sleep 3600; }

@@ -10041,17 +10041,21 @@ impl Dom0Backend {
         let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
         let res = (|| -> Result<(u32, u32, u32, u32, u32, u64), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
-            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+            let (_i1, d_gui, _p1) = sess.tab_open_custom_budget(
                 TrustZone::GuiWork,
                 false,
                 Some(LINUX_CMDLINE_GUI_PROFILE_GUI),
                 Some((tw, th)),
+                Some(256),
+                None,
             )?;
-            let (_i2, d_vault, _p2) = sess.tab_open_custom(
+            let (_i2, d_vault, _p2) = sess.tab_open_custom_budget(
                 TrustZone::Vault,
                 false,
                 Some(LINUX_CMDLINE_GUI_PROFILE_VAULT),
                 Some((tw, th)),
+                Some(64),
+                None,
             )?;
             let gui_ram = sess.tm.tab(0).map_or(0, |t| t.guest_ram_mib);
             let vault_ram = sess.tm.tab(1).map_or(0, |t| t.guest_ram_mib);
@@ -11544,9 +11548,14 @@ impl Dom0Backend {
                 br.feed(b, false)?;
             }
             let mut px_after = px_before;
-            for _ in 0..80 {
+            for step in 0..400 {
                 if Self::is_dying(d_doom as i64)? {
                     break;
+                }
+                if step == 120 {
+                    for b in [0x1Cu8, 0x9Cu8, 0x1Du8, 0x9Du8] {
+                        br.feed(b, false)?;
+                    }
                 }
                 let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
                 if r < 0 {
@@ -11562,6 +11571,13 @@ impl Dom0Backend {
                 let px = Self::flushed_px(d_doom as i64)?;
                 if px > px_after {
                     px_after = px;
+                }
+                // SAFETY: HOST_AUDIO_STATS_GPA is identity-mapped dom0 RAM filled by SND_PUMP.
+                let ast = unsafe {
+                    core::ptr::read_volatile(HOST_AUDIO_STATS_GPA as *const HostAudioStats)
+                };
+                if ast.focused_bytes > 0 && step >= 40 {
+                    break;
                 }
             }
             let pr = hc4(
@@ -12936,14 +12952,17 @@ impl DispVmPool {
             (LINUX_DISK_TERM, TERM_DISK_MIB)
         };
         let cmdline = cmdline_override.unwrap_or(LINUX_CMDLINE_TERM_DESKTOP);
-        let id = Dom0Backend::spawn_linux_guest_sized(
+        let ram_mib = super::tabs::TrustZone::Disposable.guest_ram_mib();
+        let vcpus = super::tabs::TrustZone::Disposable.guest_vcpus();
+        let id = Dom0Backend::spawn_linux_guest_vcpus(
             b"disp",
             disk,
             cap_mib,
             cmdline,
             None,
             gpu_mode,
-            ALPINE_DESK_PAGES,
+            u64::from(ram_mib) * 256,
+            vcpus,
         )?;
         let cap_r = hc3(
             Hc::DomSetCaps,
@@ -13140,7 +13159,8 @@ impl TabSession {
     }
 
     /// Opens a tab with an explicit `TabProfile` (`Cli` | `Xorg` | `Doom`, card 32.3), attaching
-    /// `gui-rootfs.ext4` via `DISK_ATTACH_GUI_RO` (`/dev/vdb`) whenever `Xorg` or `Doom` is chosen.
+    /// `gui-rootfs.ext4` via `DISK_ATTACH_GUI_RO` (`/dev/vdb`) and `SND_ATTACH` (`virtio-snd`)
+    /// whenever `Xorg` or `Doom` is chosen.
     fn tab_open_profile(
         &mut self,
         zone: super::tabs::TrustZone,
@@ -13155,6 +13175,8 @@ impl TabSession {
         let (idx, id, port) = self.tab_open_custom(zone, persist, cmdline, None)?;
         if profile.needs_gui_disk() {
             let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
+            let _ = hc4(Hc::DomSetDisk, u64::from(id), SND_ATTACH, 0, 0);
+            self.tm.set_tab_audio(idx, true);
         }
         self.tm.set_tab_profile(idx, profile);
         Ok((idx, id, port))
@@ -13166,6 +13188,18 @@ impl TabSession {
         persist: bool,
         cmdline_override: Option<&'static [u8]>,
         gpu_mode: Option<(u32, u32)>,
+    ) -> Result<(usize, u32, u8), CmdError> {
+        self.tab_open_custom_budget(zone, persist, cmdline_override, gpu_mode, None, None)
+    }
+
+    fn tab_open_custom_budget(
+        &mut self,
+        zone: super::tabs::TrustZone,
+        persist: bool,
+        cmdline_override: Option<&'static [u8]>,
+        gpu_mode: Option<(u32, u32)>,
+        ram_mib_override: Option<u32>,
+        vcpus_override: Option<u32>,
     ) -> Result<(usize, u32, u8), CmdError> {
         let port = self
             .tm
@@ -13200,7 +13234,9 @@ impl TabSession {
         });
         let (_, _, tw, th) = self.tm.tabbed_rect();
         let eff_gpu_mode = gpu_mode.or(Some((tw, th)));
-        let ram_pages = u64::from(zone.guest_ram_mib()) * 256;
+        let ram_mib = ram_mib_override.unwrap_or_else(|| zone.guest_ram_mib());
+        let vcpus = vcpus_override.unwrap_or_else(|| zone.guest_vcpus());
+        let ram_pages = u64::from(ram_mib) * 256;
         let id = Dom0Backend::spawn_linux_guest_vcpus(
             zone.label(),
             disk,
@@ -13209,7 +13245,7 @@ impl TabSession {
             None,
             eff_gpu_mode,
             ram_pages,
-            zone.guest_vcpus(),
+            vcpus,
         )?;
         let cap_r = hc3(
             Hc::DomSetCaps,
@@ -13250,6 +13286,9 @@ impl TabSession {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(CmdError::Msg("tab-open: tab table full"));
         };
+        if ram_mib_override.is_some() || vcpus_override.is_some() {
+            self.tm.set_tab_budget(idx, ram_mib, vcpus);
+        }
         if let Some(d) = pd {
             self.persist[port as usize] = Some(d);
         }

@@ -674,7 +674,7 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     // Card 30.2 / 32.2: build/cache static `fbdoom` ELF and real `freedoom1.wad` (Phase 1)
     // into `target/alpine-gui/cache/` and stage them into `/usr/bin/fbdoom` and
     // `/usr/share/doom/freedoom1.wad` inside `gui-rootfs.ext4`.
-    ensure_fbdoom_bin();
+    ensure_fbdoom_bin(opts.force);
     ensure_freedoom_wad();
     if Path::new(FBDOOM_CACHE_BIN).exists() {
         let dst = format!("{stage_dir}{FBDOOM_BIN_PATH}");
@@ -944,8 +944,14 @@ static void I_ALSA_ShutdownSound(void) {
 
 static int I_ALSA_GetSfxLumpNum(sfxinfo_t *sfx) {
     char namebuf[16];
+    if (!sfx) {
+        return -1;
+    }
     if (sfx->link != NULL) {
         sfx = sfx->link;
+    }
+    if (!sfx || !sfx->name) {
+        return -1;
     }
     if (alsa_use_prefix) {
         snprintf(namebuf, sizeof(namebuf), "ds%s", sfx->name);
@@ -963,7 +969,7 @@ static void I_ALSA_UpdateSoundParams(int channel, int vol, int sep) {
 }
 
 static int I_ALSA_StartSound(sfxinfo_t *sfxinfo, int channel, int vol, int sep) {
-    if (alsa_fd < 0 || channel < 0 || channel >= HV_MAX_CH) {
+    if (alsa_fd < 0 || !sfxinfo || channel < 0 || channel >= HV_MAX_CH) {
         return -1;
     }
     int lump = sfxinfo->lumpnum;
@@ -981,9 +987,12 @@ static int I_ALSA_StartSound(sfxinfo_t *sfxinfo, int channel, int vol, int sep) 
     uint16_t rate = (uint16_t)(data[2] | (data[3] << 8));
     uint32_t count = (uint32_t)data[4] | ((uint32_t)data[5] << 8) |
                      ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 24);
-    if (rate < 4000 || rate > 48000) rate = 11025;
-    if (count > (uint32_t)(lumplen - 8)) count = (uint32_t)(lumplen - 8);
+    if (rate == 0 || rate < 4000 || rate > 48000) rate = 11025;
     if (count == 0) return -1;
+    uint32_t avail = (uint32_t)(lumplen - 8);
+    if (count > avail) count = avail;
+    if (count == 0) return -1;
+    if ((((uint64_t)rate << 16) / HV_OUT_RATE) == 0) return -1;
     hv_ch[channel].samples = data + 8;
     hv_ch[channel].len = count;
     hv_ch[channel].rate = rate;
@@ -1012,6 +1021,10 @@ static void mix_period(void) {
         int32_t acc_l = 0, acc_r = 0;
         for (int c = 0; c < HV_MAX_CH; c++) {
             if (!hv_ch[c].active) continue;
+            if (!hv_ch[c].samples || hv_ch[c].len == 0 || hv_ch[c].rate == 0) {
+                hv_ch[c].active = 0;
+                continue;
+            }
             uint32_t idx = (uint32_t)(hv_ch[c].pos_fp >> 16);
             if (idx >= hv_ch[c].len) {
                 hv_ch[c].active = 0;
@@ -1047,16 +1060,16 @@ static void I_ALSA_UpdateSound(void) {
     }
     snd_pcm_sframes_t delay = 0;
     if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_DELAY, &delay) < 0) {
-        if (errno == EPIPE) {
-            ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
+        if (errno == EPIPE || errno == ESTRPIPE) {
+            (void)ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
         }
         delay = 0;
     }
     if (delay < 0) delay = 0;
     if (!any) {
         if (alsa_playing && delay == 0) {
-            ioctl(alsa_fd, SNDRV_PCM_IOCTL_DROP, 0);
-            ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
+            (void)ioctl(alsa_fd, SNDRV_PCM_IOCTL_DROP, 0);
+            (void)ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
             alsa_playing = 0;
         }
         return;
@@ -1069,15 +1082,25 @@ static void I_ALSA_UpdateSound(void) {
         xf.buf = mix_buf;
         xf.frames = HV_PERIOD_FRAMES;
         if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) < 0) {
-            if (errno == EPIPE) {
-                ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
-                if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) < 0) {
-                    break;
+            int err = errno;
+            if (err == EPIPE || err == ESTRPIPE) {
+                if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0) == 0) {
+                    xf.result = 0;
+                    if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) >= 0) {
+                        alsa_playing = 1;
+                        delay = (xf.result > 0) ? xf.result : HV_PERIOD_FRAMES;
+                        continue;
+                    }
                 }
-                delay = HV_PERIOD_FRAMES;
-                alsa_playing = 1;
-                continue;
+                /* Audio ring still under pressure; drop this period cleanly without aborting. */
+                alsa_playing = 0;
+                break;
             }
+            if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+                /* Non-blocking ring full or interrupted; retry on next Doom tic. */
+                break;
+            }
+            /* Never abort fbDOOM on transient audio ioctl errors. */
             break;
         }
         alsa_playing = 1;
@@ -1116,8 +1139,8 @@ sound_module_t sound_alsa_module = {
 
 /// Build and cache a static x86_64 `fbdoom` binary targeting `/dev/fb0` and `/dev/input/event0`
 /// from `maximevince/fbDOOM` (card 32.2, with direct ALSA `/dev/snd/pcmC0D0p` DMX mixer in 33.3).
-fn ensure_fbdoom_bin() {
-    if Path::new(FBDOOM_CACHE_BIN).exists() {
+fn ensure_fbdoom_bin(force: bool) {
+    if !force && Path::new(FBDOOM_CACHE_BIN).exists() {
         return;
     }
     let _ = fs::create_dir_all(GUI_CACHE_DIR);
