@@ -226,9 +226,9 @@ pub extern "C" fn _start() -> ! {
 
     // CPU feature report (Intel + AMD) and ACPI table listing.
     arch_x86_64::cpu::report();
-    match boot::RSDP.response() {
-        Some(r) => {
-            let rsdp_addr = r.address as u64;
+    let rsdp_opt = boot::RSDP.response().map(|r| r.address as u64);
+    match rsdp_opt {
+        Some(rsdp_addr) => {
             unsafe {
                 // SAFETY: `rsdp_addr` is the RSDP address from Limine (physical
                 // or HHDM-virtual); `hhdm.offset` is the HHDM offset. The
@@ -240,6 +240,8 @@ pub extern "C" fn _start() -> ! {
             arch_x86_64::serial_println!("[acpi] no rsdp");
         }
     }
+    // SAFETY: `rsdp_opt` (or BIOS EBDA fallback) and ACPI tables are readable through HHDM.
+    let acpi_hw = unsafe { arch_x86_64::acpi::discover_hw(rsdp_opt, hhdm.offset) };
 
     // Fault self-tests (only active under their respective features; the
     // default build skips both and behaves exactly as before).
@@ -266,8 +268,16 @@ pub extern "C" fn _start() -> ! {
 
     // Phase 2 (SVM): probe and enable. Never panics when SVM is unsupported
     // or disabled by firmware (prints a skip message and returns).
-    cpuid::host_init();
-    smp::init(hhdm.offset, boot::RSDP.response().map(|r| r.address as u64));
+    cpuid::host_init(hhdm.offset, acpi_hw.hpet_phys);
+    pci::host_init(hhdm.offset, acpi_hw);
+    smp::init(
+        hhdm.offset,
+        if acpi_hw.rsdp_phys != 0 {
+            Some(acpi_hw.rsdp_phys)
+        } else {
+            rsdp_opt
+        },
+    );
     hv::phase2(hhdm.offset);
     host_net::init(hhdm.offset);
     host_blk::init(hhdm.offset);

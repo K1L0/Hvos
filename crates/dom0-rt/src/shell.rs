@@ -4,8 +4,8 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_INJECT, FOCUS_NONE,
-    FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_INJECT,
+    FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, HwInfo,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
@@ -1773,6 +1773,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-nvme-safeguard-test",
         usage: "vm-nvme-safeguard-test",
         help: "verify physical NVMe safe-probe guard blocks writes on an unformatted drive (HVOS_NVME_SAFEGUARD_OK), formats LBA 0 with HVOSNVME, and verifies writes succeed afterward",
+    },
+    CmdSpec {
+        name: "vm-q35-boot-test",
+        usage: "vm-q35-boot-test",
+        help: "verify ACPI RSDP/MADT/MCFG discovery, calibrated TSC, host PCIe scan, and post-GUI dom0 PS/2 input reset/AUX-discard (HVOS_Q35_ACPI_TSC_OK)",
     },
     CmdSpec {
         name: "vm-blk-persist-test",
@@ -7295,7 +7300,7 @@ impl Dom0Backend {
         let close_res = sess.close_all();
         let flushes = sess.nvme_flushes;
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
-        while hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID) >= 0 {}
+        drain_i8042_bounded();
         res?;
         close_res?;
         if let Some((d1, d2, hotkeys)) = exited_info {
@@ -7388,7 +7393,7 @@ impl Dom0Backend {
         let close_res = sess.close_all();
         let flushes = sess.nvme_flushes;
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
-        while hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID) >= 0 {}
+        drain_i8042_bounded();
         res?;
         close_res?;
         if let Some((d1, d2, hotkeys)) = exited_info {
@@ -14232,6 +14237,97 @@ impl Backend for Dom0Backend {
                 );
                 Ok(())
             }
+            "vm-q35-boot-test" => {
+                if !args.is_empty() {
+                    return Err(CmdError::Usage);
+                }
+                const HWINFO_GPA: u64 = 0x0181_6000;
+                // SAFETY: HWINFO_GPA is identity-mapped 4 KiB dom0 scratch RAM.
+                unsafe {
+                    core::ptr::write_bytes(
+                        HWINFO_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<HwInfo>(),
+                    );
+                }
+                let r = hc(Hc::DomSetFocus, HWINFO_GPA, FOCUS_HW_INFO);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                // SAFETY: kernel copied a valid repr(C) HwInfo struct into HWINFO_GPA.
+                let hw = unsafe { core::ptr::read_volatile(HWINFO_GPA as *const HwInfo) };
+                if hw.rsdp_phys == 0 {
+                    return Err(CmdError::Msg("ACPI RSDP not discovered"));
+                }
+                if hw.lapic_count == 0 || hw.ioapic_count == 0 {
+                    return Err(CmdError::Msg("ACPI MADT missing LAPIC or IOAPIC entries"));
+                }
+                if hw.mcfg_base == 0 || hw.mcfg_count == 0 {
+                    return Err(CmdError::Msg("ACPI MCFG PCIe ECAM base not discovered"));
+                }
+                if !(500_000..=10_000_000).contains(&hw.tsc_khz) {
+                    return Err(CmdError::Msg("calibrated tsc_khz out of sane bounds"));
+                }
+                if hw.pci_devices < 2 {
+                    return Err(CmdError::Msg("host PCIe scan found too few devices"));
+                }
+
+                // Verify post-GUI dom0 PS/2 input reset & AUX mouse byte discarding:
+                // simulate sticky modifiers from Ctrl+Shift+Q exit, reset, then feed interleaved
+                // PS/2 AUX mouse bytes (bit 8 set) + Set-1 keyboard scancodes for "mem\r".
+                let mut ps2 = Ps2ShellInput::new();
+                ps2.ctrl = true;
+                ps2.shift = true;
+                ps2.alt = true;
+                ps2.reset();
+                if ps2.ctrl || ps2.shift || ps2.alt {
+                    return Err(CmdError::Msg("PS/2 modifier state did not reset"));
+                }
+                let seq: [u64; 12] = [
+                    0x100 | 0x08, // AUX mouse packet byte 0 (must be discarded)
+                    0x32,         // 'm' make
+                    0x100 | 0x05, // AUX mouse dx (must be discarded)
+                    0xB2,         // 'm' break
+                    0x12,         // 'e' make
+                    0x100 | 0xFE, // AUX mouse dy (must be discarded)
+                    0x92,         // 'e' break
+                    0x32,         // 'm' make
+                    0xB2,         // 'm' break
+                    0x1C,         // Enter make -> '\r'
+                    0x100 | 0x00, // AUX mouse byte (must be discarded)
+                    0x9C,         // Enter break
+                ];
+                let mut decoded = [0u8; 8];
+                let mut dlen = 0usize;
+                for raw in seq {
+                    if let Some(ch) = ps2.feed_hid(raw) {
+                        if dlen < decoded.len() {
+                            decoded[dlen] = ch;
+                            dlen += 1;
+                        }
+                    }
+                }
+                if &decoded[..dlen] != b"mem\r" {
+                    return Err(CmdError::Msg(
+                        "PS/2 post-GUI decoder failed to discard AUX bytes or decode command",
+                    ));
+                }
+
+                let _ = writeln!(
+                    out,
+                    "HVOS_Q35_ACPI_TSC_OK rsdp=0x{:x} rev={} mcfg=0x{:x} lapics={} ioapics={} pci={} bridge={:04x}:{:04x} tsc_khz={} ps2_post_gui=1",
+                    hw.rsdp_phys,
+                    hw.rsdp_rev,
+                    hw.mcfg_base,
+                    hw.lapic_count,
+                    hw.ioapic_count,
+                    hw.pci_devices,
+                    hw.bridge_vendor,
+                    hw.bridge_device,
+                    hw.tsc_khz,
+                );
+                Ok(())
+            }
             "vm-fbterm-render-test" => self.vm_fbterm_render_test(args, out),
             "desktop-layout-test" => Self::desktop_layout_test(args, out),
             "vm-scanout-resize-test" => self.vm_scanout_resize_test(args, out),
@@ -14731,41 +14827,240 @@ impl Backend for Dom0Backend {
     }
 }
 
+/// Drain up to 256 pending bytes from the host i8042 output buffer (`FOCUS_POLL_HID`).
+/// Bounded so continuous mouse motion when returning from a GUI session cannot spin forever.
+fn drain_i8042_bounded() {
+    for _ in 0..256 {
+        if hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID) < 0 {
+            break;
+        }
+    }
+}
+
+/// Host PS/2 Set-1 keyboard decoder for `dom0>` (card 35.1).
+/// Explicitly discards PS/2 AUX mouse bytes (`raw & (1 << 8) != 0`, i8042 `status & 0x20 != 0`)
+/// so mouse movement after exiting `alpine-gui` never blocks or corrupts `dom0>` keyboard input.
+struct Ps2ShellInput {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    e0: bool,
+}
+
+impl Ps2ShellInput {
+    const fn new() -> Self {
+        Self {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            e0: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.shift = false;
+        self.ctrl = false;
+        self.alt = false;
+        self.e0 = false;
+    }
+
+    fn feed_hid(&mut self, raw: u64) -> Option<u8> {
+        // Discard PS/2 AUX (mouse) bytes (`status & 0x20 != 0` sets bit 8 in `i8042_poll`).
+        if (raw & (1 << 8)) != 0 {
+            return None;
+        }
+        let sc = (raw & 0xFF) as u8;
+        if sc == 0xE0 {
+            self.e0 = true;
+            return None;
+        }
+        let released = (sc & 0x80) != 0;
+        let code = sc & 0x7F;
+        let ext = self.e0;
+        self.e0 = false;
+
+        match code {
+            0x2A | 0x36 if !ext => {
+                self.shift = !released;
+                return None;
+            }
+            0x1D => {
+                self.ctrl = !released;
+                return None;
+            }
+            0x38 => {
+                self.alt = !released;
+                return None;
+            }
+            _ => {}
+        }
+        if released || ext || self.alt {
+            return None;
+        }
+        if self.ctrl {
+            return match code {
+                0x2E => Some(0x03), // Ctrl+C
+                _ => None,
+            };
+        }
+        let normal = match code {
+            0x02 => b'1',
+            0x03 => b'2',
+            0x04 => b'3',
+            0x05 => b'4',
+            0x06 => b'5',
+            0x07 => b'6',
+            0x08 => b'7',
+            0x09 => b'8',
+            0x0A => b'9',
+            0x0B => b'0',
+            0x0C => b'-',
+            0x0D => b'=',
+            0x0E => 0x08, // Backspace
+            0x0F => b'\t',
+            0x10 => b'q',
+            0x11 => b'w',
+            0x12 => b'e',
+            0x13 => b'r',
+            0x14 => b't',
+            0x15 => b'y',
+            0x16 => b'u',
+            0x17 => b'i',
+            0x18 => b'o',
+            0x19 => b'p',
+            0x1A => b'[',
+            0x1B => b']',
+            0x1C => b'\r',
+            0x1E => b'a',
+            0x1F => b's',
+            0x20 => b'd',
+            0x21 => b'f',
+            0x22 => b'g',
+            0x23 => b'h',
+            0x24 => b'j',
+            0x25 => b'k',
+            0x26 => b'l',
+            0x27 => b';',
+            0x28 => b'\'',
+            0x29 => b'`',
+            0x2B => b'\\',
+            0x2C => b'z',
+            0x2D => b'x',
+            0x2E => b'c',
+            0x2F => b'v',
+            0x30 => b'b',
+            0x31 => b'n',
+            0x32 => b'm',
+            0x33 => b',',
+            0x34 => b'.',
+            0x35 => b'/',
+            0x39 => b' ',
+            _ => return None,
+        };
+        if !self.shift {
+            return Some(normal);
+        }
+        Some(match normal {
+            b'a'..=b'z' => normal - 32,
+            b'1' => b'!',
+            b'2' => b'@',
+            b'3' => b'#',
+            b'4' => b'$',
+            b'5' => b'%',
+            b'6' => b'^',
+            b'7' => b'&',
+            b'8' => b'*',
+            b'9' => b'(',
+            b'0' => b')',
+            b'-' => b'_',
+            b'=' => b'+',
+            b'[' => b'{',
+            b']' => b'}',
+            b';' => b':',
+            b'\'' => b'"',
+            b'`' => b'~',
+            b'\\' => b'|',
+            b',' => b'<',
+            b'.' => b'>',
+            b'/' => b'?',
+            other => other,
+        })
+    }
+}
+
 /// Interactive loop: never returns; `quit` prints "bye" and shuts the hypervisor down.
 pub fn run() -> ! {
     let mut out = Console::new();
     let mut be = Dom0Backend::new();
     let mut ed = LineEditor::new();
+    let mut ps2 = Ps2ShellInput::new();
     let _ = out.write_str("dom0> ");
     loop {
         out.flush();
+        let mut got_input = false;
         let n = hc(Hc::ConsoleRead, READ_GPA, CHUNK as u64);
-        if n <= 0 {
-            hc(Hc::SchedYield, 0, 0);
-            continue;
-        }
-        for i in 0..n as u64 {
-            // SAFETY: READ_GPA is identity-mapped dom0 RAM; the hypervisor wrote `n` bytes there.
-            let b = unsafe { core::ptr::read_volatile((READ_GPA + i) as *const u8) };
-            match ed.feed(b, &mut out) {
-                Feed::Pending => {}
-                Feed::Line => {
-                    if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
-                        let _ = out.write_str("bye\n");
-                        out.flush();
-                        hc(Hc::Shutdown, 0, 0);
-                        loop {
-                            // SAFETY: halting the vCPU has no memory effects.
-                            unsafe { asm!("hlt") };
+        if n > 0 {
+            got_input = true;
+            for i in 0..n as u64 {
+                // SAFETY: READ_GPA is identity-mapped dom0 RAM; the hypervisor wrote `n` bytes there.
+                let b = unsafe { core::ptr::read_volatile((READ_GPA + i) as *const u8) };
+                match ed.feed(b, &mut out) {
+                    Feed::Pending => {}
+                    Feed::Line => {
+                        if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
+                            let _ = out.write_str("bye\n");
+                            out.flush();
+                            hc(Hc::Shutdown, 0, 0);
+                            loop {
+                                // SAFETY: halting the vCPU has no memory effects.
+                                unsafe { asm!("hlt") };
+                            }
                         }
+                        ps2.reset();
+                        drain_i8042_bounded();
+                        let _ = out.write_str("dom0> ");
                     }
-                    let _ = out.write_str("dom0> ");
+                    Feed::Interrupt => {
+                        let _ = out.write_str("dom0> ");
+                    }
+                    Feed::Eof => {}
                 }
-                Feed::Interrupt => {
-                    let _ = out.write_str("dom0> ");
-                }
-                Feed::Eof => {}
             }
+        }
+        // Poll host PS/2 keyboard (discarding AUX mouse bytes) so typing directly in the
+        // QEMU/bare-metal console works seamlessly both before and after GUI sessions.
+        for _ in 0..32 {
+            let raw = hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID);
+            if raw < 0 {
+                break;
+            }
+            if let Some(b) = ps2.feed_hid(raw as u64) {
+                got_input = true;
+                match ed.feed(b, &mut out) {
+                    Feed::Pending => {}
+                    Feed::Line => {
+                        if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
+                            let _ = out.write_str("bye\n");
+                            out.flush();
+                            hc(Hc::Shutdown, 0, 0);
+                            loop {
+                                // SAFETY: halting the vCPU has no memory effects.
+                                unsafe { asm!("hlt") };
+                            }
+                        }
+                        ps2.reset();
+                        drain_i8042_bounded();
+                        let _ = out.write_str("dom0> ");
+                    }
+                    Feed::Interrupt => {
+                        let _ = out.write_str("dom0> ");
+                    }
+                    Feed::Eof => {}
+                }
+            }
+        }
+        if !got_input {
+            hc(Hc::SchedYield, 0, 0);
         }
     }
 }

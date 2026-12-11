@@ -824,6 +824,19 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 .map(u64::from)
                 .ok_or(Errno::NoEnt)
         }
+        hv_abi::FOCUS_HW_INFO => {
+            let out = crate::pci::hw_info();
+            // SAFETY: `HwInfo` is `#[repr(C)]` with explicit padding fields; its byte view is valid.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&out as *const hv_abi::HwInfo) as *const u8,
+                    core::mem::size_of::<hv_abi::HwInfo>(),
+                )
+            };
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, bytes)
+                .map_err(|_| Errno::Fault)?;
+            Ok(0)
+        }
         _ => Err(Errno::Inval),
     }
 }

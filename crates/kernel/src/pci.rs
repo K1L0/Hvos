@@ -435,3 +435,122 @@ impl PciBus {
         }
     }
 }
+
+// ============================================================================
+// Host PCIe ECAM (MCFG) / Legacy CF8 Enumeration & Platform Hardware Summary (Card 35.1)
+// ============================================================================
+
+static HOST_HW_INFO: crate::smp::IrqSpinLock<hv_abi::HwInfo> =
+    crate::smp::IrqSpinLock::new(hv_abi::HwInfo {
+        rsdp_phys: 0,
+        mcfg_base: 0,
+        lapic_phys: 0,
+        ioapic_phys: 0,
+        hpet_phys: 0,
+        tsc_khz: 0,
+        rsdp_rev: 0,
+        invariant_tsc: 0,
+        pci_devices: 0,
+        lapic_count: 0,
+        ioapic_count: 0,
+        mcfg_count: 0,
+        bridge_vendor: 0,
+        bridge_device: 0,
+        tsc_source: 0,
+        _pad: 0,
+        _pad2: 0,
+    });
+
+/// Return the boot-time platform hardware summary (ACPI RSDP/MADT/MCFG/HPET, TSC, host PCIe).
+pub fn hw_info() -> hv_abi::HwInfo {
+    *HOST_HW_INFO.lock()
+}
+
+fn host_cf8_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+    let addr: u32 = 0x8000_0000
+        | (u32::from(bus) << 16)
+        | (u32::from(dev) << 11)
+        | (u32::from(func) << 8)
+        | u32::from(off & !3);
+    // SAFETY: PCI configuration mechanism #1 ports 0x0CF8/0x0CFC are standard x86 I/O ports.
+    unsafe {
+        let v: u32;
+        core::arch::asm!("out dx, eax", in("dx") PCI_PORT_FIRST, in("eax") addr, options(nomem, nostack));
+        core::arch::asm!("in eax, dx", out("eax") v, in("dx") PCI_PORT_FIRST + 4, options(nomem, nostack));
+        v
+    }
+}
+
+/// Probe host PCIe buses using ACPI `MCFG` ECAM when available (Q35 / AMD Zen) with automatic
+/// fallback to legacy `0x0CF8`/`0x0CFC` (i440fx `-M pc`), and record the platform `HwInfo`.
+pub fn host_init(hhdm: u64, acpi: arch_x86_64::acpi::AcpiHwInfo) {
+    let use_ecam = acpi.mcfg_base != 0 && crate::nvme::map_mmio_2m(hhdm, acpi.mcfg_base);
+    let read_cfg = |bus: u8, dev: u8, func: u8, off: u8| -> u32 {
+        if use_ecam && bus < 2 {
+            let paddr = acpi.mcfg_base
+                + ((u64::from(bus) << 20)
+                    | (u64::from(dev) << 15)
+                    | (u64::from(func) << 12)
+                    | u64::from(off & !3));
+            // SAFETY: `mcfg_base` for buses `0..2` (2 MiB) was mapped uncached via `map_mmio_2m`.
+            unsafe { core::ptr::read_volatile((hhdm + paddr) as *const u32) }
+        } else {
+            host_cf8_read(bus, dev, func, off)
+        }
+    };
+
+    let mut count = 0u16;
+    let bridge_id = read_cfg(0, 0, 0, 0x00);
+    let bridge_vendor = (bridge_id & 0xFFFF) as u16;
+    let bridge_device = (bridge_id >> 16) as u16;
+
+    for bus in 0..8u8 {
+        for dev in 0..32u8 {
+            for func in 0..8u8 {
+                let id = read_cfg(bus, dev, func, 0x00);
+                if id == 0xFFFF_FFFF || (id & 0xFFFF) == 0xFFFF {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                count = count.saturating_add(1);
+                if func == 0 {
+                    let hdr = (read_cfg(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+                    if hdr & 0x80 == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let info = hv_abi::HwInfo {
+        rsdp_phys: acpi.rsdp_phys,
+        mcfg_base: acpi.mcfg_base,
+        lapic_phys: acpi.lapic_phys,
+        ioapic_phys: acpi.ioapic_phys,
+        hpet_phys: acpi.hpet_phys,
+        tsc_khz: crate::cpuid::tsc_khz(),
+        rsdp_rev: acpi.rsdp_rev,
+        invariant_tsc: u8::from(crate::cpuid::has_invariant_tsc()),
+        pci_devices: count,
+        lapic_count: acpi.lapic_count,
+        ioapic_count: acpi.ioapic_count,
+        mcfg_count: acpi.mcfg_count,
+        bridge_vendor,
+        bridge_device,
+        tsc_source: crate::cpuid::tsc_source(),
+        _pad: 0,
+        _pad2: 0,
+    };
+    *HOST_HW_INFO.lock() = info;
+    arch_x86_64::serial_println!(
+        "[pci] host scan: mode={} mcfg={:#x} bridge={:04x}:{:04x} devices={}",
+        if use_ecam { "ecam" } else { "cf8" },
+        acpi.mcfg_base,
+        bridge_vendor,
+        bridge_device,
+        count
+    );
+}

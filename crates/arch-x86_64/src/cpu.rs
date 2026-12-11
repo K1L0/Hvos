@@ -340,6 +340,71 @@ pub fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+/// Measure the TSC frequency in kHz against an HPET MMIO counter (~10 ms window).
+/// Returns `None` if `hpet_phys == 0`, the HPET period is invalid, the counter does not advance,
+/// or the resulting frequency falls outside `[500_000 ..= 10_000_000]` kHz.
+///
+/// # Safety
+///
+/// `hhdm + hpet_phys` must be mapped uncached and point to a valid HPET MMIO register block.
+pub unsafe fn calibrate_tsc_hpet(hhdm: u64, hpet_phys: u64) -> Option<u32> {
+    if hpet_phys == 0 {
+        return None;
+    }
+    let base = (hhdm + hpet_phys) as usize;
+    // SAFETY: caller guarantees `base` is a mapped HPET MMIO block.
+    let cap = unsafe { core::ptr::read_volatile(base as *const u64) };
+    let period_fs = cap >> 32; // femtoseconds per HPET tick
+    if !(100_000..=100_000_000).contains(&period_fs) {
+        return None;
+    }
+    // Enable HPET main counter (General Configuration Register @ +0x10, bit 0).
+    let cfg_ptr = (base + 0x10) as *mut u64;
+    // SAFETY: standard HPET configuration register.
+    let cfg = unsafe { core::ptr::read_volatile(cfg_ptr) };
+    if cfg & 1 == 0 {
+        // SAFETY: enabling HPET main counter (without touching legacy IRQ routing bit 1).
+        unsafe { core::ptr::write_volatile(cfg_ptr, cfg | 1) };
+    }
+    let cnt_ptr = (base + 0xF0) as *const u64;
+    // Target ~10 ms = 10^13 femtoseconds.
+    let target_ticks = 10_000_000_000_000u64 / period_fs;
+    if target_ticks == 0 {
+        return None;
+    }
+    // SAFETY: reading HPET Main Counter Register (+0xF0) and RDTSC.
+    let c0 = unsafe { core::ptr::read_volatile(cnt_ptr) };
+    let t0 = rdtsc();
+    let mut c1 = c0;
+    let mut done = false;
+    for _ in 0..50_000_000u32 {
+        // SAFETY: polling HPET Main Counter Register.
+        c1 = unsafe { core::ptr::read_volatile(cnt_ptr) };
+        if c1.wrapping_sub(c0) >= target_ticks {
+            done = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let t1 = rdtsc();
+    if !done {
+        return None;
+    }
+    let dt_ticks = c1.wrapping_sub(c0) as u128;
+    let dt_tsc = t1.wrapping_sub(t0) as u128;
+    let dt_fs = dt_ticks.saturating_mul(period_fs as u128);
+    if dt_fs == 0 {
+        return None;
+    }
+    // tsc_khz = (dt_tsc / (dt_fs / 10^15)) / 1000 = dt_tsc * 10^12 / dt_fs
+    let khz = (dt_tsc.saturating_mul(1_000_000_000_000u128) / dt_fs) as u64;
+    if (500_000..=10_000_000).contains(&khz) {
+        Some(khz as u32)
+    } else {
+        None
+    }
+}
+
 /// Measure the TSC frequency in kHz against PIT channel 2 (~50 ms gate).
 /// `None` when the gate never closes or the result is implausible.
 ///

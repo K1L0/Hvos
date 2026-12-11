@@ -366,6 +366,33 @@ pub struct PerfStats {
 }
 /// Maximum number of active browser-style tabs rendered in the top bar (card 28.0).
 pub const TAB_BAR_MAX: usize = 4;
+/// `Hc::DomSetFocus` op (card 35.1): copy 64-byte `HwInfo` (ACPI RSDP/MADT/MCFG/HPET,
+/// calibrated TSC frequency/source, and host PCIe scan counts) into `dom0` GPA `rdi`. Returns 0.
+pub const FOCUS_HW_INFO: u64 = 12;
+
+/// Platform hardware discovery report returned by `FOCUS_HW_INFO` (64 bytes, `#[repr(C)]`, card 35.1).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HwInfo {
+    pub rsdp_phys: u64,
+    pub mcfg_base: u64,
+    pub lapic_phys: u64,
+    pub ioapic_phys: u64,
+    pub hpet_phys: u64,
+    pub tsc_khz: u32,
+    pub rsdp_rev: u8,
+    pub invariant_tsc: u8,
+    pub pci_devices: u16,
+    pub lapic_count: u16,
+    pub ioapic_count: u16,
+    pub mcfg_count: u16,
+    pub bridge_vendor: u16,
+    pub bridge_device: u16,
+    /// `0` = fallback, `1` = pit, `2` = hpet, `3` = cpuid.
+    pub tsc_source: u8,
+    pub _pad: u8,
+    pub _pad2: u32,
+}
 /// `TabBarReq.view_mode` value for maximized single-tab view (`[TAB]`).
 pub const TAB_VIEW_TABBED: u32 = 0;
 /// `TabBarReq.view_mode` value for side-by-side split view (`[SPLIT]`).
@@ -776,7 +803,9 @@ mod linux_abi_tests {
         assert_eq!(FOCUS_BLIT_SURFACE, 9);
         assert_eq!(FOCUS_PERF_STATS, 10);
         assert_eq!(FOCUS_DRAW_LAUNCHER, 11);
+        assert_eq!(FOCUS_HW_INFO, 12);
         assert_eq!(core::mem::size_of::<PerfStats>(), 48);
+        assert_eq!(core::mem::size_of::<HwInfo>(), 64);
     }
 
     #[test]

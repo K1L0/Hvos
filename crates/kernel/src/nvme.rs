@@ -646,7 +646,7 @@ fn alloc_zero_page(hhdm: u64) -> Option<u64> {
 
 /// Ensure the 2 MiB region containing `phys` is mapped uncached (`P | RW | PWT | PCD | PS | NX`)
 /// at `hhdm + phys` in the active host page tables.
-fn map_mmio_2m(hhdm: u64, phys: u64) -> bool {
+pub(crate) fn map_mmio_2m(hhdm: u64, phys: u64) -> bool {
     const P: u64 = 1;
     const RW: u64 = 1 << 1;
     const PWT: u64 = 1 << 3;

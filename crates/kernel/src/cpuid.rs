@@ -16,6 +16,8 @@ pub const TSC_KHZ_FALLBACK: u32 = 2_500_000;
 static TSC_KHZ_CAL: AtomicU32 = AtomicU32::new(TSC_KHZ_FALLBACK);
 /// True when host CPUID `0x8000_0007` EDX[8] advertises Invariant TSC (card 34.1).
 static HOST_INVARIANT_TSC: AtomicBool = AtomicBool::new(false);
+/// Calibration source code (`0` = fallback, `1` = pit, `2` = hpet, `3` = cpuid).
+static TSC_SOURCE: AtomicU32 = AtomicU32::new(0);
 /// XCR0 the host runs with (0 = XSAVE unavailable/unused; guests then stay on FXSAVE).
 static HOST_XCR0: AtomicU64 = AtomicU64::new(0);
 /// XSAVE area size for `HOST_XCR0` (512 without XSAVE).
@@ -31,6 +33,11 @@ pub fn tsc_khz() -> u32 {
 /// True when the host advertises invariant TSC (`CPUID 0x8000_0007 EDX[8]`, card 34.1).
 pub fn has_invariant_tsc() -> bool {
     HOST_INVARIANT_TSC.load(Ordering::Relaxed)
+}
+
+/// Calibration source code (`0` = fallback, `1` = pit, `2` = hpet, `3` = cpuid).
+pub fn tsc_source() -> u8 {
+    TSC_SOURCE.load(Ordering::Relaxed) as u8
 }
 
 /// XCR0 value the host runs with (0 when XSAVE is not in use).
@@ -193,24 +200,50 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
 /// Guest CR4.OSXSAVE.
 pub const CR4_OSXSAVE: u64 = 1 << 18;
 
-/// Boot-time host setup: calibrate the TSC (PIT ch2, else CPUID 0x15/0x16, else 2.5 GHz) and
-/// switch on XSAVE with the guest-visible XCR0 subset. Prints `HVOS_TSC_CAL_OK` once.
+/// Boot-time host setup: calibrate the TSC (invariant CPUID 0x15/0x16, else HPET MMIO, else PIT
+/// ch2, else 2.5 GHz fallback) and switch on XSAVE with the guest-visible XCR0 subset.
+/// Prints `HVOS_TSC_CAL_OK` once.
 #[cfg(not(test))]
-pub fn host_init() {
+pub fn host_init(hhdm: u64, hpet_phys: u64) {
     use arch_x86_64::cpu;
-    // SAFETY: boot-time, CPL 0, before any guest owns the PIT ports.
-    let pit = unsafe { cpu::calibrate_tsc_pit() };
-    let (khz, source) = match (pit, cpu::tsc_khz_from_cpuid()) {
-        (Some(k), _) => (k, "pit"),
-        (None, Some(k)) => (k, "cpuid"),
-        _ => (TSC_KHZ_FALLBACK, "fallback"),
-    };
-    TSC_KHZ_CAL.store(khz, Ordering::Relaxed);
     // SAFETY: CPUID is available on every x86-64 CPU and has no side effects.
     let ext_max = unsafe { __cpuid(0x8000_0000) }.eax;
     let inv_tsc = ext_max >= 0x8000_0007 && (unsafe { __cpuid(0x8000_0007) }.edx & (1 << 8)) != 0;
     HOST_INVARIANT_TSC.store(inv_tsc, Ordering::Relaxed);
-    arch_x86_64::serial_println!("HVOS_TSC_CAL_OK khz={} source={}", khz, source);
+
+    let cpuid_khz = if inv_tsc {
+        cpu::tsc_khz_from_cpuid()
+    } else {
+        None
+    };
+    let hpet_khz =
+        if cpuid_khz.is_none() && hpet_phys != 0 && crate::nvme::map_mmio_2m(hhdm, hpet_phys) {
+            // SAFETY: `hpet_phys` is from ACPI HPET table and just mapped uncached via HHDM.
+            unsafe { cpu::calibrate_tsc_hpet(hhdm, hpet_phys) }
+        } else {
+            None
+        };
+    // SAFETY: boot-time, CPL 0, before any guest owns the PIT ports.
+    let pit_khz = if cpuid_khz.is_none() && hpet_khz.is_none() {
+        unsafe { cpu::calibrate_tsc_pit() }
+    } else {
+        None
+    };
+
+    let (khz, source, src_code) = match (cpuid_khz, hpet_khz, pit_khz) {
+        (Some(k), _, _) => (k, "cpuid", 3u32),
+        (None, Some(k), _) => (k, "hpet", 2u32),
+        (None, None, Some(k)) => (k, "pit", 1u32),
+        _ => (TSC_KHZ_FALLBACK, "fallback", 0u32),
+    };
+    TSC_KHZ_CAL.store(khz, Ordering::Relaxed);
+    TSC_SOURCE.store(src_code, Ordering::Relaxed);
+    arch_x86_64::serial_println!(
+        "HVOS_TSC_CAL_OK khz={} source={} invariant_tsc={}",
+        khz,
+        source,
+        u8::from(inv_tsc)
+    );
 
     // SAFETY: CPUID is available on every x86-64 CPU and has no side effects.
     let has_xsave = unsafe { __cpuid(1) }.ecx & (1 << 26) != 0;

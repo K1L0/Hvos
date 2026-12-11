@@ -457,11 +457,17 @@ fn build_args(
     args.push("-device".into());
     args.push("isa-debug-exit,iobase=0xf4,iosize=0x04".into());
 
+    let has_machine = opts
+        .extra
+        .iter()
+        .any(|a| a == "-M" || a == "-machine" || a.starts_with("-M="));
     if opts.image.ends_with(".iso") {
         args.push("-cdrom".into());
         args.push(opts.image.clone());
-        args.push("-M".into());
-        args.push("q35".into());
+        if !has_machine {
+            args.push("-M".into());
+            args.push("q35".into());
+        }
     } else {
         args.push("-drive".into());
         args.push(format!("format=raw,file={}", opts.image));
