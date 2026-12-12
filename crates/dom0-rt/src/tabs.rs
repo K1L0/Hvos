@@ -347,6 +347,21 @@ impl TabManager {
         self.tabs.get(idx)?.as_ref()
     }
 
+    /// Returns the 1-based rank (for `TabSelect` / `Ctrl+1..4`) of the tab with `dom_id`,
+    /// or `None` if not found.
+    pub fn tab_rank_by_dom_id(&self, dom_id: u32) -> Option<u8> {
+        let mut rank = 0usize;
+        for entry in self.tabs.iter() {
+            if let Some(tab) = entry {
+                rank += 1;
+                if tab.dom_id == dom_id {
+                    return Some(rank as u8);
+                }
+            }
+        }
+        None
+    }
+
     /// Selects the `n`-th active tab (1-based: `1..=4`, matching `Ctrl+1..4`).
     /// Returns `(slot_idx, dom_id)` if that tab exists.
     pub fn select_tab(&mut self, one_based: u8) -> Option<(usize, u32)> {

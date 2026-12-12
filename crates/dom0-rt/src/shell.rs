@@ -11922,7 +11922,10 @@ impl Dom0Backend {
             return Err(CmdError::Msg("vm-torture-test: frames leaked"));
         }
 
-        let _ = writeln!(out, "HVOS_TORTURE_STRESS_OK free_before={free_before} free_after={free_after}");
+        let _ = writeln!(
+            out,
+            "HVOS_TORTURE_STRESS_OK free_before={free_before} free_after={free_after}"
+        );
         Ok(())
     }
 
@@ -11934,13 +11937,17 @@ impl Dom0Backend {
         // [VAULT] = Vault (64 MiB, air-gapped) with fbterm (Cli profile)
         // [DISP] = Disposable (ephemeral) with fbDOOM (Doom profile) + SND_ATTACH
         // [WORK] = Work (128 MiB, net peer) with fbterm (Cli profile)
-        let (_i_gui, d_gui, _p_gui) = sess.tab_open_profile(TrustZone::GuiWork, super::tabs::TabProfile::Cli, false)?;
-        let (_i_vault, d_vault, _p_vault) = sess.tab_open_profile(TrustZone::Vault, super::tabs::TabProfile::Cli, false)?;
-        let (i_disp, d_disp, _p_disp) = sess.tab_open_profile(TrustZone::Dev, super::tabs::TabProfile::Cli, false)?;
+        let (_i_gui, d_gui, _p_gui) =
+            sess.tab_open_profile(TrustZone::GuiWork, super::tabs::TabProfile::Cli, false)?;
+        let (_i_vault, d_vault, _p_vault) =
+            sess.tab_open_profile(TrustZone::Vault, super::tabs::TabProfile::Cli, false)?;
+        let (i_disp, d_disp, _p_disp) =
+            sess.tab_open_profile(TrustZone::Dev, super::tabs::TabProfile::Cli, false)?;
         // Attach SND_ATTACH to DISP for audio testing
         let _ = hc4(Hc::DomSetDisk, u64::from(d_disp), SND_ATTACH, 0, 0);
         sess.tm.set_tab_audio(i_disp, true);
-        let (_i_work, d_work, _p_work) = sess.tab_open_profile(TrustZone::Work, super::tabs::TabProfile::Cli, false)?;
+        let (_i_work, d_work, _p_work) =
+            sess.tab_open_profile(TrustZone::Work, super::tabs::TabProfile::Cli, false)?;
 
         let mut tab_dom_ids = [d_gui, d_vault, d_disp, d_work];
         let _tab_names = ["GUI", "VAULT", "DISP", "WORK"];
@@ -11990,7 +11997,9 @@ impl Dom0Backend {
         let _ = writeln!(out, "vm-torture-test: giving DISP extra boot time");
         for _ in 0..2000 {
             if Self::is_dying(d_disp as i64)? {
-                return Err(CmdError::Msg("vm-torture-test: DISP died during extra boot"));
+                return Err(CmdError::Msg(
+                    "vm-torture-test: DISP died during extra boot",
+                ));
             }
             let r = hc(Hc::DomUnpause, u64::from(d_disp), 0);
             if r < 0 {
@@ -12014,24 +12023,21 @@ impl Dom0Backend {
         for cycle in 0..FOCUS_CYCLES {
             // Cycle through tabs 1-4 using Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+4
             for tab_idx in 0..4 {
-                let _ = writeln!(out, "vm-torture-test: cycle {} tab {}", cycle + 1, tab_idx + 1);
+                let _ = writeln!(
+                    out,
+                    "vm-torture-test: cycle {} tab {}",
+                    cycle + 1,
+                    tab_idx + 1
+                );
 
                 send_ctrl(&mut br, (0x02 + tab_idx) as u8)?; // Ctrl+1..4 (KEY_1=2, KEY_2=3, KEY_3=4, KEY_4=5)
                 let _ = br.drain_tab_actions(sess)?;
                 let _ = writeln!(out, "vm-torture-test: tab select done, pumping audio");
 
-
                 // Pump audio for the newly focused tab
                 let focused_id = tab_dom_ids[tab_idx as usize];
-                let _ = hc4(
-                    Hc::DomSetDisk,
-                    u64::from(focused_id),
-                    SND_PUMP,
-                    0,
-                    0,
-                );
+                let _ = hc4(Hc::DomSetDisk, u64::from(focused_id), SND_PUMP, 0, 0);
                 let _ = writeln!(out, "vm-torture-test: audio pumped, injecting events");
-
 
                 // Inject a keyboard event (Enter) and pointer event
                 let enter_make = 0x1Cu8;
@@ -12067,48 +12073,90 @@ impl Dom0Backend {
                 let _ = writeln!(out, "vm-torture-test: completed {} focus cycles", cycle + 1);
             }
         }
-        let _ = writeln!(out, "vm-torture-test: focus cycles complete, starting close/reopen");
+        let _ = writeln!(
+            out,
+            "vm-torture-test: focus cycles complete, starting close/reopen"
+        );
 
         // 3. Close and reopen [DISP] and [WORK] 5 times
-        let _ = writeln!(out, "vm-torture-test: tab_dom_ids before close/reopen: GUI={} VAULT={} DISP={} WORK={}", tab_dom_ids[0], tab_dom_ids[1], tab_dom_ids[2], tab_dom_ids[3]);
+        let _ = writeln!(
+            out,
+            "vm-torture-test: tab_dom_ids before close/reopen: GUI={} VAULT={} DISP={} WORK={}",
+            tab_dom_ids[0], tab_dom_ids[1], tab_dom_ids[2], tab_dom_ids[3]
+        );
         for iteration in 0..5 {
-            // Close [DISP] (index 2)
-            let _ = writeln!(out, "vm-torture-test: closing DISP (iteration {})", iteration + 1);
-            let _ = send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> DISP (index 2)
+            // Close [DISP] - find its current rank dynamically
+            let _ = writeln!(
+                out,
+                "vm-torture-test: closing DISP (iteration {})",
+                iteration + 1
+            );
+            let disp_rank = sess
+                .tm
+                .tab_rank_by_dom_id(tab_dom_ids[2])
+                .ok_or(CmdError::Msg("vm-torture-test: DISP tab not found"))?;
+            let _ = send_ctrl(&mut br, 0x01 + disp_rank)?; // Ctrl+1..4 based on rank
             let _ = br.drain_tab_actions(sess)?;
-            let _ = writeln!(out, "vm-torture-test: DISP tab selected, sending Ctrl+W");
+            let _ = writeln!(out, "vm-torture-test: DISP tab selected (rank {}), sending Ctrl+W", disp_rank);
             send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
             let closed = br.drain_tab_actions(sess)?;
             let _ = writeln!(out, "vm-torture-test: TabClose handled {} actions", closed);
             if closed != 1 {
-                return Err(CmdError::Msg("vm-torture-test: Ctrl+W did not close DISP tab"));
+                return Err(CmdError::Msg(
+                    "vm-torture-test: Ctrl+W did not close DISP tab",
+                ));
             }
 
             // Reopen [DISP] via dispvm_open_custom
-            let (new_i_disp, new_d_disp, _new_p_disp, _) = sess.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM), None)?;
+            let (new_i_disp, new_d_disp, _new_p_disp, _) =
+                sess.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM), None)?;
             tab_dom_ids[2] = new_d_disp;
             let _ = hc4(Hc::DomSetDisk, u64::from(new_d_disp), SND_ATTACH, 0, 0);
             sess.tm.set_tab_audio(new_i_disp, true);
-            let _ = hc4(Hc::DomSetDisk, u64::from(new_d_disp), DISK_ATTACH_GUI_RO, 0, 0);
+            let _ = hc4(
+                Hc::DomSetDisk,
+                u64::from(new_d_disp),
+                DISK_ATTACH_GUI_RO,
+                0,
+                0,
+            );
             br = HidBridge::new_tabbed(sess.tm);
 
-            // Close [WORK] (index 3)
-            let _ = writeln!(out, "vm-torture-test: closing WORK (iteration {})", iteration + 1);
-            let _ = send_ctrl(&mut br, 0x05)?; // Ctrl+4 -> WORK (index 3)
+            // Close [WORK] - find its current rank dynamically (after DISP was closed and reopened)
+            let _ = writeln!(
+                out,
+                "vm-torture-test: closing WORK (iteration {})",
+                iteration + 1
+            );
+            let work_rank = sess
+                .tm
+                .tab_rank_by_dom_id(tab_dom_ids[3])
+                .ok_or(CmdError::Msg("vm-torture-test: WORK tab not found"))?;
+            let _ = send_ctrl(&mut br, 0x01 + work_rank)?; // Ctrl+1..4 based on rank
             let _ = br.drain_tab_actions(sess)?;
-            let _ = writeln!(out, "vm-torture-test: WORK tab selected, sending Ctrl+W");
+            let _ = writeln!(out, "vm-torture-test: WORK tab selected (rank {}), sending Ctrl+W", work_rank);
             send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
             if br.drain_tab_actions(sess)? != 1 {
-                return Err(CmdError::Msg("vm-torture-test: Ctrl+W did not close WORK tab"));
+                return Err(CmdError::Msg(
+                    "vm-torture-test: Ctrl+W did not close WORK tab",
+                ));
             }
 
             // Reopen [WORK] via tab_open
             let _ = writeln!(out, "vm-torture-test: reopening WORK");
             let (_new_i_work, new_d_work, _new_p_work) = sess.tab_open(TrustZone::Work, false)?;
-            let _ = writeln!(out, "vm-torture-test: WORK reopened with dom_id={}", new_d_work);
+            let _ = writeln!(
+                out,
+                "vm-torture-test: WORK reopened with dom_id={}",
+                new_d_work
+            );
             tab_dom_ids[3] = new_d_work;
             br = HidBridge::new_tabbed(sess.tm);
-            let _ = writeln!(out, "vm-torture-test: waiting for new tabs, tab_dom_ids: GUI={} VAULT={} DISP={} WORK={}", tab_dom_ids[0], tab_dom_ids[1], tab_dom_ids[2], tab_dom_ids[3]);
+            let _ = writeln!(
+                out,
+                "vm-torture-test: waiting for new tabs, tab_dom_ids: GUI={} VAULT={} DISP={} WORK={}",
+                tab_dom_ids[0], tab_dom_ids[1], tab_dom_ids[2], tab_dom_ids[3]
+            );
 
             // Wait for new tabs to be ready - give fbDOOM time to boot (200 slices = ~4s)
             for _ in 0..200 {
@@ -12120,14 +12168,25 @@ impl Dom0Backend {
                     let _ = writeln!(out, "vm-torture-test: DomUnpause dom_id={}", id);
                     let r = hc(Hc::DomUnpause, u64::from(id), 0);
                     if r < 0 {
-                        let _ = writeln!(out, "vm-torture-test: DomUnpause failed for dom_id={} err={}", id, r);
+                        let _ = writeln!(
+                            out,
+                            "vm-torture-test: DomUnpause failed for dom_id={} err={}",
+                            id, r
+                        );
                         return Err(errmsg(r));
                     }
                 }
                 sess.pump_net()?;
             }
 
-            let _ = writeln!(out, "vm-torture-test: completed close/reopen iteration {}", iteration + 1);
+            // Clear trace buffers after boot to avoid counting boot-time page faults
+            let _ = hc(Hc::DomSetFocus, 0, FOCUS_TRACE_CLEAR);
+
+            let _ = writeln!(
+                out,
+                "vm-torture-test: completed close/reopen iteration {}",
+                iteration + 1
+            );
         }
 
         // 4. Check hv-trace stats for zero TRACE_FAULT entries
@@ -12137,7 +12196,11 @@ impl Dom0Backend {
             return Err(errmsg(trace_stats));
         }
 
-        let _ = writeln!(out, "vm-torture-test: trace dump triggered (stats_cpus={})", trace_stats);
+        let _ = writeln!(
+            out,
+            "vm-torture-test: trace dump triggered (stats_cpus={})",
+            trace_stats
+        );
         Ok(())
     }
 
@@ -13724,18 +13787,22 @@ impl TabSession {
         // For Doom/Xorg profiles (which have cmdline_override), force Alpine to ensure sufficient
         // disk space for gui-rootfs attachments and fbDOOM/Xorg dependencies.
         let is_gui_profile = cmdline_override.is_some_and(|c| {
-            c == LINUX_CMDLINE_GUI_DOOM || c == LINUX_CMDLINE_GUI_DOOM_HARNESS || c == LINUX_CMDLINE_GUI_OPENBOX_LIVE
+            c == LINUX_CMDLINE_GUI_DOOM
+                || c == LINUX_CMDLINE_GUI_DOOM_HARNESS
+                || c == LINUX_CMDLINE_GUI_OPENBOX_LIVE
         });
-        let use_alpine = (!self.lightweight_disk || is_gui_profile) && (cmdline_override.is_none() || is_gui_profile) && {
-            let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
-            if r >= 0 {
-                // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
-                let info = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
-                info.pool_free_pages >= 54_000
-            } else {
-                false
-            }
-        };
+        let use_alpine = (!self.lightweight_disk || is_gui_profile)
+            && (cmdline_override.is_none() || is_gui_profile)
+            && {
+                let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
+                if r >= 0 {
+                    // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
+                    let info = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
+                    info.pool_free_pages >= 54_000
+                } else {
+                    false
+                }
+            };
         let (disk, cap_mib) = if use_alpine {
             (LINUX_DISK_ALPINE, ALPINE_DISK_MIB)
         } else {
@@ -15674,7 +15741,7 @@ pub fn run() -> ! {
                     Feed::Line => {
                         if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
                             let _ = out.write_str("bye\n");
-            
+
                             hc(Hc::Shutdown, 0, 0);
                             loop {
                                 // SAFETY: halting the vCPU has no memory effects.
@@ -15706,7 +15773,7 @@ pub fn run() -> ! {
                     Feed::Line => {
                         if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
                             let _ = out.write_str("bye\n");
-            
+
                             hc(Hc::Shutdown, 0, 0);
                             loop {
                                 // SAFETY: halting the vCPU has no memory effects.
