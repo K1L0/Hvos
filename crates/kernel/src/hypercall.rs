@@ -1,5 +1,6 @@
 //! Hypercall dispatch (ABI: docs/ABI.md). Issued with VMMCALL; number in RAX.
 
+use hv_abi::ClipboardOp;
 use hv_abi::{Errno, Hc, HvResult};
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -91,6 +92,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSmpRun) => dom_smp_run(hhdm, dom),
         Some(Hc::DomSetCaps) => dom_set_caps(hhdm, dom),
         Some(Hc::DomClipboard) => dom_clipboard(hhdm, dom),
+        Some(Hc::DomClipboardOp) => dom_clipboard_op(hhdm, dom),
         Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
         Some(Hc::DomSetVcpus) => dom_set_vcpus(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
@@ -288,6 +290,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSmpRun
             | Hc::DomSetCaps
             | Hc::DomClipboard
+            | Hc::DomClipboardOp
             | Hc::DomFileXfer
             | Hc::DomSetVcpus
     )
@@ -1555,6 +1558,37 @@ fn dom_clipboard(hhdm: u64, dom: &mut Domain) -> HvResult {
     }
 }
 
+/// `DomClipboardOp` (card 37.0): `rdi = op` (`ClipboardOp`), `rsi = src/dst dom_id`,
+/// `rdx = buffer GPA`, `r10 = len/flags`. Dom0-only.
+fn dom_clipboard_op(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let id_raw = dom.vcpu.regs.rsi;
+    let arg = dom.vcpu.regs.rdx;
+    let len_arg = dom.vcpu.regs.r10;
+
+    match ClipboardOp::from_u64(op) {
+        Some(ClipboardOp::ClipboardCopy) => {
+            let src_dom_id = domid_arg(id_raw)?;
+            crate::clipboard::clipboard_copy(hhdm, dom, src_dom_id, arg, len_arg as u32)
+        }
+        Some(ClipboardOp::ClipboardLatch) => {
+            let src_dom_id = domid_arg(id_raw)?;
+            let src_zone = (arg & 0xFF) as u8;
+            let flags = len_arg;
+            crate::clipboard::clipboard_latch(src_dom_id, src_zone, flags)
+        }
+        Some(ClipboardOp::ClipboardPaste) => {
+            let dst_dom_id = domid_arg(id_raw)?;
+            let max_len = len_arg as u32;
+            let override_flag = (arg & 1) != 0;
+            crate::clipboard::clipboard_paste(hhdm, dom, dst_dom_id, arg, max_len, override_flag)
+        }
+        Some(ClipboardOp::ClipboardWipe) => crate::clipboard::clipboard_wipe(),
+        Some(ClipboardOp::ClipboardStats) => crate::clipboard::clipboard_stats(hhdm, dom, arg),
+        _ => Err(Errno::Inval),
+    }
+}
+
 /// Bounded kernel security audit ring buffer (card 27.0).
 struct SecAuditRing {
     next_seq: u64,
@@ -1851,6 +1885,7 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
     // Drop grants/foreign mappings first so no domain keeps a PTE to freed frames.
     crate::grant::cleanup_domain(hhdm, id, Some(&mut *dom));
     crate::event::cleanup_domain(id);
+    crate::clipboard::cleanup_domain_clipboard(id);
     let victim = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;

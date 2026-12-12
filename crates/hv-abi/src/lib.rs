@@ -49,6 +49,7 @@ pub enum Hc {
     DomClipboard = 44,
     DomFileXfer = 45,
     DomSetVcpus = 46,
+    DomClipboardOp = 47,
 }
 
 impl Hc {
@@ -89,6 +90,38 @@ impl Hc {
             44 => Self::DomClipboard,
             45 => Self::DomFileXfer,
             46 => Self::DomSetVcpus,
+            47 => Self::DomClipboardOp,
+            _ => return None,
+        })
+    }
+}
+
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardOp {
+    /// Stage payload into domain-private staging slot (max 64 KiB, zero-padded on clear).
+    ClipboardCopy = 0,
+    /// dom0-only: promotes a source domain's staged buffer into the global clipboard slot
+    /// with src_dom_id and src_zone metadata.
+    ClipboardLatch = 1,
+    /// Copies the global clipboard into the target domain's receive buffer only if dom0
+    /// granted a single-use paste token for (src_zone -> dst_zone), and clears the
+    /// global buffer immediately on consumption.
+    ClipboardPaste = 2,
+    /// dom0-only: zeroes both the global clipboard slot and per-domain staging buffers.
+    ClipboardWipe = 3,
+    /// Returns byte length, src_dom_id, src_zone, latch count, paste count, and denied-attempt count.
+    ClipboardStats = 4,
+}
+
+impl ClipboardOp {
+    pub fn from_u64(v: u64) -> Option<Self> {
+        Some(match v {
+            0 => Self::ClipboardCopy,
+            1 => Self::ClipboardLatch,
+            2 => Self::ClipboardPaste,
+            3 => Self::ClipboardWipe,
+            4 => Self::ClipboardStats,
             _ => return None,
         })
     }
@@ -475,6 +508,8 @@ pub const TRACE_GPU_BLIT: u16 = 5;
 pub const TRACE_IRQ_INJECT: u16 = 6;
 /// Trace event kind: fault (#PF, #GP, etc.) (`TRACE_FAULT = 7`).
 pub const TRACE_FAULT: u16 = 7;
+/// Trace event kind: clipboard operation (`TRACE_CLIPBOARD = 8`).
+pub const TRACE_CLIPBOARD: u16 = 8;
 
 /// Platform hardware discovery report returned by `FOCUS_HW_INFO` (64 bytes, `#[repr(C)]`, card 35.1).
 #[repr(C)]
@@ -512,7 +547,7 @@ pub struct TabPillReq {
     pub dom_id: u32,
     /// Accent color (`0x00RRGGBB`) for the tab's trust zone.
     pub accent_rgb: u32,
-    /// Short ASCII tab label (e.g. `"WORK"`, `"VAULT"`, `"DEV"`), zero-padded.
+    /// Short ASCII tab label (e.g. `\"WORK\"`, `\"VAULT\"`, `\"DEV\"`), zero-padded.
     pub label: [u8; 12],
     /// Valid byte count in `label` (`0..=12`).
     pub label_len: u8,
@@ -612,9 +647,9 @@ pub const HOST_BLK_FLAG_IS_NVME: u64 = 1 << 0;
 pub const HOST_BLK_FLAG_SAFE_RO: u64 = 1 << 1;
 /// Status flag bit 2: LBA 0 carries the `HVOSNVME` signature header.
 pub const HOST_BLK_FLAG_HAS_MAGIC: u64 = 1 << 2;
-/// Confirmation magic (`"HVOSNVME"` big-endian) required by `HOST_BLK_NVME_FORMAT`.
+/// Confirmation magic (`\"HVOSNVME\"` big-endian) required by `HOST_BLK_NVME_FORMAT`.
 pub const HOST_BLK_FORMAT_CONFIRM_MAGIC: u64 = 0x4856_4F53_4E56_4D45;
-/// Explicit override magic (`"UNSAFENV"` big-endian) for `--unsafe-nvme` unlock.
+/// Explicit override magic (`\"UNSAFENV\"` big-endian) for `--unsafe-nvme` unlock.
 pub const HOST_BLK_UNSAFE_OVERRIDE_MAGIC: u64 = 0x554E_5341_4645_4E56;
 /// 8-byte signature magic written at LBA 0 offset 0 by `nvme-format-hvos --confirm`.
 pub const HVOS_NVME_MAGIC: [u8; 8] = *b"HVOSNVME";
@@ -644,7 +679,7 @@ pub struct NetStats {
     pub _pad: [u8; 6],
 }
 
-/// Domain id meaning "no focused domain" (input is not focus-gated).
+/// Domain id meaning \"no focused domain\" (input is not focus-gated).
 pub const FOCUS_NONE: u32 = u32::MAX;
 
 /// `GrantOffer` flag: the grantee may map the page read-write (otherwise read-only).
@@ -856,6 +891,55 @@ pub struct HostAudioStats {
     pub focused_dom: u32,
 }
 
+/// Clipboard operation opcodes for `Hc::DomClipboardOp`.
+/// `rdi` = op (`ClipboardOp`), `rsi` = src/dst dom_id, `rdx` = buffer GPA, `r10` = len/flags.
+pub const CLIP_OP_COPY: u64 = ClipboardOp::ClipboardCopy as u64;
+pub const CLIP_OP_LATCH: u64 = ClipboardOp::ClipboardLatch as u64;
+pub const CLIP_OP_PASTE: u64 = ClipboardOp::ClipboardPaste as u64;
+pub const CLIP_OP_WIPE: u64 = ClipboardOp::ClipboardWipe as u64;
+pub const CLIP_OP_STATS: u64 = ClipboardOp::ClipboardStats as u64;
+
+/// Maximum clipboard staging buffer size (64 KiB).
+pub const CLIPBOARD_STAGING_MAX: usize = 65536;
+
+/// Trust zone enumeration for clipboard ACLs.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustZone {
+    Work = 0,
+    Vault = 1,
+    Disposable = 2,
+    Dev = 3,
+}
+
+/// Clipboard policy token for single-use paste (src_zone -> dst_zone).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardToken {
+    pub src_zone: u8,
+    pub dst_zone: u8,
+    pub used: u8,
+    pub _pad: u8,
+    pub src_dom_id: u32,
+    pub dst_dom_id: u32,
+}
+
+/// Clipboard stats returned by `CLIP_OP_STATS` (48 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardStats {
+    pub byte_len: u32,
+    pub src_dom_id: u32,
+    pub src_zone: u8,
+    pub latch_count: u32,
+    pub paste_count: u32,
+    pub deny_count: u32,
+    pub _pad: [u8; 24],
+}
+
+/// Clipboard ACL flag: allow downgrade/upgrade (Disposable -> Vault).
+pub const CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE: u64 = 1 << 0;
+
 #[cfg(test)]
 mod linux_abi_tests {
     use super::*;
@@ -894,7 +978,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomFileXfer as u64, 45);
         assert_eq!(Hc::from_u64(46), Some(Hc::DomSetVcpus));
         assert_eq!(Hc::DomSetVcpus as u64, 46);
-        assert_eq!(Hc::from_u64(47), None);
+        assert_eq!(Hc::from_u64(47), Some(Hc::DomClipboardOp));
+        assert_eq!(Hc::DomClipboardOp as u64, 47);
+        assert_eq!(Hc::from_u64(48), None);
         assert_eq!(SND_ATTACH, 10);
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
@@ -926,6 +1012,7 @@ mod linux_abi_tests {
         assert_eq!(TRACE_GPU_BLIT, 5);
         assert_eq!(TRACE_IRQ_INJECT, 6);
         assert_eq!(TRACE_FAULT, 7);
+        assert_eq!(TRACE_CLIPBOARD, 8);
     }
 
     #[test]
@@ -945,7 +1032,8 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(38), Some(Hc::HostBlkIo));
         assert_eq!(Hc::HostBlkIo as u64, 38);
         assert_eq!(Hc::from_u64(46), Some(Hc::DomSetVcpus));
-        assert_eq!(Hc::from_u64(47), None);
+        assert_eq!(Hc::from_u64(47), Some(Hc::DomClipboardOp));
+        assert_eq!(Hc::from_u64(48), None);
     }
 
     #[test]
@@ -961,5 +1049,38 @@ mod linux_abi_tests {
         assert_eq!(unpack_tab_hud(on), Some((2, 1448, true)));
         let mute = pack_tab_hud(1, 512, false);
         assert_eq!(unpack_tab_hud(mute), Some((1, 512, false)));
+    }
+
+    #[test]
+    fn clipboard_op_numbers() {
+        assert_eq!(ClipboardOp::from_u64(0), Some(ClipboardOp::ClipboardCopy));
+        assert_eq!(ClipboardOp::from_u64(1), Some(ClipboardOp::ClipboardLatch));
+        assert_eq!(ClipboardOp::from_u64(2), Some(ClipboardOp::ClipboardPaste));
+        assert_eq!(ClipboardOp::from_u64(3), Some(ClipboardOp::ClipboardWipe));
+        assert_eq!(ClipboardOp::from_u64(4), Some(ClipboardOp::ClipboardStats));
+        assert_eq!(ClipboardOp::from_u64(5), None);
+        assert_eq!(ClipboardOp::ClipboardCopy as u64, 0);
+        assert_eq!(ClipboardOp::ClipboardLatch as u64, 1);
+        assert_eq!(ClipboardOp::ClipboardPaste as u64, 2);
+        assert_eq!(ClipboardOp::ClipboardWipe as u64, 3);
+        assert_eq!(ClipboardOp::ClipboardStats as u64, 4);
+    }
+
+    #[test]
+    fn clipboard_structs_layout() {
+        assert_eq!(core::mem::size_of::<ClipboardToken>(), 12);
+        assert_eq!(core::mem::align_of::<ClipboardToken>(), 4);
+        assert_eq!(core::mem::size_of::<ClipboardStats>(), 48);
+        assert_eq!(core::mem::align_of::<ClipboardStats>(), 4);
+        assert_eq!(CLIPBOARD_STAGING_MAX, 65536);
+        assert_eq!(CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE, 1);
+    }
+
+    #[test]
+    fn trust_zone_order() {
+        assert_eq!(TrustZone::Work as u8, 0);
+        assert_eq!(TrustZone::Vault as u8, 1);
+        assert_eq!(TrustZone::Disposable as u8, 2);
+        assert_eq!(TrustZone::Dev as u8, 3);
     }
 }

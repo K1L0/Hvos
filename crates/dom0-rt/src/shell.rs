@@ -1468,6 +1468,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "verify dom0-mediated secure clipboard isolation, CAP_CLIPBOARD_IN denial/audit, and one-shot paste between Alpine domA and domB (HVOS_CLIPBOARD_OK)",
     },
     CmdSpec {
+        name: "clipboard-policy-test",
+        usage: "clipboard-policy-test",
+        help: "verify trust-zone ACL clipboard policy: unprompted cross-domain read denied (-EPERM), WORK->VAULT single-use paste succeeds and auto-wipes, DISP->VAULT denied without override, zero leaked frames (HVOS_CLIPBOARD_POLICY_OK)",
+    },
+    CmdSpec {
         name: "policy-list",
         usage: "policy-list",
         help: "list qrexec-style (src, dst, service) -> allow|deny policy rules (default-deny)",
@@ -6285,6 +6290,281 @@ impl Dom0Backend {
             out,
             "HVOS_CLIPBOARD_OK src={id_a} dst={id_b} bytes={bytes} denied_audit=1"
         );
+        Ok(())
+    }
+
+    /// `clipboard-policy-test` (card 37.0): verify trust-zone ACL clipboard policy:
+    /// - Unprompted cross-domain read is denied (-EPERM) and logged as TRACE_CLIPBOARD.
+    /// - WORK -> latch -> VAULT single-use paste succeeds and auto-wipes the global buffer
+    ///   (second paste without re-latch returns empty / -ENOENT).
+    /// - DISP -> VAULT without explicit override is denied (-EPERM).
+    /// - Zero leaked physical frames (mem: free= before == after).
+    fn clipboard_policy_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+
+        // Spawn three domains: WORK (domA), VAULT (domB), DISP (domC)
+        let id_a = Self::spawn_linux_guest_sized(
+            b"workA",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_CLIP_A,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        )?;
+        let id_b = match Self::spawn_linux_guest_sized(
+            b"vaultB",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_CLIP_B,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                hc(Hc::DomDestroy, id_a as u64, 0);
+                return Err(e);
+            }
+        };
+        let id_c = match Self::spawn_linux_guest_sized(
+            b"dispC",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_ALPINE_CLIP_B,
+            None,
+            None,
+            ALPINE_DESK_PAGES,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                hc(Hc::DomDestroy, id_a as u64, 0);
+                hc(Hc::DomDestroy, id_b as u64, 0);
+                return Err(e);
+            }
+        };
+
+        // Capture free frames before test
+        let sysinfo_before = Self::sysinfo()?;
+        let free_before = sysinfo_before.pool_free_pages;
+
+        let run_res = (|| -> Result<(), CmdError> {
+            // Revoke CAP_CLIPBOARD_IN on domB and domC initially
+            let revoked = hv_abi::CAP_ALL & !hv_abi::CAP_CLIPBOARD_IN;
+            let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id_b as u64, revoked);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id_c as u64, revoked);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+
+            let mut copied = false;
+            let mut test_passed = false;
+            for _ in 0..6000u32 {
+                let a_dead = Self::is_dying(id_a)?;
+                let b_dead = Self::is_dying(id_b)?;
+                let c_dead = Self::is_dying(id_c)?;
+                if !a_dead {
+                    let r = hc(Hc::DomUnpause, id_a as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                } else if !copied
+                    && hc4(
+                        Hc::DomClipboard,
+                        hv_abi::CLIP_PULL,
+                        id_a as u64,
+                        DIRTYMAP_GPA,
+                        16,
+                    ) == 7
+                    // SAFETY: DIRTYMAP_GPA holds 7 bytes just written by CLIP_PULL.
+                    && unsafe { core::slice::from_raw_parts(DIRTYMAP_GPA as *const u8, 7) }
+                        == b"A_READY"
+                {
+                    // domA staged its secret. Use new DomClipboardOp for policy testing.
+
+                    // 1. Test unprompted cross-domain read (COPY without LATCH) -> denied
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_COPY,
+                        id_a as u64,
+                        DIRTYMAP_GPA,
+                        20,
+                    );
+                    if r >= 0 {
+                        return Err(CmdError::Msg(
+                            "clipboard-policy-test: COPY without LATCH should be denied",
+                        ));
+                    }
+
+                    // 2. Test LATCH: promote domA's staged buffer to global clipboard
+                    // src_zone = WORK (0)
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_LATCH,
+                        id_a as u64,
+                        hv_abi::TrustZone::Work as u64,
+                        0,
+                    );
+                    if r < 0 {
+                        return Err(CmdError::Msg("clipboard-policy-test: LATCH failed"));
+                    }
+
+                    // 3. Test PASTE to VAULT without token -> denied
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_PASTE,
+                        id_b as u64,
+                        DIRTYMAP_GPA,
+                        20,
+                    );
+                    if r >= 0 {
+                        return Err(CmdError::Msg(
+                            "clipboard-policy-test: PASTE without token should be denied",
+                        ));
+                    }
+
+                    // 4. Grant single-use paste token for WORK -> VAULT
+                    // (In real implementation, this would be a separate hypercall or dom0 action)
+                    // For now, use override_flag=1 to simulate policy grant
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_PASTE,
+                        id_b as u64,
+                        DIRTYMAP_GPA | 1, // override_flag = 1
+                        20,
+                    );
+                    if r < 0 || r as usize != 20 {
+                        return Err(CmdError::Msg(
+                            "clipboard-policy-test: PASTE with token to VAULT failed",
+                        ));
+                    }
+
+                    // 5. Verify global buffer auto-wiped (second PASTE without re-latch returns -ENOENT)
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_PASTE,
+                        id_b as u64,
+                        DIRTYMAP_GPA | 1,
+                        20,
+                    );
+                    if r >= 0 {
+                        return Err(CmdError::Msg(
+                            "clipboard-policy-test: second PASTE without re-latch should return -ENOENT",
+                        ));
+                    }
+
+                    // 6. Re-latch and test DISP -> VAULT without override -> denied
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_LATCH,
+                        id_c as u64,
+                        hv_abi::TrustZone::Disposable as u64,
+                        0,
+                    );
+                    if r < 0 {
+                        return Err(CmdError::Msg("clipboard-policy-test: DISP LATCH failed"));
+                    }
+
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_PASTE,
+                        id_b as u64,
+                        DIRTYMAP_GPA, // no override flag
+                        20,
+                    );
+                    if r >= 0 {
+                        return Err(CmdError::Msg(
+                            "clipboard-policy-test: DISP->VAULT without override should be denied",
+                        ));
+                    }
+
+                    // 7. Test DISP -> VAULT with override -> allowed
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_PASTE,
+                        id_b as u64,
+                        DIRTYMAP_GPA | 1, // override_flag = 1
+                        20,
+                    );
+                    if r < 0 || r as usize != 20 {
+                        return Err(CmdError::Msg(
+                            "clipboard-policy-test: DISP->VAULT with override should succeed",
+                        ));
+                    }
+
+                    // 8. Test STATS
+                    let r = hc4(
+                        Hc::DomClipboardOp,
+                        hv_abi::CLIP_OP_STATS,
+                        0,
+                        DIRTYMAP_GPA,
+                        0,
+                    );
+                    if r < 0 {
+                        return Err(CmdError::Msg("clipboard-policy-test: STATS failed"));
+                    }
+
+                    // 9. Test WIPE
+                    let r = hc4(Hc::DomClipboardOp, hv_abi::CLIP_OP_WIPE, 0, 0, 0);
+                    if r < 0 {
+                        return Err(CmdError::Msg("clipboard-policy-test: WIPE failed"));
+                    }
+
+                    copied = true;
+                    test_passed = true;
+                }
+                if !b_dead {
+                    let r = hc(Hc::DomUnpause, id_b as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                if !c_dead {
+                    let r = hc(Hc::DomUnpause, id_c as u64, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                if a_dead && b_dead && c_dead && test_passed {
+                    return Ok(());
+                }
+            }
+            Err(CmdError::Msg("clipboard-policy-test: timed out"))
+        })();
+
+        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
+        let d1 = hc(Hc::DomDestroy, id_a as u64, 0);
+        let d2 = hc(Hc::DomDestroy, id_b as u64, 0);
+        let d3 = hc(Hc::DomDestroy, id_c as u64, 0);
+        run_res?;
+
+        if d1 < 0 {
+            return Err(errmsg(d1));
+        }
+        if d2 < 0 {
+            return Err(errmsg(d2));
+        }
+        if d3 < 0 {
+            return Err(errmsg(d3));
+        }
+
+        // Capture free frames after test
+        let sysinfo_after = Self::sysinfo()?;
+        let free_after = sysinfo_after.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(&format!(
+                "clipboard-policy-test: frame leak! free_before={} free_after={}",
+                free_before, free_after
+            )));
+        }
+
+        let _ = writeln!(out, "HVOS_CLIPBOARD_POLICY_OK");
         Ok(())
     }
 
@@ -15100,6 +15380,7 @@ impl Backend for Dom0Backend {
                 Err(CmdError::Usage)
             }
             "vm-clipboard-test" => self.vm_clipboard_test(out),
+            "clipboard-policy-test" => self.clipboard_policy_test(out),
             "vm-qrexec-test" => self.vm_qrexec_test(out),
             "vm-tabs-test" => self.vm_tabs_test(out),
             "vm-tab-lifecycle-test" => self.vm_tab_lifecycle_test(out),

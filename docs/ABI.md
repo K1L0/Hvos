@@ -32,7 +32,17 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 34 | DomSetFocus |
 | 35 | DomSendInput |
 | 36 | DomNetIo |
+| 37 | HostNetIo |
+| 38 | HostBlkIo |
+| 39 | DomSetDisk |
+| 40 | DomGpuMode |
+| 41 | SmpInfo |
+| 42 | DomSmpRun |
+| 43 | DomSetCaps |
+| 44 | DomClipboard |
+| 45 | DomFileXfer |
 | 46 | DomSetVcpus |
+| 47 | DomClipboardOp |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -309,3 +319,38 @@ arg1: u32          // second argument
 - 5× close/reopen churn: `Ctrl+W` closes `[DISP]`/`[WORK]`, `tab-open` reopens them.
 - `hv-trace stats` inspection: asserts **zero `TRACE_FAULT` (kind=7) entries**.
 - Teardown verifies `mem: free=` before == after (`HVOS_TORTURE_STRESS_OK`).
+
+## Batch 37 (card 37.0): Hypervisor Global Clipboard & Trust-Zone Policy Engine (`Hc::DomClipboardOp = 47`)
+
+### Clipboard ABI (card 37.0)
+
+**`Hc::DomClipboardOp = 47`** (dom0-only): `rdi = op` (`ClipboardOp`), `rsi = src/dst dom_id`, `rdx = buffer GPA` or flags, `r10 = len/flags`.
+
+**`ClipboardOp` values:**
+| Value | Constant | Description |
+|-------|----------|-------------|
+| 0 | `CLIPBOARD_COPY` | Stage payload into domain-private staging slot (max 64 KiB, zero-padded on clear). |
+| 1 | `CLIPBOARD_LATCH` | dom0-only: promotes a source domain's staged buffer into the global clipboard slot with `src_dom_id` and `src_zone` metadata. |
+| 2 | `CLIPBOARD_PASTE` | Copies the global clipboard into the target domain's receive buffer **only** if dom0 granted a single-use paste token for `(src_zone -> dst_zone)` and clears the global buffer immediately on consumption. |
+| 3 | `CLIPBOARD_WIPE` | dom0-only: zeroes both the global clipboard slot and per-domain staging buffers. |
+| 4 | `CLIPBOARD_STATS` | Returns byte length, `src_dom_id`, `src_zone`, latch count, paste count, and denied-attempt count. |
+
+**Trust zones (for clipboard ACLs):**
+| Value | Constant | Description |
+|-------|----------|-------------|
+| 0 | `TrustZone::Work` | Standard work zone. |
+| 1 | `TrustZone::Vault` | High-security vault zone (air-gapped by default). |
+| 2 | `TrustZone::Disposable` | Disposable/ephemeral zone (untrusted). |
+| 3 | `TrustZone::Dev` | Development zone. |
+
+**Policy rules:**
+- Same-zone paste: always allowed.
+- `WORK` -> `VAULT` (upgrade): allowed with single-use token.
+- `DISPOSABLE` -> `VAULT`: requires explicit `CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE` override flag, otherwise denied (`-EPERM`).
+- Cross-zone reads without latch: denied (`-EPERM`).
+- Second `PASTE` without re-latch: returns `-ENOENT` (global buffer auto-wiped on consumption).
+
+**Trace event:**
+- `TRACE_CLIPBOARD = 8`: records `(op, src_dom_id, dst_dom_id, result_code)` for every clipboard operation.
+
+**Dom0 command:** `clipboard-policy-test` — verifies the above policy rules and zero frame leaks. Prints `HVOS_CLIPBOARD_POLICY_OK` on success.

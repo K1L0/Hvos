@@ -6,6 +6,8 @@ extern crate alloc;
 
 #[cfg(not(test))]
 mod boot;
+#[cfg(not(test))]
+mod clipboard;
 mod cpuid;
 #[cfg(not(test))]
 mod domain;
