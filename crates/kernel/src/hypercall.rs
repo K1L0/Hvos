@@ -93,6 +93,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSetCaps) => dom_set_caps(hhdm, dom),
         Some(Hc::DomClipboard) => dom_clipboard(hhdm, dom),
         Some(Hc::DomClipboardOp) => dom_clipboard_op(hhdm, dom),
+        Some(Hc::DomFileDiodeOp) => dom_file_diode_op(hhdm, dom),
         Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
         Some(Hc::DomSetVcpus) => dom_set_vcpus(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
@@ -291,6 +292,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomSetCaps
             | Hc::DomClipboard
             | Hc::DomClipboardOp
+            | Hc::DomFileDiodeOp
             | Hc::DomFileXfer
             | Hc::DomSetVcpus
     )
@@ -1598,6 +1600,35 @@ fn dom_clipboard_op(hhdm: u64, dom: &mut Domain) -> HvResult {
     }
 }
 
+/// `DomFileDiodeOp` (card 37.2): `rdi = op` (`FileDiodeOp`), `rsi = src/dst dom_id`, `rdx = buffer
+/// GPA or `DiodeStageReq` GPA, `r10 = len/flags/dst_zone`. Dom0-only.
+fn dom_file_diode_op(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let id_raw = dom.vcpu.regs.rsi;
+    let arg = dom.vcpu.regs.rdx;
+    let flags = dom.vcpu.regs.r10;
+
+    match hv_abi::FileDiodeOp::from_u64(op) {
+        Some(hv_abi::FileDiodeOp::DiodeStage) => {
+            // `arg` is the GPA of a `DiodeStageReq` in dom0 RAM.
+            let req = read_struct::<hv_abi::DiodeStageReq>(hhdm, dom, arg)?;
+            crate::diode::diode_stage(hhdm, dom, req)
+        }
+        Some(hv_abi::FileDiodeOp::DiodeAuthorize) => {
+            let dst_dom_id = domid_arg(id_raw)?;
+            let dst_zone = (arg & 0xFF) as u8;
+            crate::diode::diode_authorize(dst_dom_id, dst_zone, flags)
+        }
+        Some(hv_abi::FileDiodeOp::DiodeReceive) => {
+            let dst_dom_id = domid_arg(id_raw)?;
+            crate::diode::diode_receive(hhdm, dom, dst_dom_id, arg, flags)
+        }
+        Some(hv_abi::FileDiodeOp::DiodeWipe) => crate::diode::diode_wipe(),
+        Some(hv_abi::FileDiodeOp::DiodeStats) => crate::diode::diode_stats(hhdm, dom, arg),
+        None => Err(Errno::Inval),
+    }
+}
+
 /// Bounded kernel security audit ring buffer (card 27.0).
 struct SecAuditRing {
     next_seq: u64,
@@ -1895,6 +1926,7 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
     crate::grant::cleanup_domain(hhdm, id, Some(&mut *dom));
     crate::event::cleanup_domain(id);
     crate::clipboard::cleanup_domain_clipboard(id);
+    crate::diode::cleanup_domain_diode(id);
     let victim = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;

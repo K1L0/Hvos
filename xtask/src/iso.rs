@@ -3191,6 +3191,151 @@ fn build_hvos_filexfer() -> Result<Vec<u8>, String> {
     fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
 }
 
+/// Guest-side vsock sender `/usr/local/bin/hvos-send` (card 37.2): offers `<file>` to the
+/// hypervisor file diode (`dom0`) over vsock CID 2 port 1236 (`<path>\\n<bytes>` framing, the same
+/// channel as `hvos-filexfer`). `hvos-send <file>` stages the file for `dom0`'s `Hc::DomFileDiodeOp`
+/// `DIODE_STAGE`; the bytes only transit this domain's `xfer_out` buffer until `dom0` approves and
+/// the target domain receives them.
+const HVOS_SEND_C: &str = r#"#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <linux/vm_sockets.h>
+static int read_exact(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+int main(int argc, char **argv) {
+    struct sockaddr_vm a;
+    int fd;
+    if (argc < 2) return 2;
+    alarm(20);
+    fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    memset(&a, 0, sizeof a);
+    a.svm_family = AF_VSOCK;
+    a.svm_cid = VMADDR_CID_HOST;
+    a.svm_port = 1236;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) return 1;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) return 1;
+    char req[32768];
+    size_t plen = strlen(argv[1]);
+    if (plen > 200) { fclose(f); return 1; }
+    memcpy(req, "PUT ", 4);
+    memcpy(req + 4, argv[1], plen);
+    req[4 + plen] = '\n';
+    size_t off = 5 + plen;
+    size_t n = fread(req + off, 1, sizeof(req) - off, f);
+    fclose(f);
+    if (write(fd, req, off + n) != (ssize_t)(off + n)) return 1;
+    char ack[3];
+    if (read_exact(fd, ack, 3) < 0) return 1;
+    return memcmp(ack, "OK\n", 3) == 0 ? 0 : 1;
+}
+"#;
+
+/// Guest-side vsock receiver `/usr/local/bin/hvos-recv` (card 37.2): reads the `dom0`-pushed file
+/// header (`<dst_path>\\n<bytes>`) from vsock CID 2 port 1236 and writes it atomically (`.part` ->
+/// `rename`) into `/Incoming/<src>/<sanitized_name>` with `0600` permissions, printing the final
+/// path on success. The SHA-256 checksum is enforced by the hypervisor diode before the bytes ever
+/// reach this helper.
+const HVOS_RECV_C: &str = r#"#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <linux/vm_sockets.h>
+static int read_exact(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+static void mkdir_parents(const char *path) {
+    char tmp[256];
+    size_t len = strlen(path);
+    if (len >= sizeof tmp) return;
+    memcpy(tmp, path, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+}
+int main(int argc, char **argv) {
+    struct sockaddr_vm a;
+    int fd;
+    (void)argc; (void)argv;
+    alarm(20);
+    fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    memset(&a, 0, sizeof a);
+    a.svm_family = AF_VSOCK;
+    a.svm_cid = VMADDR_CID_HOST;
+    a.svm_port = 1236;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) return 1;
+    uint8_t hdr[4];
+    char buf[32768];
+    if (write(fd, "GET", 3) != 3) return 1;
+    if (read_exact(fd, hdr, 4) < 0) return 1;
+    uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8)
+        | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+    if (len == 0 || len > sizeof(buf)) return 1;
+    if (read_exact(fd, buf, len) < 0) return 1;
+    char *nl = memchr(buf, '\n', len);
+    if (!nl) return 1;
+    *nl = 0;
+    const char *dst = buf;
+    const char *body = nl + 1;
+    size_t blen = (size_t)((buf + len) - body);
+    mkdir_parents(dst);
+    /* Atomic write: temp .part then rename, 0600 perms. */
+    char part[320];
+    if (snprintf(part, sizeof part, "%s.part", dst) >= (int)sizeof part) return 1;
+    FILE *f = fopen(part, "wb");
+    if (!f) return 1;
+    if (blen > 0 && fwrite(body, 1, blen, f) != blen) { fclose(f); unlink(part); return 1; }
+    if (fclose(f) != 0) { unlink(part); return 1; }
+    if (chmod(part, 0600) != 0) { unlink(part); return 1; }
+    if (rename(part, dst) != 0) { unlink(part); return 1; }
+    puts(dst);
+    return 0;
+}
+"#;
+
+/// Compile [`HVOS_SEND_C`] into `target/linux-guest/hvos-send` and return the ELF bytes.
+fn build_hvos_send() -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/hvos-send.c");
+    let bin = format!("{LINUX_GUEST_DIR}/hvos-send");
+    fs::write(&src, HVOS_SEND_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    run_cmd("gcc", &["-static", "-Os", "-s", "-o", &bin, &src])?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
+
+/// Compile [`HVOS_RECV_C`] into `target/linux-guest/hvos-recv` and return the ELF bytes.
+fn build_hvos_recv() -> Result<Vec<u8>, String> {
+    let src = format!("{LINUX_GUEST_DIR}/hvos-recv.c");
+    let bin = format!("{LINUX_GUEST_DIR}/hvos-recv");
+    fs::write(&src, HVOS_RECV_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    run_cmd("gcc", &["-static", "-Os", "-s", "-o", &bin, &src])?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
+
 /// Compile [`HVOS_CLIP_C`] into `target/linux-guest/hvos-clip` and return the ELF bytes.
 fn build_hvos_clip() -> Result<Vec<u8>, String> {
     let src = format!("{LINUX_GUEST_DIR}/hvos-clip.c");
@@ -3708,6 +3853,8 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     let snd_test = format!("{stage}/hvos-snd-test");
     let clip = format!("{stage}/hvos-clip");
     let filexfer = format!("{stage}/hvos-filexfer");
+    let hvos_send = format!("{stage}/hvos-send");
+    let hvos_recv = format!("{stage}/hvos-recv");
     let udhcpc_script = format!("{stage}/udhcpc-default.script");
     fs::write(&fbterm, build_gfx_demo("hvos-fbterm", FBTERM_C)?)
         .map_err(|e| format!("failed to write {fbterm}: {e}"))?;
@@ -3723,6 +3870,10 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     fs::write(&clip, build_hvos_clip()?).map_err(|e| format!("failed to write {clip}: {e}"))?;
     fs::write(&filexfer, build_hvos_filexfer()?)
         .map_err(|e| format!("failed to write {filexfer}: {e}"))?;
+    fs::write(&hvos_send, build_hvos_send()?)
+        .map_err(|e| format!("failed to write {hvos_send}: {e}"))?;
+    fs::write(&hvos_recv, build_hvos_recv()?)
+        .map_err(|e| format!("failed to write {hvos_recv}: {e}"))?;
     fs::write(&udhcpc_script, UDHCPC_SCRIPT)
         .map_err(|e| format!("failed to write {udhcpc_script}: {e}"))?;
     fs::write(&release, TERM_RELEASE).map_err(|e| format!("failed to write {release}: {e}"))?;
@@ -3736,6 +3887,8 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         (&snd_test, 0o755),
         (&clip, 0o755),
         (&filexfer, 0o755),
+        (&hvos_send, 0o755),
+        (&hvos_recv, 0o755),
         (&udhcpc_script, 0o755),
     ] {
         fs::set_permissions(f, fs::Permissions::from_mode(mode))
@@ -3770,6 +3923,8 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     cmds.push_str(&format!("write {snd_test} bin/hvos-snd-test\n"));
     cmds.push_str(&format!("write {clip} bin/hvos-clip\n"));
     cmds.push_str(&format!("write {filexfer} bin/hvos-filexfer\n"));
+    cmds.push_str(&format!("write {hvos_send} bin/hvos-send\n"));
+    cmds.push_str(&format!("write {hvos_recv} bin/hvos-recv\n"));
     cmds.push_str(&format!(
         "write {udhcpc_script} usr/share/udhcpc/default.script\n"
     ));
@@ -4702,6 +4857,10 @@ fn build_alpine_rootfs_in(
     inject("bin/hvos-clip", &clip, 0o755)?;
     let xfer = build_hvos_filexfer()?;
     inject("bin/hvos-filexfer", &xfer, 0o755)?;
+    let send = build_hvos_send()?;
+    inject("usr/local/bin/hvos-send", &send, 0o755)?;
+    let recv = build_hvos_recv()?;
+    inject("usr/local/bin/hvos-recv", &recv, 0o755)?;
     inject("sbin/init", alpine_init()?.as_bytes(), 0o755)?;
     inject("etc/resolv.conf", ALPINE_RESOLV_CONF.as_bytes(), 0o644)?;
     inject(

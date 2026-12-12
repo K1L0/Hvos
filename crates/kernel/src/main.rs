@@ -10,6 +10,8 @@ mod boot;
 mod clipboard;
 mod cpuid;
 #[cfg(not(test))]
+mod diode;
+#[cfg(not(test))]
 mod domain;
 #[cfg(not(test))]
 mod e1000e;

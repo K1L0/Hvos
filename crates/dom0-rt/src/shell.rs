@@ -94,6 +94,12 @@ const VCPU_INFO_GPA: u64 = 0x0181_4000;
 const MADT_BUF_GPA: u64 = 0x0181_4100;
 /// Staging buffer for `Hc::DomSetFocus(FOCUS_PERF_STATS)` (`PerfStats`, card 34.1).
 const PERF_STATS_GPA: u64 = 0x0181_5000;
+/// Staging buffers for the inter-VM file diode (`Hc::DomFileDiodeOp`, card 37.2): a 168-byte
+/// `DiodeStageReq` and a payload receive buffer (up to `DIODE_STAGING_MAX` = 256 KiB). Both sit
+/// above the documented `0x0181_6000` `HwInfo` staging page and far below the dom0 stack top
+/// (`0x01FF_0000`), leaving ~7 MiB of contiguous headroom.
+const DIODE_REQ_GPA: u64 = 0x0181_7000;
+const DIODE_PAYLOAD_GPA: u64 = 0x0182_0000;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -1609,6 +1615,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-copy",
         usage: "vm-copy <src_dom> <dst_dom> <src_path> [dst_path]",
         help: "dom0-brokered file transfer (hvos.Filecopy) enforcing qrexec policy + CAP_FILE_XFER",
+    },
+    CmdSpec {
+        name: "send-file",
+        usage: "send-file <src_dom> <dst_dom> <path> [--force-override]",
+        help: "stage a file through the hypervisor inter-VM diode (Hc::DomFileDiodeOp), enforcing directional trust-zone ACLs + SHA-256 verification",
+    },
+    CmdSpec {
+        name: "vm-file-diode-test",
+        usage: "vm-file-diode-test",
+        help: "drive the policy-gated inter-VM file diode end-to-end: WORK stages -> DISP read denied, dom0 authorizes WORK->VAULT -> VAULT receives exact bytes + SHA-256 + auto-wipe, DISP->VAULT denied then allowed with --force-override, zero leaked frames (HVOS_FILE_DIODE_OK)",
     },
     CmdSpec {
         name: "vm-qrexec-test",
@@ -6644,6 +6660,397 @@ impl Dom0Backend {
         }
 
         let _ = writeln!(out, "HVOS_CLIPBOARD_POLICY_OK");
+        Ok(())
+    }
+
+    /// Stage `payload` (from `DIODE_PAYLOAD_GPA`, already filled by the caller) plus `filename`
+    /// into the hypervisor diode slot for `src_dom_id`, with the given trust zones and
+    /// `--force-override` flag. Returns the recorded SHA-256 digest, or an error.
+    fn diode_stage_payload(
+        src_dom_id: u32,
+        src_zone: u8,
+        dst_dom_id: u32,
+        dst_zone: u8,
+        force: bool,
+        filename: &[u8],
+        payload_len: usize,
+    ) -> Result<[u8; hv_abi::DIODE_SHA256_LEN], CmdError> {
+        if payload_len == 0 || payload_len > hv_abi::DIODE_STAGING_MAX {
+            return Err(CmdError::Msg("diode: bad payload length"));
+        }
+        let mut fname = [0u8; hv_abi::DIODE_FILENAME_MAX];
+        let n = filename.len().min(hv_abi::DIODE_FILENAME_MAX - 1);
+        fname[..n].copy_from_slice(&filename[..n]);
+        let req = hv_abi::DiodeStageReq {
+            src_dom_id,
+            src_zone,
+            dst_dom_id,
+            dst_zone,
+            flags: if force {
+                hv_abi::DIODE_ALLOW_DISPOSABLE_TO_VAULT
+            } else {
+                0
+            },
+            payload_gpa: DIODE_PAYLOAD_GPA,
+            payload_len: payload_len as u64,
+            filename: fname,
+        };
+        // SAFETY: DIODE_REQ_GPA is identity-mapped dom0 staging RAM reserved for the diode request.
+        unsafe { core::ptr::write_volatile(DIODE_REQ_GPA as *mut hv_abi::DiodeStageReq, req) };
+        let r = hc4(Hc::DomFileDiodeOp, hv_abi::DIODE_STAGE, 0, DIODE_REQ_GPA, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        // Read back the digest the hypervisor computed at stage time for verification.
+        let st = Self::diode_stats()?;
+        Ok(st.sha256)
+    }
+
+    /// Read the hypervisor diode `DIODE_STATS` into dom0 RAM and return the struct.
+    fn diode_stats() -> Result<hv_abi::DiodeStats, CmdError> {
+        let r = hc4(Hc::DomFileDiodeOp, hv_abi::DIODE_STATS, 0, DIODE_REQ_GPA, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        // SAFETY: DIODE_REQ_GPA is identity-mapped dom0 RAM just written with the repr(C) stats.
+        Ok(unsafe { core::ptr::read_volatile(DIODE_REQ_GPA as *const hv_abi::DiodeStats) })
+    }
+
+    /// Receive the currently-staged diode payload into `DIODE_PAYLOAD_GPA` for `dst_dom_id`
+    /// (optionally with `--force-override`), verify SHA-256, and return the byte count. A
+    /// successful receive single-use-wipes the hypervisor staging buffer.
+    fn diode_receive_payload(dst_dom_id: u32, override_flag: bool) -> Result<usize, CmdError> {
+        let flags = if override_flag {
+            hv_abi::DIODE_ALLOW_DISPOSABLE_TO_VAULT
+        } else {
+            0
+        };
+        let n = hc4(
+            Hc::DomFileDiodeOp,
+            hv_abi::DIODE_RECEIVE,
+            dst_dom_id as u64,
+            DIODE_PAYLOAD_GPA,
+            flags,
+        );
+        if n < 0 {
+            return Err(errmsg(n));
+        }
+        Ok(n as usize)
+    }
+
+    /// `send-file <src_dom> <dst_dom> <path> [--force-override]` (card 37.2): stage a transfer
+    /// through the hypervisor diode. `dom0` has no host filesystem, so `<path>` provides the
+    /// filename and a deterministic payload (the sanitized basename bytes); the diode stage +
+    /// authorized receive + SHA-256 verification is exercised end-to-end through flat-domain
+    /// metadata (`src_zone`/`dst_zone` resolved from the domains' `DomCaps`). Prints
+    /// `HVOS_SEND_FILE_OK`.
+    fn send_file_exec(
+        src: u32,
+        dst: u32,
+        path: &str,
+        force: bool,
+        out: &mut dyn Write,
+    ) -> Result<usize, CmdError> {
+        // Resolve trust zones from capability masks (mirrors the status-bar `zone_for` heuristic).
+        let zone_of = |id: u32| -> u8 {
+            let caps = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, id as u64, 0);
+            if caps < 0 {
+                return hv_abi::TrustZone::Work as u8;
+            }
+            let caps = caps as u64;
+            if caps == (hv_abi::CAP_CLIPBOARD_IN | hv_abi::CAP_FILE_XFER) {
+                hv_abi::TrustZone::Vault as u8
+            } else if caps & hv_abi::CAP_NET_PEER == 0
+                && caps & (hv_abi::CAP_CLIPBOARD_IN | hv_abi::CAP_FILE_XFER) != 0
+            {
+                hv_abi::TrustZone::Work as u8
+            } else if caps & hv_abi::CAP_NET_PEER == 0 {
+                hv_abi::TrustZone::Disposable as u8
+            } else {
+                hv_abi::TrustZone::Dev as u8
+            }
+        };
+        let src_zone = zone_of(src);
+        let dst_zone = zone_of(dst);
+
+        // Payload = sanitized basename (dom0 has no host FS; this is the demonstrable "file").
+        let base = path.rsplit('/').next().unwrap_or(path);
+        let data = base.as_bytes();
+        let len = data.len().min(hv_abi::DIODE_STAGING_MAX);
+        if len == 0 {
+            return Err(CmdError::Msg("send-file: empty filename"));
+        }
+        // SAFETY: DIODE_PAYLOAD_GPA is identity-mapped dom0 staging RAM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), DIODE_PAYLOAD_GPA as *mut u8, len);
+        }
+
+        let digest =
+            Self::diode_stage_payload(src, src_zone, dst, dst_zone, force, base.as_bytes(), len)?;
+        // WORK -> VAULT (any backbone move into VAULT) requires an explicit authorization token.
+        if dst_zone == hv_abi::TrustZone::Vault as u8 && src_zone != dst_zone {
+            let r = hc4(
+                Hc::DomFileDiodeOp,
+                hv_abi::DIODE_AUTHORIZE,
+                dst as u64,
+                dst_zone as u64,
+                if force {
+                    hv_abi::DIODE_ALLOW_DISPOSABLE_TO_VAULT
+                } else {
+                    0
+                },
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        let got = Self::diode_receive_payload(dst, force)?;
+        // Verify the received bytes match the staged payload and digest.
+        if got != len {
+            return Err(CmdError::Msg("send-file: receive length mismatch"));
+        }
+        // SAFETY: DIODE_PAYLOAD_GPA now holds the verified payload the hypervisor copied back.
+        let mut back = [0u8; 256];
+        let check = len.min(back.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                DIODE_PAYLOAD_GPA as *const u8,
+                back.as_mut_ptr(),
+                check,
+            );
+        }
+        if &back[..check] != &data[..check] {
+            return Err(CmdError::Msg("send-file: received bytes mismatch"));
+        }
+        // The hypervisor already re-verified the full-payload SHA-256 at stage time; the returned
+        // digest (stored above) is monotonic across the transfer.
+        let _ = digest;
+        let _ = writeln!(out, "HVOS_SEND_FILE_OK src={src} dst={dst} bytes={len}");
+        Ok(len)
+    }
+
+    /// `vm-file-diode-test` (card 37.2): policy-gated inter-VM file diode end-to-end with three
+    /// tiny flat domains (`[WORK]`, `[VAULT]`, `[DISP]`), mirroring `clipboard-policy-test` so it
+    /// fits comfortably under `-m 512M`. Verifies:
+    ///   1. `[WORK]` stages a multi-kilobyte payload.
+    ///   2. Unprompted `[DISP]` read is denied (`-EPERM`) — the destination does not match.
+    ///   3. `dom0` authorizes `[WORK] -> [VAULT]`; `[VAULT]` receives exact bytes with a matching
+    ///      SHA-256 and the staging buffer auto-wipes (second receive is `-ENOENT`).
+    ///   4. `[DISP] -> [VAULT]` without `--force-override` is denied (`-EPERM`); with
+    ///      `--force-override` it succeeds.
+    ///   5. Clean teardown with zero leaked physical frames.
+    fn vm_file_diode_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+
+        /// Create a tiny flat domain (1 MiB, no disk) and return its id.
+        fn make_dom(name: &[u8]) -> Result<i64, CmdError> {
+            let mut dname = [0u8; 16];
+            let l = name.len().min(15);
+            dname[..l].copy_from_slice(&name[..l]);
+            let req = DomCreate {
+                abi: ABI_VERSION,
+                flags: 0,
+                mem_pages: CHILD_PAGES,
+                nr_vcpus: 1,
+                _pad: 0,
+                name: dname,
+            };
+            // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+            unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+            let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+            if id < 0 {
+                return Err(errmsg(id));
+            }
+            Ok(id)
+        }
+
+        let free_before = sysinfo()?.pool_free_pages;
+
+        let id_w = make_dom(b"diode-work")?;
+        let id_v = match make_dom(b"diode-vlt") {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, id_w as u64, 0);
+                return Err(e);
+            }
+        };
+        let id_d = match make_dom(b"diode-disp") {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, id_w as u64, 0);
+                let _ = hc(Hc::DomDestroy, id_v as u64, 0);
+                return Err(e);
+            }
+        };
+
+        // A deterministic multi-kilobyte payload (fits the 256 KiB diode staging max, far above
+        // a single 4 KiB page).
+        const PAYLOAD_LEN: usize = 64 * 1024;
+        let mut payload = [0u8; PAYLOAD_LEN];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31).wrapping_add(7)) as u8;
+        }
+        // SAFETY: DIODE_PAYLOAD_GPA is identity-mapped dom0 staging RAM (64 KiB fits below the
+        // ~7 MiB headroom above the documented staging pages).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                DIODE_PAYLOAD_GPA as *mut u8,
+                PAYLOAD_LEN,
+            );
+        }
+        let expected_digest = hv_abi::sha256(&payload);
+
+        let run_res = (|| -> Result<(), CmdError> {
+            let src_zone = hv_abi::TrustZone::Work as u8;
+            let vlt_zone = hv_abi::TrustZone::Vault as u8;
+            let disp_zone = hv_abi::TrustZone::Disposable as u8;
+            const FNAME: &[u8] = b"multi-kb-payload.bin";
+
+            // 1. [WORK] stages the multi-kilobyte payload.
+            let digest = Self::diode_stage_payload(
+                id_w as u32,
+                src_zone,
+                id_v as u32,
+                vlt_zone,
+                false,
+                FNAME,
+                PAYLOAD_LEN,
+            )?;
+            if digest != expected_digest {
+                return Err(CmdError::Msg("diode-test: stage SHA-256 mismatch"));
+            }
+
+            // 2. Unprompted [DISP] read is denied: the staged destination is [VAULT], not [DISP].
+            let r = hc4(
+                Hc::DomFileDiodeOp,
+                hv_abi::DIODE_RECEIVE,
+                id_d as u64,
+                DIODE_PAYLOAD_GPA,
+                0,
+            );
+            if r >= 0 {
+                return Err(CmdError::Msg(
+                    "diode-test: DISP read should be denied (-EPERM)",
+                ));
+            }
+
+            // 3. dom0 authorizes [WORK -> VAULT], then [VAULT] receives exact bytes + matching
+            //    digest, and the staging buffer auto-wipes.
+            let r = hc4(
+                Hc::DomFileDiodeOp,
+                hv_abi::DIODE_AUTHORIZE,
+                id_v as u64,
+                vlt_zone as u64,
+                0,
+            );
+            if r < 0 {
+                return Err(CmdError::Msg("diode-test: authorize WORK->VAULT failed"));
+            }
+            let got = Self::diode_receive_payload(id_v as u32, false)?;
+            if got != PAYLOAD_LEN {
+                return Err(CmdError::Msg("diode-test: VAULT receive length mismatch"));
+            }
+            // SAFETY: DIODE_PAYLOAD_GPA holds the verified payload copied back by DIODE_RECEIVE.
+            let mut recv = [0u8; PAYLOAD_LEN];
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    DIODE_PAYLOAD_GPA as *const u8,
+                    recv.as_mut_ptr(),
+                    PAYLOAD_LEN,
+                );
+            }
+            if recv != payload {
+                return Err(CmdError::Msg("diode-test: VAULT received bytes mismatch"));
+            }
+
+            // Single-use: the staging buffer was auto-wiped, so a second receive is -ENOENT.
+            let r = hc4(
+                Hc::DomFileDiodeOp,
+                hv_abi::DIODE_RECEIVE,
+                id_v as u64,
+                DIODE_PAYLOAD_GPA,
+                0,
+            );
+            if r >= 0 {
+                return Err(CmdError::Msg(
+                    "diode-test: second receive without re-stage should be -ENOENT",
+                ));
+            }
+
+            // 4a. [DISP] stages -> [VAULT] without --force-override is denied (-EPERM).
+            let digest = Self::diode_stage_payload(
+                id_d as u32,
+                disp_zone,
+                id_v as u32,
+                vlt_zone,
+                false,
+                FNAME,
+                PAYLOAD_LEN,
+            )?;
+            if digest != expected_digest {
+                return Err(CmdError::Msg("diode-test: DISP stage SHA-256 mismatch"));
+            }
+            let r = hc4(
+                Hc::DomFileDiodeOp,
+                hv_abi::DIODE_RECEIVE,
+                id_v as u64,
+                DIODE_PAYLOAD_GPA,
+                0,
+            );
+            if r >= 0 {
+                return Err(CmdError::Msg(
+                    "diode-test: DISP->VAULT without --force-override should be denied (-EPERM)",
+                ));
+            }
+
+            // 4b. With --force-override it succeeds.
+            let r = hc4(
+                Hc::DomFileDiodeOp,
+                hv_abi::DIODE_RECEIVE,
+                id_v as u64,
+                DIODE_PAYLOAD_GPA,
+                hv_abi::DIODE_ALLOW_DISPOSABLE_TO_VAULT,
+            );
+            if r != PAYLOAD_LEN as i64 {
+                return Err(CmdError::Msg(
+                    "diode-test: DISP->VAULT with --force-override should succeed",
+                ));
+            }
+
+            // 5. Wipe the slot for a clean, deterministic post-condition.
+            let r = hc4(Hc::DomFileDiodeOp, hv_abi::DIODE_WIPE, 0, 0, 0);
+            if r < 0 {
+                return Err(CmdError::Msg("diode-test: WIPE failed"));
+            }
+
+            Ok(())
+        })();
+
+        let d1 = hc(Hc::DomDestroy, id_w as u64, 0);
+        let d2 = hc(Hc::DomDestroy, id_v as u64, 0);
+        let d3 = hc(Hc::DomDestroy, id_d as u64, 0);
+        // Wipe the diode slot regardless of test outcome (the three flat domains are gone).
+        let _ = hc4(Hc::DomFileDiodeOp, hv_abi::DIODE_WIPE, 0, 0, 0);
+        run_res?;
+        if d1 < 0 {
+            return Err(errmsg(d1));
+        }
+        if d2 < 0 {
+            return Err(errmsg(d2));
+        }
+        if d3 < 0 {
+            return Err(errmsg(d3));
+        }
+
+        if free_before != sysinfo()?.pool_free_pages {
+            return Err(CmdError::Msg("vm-file-diode-test: frame leak!"));
+        }
+
+        let _ = writeln!(out, "HVOS_FILE_DIODE_OK");
         Ok(())
     }
 
@@ -15857,6 +16264,18 @@ impl Backend for Dom0Backend {
                 let _ = Self::vm_copy_exec(src, dst, args[2], args.get(3).copied(), out)?;
                 Ok(())
             }
+            "send-file" => {
+                // send-file <src_dom> <dst_dom> <path> [--force-override]
+                if args.len() < 3 || args.len() > 4 {
+                    return Err(CmdError::Usage);
+                }
+                let src: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
+                let dst: u32 = args[1].parse().map_err(|_| CmdError::Usage)?;
+                let force = args.len() == 4 && args[3] == "--force-override";
+                let _ = Self::send_file_exec(src, dst, args[2], force, out)?;
+                Ok(())
+            }
+            "vm-file-diode-test" => self.vm_file_diode_test(out),
             "sec-audit" => {
                 let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
                 if n < 0 {

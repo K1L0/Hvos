@@ -50,6 +50,7 @@ pub enum Hc {
     DomFileXfer = 45,
     DomSetVcpus = 46,
     DomClipboardOp = 47,
+    DomFileDiodeOp = 48,
 }
 
 impl Hc {
@@ -91,6 +92,7 @@ impl Hc {
             45 => Self::DomFileXfer,
             46 => Self::DomSetVcpus,
             47 => Self::DomClipboardOp,
+            48 => Self::DomFileDiodeOp,
             _ => return None,
         })
     }
@@ -125,6 +127,109 @@ impl ClipboardOp {
             _ => return None,
         })
     }
+}
+
+/// Sub-operations for `Hc::DomFileDiodeOp` (card 37.2).
+///
+/// The diode is a `qvm-copy`-style one-way file transfer staged in the hypervisor, mediated by
+/// `dom0` trust-zone policy. Payload bytes, filename, source/destination domain ids, source
+/// trust zone, and a SHA-256 digest are held in a bounded, heap-free staging slot (spinlock
+/// protected). A successful receive verifies the digest, copies the payload to the authorized
+/// destination domain, emits `TRACE_DIODE`, and immediately zeroes the staging buffer.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDiodeOp {
+    /// Stage a payload (bytes + filename + source metadata) into the hypervisor staging slot.
+    DiodeStage = 0,
+    /// dom0-only: record an explicit authorization token for a directional `(src_zone -> dst_zone)`
+    /// transfer (needed for `WORK -> VAULT` backbone moves).
+    DiodeAuthorize = 1,
+    /// Verify the SHA-256 digest and copy the staged payload to the authorized destination
+    /// domain, then single-use wipe the staging buffer.
+    DiodeReceive = 2,
+    /// dom0-only: unconditionally zero the staging buffer and reset counters.
+    DiodeWipe = 3,
+    /// Return diode staging statistics (length, src/dst domains/zones, counters, digest).
+    DiodeStats = 4,
+}
+
+impl FileDiodeOp {
+    pub fn from_u64(v: u64) -> Option<Self> {
+        Some(match v {
+            0 => Self::DiodeStage,
+            1 => Self::DiodeAuthorize,
+            2 => Self::DiodeReceive,
+            3 => Self::DiodeWipe,
+            4 => Self::DiodeStats,
+            _ => return None,
+        })
+    }
+}
+
+/// Maximum file-diode payload size in bytes (256 KiB).
+pub const DIODE_STAGING_MAX: usize = 262_144;
+/// Maximum sanitized filename length (bytes), excluding the NUL terminator.
+pub const DIODE_FILENAME_MAX: usize = 127;
+/// `SHA-256` digest length in bytes.
+pub const DIODE_SHA256_LEN: usize = 32;
+
+/// `Hc::DomFileDiodeOp` `FileDiodeOp` opcode aliases.
+pub const DIODE_STAGE: u64 = FileDiodeOp::DiodeStage as u64;
+pub const DIODE_AUTHORIZE: u64 = FileDiodeOp::DiodeAuthorize as u64;
+pub const DIODE_RECEIVE: u64 = FileDiodeOp::DiodeReceive as u64;
+pub const DIODE_WIPE: u64 = FileDiodeOp::DiodeWipe as u64;
+pub const DIODE_STATS: u64 = FileDiodeOp::DiodeStats as u64;
+
+/// `DiodeAuthorize` target-zone override: allow the otherwise-forbidden
+/// `DISPOSABLE -> VAULT` transfer (`--force-override`).
+pub const DIODE_ALLOW_DISPOSABLE_TO_VAULT: u64 = 1 << 0;
+
+/// File-diode staging statistics returned by `DIODE_STATS` (64 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiodeStats {
+    /// Valid payload byte length in the staging buffer (0 = empty).
+    pub byte_len: u32,
+    /// Source domain id (0 when empty).
+    pub src_dom_id: u32,
+    /// Destination domain id (0 when not yet authorized for a destination).
+    pub dst_dom_id: u32,
+    /// Source trust zone (`TrustZone`).
+    pub src_zone: u8,
+    /// Destination trust zone (`TrustZone`).
+    pub dst_zone: u8,
+    /// Number of successful stages.
+    pub stage_count: u32,
+    /// Number of successful receives.
+    pub receive_count: u32,
+    /// Number of denied receive attempts (policy or digest mismatch).
+    pub deny_count: u32,
+    /// SHA-256 digest of the currently-staged payload (zeroed when empty).
+    pub sha256: [u8; DIODE_SHA256_LEN],
+}
+
+/// Request struct for `Hc::DomFileDiodeOp` `DIODE_STAGE` (read from `dom0` RAM at `rdx`). Packs the
+/// `dom0`-supplied transfer metadata (filename, trust zones, destination domain, payload GPA/len,
+/// and the `--force-override` flag) into a single bounded structure.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiodeStageReq {
+    /// Source domain id.
+    pub src_dom_id: u32,
+    /// Source trust zone (`TrustZone`).
+    pub src_zone: u8,
+    /// Destination domain id.
+    pub dst_dom_id: u32,
+    /// Destination trust zone (`TrustZone`).
+    pub dst_zone: u8,
+    /// `DIODE_ALLOW_DISPOSABLE_TO_VAULT` override (`--force-override`).
+    pub flags: u64,
+    /// `dom0` GPA of the payload bytes.
+    pub payload_gpa: u64,
+    /// Payload byte length (<= `DIODE_STAGING_MAX`).
+    pub payload_len: u64,
+    /// Sanitized filename (NUL-terminated).
+    pub filename: [u8; DIODE_FILENAME_MAX],
 }
 
 #[repr(i64)]
@@ -510,6 +615,8 @@ pub const TRACE_IRQ_INJECT: u16 = 6;
 pub const TRACE_FAULT: u16 = 7;
 /// Trace event kind: clipboard operation (`TRACE_CLIPBOARD = 8`).
 pub const TRACE_CLIPBOARD: u16 = 8;
+/// Trace event kind: file diode operation (`TRACE_DIODE = 9`).
+pub const TRACE_DIODE: u16 = 9;
 
 /// Platform hardware discovery report returned by `FOCUS_HW_INFO` (64 bytes, `#[repr(C)]`, card 35.1).
 #[repr(C)]
@@ -692,6 +799,140 @@ pub struct GrantMapReq {
     pub owner_domid: u32,
     pub grant_ref: u32,
     pub local_gpa: u64,
+}
+
+/// Pure, `no_std` SHA-256 (FIPS 180-4) digest over a byte slice, shared by the kernel diode and
+/// `dom0` so both compute identical digests for end-to-end verification (card 37.2). No heap,
+/// no external crates; the 64-entry message schedule is a stack-local array.
+pub fn sha256(input: &[u8]) -> [u8; DIODE_SHA256_LEN] {
+    let mut st = Sha256::new();
+    st.update(input);
+    st.finalize()
+}
+
+/// Streaming SHA-256 state.
+#[derive(Clone, Copy)]
+pub struct Sha256 {
+    h: [u32; 8],
+    len_bytes: u64,
+    block: [u8; 64],
+    block_len: usize,
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Sha256 {
+    /// Initial hash state (FIPS 180-4 §5.3.3).
+    pub const fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            len_bytes: 0,
+            block: [0u8; 64],
+            block_len: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h2) = (
+            self.h[0], self.h[1], self.h[2], self.h[3], self.h[4], self.h[5], self.h[6], self.h[7],
+        );
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h2
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h2 = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        self.h[5] = self.h[5].wrapping_add(f);
+        self.h[6] = self.h[6].wrapping_add(g);
+        self.h[7] = self.h[7].wrapping_add(h2);
+    }
+
+    /// Feed arbitrary bytes into the digest.
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.len_bytes = self.len_bytes.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let block = self.block;
+                self.compress(&block);
+                self.block_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    /// Finish and return the 32-byte digest.
+    pub fn finalize(&mut self) -> [u8; DIODE_SHA256_LEN] {
+        let bit_len = self.len_bytes.wrapping_mul(8);
+        self.update(&[0x80]);
+        // Pad with zeros until we have 8 bytes left for the length field.
+        while self.block_len != 56 {
+            self.update(&[0x00]);
+        }
+        self.update(&bit_len.to_be_bytes());
+        debug_assert_eq!(self.block_len, 0);
+        let mut out = [0u8; DIODE_SHA256_LEN];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -980,7 +1221,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomSetVcpus as u64, 46);
         assert_eq!(Hc::from_u64(47), Some(Hc::DomClipboardOp));
         assert_eq!(Hc::DomClipboardOp as u64, 47);
-        assert_eq!(Hc::from_u64(48), None);
+        assert_eq!(Hc::from_u64(48), Some(Hc::DomFileDiodeOp));
+        assert_eq!(Hc::DomFileDiodeOp as u64, 48);
+        assert_eq!(Hc::from_u64(49), None);
         assert_eq!(SND_ATTACH, 10);
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
@@ -1013,6 +1256,7 @@ mod linux_abi_tests {
         assert_eq!(TRACE_IRQ_INJECT, 6);
         assert_eq!(TRACE_FAULT, 7);
         assert_eq!(TRACE_CLIPBOARD, 8);
+        assert_eq!(TRACE_DIODE, 9);
     }
 
     #[test]
@@ -1033,7 +1277,8 @@ mod linux_abi_tests {
         assert_eq!(Hc::HostBlkIo as u64, 38);
         assert_eq!(Hc::from_u64(46), Some(Hc::DomSetVcpus));
         assert_eq!(Hc::from_u64(47), Some(Hc::DomClipboardOp));
-        assert_eq!(Hc::from_u64(48), None);
+        assert_eq!(Hc::from_u64(48), Some(Hc::DomFileDiodeOp));
+        assert_eq!(Hc::from_u64(49), None);
     }
 
     #[test]
@@ -1077,10 +1322,97 @@ mod linux_abi_tests {
     }
 
     #[test]
+    fn diode_op_numbers() {
+        assert_eq!(FileDiodeOp::from_u64(0), Some(FileDiodeOp::DiodeStage));
+        assert_eq!(FileDiodeOp::from_u64(1), Some(FileDiodeOp::DiodeAuthorize));
+        assert_eq!(FileDiodeOp::from_u64(2), Some(FileDiodeOp::DiodeReceive));
+        assert_eq!(FileDiodeOp::from_u64(3), Some(FileDiodeOp::DiodeWipe));
+        assert_eq!(FileDiodeOp::from_u64(4), Some(FileDiodeOp::DiodeStats));
+        assert_eq!(FileDiodeOp::from_u64(5), None);
+        assert_eq!(FileDiodeOp::DiodeStage as u64, 0);
+        assert_eq!(FileDiodeOp::DiodeAuthorize as u64, 1);
+        assert_eq!(FileDiodeOp::DiodeReceive as u64, 2);
+        assert_eq!(FileDiodeOp::DiodeWipe as u64, 3);
+        assert_eq!(FileDiodeOp::DiodeStats as u64, 4);
+        assert_eq!(Hc::from_u64(48), Some(Hc::DomFileDiodeOp));
+        assert_eq!(Hc::DomFileDiodeOp as u64, 48);
+        assert_eq!(TRACE_DIODE, 9);
+    }
+
+    #[test]
+    fn diode_structs_layout() {
+        assert_eq!(DIODE_STAGING_MAX, 262_144);
+        assert_eq!(DIODE_FILENAME_MAX, 127);
+        assert_eq!(DIODE_SHA256_LEN, 32);
+        assert_eq!(core::mem::size_of::<DiodeStats>(), 60);
+        assert_eq!(core::mem::align_of::<DiodeStats>(), 4);
+        assert_eq!(DIODE_ALLOW_DISPOSABLE_TO_VAULT, 1);
+        // DiodeStageReq: src_dom_id(4)+src_zone(1)+pad(3)+dst_dom_id(4)+dst_zone(1)+pad(7)
+        // +flags(8)+payload_gpa(8)+payload_len(8)+filename(127) = 168 (8-aligned tail padding).
+        assert_eq!(core::mem::size_of::<DiodeStageReq>(), 168);
+        assert_eq!(core::mem::align_of::<DiodeStageReq>(), 8);
+    }
+
+    #[test]
     fn trust_zone_order() {
         assert_eq!(TrustZone::Work as u8, 0);
         assert_eq!(TrustZone::Vault as u8, 1);
         assert_eq!(TrustZone::Disposable as u8, 2);
         assert_eq!(TrustZone::Dev as u8, 3);
+    }
+}
+
+#[cfg(test)]
+mod sha256_tests {
+    use super::*;
+
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    fn hex(digest: &[u8; DIODE_SHA256_LEN]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (i, &b) in digest.iter().enumerate() {
+            out[i * 2] = HEX_DIGITS[(b >> 4) as usize];
+            out[i * 2 + 1] = HEX_DIGITS[(b & 0xF) as usize];
+        }
+        out
+    }
+
+    #[test]
+    fn empty_input() {
+        // SHA-256 of the empty string (well-known FIPS 180-4 test vector).
+        assert_eq!(
+            &hex(&sha256(b"")),
+            b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn abc_input() {
+        // SHA-256 of "abc".
+        assert_eq!(
+            &hex(&sha256(b"abc")),
+            b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn streaming_matches_one_shot() {
+        let data = b"the quick brown fox jumps over the lazy dog".repeat(100);
+        let one_shot = sha256(&data);
+        let mut st = Sha256::new();
+        for chunk in data.chunks(37) {
+            st.update(chunk);
+        }
+        assert_eq!(st.finalize(), one_shot);
+    }
+
+    #[test]
+    fn known_block_boundary() {
+        // Exactly 64 bytes: exercises the single full block / no residual path.
+        let data = [0x41u8; 64];
+        assert_eq!(
+            &hex(&sha256(&data)),
+            b"d53eda7a637c99cc7fb566d96e9fa109bf15c478410a3f5eb4d4c4e26cd081f6"
+        );
     }
 }

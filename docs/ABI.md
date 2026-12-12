@@ -43,6 +43,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 45 | DomFileXfer |
 | 46 | DomSetVcpus |
 | 47 | DomClipboardOp |
+| 48 | DomFileDiodeOp |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -405,3 +406,46 @@ through a `TabManager` + `HidBridge` (`Ctrl+2` = `Set-1 0x03` for VAULT focus, `
 (`-EPERM`, and the denial does not consume the buffer), focus switches to `[VAULT]`,
 `Ctrl+Shift+V` delivers the exact sentinel and auto-wipes the global buffer, `Ctrl+Shift+X` zeroes
 the counters, and teardown verifies zero leaked frames. Prints `HVOS_CLIPBOARD_HOTKEY_OK`.
+
+## Batch 37 (card 37.2): Inter-VM File Diode (`Hc::DomFileDiodeOp = 48`)
+
+### Diode ABI (card 37.2)
+
+**`Hc::DomFileDiodeOp = 48`** (dom0-only): a `qvm-copy`-style one-way file transfer staged in the
+hypervisor (`crates/kernel/src/diode.rs`) and mediated by `dom0` trust-zone policy. A single
+bounded 256 KiB staging slot (`DIODE_STAGING_MAX`, spinlock, `no_std`) holds the payload bytes, a
+sanitized filename, source/destination domain ids, source/destination trust zones, and the SHA-256
+digest (`DIODE_SHA256_LEN = 32`) of the payload. A successful receive verifies the digest, copies
+the payload to the caller's receive buffer, emits `TRACE_DIODE` (`kind = 9`), and immediately
+zeroes (`write_volatile`/`write_bytes`) the staging buffer — single-use delivery.
+
+**`FileDiodeOp` values (in `rdi`):**
+| Value | Constant | Description |
+|-------|----------|-------------|
+| 0 | `DIODE_STAGE` | `rdx` = GPA of a `DiodeStageReq` (168 B) in `dom0` RAM; stages payload + filename + src/dst metadata, computes SHA-256. Returns byte length. |
+| 1 | `DIODE_AUTHORIZE` | `rsi` = dst_dom_id, `rdx` = dst_zone, `r10` = flags. Records the explicit `dom0` authorization needed for `WORK -> VAULT` (and `DEV -> VAULT`) backbone moves. |
+| 2 | `DIODE_RECEIVE` | `rsi` = dst_dom_id (must match the staged destination), `rdx` = receive buffer GPA (dom0 RAM), `r10` = flags. Verifies SHA-256, copies, single-use wipes. Returns byte length. |
+| 3 | `DIODE_WIPE` | Unconditionally zeroes the staging buffer and resets counters. |
+| 4 | `DIODE_STATS` | `rdx` = GPA for a 60-byte `DiodeStats` (byte_len, src/dst dom ids, src/dst zones, stage/receive/deny counts, SHA-256 digest). |
+
+**`DiodeStageReq` (168 bytes, `#[repr(C)]`):** `src_dom_id: u32`, `src_zone: u8`, `dst_dom_id: u32`,
+`dst_zone: u8`, `flags: u64` (`DIODE_ALLOW_DISPOSABLE_TO_VAULT = 1 << 0`), `payload_gpa: u64`,
+`payload_len: u64`, `filename: [u8; 127]` (NUL-terminated).
+
+**Directional trust-zone ACLs (enforced on receive):**
+- Same-zone transfers are always allowed.
+- `WORK -> VAULT` (and `DEV -> VAULT` backbone) require `DIODE_AUTHORIZE` (the `authorized` token).
+- `DISPOSABLE -> VAULT` is denied with `-EPERM` unless `DIODE_ALLOW_DISPOSABLE_TO_VAULT`
+  (`--force-override`) is supplied (via the stage request, the authorize flags, or the receive flags).
+- An unprompted cross-domain read (destination id mismatch / empty slot) is denied (`-EPERM`/`-ENOENT`).
+
+**Trace event:** `TRACE_DIODE = 9` records `(op, src_dom_id, dst_dom_id, result_code)` for every
+diode operation (mirrors `TRACE_CLIPBOARD`).
+
+**SHA-256:** `hv_abi::sha256(&[u8]) -> [u8; 32]` is a pure `no_std` FIPS 180-4 implementation
+(streaming `Sha256` state + `sha256` convenience fn) shared by the kernel (`diode.rs`) and `dom0`
+(`shell.rs`) so both compute identical digests end-to-end.
+
+**Dom0 commands:** `send-file <src_dom> <dst_dom> <path> [--force-override]` and `vm-file-diode-test`
+(prints `HVOS_FILE_DIODE_OK`). Guest helpers: `/usr/local/bin/hvos-send <file>` /
+`/usr/local/bin/hvos-recv` (atomic `.part` -> `rename` into the target with `0600`).
