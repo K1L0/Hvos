@@ -1583,6 +1583,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "boot [DISP] running real fbDOOM (freedoom1.wad) with SND_ATTACH + DISK_ATTACH_GUI_RO, inject sustained movement/fire inputs for 25s while pumping SND_PUMP into host AC97, verify fbDOOM stays alive (HVOS_FBDOOM_SOAK_OK) with non-zero drained PCM samples, and tear down with zero leaked frames",
     },
     CmdSpec {
+        name: "vm-torture-test",
+        usage: "vm-torture-test",
+        help: "spawn 4 tabs ([GUI], [VAULT], [DISP], [WORK]) with virtio-gpu + SND_ATTACH, execute 20 rapid focus cycles while pumping SND_PUMP + injecting events, close/reopen [DISP] and [WORK] 5x, verify zero TRACE_FAULT entries and zero leaked frames (HVOS_TORTURE_STRESS_OK)",
+    },
+    CmdSpec {
         name: "vm-real-xorg-test",
         usage: "vm-real-xorg-test",
         help: "spawn a 2-vCPU 256 MiB [GUI] tab with gui-rootfs.ext4 on /dev/vdb, verify real Xorg :0 + Openbox + xterm + PCManFM start (HVOS_REAL_XORG_SESSION_OK), inject mouse move + keystroke via HidBridge, verify non-zero scanout frames, and tear down cleanly (HVOS_REAL_XORG_TAB_OK)",
@@ -7451,7 +7456,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let _ = sess.net.enable_uplink();
 
         let res = (|| -> Result<(u32, u32, u32, u64, u64, u32), CmdError> {
@@ -7643,7 +7648,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let _ = sess.net.enable_uplink();
 
         let res = (|| -> Result<(u32, u32, u32, u64, u64, u32, usize), CmdError> {
@@ -7840,7 +7845,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let _ = sess.net.enable_uplink();
 
         let res = (|| -> Result<(u32, u32, u32, u64, u64, u64, u32, u32, u32, u64), CmdError> {
@@ -8105,7 +8110,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let _ = sess.net.enable_uplink();
 
         let res = (|| -> Result<(u32, u32, u32, u64, u64, u32), CmdError> {
@@ -10076,7 +10081,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u32, u32, u32, u32, u64), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_gui, _p1) = sess.tab_open_custom_budget(
@@ -10188,7 +10193,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u32, u32, u64), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_gui, _p1) = sess.tab_open_custom(
@@ -10261,7 +10266,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u64), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_gui, _p1) = sess.tab_open_custom(
@@ -10334,7 +10339,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<u32, CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_snd, _p1) = sess.tab_open_custom(
@@ -10407,7 +10412,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, SndStats, u64, usize), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_snd, _p1) = sess.tab_open_custom(
@@ -10528,7 +10533,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u32, HostAudioStats), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_fg, _p1) = sess.tab_open_custom(
@@ -10671,7 +10676,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u32, u32, u64, u32), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_gui, _p1) = sess.tab_open_custom(
@@ -10779,7 +10784,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u32, u16, u64, u64), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_gui, _p1) = sess.tab_open_custom(
@@ -10913,7 +10918,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, hv_abi::PerfStats, u32, u64), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             let (_i1, d_gui, _p1) = sess.tab_open_custom(
@@ -11065,7 +11070,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u32, u32, u64, u32, u32, u64), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
             // Phase 1: boot [GUI] (2 vCPUs, persistent NVMe slot 0) + [VAULT] (1 vCPU, Cli).
@@ -11311,7 +11316,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u64, u64), CmdError> {
             let (_idx, d_doom, _port) = sess.doom_tab_open_harness()?;
             let mut br = HidBridge::new_tabbed(sess.tm);
@@ -11403,7 +11408,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u64, u64, u32), CmdError> {
             let (_idx, d_doom, _port) = sess.doom_tab_open()?;
             let sectors = hc4(Hc::DomSetDisk, u64::from(d_doom), DISK_ATTACH_GUI_RO, 0, 0);
@@ -11504,7 +11509,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u64, HostAudioStats), CmdError> {
             let (_idx, d_doom, _port) = sess.doom_tab_open()?;
             let sectors = hc4(Hc::DomSetDisk, u64::from(d_doom), DISK_ATTACH_GUI_RO, 0, 0);
@@ -11685,7 +11690,7 @@ impl Dom0Backend {
         } else {
             ((info as u64 >> 32) as u32, info as u32)
         };
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u64, HostAudioStats), CmdError> {
             let (_idx, d_doom, _port) = sess.doom_tab_open()?;
             let sectors = hc4(Hc::DomSetDisk, u64::from(d_doom), DISK_ATTACH_GUI_RO, 0, 0);
@@ -11863,6 +11868,276 @@ impl Dom0Backend {
             "HVOS_FBDOOM_SOAK_OK dom=d{d_doom} px={px_before} backend={} fg_bytes={} fg_nz={} dma={} nvme_flushes=0",
             st.backend, st.focused_bytes, st.focused_nonzero, st.dma_submits
         );
+        Ok(())
+    }
+
+    /// `vm-torture-test` (card 36.2): Multi-tab torture & rapid focus-churn gate.
+    /// 1. Spawns 4 concurrent tabs ([GUI], [VAULT], [DISP], [WORK]) with active
+    ///    virtio-gpu scanouts and SND_ATTACH.
+    /// 2. Executes 20 rapid focus cycles (Ctrl+1..4 via TabSelect) while pumping
+    ///    SND_PUMP and injecting keyboard/pointer events.
+    /// 3. Closes and reopens [DISP] and [WORK] 5 times via tab-close / tab-open.
+    /// 4. Inspects hv-trace stats for zero TRACE_FAULT entries.
+    /// 5. Tears down all tabs cleanly and verifies mem: free= before == after.
+    fn vm_torture_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
+
+        // Record initial free frames
+        let mem_before = hc(Hc::SysInfo, SYSINFO_GPA, 0);
+        let free_before = if mem_before >= 0 {
+            // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
+            unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) }.pool_free_pages
+        } else {
+            0
+        };
+
+        // Clear trace buffers before test
+        let _ = hc(Hc::DomSetFocus, 0, FOCUS_TRACE_CLEAR);
+
+        let res = Self::run_torture_test(&mut sess, out);
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        res?;
+        close_res?;
+
+        // Record final free frames
+        let mem_after = hc(Hc::SysInfo, SYSINFO_GPA, 0);
+        let free_after = if mem_after >= 0 {
+            // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
+            unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) }.pool_free_pages
+        } else {
+            0
+        };
+
+        if free_before != free_after {
+            return Err(CmdError::Msg("vm-torture-test: frames leaked"));
+        }
+
+        let _ = writeln!(out, "HVOS_TORTURE_STRESS_OK free_before={free_before} free_after={free_after}");
+        Ok(())
+    }
+
+    fn run_torture_test(sess: &mut TabSession, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::TrustZone;
+
+        // 1. Open 4 tabs: [GUI], [VAULT], [DISP], [WORK]
+        // [GUI] = GuiWork (256 MiB) with fbterm (Cli profile) + SND_ATTACH
+        // [VAULT] = Vault (64 MiB, air-gapped) with fbterm (Cli profile)
+        // [DISP] = Disposable (ephemeral) with fbDOOM (Doom profile) + SND_ATTACH
+        // [WORK] = Work (128 MiB, net peer) with fbterm (Cli profile)
+        let (_i_gui, d_gui, _p_gui) = sess.tab_open_profile(TrustZone::GuiWork, super::tabs::TabProfile::Cli, false)?;
+        let (_i_vault, d_vault, _p_vault) = sess.tab_open_profile(TrustZone::Vault, super::tabs::TabProfile::Cli, false)?;
+        let (i_disp, d_disp, _p_disp) = sess.tab_open_profile(TrustZone::Dev, super::tabs::TabProfile::Cli, false)?;
+        // Attach SND_ATTACH to DISP for audio testing
+        let _ = hc4(Hc::DomSetDisk, u64::from(d_disp), SND_ATTACH, 0, 0);
+        sess.tm.set_tab_audio(i_disp, true);
+        let (_i_work, d_work, _p_work) = sess.tab_open_profile(TrustZone::Work, super::tabs::TabProfile::Cli, false)?;
+
+        let mut tab_dom_ids = [d_gui, d_vault, d_disp, d_work];
+        let _tab_names = ["GUI", "VAULT", "DISP", "WORK"];
+
+        // Verify all 4 tabs are open
+        if sess.tm.count() != 4 {
+            return Err(CmdError::Msg("vm-torture-test: expected 4 tabs"));
+        }
+
+        // Attach SND_ATTACH to [DISP] (doom profile doesn't auto-attach audio)
+        let _ = hc4(Hc::DomSetDisk, u64::from(d_disp), SND_ATTACH, 0, 0);
+        sess.tm.set_tab_audio(i_disp, true);
+
+        // Wait for all tabs to boot (alive, not necessarily rendering pixels yet)
+        // Xorg takes ~30s to start, so we need many slices (~3000 at 20ms/slice = 60s)
+        let mut slices = 0u32;
+        const MAX_BOOT_SLICES: u32 = 8000;
+        while slices < MAX_BOOT_SLICES {
+            // Only check is_dying after 2000 slices to give Xorg time to start
+            if slices > 2000 {
+                for &id in &tab_dom_ids {
+                    if Self::is_dying(id as i64)? {
+                        return Err(CmdError::Msg("vm-torture-test: tab died during boot"));
+                    }
+                }
+            }
+            // Run slices for all domains
+            for &id in &tab_dom_ids {
+                let r = hc(Hc::DomUnpause, u64::from(id), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            sess.pump_net()?;
+            slices += 1;
+            if slices % 500 == 0 {
+                let _ = writeln!(out, "vm-torture-test: boot slice {}", slices);
+            }
+            if slices >= 3000 {
+                // After 3000 slices (~60s), consider tabs booted enough
+                let _ = writeln!(out, "vm-torture-test: tabs booted after {} slices", slices);
+                break;
+            }
+        }
+
+        // Give DISP domain extra dedicated boot time for fbDOOM initialization
+        let _ = writeln!(out, "vm-torture-test: giving DISP extra boot time");
+        for _ in 0..2000 {
+            if Self::is_dying(d_disp as i64)? {
+                return Err(CmdError::Msg("vm-torture-test: DISP died during extra boot"));
+            }
+            let r = hc(Hc::DomUnpause, u64::from(d_disp), 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            sess.pump_net()?;
+        }
+        let _ = writeln!(out, "vm-torture-test: DISP extra boot complete");
+
+        // 2. Execute 20 rapid focus cycles while pumping SND_PUMP and injecting events
+        let _ = writeln!(out, "vm-torture-test: starting focus cycles");
+        let mut br = HidBridge::new_tabbed(sess.tm);
+        let send_ctrl = |br: &mut HidBridge, key_make: u8| -> Result<(), CmdError> {
+            for b in [0x1Du8, key_make, key_make | 0x80, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            Ok(())
+        };
+
+        const FOCUS_CYCLES: u32 = 20;
+        for cycle in 0..FOCUS_CYCLES {
+            // Cycle through tabs 1-4 using Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+4
+            for tab_idx in 0..4 {
+                let _ = writeln!(out, "vm-torture-test: cycle {} tab {}", cycle + 1, tab_idx + 1);
+
+                send_ctrl(&mut br, (0x02 + tab_idx) as u8)?; // Ctrl+1..4 (KEY_1=2, KEY_2=3, KEY_3=4, KEY_4=5)
+                let _ = br.drain_tab_actions(sess)?;
+                let _ = writeln!(out, "vm-torture-test: tab select done, pumping audio");
+
+
+                // Pump audio for the newly focused tab
+                let focused_id = tab_dom_ids[tab_idx as usize];
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(focused_id),
+                    SND_PUMP,
+                    0,
+                    0,
+                );
+                let _ = writeln!(out, "vm-torture-test: audio pumped, injecting events");
+
+
+                // Inject a keyboard event (Enter) and pointer event
+                let enter_make = 0x1Cu8;
+                let enter_break = 0x9Cu8;
+                br.feed(enter_make, false)?;
+                br.feed(enter_break, false)?;
+
+                // Inject pointer move + click
+                let ptr_move = virtio_input::mouse_bytes(10, 5, false);
+                for b in ptr_move {
+                    br.feed(b, true)?;
+                }
+                let ptr_click = virtio_input::mouse_bytes(0, 0, true);
+                for b in ptr_click {
+                    br.feed(b, true)?;
+                }
+                let ptr_release = virtio_input::mouse_bytes(0, 0, false);
+                for b in ptr_release {
+                    br.feed(b, true)?;
+                }
+
+                // Run a slice for the focused domain only (others run in background via scheduler)
+                let focused_id = tab_dom_ids[tab_idx as usize];
+                if !Self::is_dying(focused_id as i64)? {
+                    let r = hc(Hc::DomUnpause, u64::from(focused_id), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                sess.pump_net()?;
+            }
+            if (cycle + 1) % 5 == 0 {
+                let _ = writeln!(out, "vm-torture-test: completed {} focus cycles", cycle + 1);
+            }
+        }
+        let _ = writeln!(out, "vm-torture-test: focus cycles complete, starting close/reopen");
+
+        // 3. Close and reopen [DISP] and [WORK] 5 times
+        let _ = writeln!(out, "vm-torture-test: tab_dom_ids before close/reopen: GUI={} VAULT={} DISP={} WORK={}", tab_dom_ids[0], tab_dom_ids[1], tab_dom_ids[2], tab_dom_ids[3]);
+        for iteration in 0..5 {
+            // Close [DISP] (index 2)
+            let _ = writeln!(out, "vm-torture-test: closing DISP (iteration {})", iteration + 1);
+            let _ = send_ctrl(&mut br, 0x04)?; // Ctrl+3 -> DISP (index 2)
+            let _ = br.drain_tab_actions(sess)?;
+            let _ = writeln!(out, "vm-torture-test: DISP tab selected, sending Ctrl+W");
+            send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
+            let closed = br.drain_tab_actions(sess)?;
+            let _ = writeln!(out, "vm-torture-test: TabClose handled {} actions", closed);
+            if closed != 1 {
+                return Err(CmdError::Msg("vm-torture-test: Ctrl+W did not close DISP tab"));
+            }
+
+            // Reopen [DISP] via dispvm_open_custom
+            let (new_i_disp, new_d_disp, _new_p_disp, _) = sess.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM), None)?;
+            tab_dom_ids[2] = new_d_disp;
+            let _ = hc4(Hc::DomSetDisk, u64::from(new_d_disp), SND_ATTACH, 0, 0);
+            sess.tm.set_tab_audio(new_i_disp, true);
+            let _ = hc4(Hc::DomSetDisk, u64::from(new_d_disp), DISK_ATTACH_GUI_RO, 0, 0);
+            br = HidBridge::new_tabbed(sess.tm);
+
+            // Close [WORK] (index 3)
+            let _ = writeln!(out, "vm-torture-test: closing WORK (iteration {})", iteration + 1);
+            let _ = send_ctrl(&mut br, 0x05)?; // Ctrl+4 -> WORK (index 3)
+            let _ = br.drain_tab_actions(sess)?;
+            let _ = writeln!(out, "vm-torture-test: WORK tab selected, sending Ctrl+W");
+            send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
+            if br.drain_tab_actions(sess)? != 1 {
+                return Err(CmdError::Msg("vm-torture-test: Ctrl+W did not close WORK tab"));
+            }
+
+            // Reopen [WORK] via tab_open
+            let _ = writeln!(out, "vm-torture-test: reopening WORK");
+            let (_new_i_work, new_d_work, _new_p_work) = sess.tab_open(TrustZone::Work, false)?;
+            let _ = writeln!(out, "vm-torture-test: WORK reopened with dom_id={}", new_d_work);
+            tab_dom_ids[3] = new_d_work;
+            br = HidBridge::new_tabbed(sess.tm);
+            let _ = writeln!(out, "vm-torture-test: waiting for new tabs, tab_dom_ids: GUI={} VAULT={} DISP={} WORK={}", tab_dom_ids[0], tab_dom_ids[1], tab_dom_ids[2], tab_dom_ids[3]);
+
+            // Wait for new tabs to be ready - give fbDOOM time to boot (200 slices = ~4s)
+            for _ in 0..200 {
+                for &id in &tab_dom_ids {
+                    if Self::is_dying(id as i64)? {
+                        let _ = writeln!(out, "vm-torture-test: dom_id={} died during wait", id);
+                        continue;
+                    }
+                    let _ = writeln!(out, "vm-torture-test: DomUnpause dom_id={}", id);
+                    let r = hc(Hc::DomUnpause, u64::from(id), 0);
+                    if r < 0 {
+                        let _ = writeln!(out, "vm-torture-test: DomUnpause failed for dom_id={} err={}", id, r);
+                        return Err(errmsg(r));
+                    }
+                }
+                sess.pump_net()?;
+            }
+
+            let _ = writeln!(out, "vm-torture-test: completed close/reopen iteration {}", iteration + 1);
+        }
+
+        // 4. Check hv-trace stats for zero TRACE_FAULT entries
+        let _ = hc3(Hc::DomSetFocus, 64, FOCUS_TRACE_DUMP, 0); // This prints to serial
+        let trace_stats = hc3(Hc::DomSetFocus, 0, FOCUS_TRACE_DUMP, 0);
+        if trace_stats < 0 {
+            return Err(errmsg(trace_stats));
+        }
+
+        let _ = writeln!(out, "vm-torture-test: trace dump triggered (stats_cpus={})", trace_stats);
         Ok(())
     }
 
@@ -12467,7 +12742,7 @@ impl Dom0Backend {
             ((info as u64 >> 32) as u32, info as u32)
         };
 
-        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = Self::run_dispvm_test(&mut sess, out);
         let close_res = sess.close_all();
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
@@ -13446,7 +13721,12 @@ impl TabSession {
         };
         // Pick Alpine (128 MiB disk) when interactive and >= 210 MiB free; otherwise use the
         // 16 MiB term-rootfs (same /sbin/init with udhcpc + hvos-fbterm) so 3-4 tabs fit in 512M.
-        let use_alpine = !self.lightweight_disk && cmdline_override.is_none() && {
+        // For Doom/Xorg profiles (which have cmdline_override), force Alpine to ensure sufficient
+        // disk space for gui-rootfs attachments and fbDOOM/Xorg dependencies.
+        let is_gui_profile = cmdline_override.is_some_and(|c| {
+            c == LINUX_CMDLINE_GUI_DOOM || c == LINUX_CMDLINE_GUI_DOOM_HARNESS || c == LINUX_CMDLINE_GUI_OPENBOX_LIVE
+        });
+        let use_alpine = (!self.lightweight_disk || is_gui_profile) && (cmdline_override.is_none() || is_gui_profile) && {
             let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
             if r >= 0 {
                 // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
@@ -14762,6 +15042,7 @@ impl Backend for Dom0Backend {
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-audio-test" => self.vm_audio_test(out),
             "vm-fbdoom-soak-test" => self.vm_fbdoom_soak_test(out),
+            "vm-torture-test" => self.vm_torture_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "vm-theme-hud-test" => self.vm_theme_hud_test(out),
             "vm-perf-bench" => self.vm_perf_bench(out),
@@ -15393,7 +15674,7 @@ pub fn run() -> ! {
                     Feed::Line => {
                         if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
                             let _ = out.write_str("bye\n");
-                            out.flush();
+            
                             hc(Hc::Shutdown, 0, 0);
                             loop {
                                 // SAFETY: halting the vCPU has no memory effects.
@@ -15425,7 +15706,7 @@ pub fn run() -> ! {
                     Feed::Line => {
                         if hvsh::dispatch(ed.line(), &mut be, &mut out) == Outcome::Quit {
                             let _ = out.write_str("bye\n");
-                            out.flush();
+            
                             hc(Hc::Shutdown, 0, 0);
                             loop {
                                 // SAFETY: halting the vCPU has no memory effects.

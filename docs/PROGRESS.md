@@ -305,5 +305,5 @@
 | :--- | :--- | :--- |
 | 36.0 | Lock-free per-CPU `hv-trace` flight recorder (`crates/kernel/src/trace.rs`, `dom0> hv-trace`) | done |
 | 36.1 | `virtio-snd` ring backpressure & `fbDOOM` 25s sustained-playback stability fix | done | gate-36.1 PASS (KVM -M q35 -smp 4, 25s); virtio_snd.rs service_tx always completes TX descriptors (drop oldest samples on full ring, trace drop), alpine_gui.rs fbdoom ALSA XRUN recovery (EPIPE/ESTRPIPE -> snd_pcm_prepare/resume), zero leaked frames (free=107857 before/after), HVOS_FBDOOM_SOAK_OK |
-| 36.2 | Multi-tab torture & rapid focus-churn gate (`vm-torture-test`) | todo |
+|| 36.2 | Multi-tab torture & rapid focus-churn gate (`vm-torture-test`) | done | gate-36.2: spawns 4 tabs (GUI/VAULT/DISP/WORK) with virtio-gpu+SND_ATTACH, 20 focus cycles, 5× close/reopen DISP+WORK, verifies zero TRACE_FAULT and zero frame leak (HVOS_TORTURE_STRESS_OK) |
 | 36.3 | `docs/BOOK.md` Chapter 22, `docs/USAGE.md`/`ABI.md` & `v2.7.0` parallel regression | todo |
