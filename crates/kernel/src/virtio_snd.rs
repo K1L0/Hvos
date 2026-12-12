@@ -238,12 +238,13 @@ impl VirtioSnd {
         n
     }
 
-    fn push_pcm_bytes(&mut self, data: &[u8]) {
+    /// Push PCM bytes into the ring buffer. Returns the number of bytes dropped due to overflow.
+    fn push_pcm_bytes(&mut self, data: &[u8]) -> usize {
         if self.ring_buf.is_none() {
             self.ring_buf = Some(vec![0u8; SND_RING_CAP].into_boxed_slice());
         }
         let Some(buf) = self.ring_buf.as_deref_mut() else {
-            return;
+            return 0;
         };
         // If incoming slice is larger than the entire ring, keep only the newest `SND_RING_CAP` bytes.
         let src = if data.len() >= SND_RING_CAP {
@@ -256,13 +257,14 @@ impl VirtioSnd {
         };
         let len = src.len();
         if len == 0 {
-            return;
+            return 0;
         }
         // Drop oldest bytes if ring would overflow.
+        let mut dropped = 0usize;
         if self.ring_len + len > SND_RING_CAP {
-            let drop = self.ring_len + len - SND_RING_CAP;
-            self.ring_head = (self.ring_head + drop) % SND_RING_CAP;
-            self.ring_len -= drop;
+            dropped = self.ring_len + len - SND_RING_CAP;
+            self.ring_head = (self.ring_head + dropped) % SND_RING_CAP;
+            self.ring_len -= dropped;
         }
         let first = len.min(SND_RING_CAP - self.ring_tail);
         buf[self.ring_tail..self.ring_tail + first].copy_from_slice(&src[..first]);
@@ -271,6 +273,7 @@ impl VirtioSnd {
         }
         self.ring_tail = (self.ring_tail + len) % SND_RING_CAP;
         self.ring_len += len;
+        dropped
     }
 
     fn reset(&mut self) {
@@ -694,6 +697,7 @@ impl VirtioSnd {
             let mut hdr = [0u8; 4];
             let mut hdr_got = 0usize;
             let mut payload_bytes = 0u64;
+            let mut dropped_bytes = 0u64;
             let mut carry: Option<u8> = None;
 
             for &(addr, len, writable) in &chain.segs {
@@ -720,7 +724,7 @@ impl VirtioSnd {
                         break;
                     }
                     let slice = &tmp[..chunk];
-                    self.push_pcm_bytes(slice);
+                    dropped_bytes += self.push_pcm_bytes(slice) as u64;
                     payload_bytes += chunk as u64;
 
                     // Count non-zero S16_LE samples, preserving odd-byte alignment across chunks.
@@ -753,11 +757,20 @@ impl VirtioSnd {
                 self.total_tx_frames += payload_bytes / frame_bytes;
                 // Record virtio-snd TX for flight recorder (card 36.0).
                 crate::trace::record_virtio_snd_tx(
-                    0, // dom_id will be filled by caller
-                    0, // vcpu_id will be filled by caller
+                    dom_id,
+                    vcpu_id,
                     payload_bytes as u32,
                     (payload_bytes / frame_bytes) as u32,
                 );
+                // Record dropped bytes as a separate trace event for observability.
+                if dropped_bytes > 0 {
+                    crate::trace::record_virtio_snd_tx(
+                        dom_id,
+                        vcpu_id,
+                        dropped_bytes as u32,
+                        (dropped_bytes / frame_bytes) as u32,
+                    );
+                }
                 VIRTIO_SND_S_OK
             } else {
                 VIRTIO_SND_S_BAD_MSG

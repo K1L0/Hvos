@@ -624,9 +624,15 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 let data = (rax & mask) as u32;
                 let v = if is_virtio {
                     let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
-                    let (v, irq) = d
-                        .virtio
-                        .handle_io(d.id, d.active_vcpu as u8, io.port, io.size, io.is_in, data, &ram);
+                    let (v, irq) = d.virtio.handle_io(
+                        d.id,
+                        d.active_vcpu as u8,
+                        io.port,
+                        io.size,
+                        io.is_in,
+                        data,
+                        &ram,
+                    );
                     if let Some(raised) = irq {
                         // PCI INTx: blk on GSI 10, console on GSI 11, vsock on GSI 12. A masked pin is not
                         // delivered; the guest finds the work via ISR/used ring.
@@ -1166,7 +1172,14 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
                     crate::pci::NET_GSI,
                 ),
                 ModernDev::Snd => (
-                    d.virtio.snd.mmio_write(off, insn.size, val, &ram, d.id as u16, d.active_vcpu as u8),
+                    d.virtio.snd.mmio_write(
+                        off,
+                        insn.size,
+                        val,
+                        &ram,
+                        d.id as u16,
+                        d.active_vcpu as u8,
+                    ),
                     crate::pci::SND_GSI,
                 ),
             };
@@ -1919,7 +1932,14 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                                     crate::pci::NET_GSI,
                                 ),
                                 ModernDev::Snd => (
-                                    dom.virtio.snd.mmio_write(off, insn.size, val, &ram, dom.id as u16, ap.id as u8),
+                                    dom.virtio.snd.mmio_write(
+                                        off,
+                                        insn.size,
+                                        val,
+                                        &ram,
+                                        dom.id as u16,
+                                        ap.id as u8,
+                                    ),
                                     crate::pci::SND_GSI,
                                 ),
                             };

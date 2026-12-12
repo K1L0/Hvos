@@ -203,7 +203,12 @@ impl Domain {
     /// Queue external interrupt `vec` for injection without discarding an undelivered one.
     pub fn raise_virq(&mut self, vec: u8) {
         // Record IRQ injection for flight recorder (card 36.0).
-        crate::trace::record_irq_inject(self.id as u16, self.active_vcpu as u8, vec, self.active_vcpu as u8);
+        crate::trace::record_irq_inject(
+            self.id as u16,
+            self.active_vcpu as u8,
+            vec,
+            self.active_vcpu as u8,
+        );
         const MAX_BACKLOG: usize = 8;
         match self.pending_virq {
             None => self.pending_virq = Some(vec),

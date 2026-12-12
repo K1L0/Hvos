@@ -4,11 +4,11 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_TABS, FOCUS_HW_REPORT,
-    FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, HW_CPU_AVIC,
-    HW_CPU_INVARIANT_TSC, HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM, HW_NIC_E1000E, HW_NIC_PCI_OTHER,
-    HW_NIC_VIRTIO, HwInfo, HwReport,
-    FOCUS_HW_INFO, FOCUS_TRACE_DUMP, FOCUS_TRACE_CLEAR,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_TABS, FOCUS_FB_INFO,
+    FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT, FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID,
+    FOCUS_QUERY, FOCUS_SET, FOCUS_TRACE_CLEAR, FOCUS_TRACE_DUMP, HW_CPU_AVIC, HW_CPU_INVARIANT_TSC,
+    HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM, HW_NIC_E1000E, HW_NIC_PCI_OTHER, HW_NIC_VIRTIO, HwInfo,
+    HwReport,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
@@ -1576,6 +1576,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-audio-test",
         usage: "vm-audio-test",
         help: "boot [DISP] running real fbDOOM (freedoom1.wad) with SND_ATTACH + DISK_ATTACH_GUI_RO, verify HVOS_REAL_DOOM_AUDIO_ENABLED, inject Enter + Ctrl (fire) via HidBridge, pump focus-gated AC97 host audio (HVOS_DOOM_AUDIO_OK), close via Ctrl+W, and verify zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-fbdoom-soak-test",
+        usage: "vm-fbdoom-soak-test",
+        help: "boot [DISP] running real fbDOOM (freedoom1.wad) with SND_ATTACH + DISK_ATTACH_GUI_RO, inject sustained movement/fire inputs for 25s while pumping SND_PUMP into host AC97, verify fbDOOM stays alive (HVOS_FBDOOM_SOAK_OK) with non-zero drained PCM samples, and tear down with zero leaked frames",
     },
     CmdSpec {
         name: "vm-real-xorg-test",
@@ -11665,6 +11670,202 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-fbdoom-soak-test` (card 36.1): boots [DISP] running real fbDOOM (freedoom1.wad)
+    /// with SND_ATTACH + DISK_ATTACH_GUI_RO, injects sustained movement/fire inputs for 25s
+    /// while pumping SND_PUMP into host AC97, verifies fbDOOM stays alive (HVOS_FBDOOM_SOAK_OK)
+    /// with non-zero drained PCM samples, and tears down with zero leaked frames.
+    fn vm_fbdoom_soak_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        const HOST_AUDIO_STATS_GPA: u64 = 0x0181_4300;
+        const SOAK_SLICES: u32 = 1250; // ~25s at ~20ms/slice (50 Hz)
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+        let res = (|| -> Result<(u32, u64, HostAudioStats), CmdError> {
+            let (_idx, d_doom, _port) = sess.doom_tab_open()?;
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_doom), DISK_ATTACH_GUI_RO, 0, 0);
+            if sectors <= 0 {
+                return Err(CmdError::Msg(
+                    "vm-fbdoom-soak-test: gui-rootfs.ext4 not attached on host",
+                ));
+            }
+            let _ = hc4(Hc::DomSetDisk, u64::from(d_doom), SND_ATTACH, 0, 0);
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+
+            // Reset cumulative host audio sink counters before pumping.
+            let _ = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_doom),
+                SND_PUMP,
+                HOST_AUDIO_STATS_GPA,
+                1,
+            );
+
+            let mut slices = 0u32;
+            let mut px_before = 0u64;
+            // Wait for fbDOOM to start rendering (>50000 pixels).
+            while slices < 4000 {
+                if Self::is_dying(d_doom as i64)? {
+                    return Err(CmdError::Msg(
+                        "vm-fbdoom-soak-test: fbdoom exited before rendering Freedoom",
+                    ));
+                }
+                let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_doom),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                let px = Self::flushed_px(d_doom as i64)?;
+                if px > 50_000 {
+                    px_before = px;
+                    break;
+                }
+                slices += 1;
+            }
+            if px_before <= 50_000 {
+                return Err(CmdError::Msg(
+                    "vm-fbdoom-soak-test: expected >50000 painted Freedoom pixels",
+                ));
+            }
+
+            // Inject Enter x4 (open menu -> New Game -> Episode 1 -> Hurt Me Plenty) with brief
+            // slices between menu screens, then fire weapon (Left Ctrl = 0x1D make / 0x9D break)
+            // and Space (use) so fbDOOM triggers menu click + pistol shot DMX SFX.
+            for _ in 0..4 {
+                for b in [0x1Cu8, 0x9Cu8] {
+                    br.feed(b, false)?;
+                }
+                for _ in 0..20 {
+                    if Self::is_dying(d_doom as i64)? {
+                        break;
+                    }
+                    let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                    let _ = hc4(
+                        Hc::DomSetDisk,
+                        u64::from(d_doom),
+                        SND_PUMP,
+                        HOST_AUDIO_STATS_GPA,
+                        0,
+                    );
+                    slices += 1;
+                }
+            }
+
+            // Soak loop: inject sustained movement (Up/Down/Left/Right) and fire (Ctrl) for ~25s.
+            // Each slice pumps audio and checks if fbDOOM is still alive.
+            let movement_keys = [
+                // Up (0xE0, 0x48 make / 0xE0, 0xC8 break)
+                [0xE0u8, 0x48, 0xE0, 0xC8],
+                // Down (0xE0, 0x50 make / 0xE0, 0xD0 break)
+                [0xE0u8, 0x50, 0xE0, 0xD0],
+                // Left (0xE0, 0x4B make / 0xE0, 0xCB break)
+                [0xE0u8, 0x4B, 0xE0, 0xCB],
+                // Right (0xE0, 0x4D make / 0xE0, 0xCD break)
+                [0xE0u8, 0x4D, 0xE0, 0xCD],
+            ];
+            let fire_keys = [0x1Du8, 0x9Du8]; // Left Ctrl make/break
+
+            while slices < SOAK_SLICES {
+                if Self::is_dying(d_doom as i64)? {
+                    return Err(CmdError::Msg(
+                        "vm-fbdoom-soak-test: fbdoom died during soak",
+                    ));
+                }
+                let r = hc(Hc::DomUnpause, u64::from(d_doom), 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_doom),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+
+                // Inject movement key (cycle through Up/Down/Left/Right)
+                let move_idx = (slices / 10) as usize % movement_keys.len();
+                for b in movement_keys[move_idx] {
+                    br.feed(b, false)?;
+                }
+                // Inject fire key every other slice
+                if slices % 2 == 0 {
+                    for b in fire_keys {
+                        br.feed(b, false)?;
+                    }
+                }
+
+                slices += 1;
+            }
+
+            // Final audio pump and stats collection.
+            let pr = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_doom),
+                SND_PUMP,
+                HOST_AUDIO_STATS_GPA,
+                0,
+            );
+            if pr < 0 {
+                return Err(errmsg(pr));
+            }
+            // SAFETY: `HOST_AUDIO_STATS_GPA` is a mapped staging address inside dom0 RAM
+            // populated by `SND_PUMP` with a `#[repr(C)]` `HostAudioStats`.
+            let st = unsafe { *(HOST_AUDIO_STATS_GPA as *const HostAudioStats) };
+            if st.backend != AUDIO_BACKEND_AC97
+                || st.focused_bytes == 0
+                || st.focused_nonzero == 0
+                || st.dma_submits == 0
+            {
+                return Err(CmdError::Msg(
+                    "vm-fbdoom-soak-test: expected non-zero fbDOOM PCM audio on host AC97 sink",
+                ));
+            }
+
+            // Close tab cleanly via Ctrl+W through HidBridge.
+            for b in [0x1Du8, 0x11u8, 0x91u8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let closed = br.drain_tab_actions(&mut sess)?;
+            if closed == 0 || sess.tm.count() != 0 {
+                return Err(CmdError::Msg(
+                    "vm-fbdoom-soak-test: Ctrl+W did not close doom tab",
+                ));
+            }
+            if sess.nvme_flushes != 0 {
+                return Err(CmdError::Msg(
+                    "vm-fbdoom-soak-test: unexpected NVMe flush on [DISP] tab",
+                ));
+            }
+            Ok((d_doom, px_before, st))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_doom, px_before, st) = res?;
+        close_res?;
+        let _ = writeln!(
+            out,
+            "HVOS_FBDOOM_SOAK_OK dom=d{d_doom} px={px_before} backend={} fg_bytes={} fg_nz={} dma={} nvme_flushes=0",
+            st.backend, st.focused_bytes, st.focused_nonzero, st.dma_submits
+        );
+        Ok(())
+    }
+
     /// `vm-madt-smp-test` (card 31.0): creates a 2-vCPU domain, verifies per-vCPU VMCB
     /// allocation (`vcpu 0` = `RUNNABLE`, `vcpu 1` = `WAIT_SIPI`, distinct 4 KiB VMCB PAs),
     /// loads the guest ACPI tables via `DomLoadLinux`, verifies 2 enabled Processor Local APIC
@@ -14560,6 +14761,7 @@ impl Backend for Dom0Backend {
             "vm-snd-pcm-test" => self.vm_snd_pcm_test(out),
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-audio-test" => self.vm_audio_test(out),
+            "vm-fbdoom-soak-test" => self.vm_fbdoom_soak_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
             "vm-theme-hud-test" => self.vm_theme_hud_test(out),
             "vm-perf-bench" => self.vm_perf_bench(out),

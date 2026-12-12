@@ -59,12 +59,12 @@ mod pci;
 #[cfg(not(test))]
 mod sched;
 #[cfg(not(test))]
-mod trace;
-#[cfg(not(test))]
 #[cfg(feature = "shell")]
 mod shell;
 #[cfg(not(test))]
 mod smp;
+#[cfg(not(test))]
+mod trace;
 #[cfg(not(test))]
 mod uart16550;
 #[cfg(not(test))]

@@ -386,21 +386,31 @@ impl HttpResponder {
     fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
+        eprintln!("HttpResponder bound to port {}", port);
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let repo = Arc::new(ApkRepo::build());
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
+            eprintln!("HttpResponder thread started, listening on port {}", port);
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((s, _)) => {
+                        eprintln!("HttpResponder accepted connection");
                         let repo = repo.clone();
                         let conn_stop = flag.clone();
                         std::thread::spawn(move || serve_conn(s, repo, conn_stop));
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        eprintln!("HttpResponder accept error: {}", e);
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
+            eprintln!("HttpResponder thread exiting");
         });
         Ok(Self {
             port,
@@ -926,6 +936,9 @@ pub fn run(opts: &Opts) -> Result {
     let persist_path = format!("{log_dir}/{}-persist.img", opts.name);
     create_persist_image(&persist_path).expect("failed to create persistence disk image");
     let responder = HttpResponder::start().expect("failed to bind host HTTP responder");
+    // Small delay to ensure the HTTP responder thread is ready to accept connections
+    // before QEMU attempts to connect via guestfwd.
+    std::thread::sleep(Duration::from_millis(100));
     let args = build_args(
         opts,
         &log_path,
@@ -934,20 +947,29 @@ pub fn run(opts: &Opts) -> Result {
         &persist_path,
     );
 
+    eprintln!("QEMU command: qemu-system-x86_64 {}", args.join(" "));
     let mut child: Child = Command::new("qemu-system-x86_64")
         .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn qemu-system-x86_64");
 
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_secs);
     let mut timed_out = false;
+    let mut iteration = 0;
 
     loop {
+        iteration += 1;
         // 1. Did the child exit?
         match child.try_wait() {
-            Ok(Some(_status)) => break,
+            Ok(Some(status)) => {
+                eprintln!(
+                    "QEMU exited with status: {:?}, iteration: {}",
+                    status, iteration
+                );
+                break;
+            }
             Ok(None) => {}
             Err(e) => {
                 eprintln!("error waiting for qemu: {e}");
@@ -958,11 +980,15 @@ pub fn run(opts: &Opts) -> Result {
         // 2. Did we run out of time?
         if Instant::now() >= deadline {
             timed_out = true;
+            eprintln!("QEMU timed out after {} iterations", iteration);
             break;
         }
 
         // 3. Poll the log and check the verdict.
         let log = read_log(&log_path);
+        if iteration % 50 == 0 {
+            eprintln!("Iteration {}, log len: {}", iteration, log.len());
+        }
         let v = verdict::check(&log, &opts.expects, &opts.nots);
         if v.ok {
             // Success: kill the child and return pass.

@@ -315,7 +315,12 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
         crate::host_audio::host_audio_pump(&mut t.doms, focused);
         let st = crate::host_audio::stats(focused);
         // Record SND_PUMP cycle for flight recorder (card 36.0).
-        crate::trace::record_snd_pump(dom.id as u16, dom.active_vcpu as u8, focused, st.focused_bytes);
+        crate::trace::record_snd_pump(
+            dom.id as u16,
+            dom.active_vcpu as u8,
+            focused,
+            st.focused_bytes,
+        );
         if arg != 0 {
             // SAFETY: `HostAudioStats` is `#[repr(C)]` with no uninitialized padding bytes.
             let bytes = unsafe {
@@ -797,7 +802,12 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 d.virtio.gpu.g2d.blit_dirty_or_full(&ram, fb, force_full)
             });
             // Record GPU blit for flight recorder (card 36.0).
-            crate::trace::record_gpu_blit(d.id as u16, d.active_vcpu as u8, blitted as u32, force_full as u16);
+            crate::trace::record_gpu_blit(
+                d.id as u16,
+                d.active_vcpu as u8,
+                blitted as u32,
+                force_full as u16,
+            );
             Ok(blitted)
         }
         hv_abi::FOCUS_PERF_STATS => {
