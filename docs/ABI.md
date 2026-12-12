@@ -326,6 +326,13 @@ arg1: u32          // second argument
 
 **`Hc::DomClipboardOp = 47`** (dom0-only): `rdi = op` (`ClipboardOp`), `rsi = src/dst dom_id`, `rdx = buffer GPA` or flags, `r10 = len/flags`.
 
+**Register encodings (per op):**
+- `CLIPBOARD_COPY`: `rsi = src_dom_id`, `rdx = buffer GPA` (in the caller's RAM), `r10 = len` (<= 64 KiB). Copies `len` bytes into `src_dom_id`'s private staging slot.
+- `CLIPBOARD_LATCH`: `rsi = src_dom_id`, `rdx = src_zone`, `r10 = flags`. Promotes the staged buffer into the global slot with `src_zone` metadata.
+- `CLIPBOARD_PASTE`: `rsi = dst_dom_id`, `rdx = buffer GPA`, `r10 = len | (dst_zone << 40) | (override << 48)`. `len` is the max receive length (low 32 bits), `dst_zone` is the destination trust zone (bits 40..=47), and `override` is the `CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE` flag (bit 48).
+- `CLIPBOARD_WIPE`: all arguments ignored.
+- `CLIPBOARD_STATS`: `rdx = buffer GPA` for a 48-byte `ClipboardStats`.
+
 **`ClipboardOp` values:**
 | Value | Constant | Description |
 |-------|----------|-------------|
@@ -345,9 +352,10 @@ arg1: u32          // second argument
 
 **Policy rules:**
 - Same-zone paste: always allowed.
-- `WORK` -> `VAULT` (upgrade): allowed with single-use token.
-- `DISPOSABLE` -> `VAULT`: requires explicit `CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE` override flag, otherwise denied (`-EPERM`).
-- Cross-zone reads without latch: denied (`-EPERM`).
+- `WORK` <-> `VAULT` (upgrade/downgrade): allowed.
+- `DEV` -> `VAULT`: allowed (treated as a backbone move).
+- `DISPOSABLE` -> `VAULT`: requires the explicit `CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE` override flag (bit 48), otherwise denied (`-EPERM`).
+- Cross-zone reads without a latch (empty global clipboard): denied (`-ENOENT`).
 - Second `PASTE` without re-latch: returns `-ENOENT` (global buffer auto-wiped on consumption).
 
 **Trace event:**

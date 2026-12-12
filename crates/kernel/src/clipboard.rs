@@ -4,16 +4,12 @@
 //! zero memory explicitly (`write_volatile` / `fill(0)`) on wipe or consumption.
 //! Enforces directional trust-zone ACLs and cleans up per-domain slots on teardown.
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-
 use crate::smp::IrqSpinLock;
 
 use gmem;
 use hv_abi::{
-    CLIP_OP_COPY, CLIP_OP_LATCH, CLIP_OP_PASTE, CLIP_OP_STATS, CLIP_OP_WIPE,
-    CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE, CLIPBOARD_STAGING_MAX, ClipboardOp, ClipboardStats,
-    ClipboardToken, TRACE_CLIPBOARD, TrustZone,
+    CLIP_OP_COPY, CLIP_OP_LATCH, CLIP_OP_PASTE, CLIP_OP_WIPE, CLIPBOARD_STAGING_MAX,
+    ClipboardStats, ClipboardToken, TRACE_CLIPBOARD, TrustZone,
 };
 
 /// Maximum number of live domains (matches `domain::MAX_LIVE_DOMAINS`).
@@ -117,25 +113,39 @@ impl GlobalClipboard {
     }
 
     /// Check if a paste from `src_zone` to `dst_zone` is allowed.
-    /// Returns true if allowed, false if denied (and records denial).
+    /// Returns true if allowed, false if denied.
+    ///
+    /// Policy (card 37.0):
+    /// - Same zone always allowed.
+    /// - WORK <-> VAULT (upgrade/downgrade) allowed.
+    /// - DISPOSABLE -> VAULT requires the explicit `CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE` override.
+    /// - Any other cross-zone paste (including DISPOSABLE -> WORK/DEV, and any paste of an
+    ///   untrusted source into a higher-goal zone) is denied by default.
     fn check_paste_allowed(&self, src_zone: u8, dst_zone: u8, override_flag: bool) -> bool {
         // Same zone always allowed.
         if src_zone == dst_zone {
             return true;
         }
 
-        // Disposable -> Vault requires explicit override.
+        // WORK <-> VAULT is allowed (upgrade from WORK and downgrade from VAULT).
+        let both_backbone = (src_zone == TrustZone::Work as u8
+            || src_zone == TrustZone::Vault as u8)
+            && (dst_zone == TrustZone::Work as u8 || dst_zone == TrustZone::Vault as u8);
+        if both_backbone {
+            return true;
+        }
+
+        // DISPOSABLE -> VAULT requires the explicit override flag.
         if src_zone == TrustZone::Disposable as u8 && dst_zone == TrustZone::Vault as u8 {
             return override_flag;
         }
 
-        // Work -> Vault is allowed (upgrade).
-        // Vault -> Work is allowed (downgrade, but explicit policy needed?).
-        // For now, allow Work <-> Vault both ways, Disposable can only go to Work/Dev.
-        // Disposable -> Vault requires override.
-        // Dev zone is treated like Work for now.
+        // DEV is treated like WORK for backbone moves into VAULT.
+        if src_zone == TrustZone::Dev as u8 && dst_zone == TrustZone::Vault as u8 {
+            return true;
+        }
 
-        // Default deny for cross-zone unless explicitly allowed above.
+        // Everything else is denied by default.
         false
     }
 }
@@ -243,13 +253,15 @@ pub fn clipboard_latch(src_dom_id: u32, src_zone: u8, _flags: u64) -> hv_abi::Hv
 /// `CLIP_OP_PASTE`: Copies global clipboard into target domain's receive buffer
 /// only if dom0 granted a single-use paste token for (src_zone -> dst_zone).
 /// Clears global buffer immediately on consumption.
-/// `rdi` = op, `rsi` = dst_dom_id, `rdx` = buffer GPA, `r10` = len (max).
+/// `rdi` = op, `rsi` = dst_dom_id, `rdx` = buffer GPA,
+/// `r10` = len (max, low 32 bits) | (dst_zone << 40) | (override << 48).
 pub fn clipboard_paste(
     hhdm: u64,
     dom: &mut crate::domain::Domain,
     dst_dom_id: u32,
     buf_gpa: u64,
     max_len: u32,
+    dst_zone: u8,
     override_flag: bool,
 ) -> hv_abi::HvResult {
     let mut global = GLOBAL_CLIPBOARD.lock();
@@ -265,7 +277,6 @@ pub fn clipboard_paste(
     }
 
     let src_zone = global.src_zone;
-    let dst_zone = TrustZone::Work as u8; // Would read from domain's caps in full impl.
 
     // Check policy.
     if !global.check_paste_allowed(src_zone, dst_zone, override_flag) {

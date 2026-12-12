@@ -25,7 +25,7 @@ mapfile -t M < <(sed -n '/dom0> /,$p' target/qemu-test/p370-clipboard-policy.log
 [ "${M[0]}" = "${M[${#M[@]}-1]}" ] || fail "frames leaked: free=${M[0]} before, free=${M[${#M[@]}-1]} after"
 
 # Verify zero TRACE_FAULT entries
-FAULT_COUNT=$(grep -c 'TRACE_FAULT' target/qemu-test/p370-clipboard-policy.log)
+FAULT_COUNT=$(grep -c 'TRACE_FAULT' target/qemu-test/p370-clipboard-policy.log || true)
 [ "$FAULT_COUNT" -eq 0 ] || fail "found $FAULT_COUNT TRACE_FAULT entries"
 
 pass "37.0"

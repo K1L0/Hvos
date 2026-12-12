@@ -1579,9 +1579,18 @@ fn dom_clipboard_op(hhdm: u64, dom: &mut Domain) -> HvResult {
         }
         Some(ClipboardOp::ClipboardPaste) => {
             let dst_dom_id = domid_arg(id_raw)?;
-            let max_len = len_arg as u32;
-            let override_flag = (arg & 1) != 0;
-            crate::clipboard::clipboard_paste(hhdm, dom, dst_dom_id, arg, max_len, override_flag)
+            let max_len = (len_arg & 0xFFFF_FFFF) as u32;
+            let dst_zone = ((len_arg >> 40) & 0xFF) as u8;
+            let override_flag = ((len_arg >> 48) & 1) != 0;
+            crate::clipboard::clipboard_paste(
+                hhdm,
+                dom,
+                dst_dom_id,
+                arg,
+                max_len,
+                dst_zone,
+                override_flag,
+            )
         }
         Some(ClipboardOp::ClipboardWipe) => crate::clipboard::clipboard_wipe(),
         Some(ClipboardOp::ClipboardStats) => crate::clipboard::clipboard_stats(hhdm, dom, arg),
