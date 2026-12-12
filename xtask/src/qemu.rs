@@ -1060,7 +1060,7 @@ pub fn run_uefi_q35(
     // Host uplink NIC (SLIRP with guestfwd for HTTP/APK)
     args.push("-netdev".into());
     args.push(format!(
-        "user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:[IP_ADDRESS]:{}",
+        "user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:127.0.0.1:{}",
         responder.port
     ));
     args.push("-device".into());

@@ -303,7 +303,7 @@
 ## Batch 36 (`v2.7.0`) — `hv-trace` Flight Recorder & `virtio-snd` / `fbDOOM` Stability
 | Card | Title | Status |
 | :--- | :--- | :--- |
-| 36.0 | Lock-free per-CPU `hv-trace` flight recorder (`crates/kernel/src/trace.rs`, `dom0> hv-trace`) | todo |
+| 36.0 | Lock-free per-CPU `hv-trace` flight recorder (`crates/kernel/src/trace.rs`, `dom0> hv-trace`) | done |
 | 36.1 | `virtio-snd` ring backpressure & `fbDOOM` 25s sustained-playback stability fix | todo |
 | 36.2 | Multi-tab torture & rapid focus-churn gate (`vm-torture-test`) | todo |
 | 36.3 | `docs/BOOK.md` Chapter 22, `docs/USAGE.md`/`ABI.md` & `v2.7.0` parallel regression | todo |

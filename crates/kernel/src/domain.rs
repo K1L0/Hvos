@@ -202,6 +202,8 @@ impl Status {
 impl Domain {
     /// Queue external interrupt `vec` for injection without discarding an undelivered one.
     pub fn raise_virq(&mut self, vec: u8) {
+        // Record IRQ injection for flight recorder (card 36.0).
+        crate::trace::record_irq_inject(self.id as u16, self.active_vcpu as u8, vec, self.active_vcpu as u8);
         const MAX_BACKLOG: usize = 8;
         match self.pending_virq {
             None => self.pending_virq = Some(vec),
@@ -227,6 +229,10 @@ impl Domain {
 
     /// Latch `vec` into `target`'s vLAPIC IRR and wake it, accounting for `self.active_vcpu`.
     fn set_vcpu_irr(&mut self, target: u32, vec: u8) {
+        // Record IRQ injection for flight recorder (card 36.0) when targeting a different vCPU.
+        if target != self.active_vcpu {
+            crate::trace::record_irq_inject(self.id as u16, target as u8, vec, target as u8);
+        }
         if target == self.active_vcpu {
             self.vlapic.set_irr(vec);
             self.halted = false;

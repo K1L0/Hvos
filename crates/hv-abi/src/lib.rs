@@ -373,6 +373,12 @@ pub const FOCUS_HW_INFO: u64 = 12;
 /// ACPI/PCIe ECAM, NVMe controller + safeguard status, and NIC controller + MAC/link) into
 /// `dom0` GPA `rdi`. Returns 0.
 pub const FOCUS_HW_REPORT: u64 = 13;
+/// `Hc::DomSetFocus` op (card 36.0, dom0-only): dump the per-CPU flight recorder ring buffers
+/// (last 64 entries per active CPU) to the host serial console. Returns the number of CPUs dumped.
+pub const FOCUS_TRACE_DUMP: u64 = 14;
+/// `Hc::DomSetFocus` op (card 36.0, dom0-only): clear all per-CPU flight recorder ring buffers.
+/// Returns 0.
+pub const FOCUS_TRACE_CLEAR: u64 = 15;
 
 /// `HwReport.cpu_flags` bit 0: AMD SVM supported (`CPUID 0x8000_0001 ECX[2]`).
 pub const HW_CPU_SVM: u32 = 1 << 0;
@@ -432,6 +438,43 @@ pub struct HwReport {
     pub ioapic_phys: u64,
     pub _reserved: [u8; 16],
 }
+
+/// Flight recorder event (24 bytes, `#[repr(C)]`, card 36.0).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceEvent {
+    /// Invariant TSC at record time.
+    pub tsc: u64,
+    /// Domain ID that generated the event.
+    pub dom_id: u16,
+    /// vCPU ID within the domain.
+    pub vcpu_id: u8,
+    /// Physical host CPU ID that recorded the event.
+    pub cpu_id: u8,
+    /// Event kind (`TRACE_*`).
+    pub kind: u16,
+    /// Event-specific flags.
+    pub flags: u16,
+    /// First argument (meaning depends on `kind`).
+    pub arg0: u32,
+    /// Second argument (meaning depends on `kind`).
+    pub arg1: u32,
+}
+
+/// Trace event kinds (`TraceEvent.kind`).
+pub const TRACE_VMEXIT: u16 = 1;
+/// Trace event kind: hypercall (`TRACE_HYPERCALL = 2`).
+pub const TRACE_HYPERCALL: u16 = 2;
+/// Trace event kind: virtio-snd TX (`TRACE_VIRTIO_SND_TX = 3`).
+pub const TRACE_VIRTIO_SND_TX: u16 = 3;
+/// Trace event kind: SND_PUMP cycle (`TRACE_SND_PUMP = 4`).
+pub const TRACE_SND_PUMP: u16 = 4;
+/// Trace event kind: GPU blit flush (`TRACE_GPU_BLIT = 5`).
+pub const TRACE_GPU_BLIT: u16 = 5;
+/// Trace event kind: IRQ injection (`TRACE_IRQ_INJECT = 6`).
+pub const TRACE_IRQ_INJECT: u16 = 6;
+/// Trace event kind: fault (#PF, #GP, etc.) (`TRACE_FAULT = 7`).
+pub const TRACE_FAULT: u16 = 7;
 
 /// Platform hardware discovery report returned by `FOCUS_HW_INFO` (64 bytes, `#[repr(C)]`, card 35.1).
 #[repr(C)]
@@ -868,9 +911,21 @@ mod linux_abi_tests {
         assert_eq!(FOCUS_DRAW_LAUNCHER, 11);
         assert_eq!(FOCUS_HW_INFO, 12);
         assert_eq!(FOCUS_HW_REPORT, 13);
+        assert_eq!(FOCUS_TRACE_DUMP, 14);
+        assert_eq!(FOCUS_TRACE_CLEAR, 15);
         assert_eq!(core::mem::size_of::<PerfStats>(), 48);
         assert_eq!(core::mem::size_of::<HwInfo>(), 64);
         assert_eq!(core::mem::size_of::<HwReport>(), 128);
+        // TraceEvent tests (card 36.0)
+        assert_eq!(core::mem::size_of::<TraceEvent>(), 24);
+        assert_eq!(core::mem::align_of::<TraceEvent>(), 8);
+        assert_eq!(TRACE_VMEXIT, 1);
+        assert_eq!(TRACE_HYPERCALL, 2);
+        assert_eq!(TRACE_VIRTIO_SND_TX, 3);
+        assert_eq!(TRACE_SND_PUMP, 4);
+        assert_eq!(TRACE_GPU_BLIT, 5);
+        assert_eq!(TRACE_IRQ_INJECT, 6);
+        assert_eq!(TRACE_FAULT, 7);
     }
 
     #[test]

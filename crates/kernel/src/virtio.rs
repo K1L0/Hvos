@@ -1560,6 +1560,7 @@ impl VirtioDevices {
     pub fn handle_io(
         &mut self,
         dom_id: u32,
+        vcpu_id: u8,
         port: u16,
         size: u8,
         is_in: bool,
@@ -1567,7 +1568,7 @@ impl VirtioDevices {
         ram: &GuestRam,
     ) -> (u32, Option<u8>) {
         if port >= SND_BASE {
-            self.snd.handle_io(port - SND_BASE, size, is_in, val, ram)
+            self.snd.handle_io(port - SND_BASE, size, is_in, val, ram, dom_id as u16, vcpu_id)
         } else if port >= BLK2_BASE {
             self.blk2.handle_io(port - BLK2_BASE, size, is_in, val, ram)
         } else if port >= VSOCK_BASE {

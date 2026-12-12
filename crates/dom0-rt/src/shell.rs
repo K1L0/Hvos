@@ -4,10 +4,11 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_TABS, FOCUS_HW_REPORT,
     FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, HW_CPU_AVIC,
     HW_CPU_INVARIANT_TSC, HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM, HW_NIC_E1000E, HW_NIC_PCI_OTHER,
     HW_NIC_VIRTIO, HwInfo, HwReport,
+    FOCUS_HW_INFO, FOCUS_TRACE_DUMP, FOCUS_TRACE_CLEAR,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
@@ -1630,6 +1631,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "mem",
         usage: "mem",
         help: "print free and total frames",
+    },
+    CmdSpec {
+        name: "hv-trace",
+        usage: "hv-trace [dump|clear|stats]",
+        help: "flight recorder: dump recent entries (default), clear all rings, or show per-CPU stats (HVOS_TRACE_OK)",
     },
     CmdSpec {
         name: "vm-create",
@@ -14958,6 +14964,39 @@ impl Backend for Dom0Backend {
                     s.pool_free_pages, s.total_pages
                 );
                 Ok(())
+            }
+            "hv-trace" => {
+                let sub = args.get(0).copied().unwrap_or("stats");
+                match sub {
+                    "dump" => {
+                        // Dump last 64 entries per active CPU to serial console via kernel
+                        let cpus = hc3(Hc::DomSetFocus, 64, FOCUS_TRACE_DUMP, 0);
+                        if cpus < 0 {
+                            return Err(errmsg(cpus));
+                        }
+                        let _ = writeln!(out, "HVOS_TRACE_OK dump_cpus={}", cpus);
+                        Ok(())
+                    }
+                    "clear" => {
+                        // Clear all per-CPU ring buffers
+                        let r = hc(Hc::DomSetFocus, 0, FOCUS_TRACE_CLEAR);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                        let _ = writeln!(out, "HVOS_TRACE_OK cleared");
+                        Ok(())
+                    }
+                    "stats" => {
+                        // Query per-CPU stats by dumping 0 entries (prints headers with counts)
+                        let cpus = hc3(Hc::DomSetFocus, 0, FOCUS_TRACE_DUMP, 0);
+                        if cpus < 0 {
+                            return Err(errmsg(cpus));
+                        }
+                        let _ = writeln!(out, "HVOS_TRACE_OK stats_cpus={}", cpus);
+                        Ok(())
+                    }
+                    _ => Err(CmdError::Msg("usage: hv-trace [dump|clear|stats]")),
+                }
             }
             _ => Err(CmdError::Usage),
         }

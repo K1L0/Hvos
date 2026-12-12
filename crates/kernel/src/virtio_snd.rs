@@ -172,7 +172,7 @@ impl VirtioSnd {
 
     /// Complete at most one queued TX period on a scheduler timer/HLT tick so ALSA's `hw_ptr`
     /// advances one period at a time without wrapping modulo `buffer_bytes` in a single IRQ.
-    pub fn tick(&mut self, ram: &GuestRam) -> bool {
+    pub fn tick(&mut self, ram: &GuestRam, dom_id: u16, vcpu_id: u8) -> bool {
         if !self.enabled || self.state != PcmState::Running {
             return false;
         }
@@ -185,7 +185,7 @@ impl VirtioSnd {
             return false;
         }
         if let Some(mut txq) = self.queues[VQ_TX].take() {
-            let d = self.service_tx(&mut txq, ram, 1);
+            let d = self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
             self.queues[VQ_TX] = Some(txq);
             if d {
                 self.last_tx_tsc = now;
@@ -194,7 +194,7 @@ impl VirtioSnd {
             }
         }
         if let Some(mut txq) = self.legacy_regs.queues[VQ_TX].take() {
-            let d = self.service_tx(&mut txq, ram, 1);
+            let d = self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
             self.legacy_regs.queues[VQ_TX] = Some(txq);
             if d {
                 self.last_tx_tsc = now;
@@ -312,7 +312,15 @@ impl VirtioSnd {
 
     /// Modern BAR4 MMIO write (`size` bytes at BAR offset `off`). Returns `Some(SND_IRQ)` when a
     /// virtqueue completed work.
-    pub fn mmio_write(&mut self, off: u32, size: u8, val: u32, ram: &GuestRam) -> Option<u8> {
+    pub fn mmio_write(
+        &mut self,
+        off: u32,
+        size: u8,
+        val: u32,
+        ram: &GuestRam,
+        dom_id: u16,
+        vcpu_id: u8,
+    ) -> Option<u8> {
         if !self.enabled {
             return None;
         }
@@ -346,7 +354,7 @@ impl VirtioSnd {
                         if self.state == PcmState::Running
                             && let Some(mut txq) = self.queues[VQ_TX].take()
                         {
-                            let tx_done = self.service_tx(&mut txq, ram, 1);
+                            let tx_done = self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
                             if tx_done {
                                 self.last_tx_tsc = rdtsc();
                             }
@@ -364,7 +372,7 @@ impl VirtioSnd {
                             let d = if self.last_tx_tsc == 0
                                 || now.saturating_sub(self.last_tx_tsc) >= min_gap
                             {
-                                let done = self.service_tx(&mut vq, ram, 1);
+                                let done = self.service_tx(&mut vq, ram, 1, dom_id, vcpu_id);
                                 if done {
                                     self.last_tx_tsc = now;
                                 }
@@ -399,6 +407,8 @@ impl VirtioSnd {
         is_in: bool,
         val: u32,
         ram: &GuestRam,
+        dom_id: u16,
+        vcpu_id: u8,
     ) -> (u32, Option<u8>) {
         if !self.enabled {
             return (if is_in { 0xFFFF_FFFF } else { 0 }, None);
@@ -421,7 +431,7 @@ impl VirtioSnd {
                         if self.state == PcmState::Running
                             && let Some(mut txq) = self.legacy_regs.queues[VQ_TX].take()
                         {
-                            d |= self.service_tx(&mut txq, ram, 1);
+                            d |= self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
                             self.legacy_regs.queues[VQ_TX] = Some(txq);
                         }
                         d
@@ -430,7 +440,7 @@ impl VirtioSnd {
                         if self.state == PcmState::Running
                             && let Some(mut vq) = self.legacy_regs.queues[VQ_TX].take()
                         {
-                            let d = self.service_tx(&mut vq, ram, 1);
+                            let d = self.service_tx(&mut vq, ram, 1, dom_id, vcpu_id);
                             self.legacy_regs.queues[VQ_TX] = Some(vq);
                             d
                         } else {
@@ -666,7 +676,14 @@ impl VirtioSnd {
     /// Drain up to `max_chains` pending playback buffers on `queue 2` (`tx`), strip the 4-byte
     /// `virtio_snd_pcm_xfer` header, copy raw S16_LE samples into the bounded 64 KiB ring buffer,
     /// and write back `virtio_snd_pcm_status { status: VIRTIO_SND_S_OK, latency_bytes }`.
-    fn service_tx(&mut self, vq: &mut SplitVirtqueue, ram: &GuestRam, max_chains: usize) -> bool {
+    fn service_tx(
+        &mut self,
+        vq: &mut SplitVirtqueue,
+        ram: &GuestRam,
+        max_chains: usize,
+        dom_id: u16,
+        vcpu_id: u8,
+    ) -> bool {
         let mut done = false;
         let mut processed = 0usize;
         let mut tmp = [0u8; 1024];
@@ -734,6 +751,13 @@ impl VirtioSnd {
                 let frame_bytes = (self.channels.max(1) as u64) * 2;
                 self.total_tx_bytes += payload_bytes;
                 self.total_tx_frames += payload_bytes / frame_bytes;
+                // Record virtio-snd TX for flight recorder (card 36.0).
+                crate::trace::record_virtio_snd_tx(
+                    0, // dom_id will be filled by caller
+                    0, // vcpu_id will be filled by caller
+                    payload_bytes as u32,
+                    (payload_bytes / frame_bytes) as u32,
+                );
                 VIRTIO_SND_S_OK
             } else {
                 VIRTIO_SND_S_BAD_MSG

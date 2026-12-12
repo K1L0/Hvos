@@ -59,6 +59,8 @@ mod pci;
 #[cfg(not(test))]
 mod sched;
 #[cfg(not(test))]
+mod trace;
+#[cfg(not(test))]
 #[cfg(feature = "shell")]
 mod shell;
 #[cfg(not(test))]

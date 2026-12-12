@@ -505,6 +505,8 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
             core::arch::asm!("cli", options(nomem, nostack));
         }
         let (code, info1, info2) = d.vcpu.exit_info();
+        // Record VMEXIT for flight recorder (card 36.0).
+        crate::trace::record_vmexit(d.id as u16, d.active_vcpu as u8, code, info1, info2);
         match code {
             svm_defs::EXIT_VMMCALL => match hypercall::dispatch(hhdm, d) {
                 Outcome::Resume => continue,
@@ -624,7 +626,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
                     let (v, irq) = d
                         .virtio
-                        .handle_io(d.id, io.port, io.size, io.is_in, data, &ram);
+                        .handle_io(d.id, d.active_vcpu as u8, io.port, io.size, io.is_in, data, &ram);
                     if let Some(raised) = irq {
                         // PCI INTx: blk on GSI 10, console on GSI 11, vsock on GSI 12. A masked pin is not
                         // delivered; the guest finds the work via ISR/used ring.
@@ -721,6 +723,14 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
             }
             svm_defs::EXIT_NPF => {
                 let n = svm_defs::NpfInfo::decode(info1, info2);
+                // Record page fault for flight recorder (card 36.0).
+                crate::trace::record_fault(
+                    d.id as u16,
+                    d.active_vcpu as u8,
+                    0x0E, // #PF vector
+                    info1,
+                    d.vcpu.view().u64_at(svm_defs::OFF_RIP),
+                );
                 if (vlapic::VLAPIC_BASE_GPA..vlapic::VLAPIC_BASE_GPA + vlapic::VLAPIC_PAGE_SIZE)
                     .contains(&n.gpa)
                     && handle_vlapic_mmio(hhdm, d, n.gpa)
@@ -1156,7 +1166,7 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
                     crate::pci::NET_GSI,
                 ),
                 ModernDev::Snd => (
-                    d.virtio.snd.mmio_write(off, insn.size, val, &ram),
+                    d.virtio.snd.mmio_write(off, insn.size, val, &ram, d.id as u16, d.active_vcpu as u8),
                     crate::pci::SND_GSI,
                 ),
             };
@@ -1182,7 +1192,7 @@ fn snd_tick(hhdm: u64, d: &mut Domain) {
         None
     };
     let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
-    if d.virtio.snd.tick(&ram) {
+    if d.virtio.snd.tick(&ram, d.id as u16, d.active_vcpu as u8) {
         d.raise_gsi(hhdm, crate::pci::SND_GSI);
     }
 }
@@ -1704,6 +1714,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                     let ram = crate::virtio::GuestRam::new(&dom.extents, hhdm);
                     let (v, irq) = dom.virtio.handle_io(
                         dom.id,
+                        dom.active_vcpu as u8,
                         io.port,
                         io.size,
                         io.is_in,
@@ -1908,7 +1919,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                                     crate::pci::NET_GSI,
                                 ),
                                 ModernDev::Snd => (
-                                    dom.virtio.snd.mmio_write(off, insn.size, val, &ram),
+                                    dom.virtio.snd.mmio_write(off, insn.size, val, &ram, dom.id as u16, ap.id as u8),
                                     crate::pci::SND_GSI,
                                 ),
                             };
