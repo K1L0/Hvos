@@ -12097,7 +12097,11 @@ impl Dom0Backend {
                 .ok_or(CmdError::Msg("vm-torture-test: DISP tab not found"))?;
             let _ = send_ctrl(&mut br, 0x01 + disp_rank)?; // Ctrl+1..4 based on rank
             let _ = br.drain_tab_actions(sess)?;
-            let _ = writeln!(out, "vm-torture-test: DISP tab selected (rank {}), sending Ctrl+W", disp_rank);
+            let _ = writeln!(
+                out,
+                "vm-torture-test: DISP tab selected (rank {}), sending Ctrl+W",
+                disp_rank
+            );
             send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
             let closed = br.drain_tab_actions(sess)?;
             let _ = writeln!(out, "vm-torture-test: TabClose handled {} actions", closed);
@@ -12134,7 +12138,11 @@ impl Dom0Backend {
                 .ok_or(CmdError::Msg("vm-torture-test: WORK tab not found"))?;
             let _ = send_ctrl(&mut br, 0x01 + work_rank)?; // Ctrl+1..4 based on rank
             let _ = br.drain_tab_actions(sess)?;
-            let _ = writeln!(out, "vm-torture-test: WORK tab selected (rank {}), sending Ctrl+W", work_rank);
+            let _ = writeln!(
+                out,
+                "vm-torture-test: WORK tab selected (rank {}), sending Ctrl+W",
+                work_rank
+            );
             send_ctrl(&mut br, 0x11)?; // Ctrl+W -> TabClose
             if br.drain_tab_actions(sess)? != 1 {
                 return Err(CmdError::Msg(

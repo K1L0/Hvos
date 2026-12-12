@@ -255,3 +255,57 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
   - `HOST_BLK_NVME_SET_SAFE_RO = 6`: `rdx = 1` enables `safe_ro`; `rdx = 0` clears `safe_ro` only if `HVOSNVME` magic is present or `r10 == HOST_BLK_UNSAFE_OVERRIDE_MAGIC` (`0x554E_5341_4645_4E56`), else `Perm`.
 - `Hc::DomSetFocus = 34` op `FOCUS_HW_INFO = 12` (dom0-only, card 35.1): copies 64-byte `HwInfo` (`rsdp_phys`, `mcfg_base`, `lapic_phys`, `ioapic_phys`, `hpet_phys`, `tsc_khz`, `rsdp_rev`, `invariant_tsc`, `pci_devices`, `lapic_count`, `ioapic_count`, `mcfg_count`, `bridge_vendor`, `bridge_device`, `tsc_source`) to `dom0` GPA `rdi` and returns `0`. `dom0` staging page `0x0181_6000` holds `HwInfo`.
 - `Hc::DomSetFocus = 34` op `FOCUS_HW_REPORT = 13` (dom0-only, card 35.2): copies 128-byte `HwReport` (`cpu_flags` `HW_CPU_{SVM,NPT,NRIPS,INVARIANT_TSC,AVIC}`, `svm_asids`, `tsc_khz`, `tsc_source`, `nr_cpus`, `total_ram_mib`, `free_ram_mib`, `mcfg_base`, `pci_devices`, `bridge_vendor`/`device`, `nvme_*` BDF/VID:DID/sectors/safeguard flags, `nic_*` BDF/VID:DID/MAC/link/backend, `rsdp_phys`/`hpet_phys`/`ioapic_phys`) to `dom0` GPA `rdi` and returns `0`. Used by `hw-report`.
+
+## Batch 36 (cards 36.0–36.2): `hv-trace` Flight Recorder, `virtio-snd` Backpressure & Torture Test
+
+### Flight Recorder ABI (card 36.0)
+
+**`TraceEvent` (24 bytes, `#[repr(C)]`, card 36.0):**
+```
+tsc: u64           // invariant TSC at record time
+dom_id: u16        // domain that generated the event
+vcpu_id: u8        // vCPU within the domain
+cpu_id: u8         // physical host CPU that recorded the event
+kind: u16          // event kind (TRACE_*)
+flags: u16         // event-specific flags
+arg0: u32          // first argument (meaning depends on kind)
+arg1: u32          // second argument
+```
+
+**Trace event kinds (`TraceEvent.kind`):**
+| Value | Constant | Description |
+|-------|----------|-------------|
+| 1 | `TRACE_VMEXIT` | VMEXIT exit code in `flags`, `info1` in `arg0`, `info2` in `arg1` |
+| 2 | `TRACE_HYPERCALL` | Hypercall number in `flags`, arg0/arg1 in `arg0`/`arg1` |
+| 3 | `TRACE_VIRTIO_SND_TX` | `arg0=bytes`, `arg1=frames` submitted to ring buffer |
+| 4 | `TRACE_SND_PUMP` | `flags=focused_dom_id`, `arg0`/`arg1`=bytes submitted (hi/lo) |
+| 5 | `TRACE_GPU_BLIT` | `flags=force_full` (0/1), `arg0=pixels_blitted` |
+| 6 | `TRACE_IRQ_INJECT` | `flags=vector`, `arg0=target_vcpu` |
+| 7 | `TRACE_FAULT` | `flags=vector`, `arg0=error_code`, `arg1=rip` |
+
+**`Hc::DomSetFocus = 34` trace sub-ops (dom0-only, card 36.0):**
+- `FOCUS_TRACE_DUMP = 14`: `rdi = count` (entries per CPU to dump; `0` = stats headers only). Dumps last `count` entries per active CPU to host serial console. Returns number of CPUs dumped.
+- `FOCUS_TRACE_CLEAR = 15`: clears all per-CPU ring buffers (heads, counters). Returns 0.
+
+**Dom0 command:** `hv-trace [dump|clear|stats]` — wraps the above sub-ops. `stats` uses `FOCUS_TRACE_DUMP` with count=0. All return `HVOS_TRACE_OK`.
+
+### `virtio-snd` Backpressure (card 36.1)
+
+- `VirtioSnd::service_tx` **always completes TX descriptors** with `VIRTIO_SND_S_OK`, even when the 64 KiB per-domain TX ring buffer is full.
+- On full ring: **drop oldest samples** (advance `read_idx`), record a `TRACE_VIRTIO_SND_TX` event with dropped byte count, write new samples into freed space.
+- Guest ALSA stream never blocks on hypervisor; worst case = inaudible sample drops, not XRUNs.
+- Host AC97 BDL index advancement hardened so DMA never stalls under concurrent `SND_PUMP` + `virtio-gpu` blits + VMEXIT fast-paths.
+
+### `fbDOOM` Sustained Stability (card 36.1)
+
+- `VirtioSnd::handle_pcm_ctrl` permits `Idle -> Prepared` once `rate_hz != 0`, allowing `snd_pcm_prepare`/`resume` after `EPIPE`/`ESTRPIPE` without re-sending `SET_PARAMS`.
+- `host_audio_pump` submits at most one BDL period per call, rate-limited by AC97 sample clock.
+- Focus-gated pump: only focused domain reaches AC97 DMA; background tabs counted (`muted_bg_bytes`, `muted_bg_samples`) and discarded.
+
+### `vm-torture-test` (card 36.2)
+
+- Spawns 4 tabs (`[GUI]` 2vCPU/256MiB, `[VAULT]` 1vCPU/64MiB air-gapped, `[DISP]` 1vCPU/64MiB fbDOOM, `[WORK]` 1vCPU/64MiB CLI) all with `SND_ATTACH` + active `virtio-gpu` scanouts.
+- 20 rapid focus cycles (`Ctrl+1..4` via `HidBridge` `TabSelect`), pumping `SND_PUMP` + injecting keyboard/pointer events each cycle.
+- 5× close/reopen churn: `Ctrl+W` closes `[DISP]`/`[WORK]`, `tab-open` reopens them.
+- `hv-trace stats` inspection: asserts **zero `TRACE_FAULT` (kind=7) entries**.
+- Teardown verifies `mem: free=` before == after (`HVOS_TORTURE_STRESS_OK`).

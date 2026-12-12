@@ -4,7 +4,7 @@
 
 ## Preface
 
-hvOS `v2.6.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 35 milestone batches (Batches 0–35) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` (`CyberDruid` theme + root menu + pre-warmed fontconfig) + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]` with persistent `/home` on NVMe), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard with `Ctrl+Shift+V` policy-gated paste, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style Cyber-Druid `32px` HUD multi-tab compositor with dirty-rect `virtio-gpu` scanout blits, `Ctrl+N` / `[+ TAB]` launcher overlay, lock-free xAPIC `EOI`/`TPR` & `RDTSC` VMEXIT fast-paths, paravirtualized VirtIO 1.0 PCI devices (`virtio-snd` PCM audio -> focus-isolated host Intel AC97 DMA mixer), L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence.
+hvOS `v2.7.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 36 milestone batches (Batches 0–36) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` (`CyberDruid` theme + root menu + pre-warmed fontconfig) + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]` with persistent `/home` on NVMe), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard with `Ctrl+Shift+V` policy-gated paste, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style Cyber-Druid `32px` HUD multi-tab compositor with dirty-rect `virtio-gpu` scanout blits, `Ctrl+N` / `[+ TAB]` launcher overlay, lock-free xAPIC `EOI`/`TPR` & `RDTSC` VMEXIT fast-paths, paravirtualized VirtIO 1.0 PCI devices (`virtio-snd` PCM audio -> focus-isolated host Intel AC97 DMA mixer), L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence. Batch 36 (`v2.7.0`) adds a lock-free per-CPU flight recorder (`hv-trace`), `virtio-snd` TX ring backpressure with sample-drop semantics, `fbDOOM` 25-second sustained-playback stability, and a multi-tab torture gate (`vm-torture-test`) exercising 20 rapid focus cycles and 5× close/reopen cycles with zero `TRACE_FAULT` events and zero frame leaks.
 
 ```
 +-------------------------------------------------------------------------+
@@ -440,3 +440,112 @@ Parses ACPI 2.0 `XSDP`/`MADT`/`MCFG`/`HPET`, scans PCIe buses `0..8` via ECAM MM
 
 ### 21.4 Live Hardware Diagnostics (`hw-report`) & Q35 + OVMF UEFI Gate
 `hw-report` (`FOCUS_HW_REPORT = 13`) and `scripts/gate-35.3.sh` validate OVMF UEFI boot on QEMU Q35 (`-smp 4 -m 2048M`) with `[GUI]` + `[VAULT]` + `fbDOOM` and zero leaked frames.
+
+---
+
+## Chapter 22: Lock-Free Per-CPU Flight Recording (`hv-trace`) & Sustained Audio/Compositor Stability
+
+### 22.1 Per-CPU Lock-Free Flight Recorder (`hv-trace`, `crates/kernel/src/trace.rs`)
+
+Observability inside a bare-metal hypervisor is challenging: print-based logging perturbs timing, and ring-buffer locks can deadlock on the very paths being debugged. Batch 36 introduces a **lock-free per-CPU flight recorder** with zero heap allocation and no locks in the hot path.
+
+**Design goals:**
+- **Zero allocation**: fixed-size `[TraceEvent; 2048]` per CPU (16 CPUs max), statically initialized in `.bss`.
+- **Lock-free hot path**: single `AtomicU64::fetch_add(Relaxed)` per record; no mutexes, no spinlocks.
+- **Flight recorder semantics**: ring wraps naturally (overwrites oldest); no drops on the hot path.
+- **Panic dump**: automatic last-64-entries-per-CPU dump on kernel panic via `trace::panic_dump()`.
+- **Dom0 inspection**: `hv-trace [dump|clear|stats]` command via `Hc::DomSetFocus` sub-ops `FOCUS_TRACE_DUMP = 14` and `FOCUS_TRACE_CLEAR = 15`.
+
+**`TraceEvent` (24 bytes, `#[repr(C)]`):**
+```
+tsc: u64           // invariant TSC at record time
+dom_id: u16        // domain that generated the event
+vcpu_id: u8        // vCPU within the domain
+cpu_id: u8         // physical host CPU that recorded the event
+kind: u16          // TRACE_VMEXIT=1, TRACE_HYPERCALL=2, TRACE_VIRTIO_SND_TX=3,
+                   // TRACE_SND_PUMP=4, TRACE_GPU_BLIT=5, TRACE_IRQ_INJECT=6, TRACE_FAULT=7
+flags: u16         // event-specific (e.g., VMEXIT exit_code, hypercall number)
+arg0: u32          // first argument (meaning depends on kind)
+arg1: u32          // second argument
+```
+
+**Recorded event kinds (card 36.0):**
+| Kind | Constant | Recorded by | Payload |
+|------|----------|-------------|---------|
+| 1 | `TRACE_VMEXIT` | `sched.rs` on every `VMRUN` exit | `flags=exit_code`, `arg0=info1`, `arg1=info2` |
+| 2 | `TRACE_HYPERCALL` | `hypercall.rs` on every `VMMCALL` | `flags=hc_num`, `arg0=arg0`, `arg1=arg1` |
+| 3 | `TRACE_VIRTIO_SND_TX` | `virtio_snd.rs::service_tx` | `arg0=bytes`, `arg1=frames` |
+| 4 | `TRACE_SND_PUMP` | `host_audio.rs::host_audio_pump` | `flags=focused_dom`, `arg0/1=bytes_submitted` |
+| 5 | `TRACE_GPU_BLIT` | `gpu2d.rs::blit_tiled` | `flags=force_full`, `arg0=pixels` |
+| 6 | `TRACE_IRQ_INJECT` | `sched.rs::deliver_virq` | `flags=vector`, `arg0=target_vcpu` |
+| 7 | `TRACE_FAULT` | `sched.rs` on #PF/#GP/etc. | `flags=vector`, `arg0=error_code`, `arg1=rip` |
+
+**Hot path (no branches, no allocation):**
+```rust
+pub fn record(dom_id: u16, vcpu_id: u8, kind: u16, flags: u16, arg0: u32, arg1: u32) {
+    let cpu_idx = current_cpu_idx();
+    let ring = &CPU_RINGS[cpu_idx];
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let head = ring.head.fetch_add(1, Ordering::Relaxed);
+    let idx = (head as usize) & RING_MASK;
+    unsafe { (*ring.buffer.get())[idx] = TraceEvent { tsc, dom_id, vcpu_id, cpu_id: cpu_idx as u8, kind, flags, arg0, arg1 }; }
+    ring.total_recorded.fetch_add(1, Ordering::Relaxed);
+}
+```
+
+**Dom0 commands (`hv-trace`):**
+- `hv-trace stats` — prints per-CPU `(head, total_recorded, total_dropped)` via `FOCUS_TRACE_DUMP` with count=0 (headers only).
+- `hv-trace dump` — dumps last 64 entries per active CPU to serial console.
+- `hv-trace clear` — zeros all ring heads and counters via `FOCUS_TRACE_CLEAR`.
+
+All three return `HVOS_TRACE_OK` with the number of CPUs touched.
+
+### 22.2 `virtio-snd` TX Ring Backpressure & Sample-Drop Semantics (Card 36.1)
+
+Guest PCM playback in `VirtioSnd` drains the guest's `tx` virtqueue into a **bounded 64 KiB per-domain circular ring buffer** (`SND_RING_CAP = 65536`). The producer is the guest (via `service_tx` on `VMRUN` kicks/ticks); the consumer is the host audio pump (`SND_PUMP = 13`, `host_audio_pump`), which runs on every scheduler tick for the focused domain.
+
+**Backpressure problem:** If the host audio DMA (AC97 BDL) cannot keep up — e.g., under heavy `virtio-gpu` dirty-rect blits or VMEXIT storms — the ring buffer fills. Blocking the guest `tx` path would stall the guest's ALSA `snd_pcm_writei`, causing XRUNs and audible glitches.
+
+**Solution (card 36.1):**
+- `VirtioSnd::service_tx` **always completes TX descriptors** immediately (returning `VIRTIO_SND_S_OK`), even when the ring is full.
+- On full ring: **drop oldest samples** (advance ring `read_idx`), record a `TRACE_VIRTIO_SND_TX` event with the dropped byte count, and write the new samples into the freed space.
+- This guarantees the guest ALSA stream never blocks on the hypervisor; the worst case is inaudible sample drops under sustained overload, not XRUNs.
+
+**AC97 BDL index advancement fix:** The host AC97 driver (`host_audio.rs`) submits DMA descriptors from the ring buffer. Under load, the BDL `next` index must advance atomically even when `SND_PUMP` runs concurrently with `virtio-gpu` blits and VMEXIT fast-paths. Card 36.1 hardens the AC97 submit loop so the BDL pointer never stalls, preventing DMA underruns that would manifest as `ESTRPIPE` XRUNs in the guest.
+
+**Result:** `vm-snd-pcm-test` and `vm-audio-test` verify guest PCM frames reach the host DMA. `vm-fbdoom-soak-test` (25 seconds of live `fbDOOM` gameplay with movement/fire inputs) validates sustained playback with zero XRUNs and zero leaked frames (`HVOS_FBDOOM_SOAK_OK`, `nvme_flushes=0`).
+
+### 22.3 `fbDOOM` 25-Second Sustained-Playback Stability (Card 36.1)
+
+`fbDOOM` (`freedoom1.wad`, 28.8 MiB) runs as an ephemeral `[DISP]` tab (`hvos_gui=doom`) with `SND_ATTACH` + `DISK_ATTACH_GUI_RO`. The static Linux `evdev` + ALSA DMX mixer (`i_sound_alsa.c`) opens `/dev/snd/pcmC0D0p` non-blocking at 48 kHz S16_LE stereo and submits SFX frames on every weapon fire / movement event.
+
+**Stability challenges fixed in card 36.1:**
+- **ALSA XRUN recovery**: `VirtioSnd::handle_pcm_ctrl` permits `Idle -> Prepared` transition once stream parameters are negotiated (`rate_hz != 0`), allowing `snd_pcm_prepare`/`resume` after `EPIPE`/`ESTRPIPE` without re-sending `SET_PARAMS`.
+- **Host AC97 DMA pacing**: `host_audio_pump` submits at most one BDL period per call, rate-limited by the AC97 controller's sample clock, avoiding buffer overruns.
+- **Focus-gated pump**: only the focused domain's PCM reaches AC97 DMA; background tabs' samples are counted (`muted_bg_bytes`, `muted_bg_samples`) and discarded, preventing audio leakage across trust zones.
+
+**Verification:** `vm-fbdoom-soak-test` runs `fbDOOM` for ~25 seconds, injects sustained `WASD` + `Ctrl` (fire) via `HidBridge`, pumps `SND_PUMP` every tick, and asserts:
+- `HVOS_REAL_DOOM_AUDIO_ENABLED` (ALSA device opened)
+- `HVOS_DOOM_AUDIO_OK` (non-zero PCM frames reach host DMA)
+- `HVOS_FBDOOM_SOAK_OK` (process stays alive for duration)
+- `mem: free=` before == after, `nvme_flushes=0` (disposable tab)
+
+### 22.4 Multi-Tab Torture & Rapid Focus Churn (`vm-torture-test`, Card 36.2)
+
+Card 36.2 introduces the ultimate stress gate: **`vm-torture-test`**, which spawns 4 concurrent tabs and subjects them to pathological focus switching and lifecycle churn while recording the flight recorder for anomalies.
+
+**Test scenario (`crates/dom0-rt/src/shell.rs::cmd_vm_torture_test`):**
+1. **Spawn 4 tabs**: `[GUI]` (2 vCPU, 256 MiB, Xorg + SND_ATTACH), `[VAULT]` (1 vCPU, 64 MiB, air-gapped, SND_ATTACH), `[DISP]` (1 vCPU, 64 MiB, fbDOOM + SND_ATTACH), `[WORK]` (1 vCPU, 64 MiB, CLI + SND_ATTACH).
+2. **Boot all tabs** to `HVOS_TORTURE_BOOT_OK` (wait for first scanout flush from each).
+3. **20 rapid focus cycles**: `Ctrl+1` → `Ctrl+2` → `Ctrl+3` → `Ctrl+4` (each cycle = 4 `TabSelect` ops via `HidBridge`), pumping `SND_PUMP` and injecting keyboard/pointer events on every focus switch.
+4. **5× close/reopen churn**: `Ctrl+W` closes `[DISP]`, `tab-open disp doom` reopens it; `Ctrl+W` closes `[WORK]`, `tab-open work cli` reopens it. Repeat 5 times.
+5. **Flight recorder inspection**: `hv-trace stats` → verify **zero `TRACE_FAULT` (kind=7) entries** across all CPUs.
+6. **Teardown**: close all tabs, verify `mem: free=` before == after (`HVOS_TORTURE_STRESS_OK`).
+
+**What this catches:**
+- `TRACE_FAULT` events would indicate double faults, page faults on invalid addresses, or #GP on bad hypercall arguments — all of which would be silent without the flight recorder.
+- Frame leaks across tab close/reopen cycles (dom0 `TabSession::tab_close` / `tab_open` must reclaim every frame, grant page, VMCB, and virtio ring).
+- Audio glitches under focus churn (the backpressure fix in 22.2 is stress-tested here).
+- VMEXIT storm handling (20 focus cycles × 4 tabs × GPUIRQ/INPUT/NET events = thousands of VMEXITs).
+
+**Gate:** `scripts/gate-36.2.sh` runs under KVM Q35 `-smp 4 -m 2048M` and asserts `HVOS_TORTURE_STRESS_OK` with zero leaked frames and zero `TRACE_FAULT` entries in the trace dump.
