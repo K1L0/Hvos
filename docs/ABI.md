@@ -362,3 +362,46 @@ arg1: u32          // second argument
 - `TRACE_CLIPBOARD = 8`: records `(op, src_dom_id, dst_dom_id, result_code)` for every clipboard operation.
 
 **Dom0 command:** `clipboard-policy-test` — verifies the above policy rules and zero frame leaks. Prints `HVOS_CLIPBOARD_POLICY_OK` on success.
+
+## Batch 37 (card 37.1): Global Clipboard Hotkey Broker (`Ctrl+Shift+C/V/X`) & `dom0> clipboard`
+
+### Hotkey broker (dom0-side, no new hypercall numbers)
+The dom0 compositor `HidBridge` hotkey router drives the existing `Hc::DomClipboardOp` (47) state
+machine from the PS/2 scancode stream (see `crates/virtio-modern/src/input.rs` `Hotkeys`):
+
+- `Ctrl+Shift+C` → `KeyAction::ClipCopy`: latches the focused tab's staged clipboard into the
+  hypervisor global slot. For a real guest it first pulls the guest's `clip_out` buffer
+  (`Hc::DomClipboard` `CLIP_PULL`, vsock port 1235) into dom0 RAM and `CLIP_OP_COPY`s it into the
+  domain's private staging slot; then `CLIP_OP_LATCH` promotes it with `src_zone = trust_zone.abi_zone()`.
+  The status-bar badge updates to `[CLIP: <ZONE> <N>B]` (zone codes 0=`WORK`, 1=`VAULT`, 2=`DISP`,
+  3=`DEV`). Payload bytes never reach an unfocused domain: they only transit dom0 RAM and the
+  hypervisor staging buffers.
+- `Ctrl+Shift+V` → `KeyAction::ClipPaste`: authorizes a single-use paste of the global clipboard
+  into the focused tab via `CLIP_OP_PASTE` with `(max_len | (dst_zone << 40))` in `r10`. The
+  hypervisor enforces the trust-zone ACL and auto-wipes the global buffer on consumption (a second
+  paste without re-latch returns `-ENOENT`). dom0 types the sanitized text into the focused guest
+  and clears the badge.
+- `Ctrl+Shift+X` → `KeyAction::ClipWipe`: immediately zeroes the hypervisor global clipboard and
+  every per-domain staging buffer (`CLIP_OP_WIPE`) and resets the badge.
+
+### `dom0> clipboard status|wipe` (card 37.1)
+- `clipboard status` — reads `CLIP_OP_STATS` (`ClipboardStats`, 48 B) and prints the latched state:
+  `status`, `src_dom`, `zone`, `bytes`, `latches`, `pastes`, `denials`.
+- `clipboard wipe` — issues `CLIP_OP_WIPE` (zeroes global + per-domain staging buffers, resets
+  counters) and clears the badge.
+
+### Guest helper `hvos-clip copy | paste` (card 37.1)
+`/bin/hvos-clip` gains `copy`/`paste` subcommands as aliases of `put`/`get` over the existing
+`virtio-vsock` clipboard channel (host CID 2, port 1235 → per-domain `clip_out`/`clip_in` staging
+buffers). `hvos-clip copy <text>` stages text into `clip_out` (consumed by dom0's
+`Ctrl+Shift+C` → `CLIP_OP_COPY`/`CLIP_OP_LATCH`); `hvos-clip paste` reads the bytes dom0 pushed via
+`CLIP_OP_PASTE` + `CLIP_PUSH`.
+
+### Dom0 command: `vm-clipboard-hotkey-test`
+Drives the hotkey broker end-to-end with three 1 MiB flat domains (`[WORK]`, `[VAULT]`, `[DISP]`)
+through a `TabManager` + `HidBridge` (`Ctrl+2` = `Set-1 0x03` for VAULT focus, `Ctrl+Shift+C`
+= `0x1D 0x2A 0x2E`, `Ctrl+Shift+V` = `0x1D 0x2A 0x2F`, `Ctrl+Shift+X` = `0x1D 0x2A 0x2D`):
+`[WORK]` stages a 25-byte sentinel, `Ctrl+Shift+C` latches it (Work zone), `[DISP]` cannot read it
+(`-EPERM`, and the denial does not consume the buffer), focus switches to `[VAULT]`,
+`Ctrl+Shift+V` delivers the exact sentinel and auto-wipes the global buffer, `Ctrl+Shift+X` zeroes
+the counters, and teardown verifies zero leaked frames. Prints `HVOS_CLIPBOARD_HOTKEY_OK`.

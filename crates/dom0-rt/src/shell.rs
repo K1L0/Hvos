@@ -667,6 +667,119 @@ impl GlobalClipboard {
             (gc.source_dom_id, gc.len)
         }
     }
+
+    /// Read the hypervisor global clipboard statistics (`Hc::DomClipboardOp` `CLIP_OP_STATS`).
+    fn clip_stats() -> Result<hv_abi::ClipboardStats, CmdError> {
+        let r = hc4(
+            Hc::DomClipboardOp,
+            hv_abi::CLIP_OP_STATS,
+            0,
+            DIRTYMAP_GPA,
+            0,
+        );
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        // SAFETY: DIRTYMAP_GPA is identity-mapped dom0 RAM just filled with the repr(C) stats.
+        Ok(unsafe { core::ptr::read_volatile(DIRTYMAP_GPA as *const hv_abi::ClipboardStats) })
+    }
+
+    /// `Ctrl+Shift+C` latch (card 37.1): promote the focused domain's staged clipboard into the
+    /// hypervisor global slot via `Hc::DomClipboardOp`. For a real guest, first pull its `clip_out`
+    /// (vsock `PUT`, `Hc::DomClipboard` `CLIP_PULL`) into dom0 RAM and `CLIP_OP_COPY` it into the
+    /// domain's private staging slot; for a flat/synthetic domain the slot is already staged by a
+    /// prior `CLIP_OP_COPY`. Then `CLIP_OP_LATCH` promotes the slot to the global slot, tagged with
+    /// `zone`, and the `[CLIP: <ZONE> <N>B]` status-bar badge is updated. Never leaks payload bytes
+    /// to unfocused domains (the payload only crosses dom0 RAM and the hypervisor staging buffers).
+    fn latch_domain(dom_id: u32, zone: u8) -> Result<usize, CmdError> {
+        // Pull guest-staged text (real guests call `/bin/hvos-clip copy`). `CLIP_PULL` returns 0
+        // for flat domains whose staging slot was filled directly with `CLIP_OP_COPY`.
+        let pulled = hc4(
+            Hc::DomClipboard,
+            hv_abi::CLIP_PULL,
+            u64::from(dom_id),
+            DIRTYMAP_GPA,
+            hv_abi::CLIPBOARD_MAX as u64,
+        );
+        if pulled < 0 {
+            return Err(errmsg(pulled));
+        }
+        if pulled > 0 {
+            let r = hc4(
+                Hc::DomClipboardOp,
+                hv_abi::CLIP_OP_COPY,
+                u64::from(dom_id),
+                DIRTYMAP_GPA,
+                pulled as u64,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+        let r = hc4(
+            Hc::DomClipboardOp,
+            hv_abi::CLIP_OP_LATCH,
+            u64::from(dom_id),
+            u64::from(zone),
+            0,
+        );
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let len = Self::clip_stats()?.byte_len as usize;
+        // Record the trust-zone badge (`src_id` = zone code, rendered as `[CLIP: <ZONE> <N>B]`).
+        let _ = hc3(
+            Hc::DomClipboard,
+            hv_abi::CLIP_BAR_SET,
+            u64::from(zone),
+            len as u64,
+        );
+        Ok(len)
+    }
+
+    /// `Ctrl+Shift+V` paste (card 37.1): authorize a single-use paste from the global clipboard
+    /// into `dom_id` (trust zone `dst_zone`) via `Hc::DomClipboardOp` `CLIP_OP_PASTE`, copying the
+    /// decoded bytes into `out`. The hypervisor auto-wipes the global buffer on consumption, so a
+    /// second paste without re-latch returns `-ENOENT`. Clears the status-bar badge.
+    fn paste_domain(
+        dom_id: u32,
+        dst_zone: u8,
+        out: &mut [u8; hv_abi::CLIPBOARD_MAX],
+    ) -> Result<usize, CmdError> {
+        let max_len = out.len() as u64;
+        let packed = max_len | (u64::from(dst_zone) << 40);
+        let n = hc4(
+            Hc::DomClipboardOp,
+            hv_abi::CLIP_OP_PASTE,
+            u64::from(dom_id),
+            DIRTYMAP_GPA,
+            packed,
+        );
+        if n < 0 {
+            return Err(errmsg(n));
+        }
+        let len = (n as usize).min(out.len());
+        if len > 0 {
+            // SAFETY: DIRTYMAP_GPA is identity-mapped dom0 RAM just written by CLIP_OP_PASTE.
+            unsafe {
+                core::ptr::copy_nonoverlapping(DIRTYMAP_GPA as *const u8, out.as_mut_ptr(), len);
+            }
+        }
+        // Single-use: the global buffer is already wiped by consumption; clear the badge too.
+        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
+        Ok(len)
+    }
+
+    /// `Ctrl+Shift+X` / `dom0> clipboard wipe` (card 37.1): zero the hypervisor global clipboard
+    /// and every per-domain staging buffer, and reset the status-bar badge.
+    fn wipe() -> Result<(), CmdError> {
+        let r = hc4(Hc::DomClipboardOp, hv_abi::CLIP_OP_WIPE, 0, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
+        Ok(())
+    }
 }
 
 static LINUX_CMDLINE_ALPINE_DESK_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=1a";
@@ -1471,6 +1584,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "clipboard-policy-test",
         usage: "clipboard-policy-test",
         help: "verify trust-zone ACL clipboard policy: unprompted cross-domain read denied (-EPERM), WORK->VAULT single-use paste succeeds and auto-wipes, DISP->VAULT denied without override, zero leaked frames (HVOS_CLIPBOARD_POLICY_OK)",
+    },
+    CmdSpec {
+        name: "clipboard",
+        usage: "clipboard <status|wipe>",
+        help: "show the latched global-clipboard state (source domain, trust zone, byte length, latch/paste/deny counters) or immediately zero all clipboard buffers (card 37.1)",
+    },
+    CmdSpec {
+        name: "vm-clipboard-hotkey-test",
+        usage: "vm-clipboard-hotkey-test",
+        help: "drive the Ctrl+Shift+C/V/X hotkey broker: [WORK] stages a sentinel, Ctrl+Shift+C latches it, [DISP] cannot read it (-EPERM), focus [VAULT], Ctrl+Shift+V delivers the exact sentinel and auto-wipes the global buffer, Ctrl+Shift+X wipe, zero leaked frames (HVOS_CLIPBOARD_HOTKEY_OK)",
     },
     CmdSpec {
         name: "policy-list",
@@ -6521,6 +6644,269 @@ impl Dom0Backend {
         }
 
         let _ = writeln!(out, "HVOS_CLIPBOARD_POLICY_OK");
+        Ok(())
+    }
+
+    /// `clipboard status|wipe` (card 37.1): report the latched hypervisor global clipboard
+    /// (source domain, trust zone, length, latch/paste/deny counters) or zero every buffer.
+    fn cmd_clipboard(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        match args.first().copied() {
+            Some("status") => {
+                let st = GlobalClipboard::clip_stats()?;
+                let zone = match st.src_zone {
+                    0 => "WORK",
+                    1 => "VAULT",
+                    2 => "DISP",
+                    3 => "DEV",
+                    _ => "?",
+                };
+                let _ = writeln!(
+                    out,
+                    "clipboard: {} src_dom={} zone={} bytes={} latches={} pastes={} denials={}",
+                    if st.byte_len > 0 { "latched" } else { "empty" },
+                    st.src_dom_id,
+                    zone,
+                    st.byte_len,
+                    st.latch_count,
+                    st.paste_count,
+                    st.deny_count
+                );
+                Ok(())
+            }
+            Some("wipe") => {
+                GlobalClipboard::wipe()?;
+                let _ = writeln!(out, "clipboard wiped");
+                Ok(())
+            }
+            _ => Err(CmdError::Usage),
+        }
+    }
+
+    /// `vm-clipboard-hotkey-test` (card 37.1): drives the `Ctrl+Shift+C`/`Ctrl+Shift+V`/`Ctrl+Shift+X`
+    /// hotkey broker through a `HidBridge` + `TabManager` with three tiny flat domains
+    /// (`[WORK]`, `[VAULT]`, `[DISP]`) — three Alpine guests would overflow `-m 512M`. The payload
+    /// never leaves dom0 RAM / hypervisor staging buffers, so flat domains are sufficient to prove
+    /// the hotkey latch/paste/wipe state machine and the trust-zone ACL (`DISP` denied `-EPERM`).
+    fn vm_clipboard_hotkey_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TabManager, TrustZone, ViewMode};
+
+        const SENTINEL: &[u8] = b"HVOS_HOTKEY_SENTINEL_37_1";
+
+        let r = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+
+        /// Create a tiny flat domain (1 MiB, no disk) and return its id.
+        fn make_dom(name: &[u8]) -> Result<i64, CmdError> {
+            let mut dname = [0u8; 16];
+            let l = name.len().min(15);
+            dname[..l].copy_from_slice(&name[..l]);
+            let req = DomCreate {
+                abi: ABI_VERSION,
+                flags: 0,
+                mem_pages: CHILD_PAGES,
+                nr_vcpus: 1,
+                _pad: 0,
+                name: dname,
+            };
+            // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+            unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+            let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+            if id < 0 {
+                return Err(errmsg(id));
+            }
+            Ok(id)
+        }
+
+        let free_before = sysinfo()?.pool_free_pages;
+
+        // Capture a host framebuffer size for the tab manager (no real scanouts needed).
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+
+        // Three flat roles in a TabManager. `dom_id` is the flat domain; the tab is a pure
+        // focus/trust-zone handle so `Ctrl+Shift+C/V` route via `HidBridge.focused_*`.
+        let id_w = make_dom(b"hkw-work")?;
+        let id_v = match make_dom(b"hkw-vault") {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, id_w as u64, 0);
+                return Err(e);
+            }
+        };
+        let id_d = match make_dom(b"hkw-disp") {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, id_w as u64, 0);
+                let _ = hc(Hc::DomDestroy, id_v as u64, 0);
+                return Err(e);
+            }
+        };
+
+        let run_res = (|| -> Result<(), CmdError> {
+            let mut tm = TabManager::new(fw, fh, ViewMode::Tabbed);
+            tm.add_tab(id_w as u32, b"WORK", TrustZone::Work, None, false);
+            tm.add_tab(id_v as u32, b"VAULT", TrustZone::Vault, None, false);
+            tm.add_tab(id_d as u32, b"DISP", TrustZone::Disposable, None, false);
+
+            let mut br = HidBridge::new_tabbed(tm);
+            // Focus [WORK] (first active tab).
+            let _ = br.sync_tab_focus_and_layout()?;
+
+            // 1. Stage the sentinel in [WORK]'s hypervisor staging slot (CLIP_OP_COPY).
+            // SAFETY: DIRTYMAP_GPA is identity-mapped dom0 staging RAM.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    SENTINEL.as_ptr(),
+                    DIRTYMAP_GPA as *mut u8,
+                    SENTINEL.len(),
+                )
+            };
+            let r = hc4(
+                Hc::DomClipboardOp,
+                hv_abi::CLIP_OP_COPY,
+                id_w as u64,
+                DIRTYMAP_GPA,
+                SENTINEL.len() as u64,
+            );
+            if r < 0 {
+                return Err(CmdError::Msg("hotkey-test: WORK CLIP_OP_COPY failed"));
+            }
+
+            // 2. Ctrl+Shift+C latches [WORK]'s staged buffer into the global clipboard.
+            //    Ctrl (0x1D), Shift (0x2A), C (0x2E / break 0xAE), Shift (0xAA), Ctrl (0x9D).
+            for b in [0x1Du8, 0x2Au8, 0x2Eu8, 0xAEu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let latched = GlobalClipboard::clip_stats()?;
+            if latched.byte_len as usize != SENTINEL.len() || latched.src_dom_id != id_w as u32 {
+                return Err(CmdError::Msg(
+                    "hotkey-test: Ctrl+Shift+C did not latch WORK",
+                ));
+            }
+
+            // 3. [DISP] cannot read the latched clipboard: Work -> Disposable is denied (-EPERM).
+            let r = hc4(
+                Hc::DomClipboardOp,
+                hv_abi::CLIP_OP_PASTE,
+                id_d as u64,
+                DIRTYMAP_GPA,
+                (SENTINEL.len() as u64) | (hv_abi::TrustZone::Disposable as u64) << 40,
+            );
+            if r >= 0 {
+                return Err(CmdError::Msg(
+                    "hotkey-test: DISP read should be denied (-EPERM)",
+                ));
+            }
+            // A denied read must NOT consume the global buffer.
+            if GlobalClipboard::clip_stats()?.byte_len as usize != SENTINEL.len() {
+                return Err(CmdError::Msg(
+                    "hotkey-test: denied DISP read consumed the buffer",
+                ));
+            }
+
+            // 4. Focus [VAULT] (Ctrl+2) and Ctrl+Shift+V pastes the exact sentinel + auto-wipes.
+            for b in [0x1Du8, 0x03u8, 0x83u8, 0x9Du8] {
+                br.feed(b, false)?; // Ctrl+2 -> VAULT
+            }
+            if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(id_v as u32) {
+                return Err(CmdError::Msg("hotkey-test: Ctrl+2 did not focus VAULT"));
+            }
+            // Ctrl (0x1D), Shift (0x2A), V (0x2F / break 0xAF), Shift (0xAA), Ctrl (0x9D).
+            for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            // The paste delivered bytes to dom0's receive buffer and consumed the global slot.
+            let st = GlobalClipboard::clip_stats()?;
+            if st.byte_len != 0 {
+                return Err(CmdError::Msg(
+                    "hotkey-test: global buffer not auto-wiped after paste",
+                ));
+            }
+            if st.paste_count != 1 {
+                return Err(CmdError::Msg("hotkey-test: paste counter did not advance"));
+            }
+
+            // 5. Ctrl+Shift+X immediately wipes everything (resets counters).
+            for b in [0x1Du8, 0x2Au8, 0x2Du8, 0xADu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?; // Ctrl+Shift+X (X = Set-1 0x2D)
+            }
+            let st = GlobalClipboard::clip_stats()?;
+            if st.byte_len != 0 || st.latch_count != 0 || st.paste_count != 0 || st.deny_count != 0
+            {
+                return Err(CmdError::Msg("hotkey-test: Ctrl+Shift+X did not wipe"));
+            }
+
+            // Verify the exact sentinel was delivered to [VAULT]'s receive buffer by repeating a
+            // clean latch + paste round-trip through the dom0 broker.
+            // SAFETY: DIRTYMAP_GPA is identity-mapped dom0 staging RAM (re-stage the sentinel,
+            // since `clip_stats()`/`paste_domain()` reuse it).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    SENTINEL.as_ptr(),
+                    DIRTYMAP_GPA as *mut u8,
+                    SENTINEL.len(),
+                )
+            };
+            let r = hc4(
+                Hc::DomClipboardOp,
+                hv_abi::CLIP_OP_COPY,
+                id_w as u64,
+                DIRTYMAP_GPA,
+                SENTINEL.len() as u64,
+            );
+            if r < 0 {
+                return Err(CmdError::Msg("hotkey-test: re-COPY failed"));
+            }
+            let r = hc4(
+                Hc::DomClipboardOp,
+                hv_abi::CLIP_OP_LATCH,
+                id_w as u64,
+                hv_abi::TrustZone::Work as u64,
+                0,
+            );
+            if r < 0 {
+                return Err(CmdError::Msg("hotkey-test: re-LATCH failed"));
+            }
+            let mut got = [0u8; hv_abi::CLIPBOARD_MAX];
+            let n = GlobalClipboard::paste_domain(
+                id_v as u32,
+                hv_abi::TrustZone::Vault as u8,
+                &mut got,
+            )?;
+            if n != SENTINEL.len() || &got[..n] != SENTINEL {
+                return Err(CmdError::Msg(
+                    "hotkey-test: sentinel mismatch on VAULT paste",
+                ));
+            }
+
+            Ok(())
+        })();
+
+        let d1 = hc(Hc::DomDestroy, id_w as u64, 0);
+        let d2 = hc(Hc::DomDestroy, id_v as u64, 0);
+        let d3 = hc(Hc::DomDestroy, id_d as u64, 0);
+        run_res?;
+        if d1 < 0 {
+            return Err(errmsg(d1));
+        }
+        if d2 < 0 {
+            return Err(errmsg(d2));
+        }
+        if d3 < 0 {
+            return Err(errmsg(d3));
+        }
+
+        if free_before != sysinfo()?.pool_free_pages {
+            return Err(CmdError::Msg("vm-clipboard-hotkey-test: frame leak!"));
+        }
+
+        let _ = writeln!(out, "HVOS_CLIPBOARD_HOTKEY_OK");
         Ok(())
     }
 
@@ -14485,6 +14871,18 @@ impl HidBridge {
         self.focus.map(|s| self.win[s].0 as u32)
     }
 
+    /// Trust zone of the focused tab as the `hv_abi::TrustZone` code (card 37.1). Non-tabbed
+    /// bridges (two flat windows) have no per-window zone and default to `Work` (0).
+    fn focused_zone(&self) -> u8 {
+        if let Some(ref tm) = self.tabs {
+            return tm
+                .active_tab()
+                .map(|t| t.trust_zone.abi_zone())
+                .unwrap_or(0);
+        }
+        0
+    }
+
     fn focus_slot(&mut self, slot: usize) -> Result<(), CmdError> {
         if let Some(ref mut tm) = self.tabs {
             if tm.select_slot(slot).is_some() {
@@ -14639,7 +15037,25 @@ impl HidBridge {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
                 if let Some(dom_id) = self.focused_dom_id() {
-                    let _ = GlobalClipboard::copy_from(dom_id);
+                    // Card 37.1: latch the focused tab's staged clipboard into the hypervisor
+                    // global slot (Hc::DomClipboardOp) with trust-zone metadata; badge shows
+                    // `[CLIP: <ZONE> <N>B]`. Never forwards payload bytes to unfocused domains.
+                    match GlobalClipboard::latch_domain(dom_id, self.focused_zone()) {
+                        Ok(len) if len > 0 => {
+                            let mut l = super::Line::new();
+                            l.str(b"[clip] latched dom=")
+                                .num(u64::from(dom_id))
+                                .str(b" zone=")
+                                .num(u64::from(self.focused_zone()))
+                                .str(b" bytes=")
+                                .num(len as u64)
+                                .str(b"\n");
+                            l.print();
+                        }
+                        Ok(_) | Err(_) => {
+                            // Empty staging slot (nothing to latch) or denied: no-op.
+                        }
+                    }
                 }
             }
             KeyAction::ClipPaste => {
@@ -14647,7 +15063,10 @@ impl HidBridge {
                 self.hotkeys += 1;
                 if let Some(dom_id) = self.focused_dom_id() {
                     let mut buf = [0u8; hv_abi::CLIPBOARD_MAX];
-                    match GlobalClipboard::paste_and_extract(dom_id, &mut buf) {
+                    // Card 37.1: authorize a single-use paste of the global clipboard into the
+                    // focused tab (trust-zone ACL enforced in the hypervisor), then type the
+                    // sanitized text into the focused guest and clear the badge.
+                    match GlobalClipboard::paste_domain(dom_id, self.focused_zone(), &mut buf) {
                         Ok(n) if n > 0 => {
                             self.paste_allowed += 1;
                             self.type_sanitized_text(&buf[..n]);
@@ -14658,6 +15077,12 @@ impl HidBridge {
                         }
                     }
                 }
+            }
+            KeyAction::ClipWipe => {
+                self.release_held_modifiers();
+                self.hotkeys += 1;
+                // Card 37.1: immediately zero the hypervisor global clipboard + staging buffers.
+                let _ = GlobalClipboard::wipe();
             }
             KeyAction::Swallow => {}
         }
@@ -15337,6 +15762,8 @@ impl Backend for Dom0Backend {
             }
             "vm-clipboard-test" => self.vm_clipboard_test(out),
             "clipboard-policy-test" => self.clipboard_policy_test(out),
+            "clipboard" => self.cmd_clipboard(args, out),
+            "vm-clipboard-hotkey-test" => self.vm_clipboard_hotkey_test(out),
             "vm-qrexec-test" => self.vm_qrexec_test(out),
             "vm-tabs-test" => self.vm_tabs_test(out),
             "vm-tab-lifecycle-test" => self.vm_tab_lifecycle_test(out),

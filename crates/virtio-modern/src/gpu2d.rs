@@ -1138,7 +1138,8 @@ pub fn render_status_bar(fb: &mut HostFb, st: &BarState) -> u32 {
 }
 
 /// Render the top status bar, optionally showing trust-zone labels (`[WORK]` / `[VAULT]`) and a
-/// `[CLIP: dom<id> <len>B]` badge on the right when `dom0`'s global staging clipboard holds data.
+/// `[CLIP: <ZONE> <N>B]` badge on the right when `dom0`'s global staging clipboard holds data
+/// (`src_id` is a trust-zone code `0..=3`; `>= 4` renders as a legacy `dom<id>`).
 pub fn render_status_bar_with_clip(
     fb: &mut HostFb,
     st: &BarState,
@@ -1192,8 +1193,14 @@ pub fn render_status_bar_with_clip(
         && bytes > 0
     {
         let mut l = Line::new();
-        l.s(b"[CLIP: dom");
-        l.num(src_id);
+        l.s(b"[CLIP: ");
+        match trust_zone_label(src_id) {
+            Some(z) => l.s(z),
+            None => {
+                l.s(b"dom");
+                l.num(src_id);
+            }
+        }
         l.s(b" ");
         l.num(bytes);
         l.s(b"B]");
@@ -1204,6 +1211,19 @@ pub fn render_status_bar_with_clip(
         p.outline(x, 3, w, 26, 2, HUD_AMBER);
     }
     p.written
+}
+
+/// Map a clip `src_id` to its trust-zone badge label. `0..=3` are the `hv_abi::TrustZone` codes
+/// (`WORK`/`VAULT`/`DISP`/`DEV`); anything `>= 4` is a legacy raw domain id (returns `None`, so
+/// the caller renders `dom<id>`).
+pub const fn trust_zone_label(src_id: u32) -> Option<&'static [u8]> {
+    match src_id {
+        0 => Some(b"WORK"),
+        1 => Some(b"VAULT"),
+        2 => Some(b"DISP"),
+        3 => Some(b"DEV"),
+        _ => None,
+    }
 }
 
 /// Live right-aligned telemetry HUD state for the Cyber-Druid top bar (card 34.0).
@@ -1330,8 +1350,14 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
         && bytes > 0
     {
         let mut l = Line::new();
-        l.s(b"[CLIP: d");
-        l.num(src_id);
+        l.s(b"[CLIP: ");
+        match trust_zone_label(src_id) {
+            Some(z) => l.s(z),
+            None => {
+                l.s(b"dom");
+                l.num(src_id);
+            }
+        }
         l.s(b" ");
         l.num(bytes);
         l.s(b"B]");

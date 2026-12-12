@@ -274,6 +274,9 @@ pub enum KeyAction {
     ClipCopy,
     /// `Ctrl+Shift+V`: push `dom0` global staging clipboard into focused domain (one-shot).
     ClipPaste,
+    /// `Ctrl+Shift+X`: immediately zero the hypervisor global clipboard and per-domain staging
+    /// buffers (`Hc::DomClipboardOp` `CLIP_OP_WIPE`, card 37.1).
+    ClipWipe,
     /// `Ctrl+1..4`: switch focus to the Nth active tab (1-based: `1..=4`).
     TabSelect(u8),
     /// `Ctrl+Tab`: toggle between `Tabbed` (maximized) and `Split` (side-by-side) view modes.
@@ -319,6 +322,7 @@ impl Hotkeys {
         const KEY_C: u16 = 46;
         const KEY_V: u16 = 47;
         const KEY_N: u16 = 49;
+        const KEY_X: u16 = 45;
         let bit = if ev.code < 128 { 1u128 << ev.code } else { 0 };
         match ev.code {
             KEY_LEFTALT => self.alt = (self.alt & !1) | u8::from(ev.down),
@@ -356,6 +360,7 @@ impl Hotkeys {
             KEY_Q if self.ctrl != 0 && self.shift != 0 && self.alt == 0 => KeyAction::QuitDesktop,
             KEY_C if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipCopy,
             KEY_V if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipPaste,
+            KEY_X if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipWipe,
             _ => return KeyAction::Forward(ev),
         };
         self.swallowed |= bit;

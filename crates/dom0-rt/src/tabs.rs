@@ -132,6 +132,17 @@ impl TrustZone {
             Self::Work | Self::Vault | Self::Dev => TabProfile::Cli,
         }
     }
+
+    /// Map to the `hv_abi::TrustZone` code used by `Hc::DomClipboardOp` (card 37.1). `GuiWork`
+    /// has no dedicated ABI zone and is treated as `Work` (0).
+    pub const fn abi_zone(self) -> u8 {
+        match self {
+            Self::Work | Self::GuiWork => 0,
+            Self::Vault => 1,
+            Self::Disposable => 2,
+            Self::Dev => 3,
+        }
+    }
 }
 
 /// One active tab in the session table.

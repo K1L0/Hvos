@@ -3063,7 +3063,9 @@ int main(int argc, char **argv) {
     a.svm_cid = VMADDR_CID_HOST;
     a.svm_port = 1235;
     if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) return 1;
-    if (strcmp(argv[1], "put") == 0 && argc >= 3) {
+    if ((strcmp(argv[1], "put") == 0 || strcmp(argv[1], "copy") == 0) && argc >= 3) {
+        /* `copy` (card 37.1) is an alias for `put`: stage this domain's clipboard text so
+         * dom0's Hc::DomClipboardOp COPY/LATCH can promote it. */
         char req[4104];
         size_t len = strlen(argv[2]);
         if (len > 4096) len = 4096;
@@ -3073,7 +3075,8 @@ int main(int argc, char **argv) {
         char ack[3];
         if (read_exact(fd, ack, 3) < 0) return 1;
         return memcmp(ack, "OK\n", 3) == 0 ? 0 : 1;
-    } else if (strcmp(argv[1], "get") == 0) {
+    } else if (strcmp(argv[1], "get") == 0 || strcmp(argv[1], "paste") == 0) {
+        /* `paste` (card 37.1) is an alias for `get`: read dom0-pasted bytes back. */
         uint8_t hdr[2];
         char buf[4096];
         if (write(fd, "GET", 3) != 3) return 1;

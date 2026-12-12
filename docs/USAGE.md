@@ -120,9 +120,10 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
   - `Ctrl+N` / `[+ TAB]` click: open the centered Cyber-Druid `[+ TAB]` launcher overlay (`[1] Work`, `[2] Vault`, `[3] Gui`, `[4] Disp`, `[Esc] Cancel`) to spawn a new tab directly from the desktop.
   - `Ctrl+W`: cleanly close the currently focused AppVM tab, flushing dirty NVMe sectors if persistent (or destroying immediately with zero writeback for `[DISP]` tabs) and releasing its `NetSwitch` port and frames.
   - **Mouse click**: clicking inside a pane focuses it and forwards pointer coordinates.
-- **Secure Clipboard (`dom0`-mediated)**:
-  - `Ctrl+Shift+C`: pull the focused domain's staged clipboard (`hvos-clip put`) into `dom0`'s 4 KiB `GlobalClipboard` (enforcing `CAP_CLIPBOARD_OUT` and displaying `[CLIP: dom<id> <len>B]` on the status bar).
-  - `Ctrl+Shift+V`: policy-gated clipboard paste (`qrexec` + `CAP_CLIPBOARD_IN = 0x4`, `[sec-audit]` logged on allow/deny) typing sanitized clipboard text into the focused domain's `HidBridge` keyboard stream with guaranteed Shift release.
+- **Secure Clipboard (`dom0`-brokered)**:
+  - `Ctrl+Shift+C`: latch the focused domain's staged clipboard into the hypervisor global slot (`Hc::DomClipboardOp` `CLIP_OP_COPY` + `CLIP_OP_LATCH`, tagged with its trust zone) and show `[CLIP: <ZONE> <N>B]` on the status bar.
+  - `Ctrl+Shift+V`: authorize a single-use paste from the global clipboard into the focused domain (trust-zone ACL enforced in the hypervisor, auto-wipe on consumption), typing the sanitized text into the focused guest and clearing the badge.
+  - `Ctrl+Shift+X`: immediately zero the hypervisor global clipboard and all per-domain staging buffers (`CLIP_OP_WIPE`).
 - **Detach & Exit Keys**:
   - `Ctrl+Shift+Q` or `Ctrl+Alt+Q`: cleanly flush NVMe dirty sectors, close active tabs, and return from the live graphical desktop back to the `dom0>` shell prompt (never forwarded to guests and never shuts down QEMU).
   - `Ctrl-]`: detach from `vm-linux-live` back to `dom0>`.
@@ -147,6 +148,9 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `sec-cap-test`: revoke `CAP_GRANT_OFFER` on a guest domain, verify `GrantOffer` returns `-EPERM` and emits a `sec-audit` entry, restore `CAP_ALL` and verify `GrantOffer` succeeds (`HVOS_SEC_CAP_OK`).
 - `vm-clipboard-test`: boot Alpine `domA` and `domB`, verify `domB` cannot read `domA`'s clipboard directly, verify `CAP_CLIPBOARD_IN` denial + `sec-audit`, restore capability, paste one-shot via `dom0` `GlobalClipboard`, and tear down cleanly (`HVOS_CLIPBOARD_OK`).
 - `clipboard-policy-test`: create three tiny flat domains `WORK` (`clip-work`), `VAULT` (`clip-vlt`), and `DISP` (`clip-disp`) with `dom0`-staged payloads and drive `Hc::DomClipboardOp` to verify trust-zone ACL clipboard policy: unprompted cross-domain read denied, WORK -> latch -> VAULT single-use paste succeeds and auto-wipes the global buffer (second paste without re-latch returns `-ENOENT`), DISP -> VAULT without override denied (`-EPERM`), DISP -> VAULT with override allowed, STATS and WIPE work, and zero leaked frames (`HVOS_CLIPBOARD_POLICY_OK`).
+- `clipboard status`: print the latched hypervisor global clipboard state (source domain, trust zone, byte length, latch/paste/deny counters) via `Hc::DomClipboardOp` `CLIP_OP_STATS`.
+- `clipboard wipe`: zero the hypervisor global clipboard and every per-domain staging buffer via `Hc::DomClipboardOp` `CLIP_OP_WIPE` and reset the `[CLIP: <ZONE> <N>B]` status-bar badge.
+- `vm-clipboard-hotkey-test`: drive the `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Ctrl+Shift+X` hotkey broker end-to-end with three flat domains (`[WORK]`, `[VAULT]`, `[DISP]`) — `[WORK]` stages a sentinel, `Ctrl+Shift+C` latches it with its trust zone, `[DISP]` cannot read it (`-EPERM`, and the denial does not consume the buffer), focus switches to `[VAULT]`, `Ctrl+Shift+V` delivers the exact sentinel and auto-wipes the global buffer, `Ctrl+Shift+X` zeroes everything, and teardown verifies zero leaked frames (`HVOS_CLIPBOARD_HOTKEY_OK`).
 - `policy-list`: display `qrexec`-style `(src, dst, service) -> allow|deny` policy rules (default-deny).
 - `policy-set <src_dom> <dst_dom|dispvm> <service> <allow|deny>`: add or update a `qrexec` policy rule in `dom0` (use `dispvm` as destination for `hvos.OpenInDispVM`).
 - `vm-copy <src_dom> <dst_dom> <src_path> [dst_path]`: `dom0`-brokered file transfer (`hvos.Filecopy`) over `virtio-vsock` port `1236` enforcing `RpcPolicyTable` + `CAP_FILE_XFER` (`HVOS_VMCOPY_OK`).
