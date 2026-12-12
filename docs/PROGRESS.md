@@ -299,3 +299,11 @@
 | 35.2 | Live hardware diagnostics command (hw-report) | done | gate-35.2 PASS (KVM `-M q35 -smp 2` + NVMe + NIC, 10s, hv-abi + xtask 24/24 PASS) + gate-35.1 PASS; FOCUS_HW_REPORT=13 + 128-byte HwReport (`HW_CPU_{SVM,NPT,NRIPS,INVARIANT_TSC,AVIC}`, `cpuid::svm_caps`, `pci::hw_report` live RAM/ACPI/PCIe/NVMe/NIC telemetry) + `hw-report` in dom0> -> CPU/SVM (`AMD Ryzen 9 7900X`, `svm=1 npt=1 nrips=1 asids=16`), RAM (`422/32768 MiB`), ACPI/PCIe (`mcfg=0xb0000000 bridge=8086:29c0 pci_devs=10`), NVMe (`00:06.0 1b36:0010 safe_ro=1`), NIC (`00:02.0 1af4:1000 virtio-net link=up`), `HVOS_HW_REPORT_OK`, free=108255 before/after | card: docs/cards/35.2.md |
 || 35.3 | Q35 + OVMF UEFI full workstation gate (gate-35.3.sh) | done | gate-35.3 PASS (KVM `-M q35 -smp 4 -m 2048M`, OVMF UEFI USB boot + Q35 hw-report + GUI workstation); USB image boots via OVMF (`/usr/share/OVMF/OVMF_CODE_4M.fd`) on Q35, reaches `dom0>`, ACPI/PCIe ECAM discovered, hw-report runs (`HVOS_HW_REPORT_OK cpus=4`), [GUI]+[VAULT] workstation launches (`HVOS_ALPINE_GUI_WORKSTATION_OK`), zero leaked frames verified | card: docs/cards/35.3.md |
 | 35.4 | docs/HARDWARE.md, docs/BOOK.md Chapter 21 & parallel regression | done | card: docs/cards/35.4.md |
+
+## Batch 36 (`v2.7.0`) — `hv-trace` Flight Recorder & `virtio-snd` / `fbDOOM` Stability
+| Card | Title | Status |
+| :--- | :--- | :--- |
+| 36.0 | Lock-free per-CPU `hv-trace` flight recorder (`crates/kernel/src/trace.rs`, `dom0> hv-trace`) | todo |
+| 36.1 | `virtio-snd` ring backpressure & `fbDOOM` 25s sustained-playback stability fix | todo |
+| 36.2 | Multi-tab torture & rapid focus-churn gate (`vm-torture-test`) | todo |
+| 36.3 | `docs/BOOK.md` Chapter 22, `docs/USAGE.md`/`ABI.md` & `v2.7.0` parallel regression | todo |
