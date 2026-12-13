@@ -737,6 +737,12 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     info1,
                     d.vcpu.view().u64_at(svm_defs::OFF_RIP),
                 );
+                // Dirty-page tracking (card 38.2): a write fault on an NPT page whose RW bit was
+                // cleared by `SnapDirtyArm` marks the page dirty and restores write access, then
+                // re-executes the store.
+                if n.write && crate::snapshot::on_write(hhdm, &*d, n.gpa) {
+                    continue;
+                }
                 if (vlapic::VLAPIC_BASE_GPA..vlapic::VLAPIC_BASE_GPA + vlapic::VLAPIC_PAGE_SIZE)
                     .contains(&n.gpa)
                     && handle_vlapic_mmio(hhdm, d, n.gpa)

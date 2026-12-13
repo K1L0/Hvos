@@ -1929,6 +1929,7 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
     crate::event::cleanup_domain(id);
     crate::clipboard::cleanup_domain_clipboard(id);
     crate::diode::cleanup_domain_diode(id);
+    crate::snapshot::cleanup_dirty_domain(id);
     let victim = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
@@ -1960,6 +1961,7 @@ fn dom_snapshot_op(hhdm: u64, dom: &mut Domain) -> HvResult {
     let status_gpa = dom.vcpu.regs.rdx;
     let buf_gpa = dom.vcpu.regs.rdx;
     let buf_cap = dom.vcpu.regs.r10;
+    let dirty_status_gpa = dom.vcpu.regs.r10;
 
     // Only a privileged caller may snapshot/restore arbitrary domains.
     if !dom.privileged {
@@ -2002,23 +2004,23 @@ fn dom_snapshot_op(hhdm: u64, dom: &mut Domain) -> HvResult {
         Some(hv_abi::SnapshotOp::SnapRestore) => {
             crate::snapshot::restore(hhdm, dom, buf_gpa, buf_cap)
         }
-        // Structured `-ENOSYS` stubs until card 38.2.
-        Some(hv_abi::SnapshotOp::SnapDirtyArm) | Some(hv_abi::SnapshotOp::SnapDirtySync) => {
-            Err(Errno::NoSys)
+        Some(hv_abi::SnapshotOp::SnapDirtyArm) => crate::snapshot::dirty_arm(hhdm, id),
+        Some(hv_abi::SnapshotOp::SnapDirtySync) => {
+            crate::snapshot::dirty_sync(hhdm, dom, id, buf_gpa, dirty_status_gpa)
         }
         None => Err(Errno::Inval),
     };
 
     let res = result;
-    // For the "small" ops (Quiesce/Resume/Dirty*) `rdx` is an optional `SnapshotStatus` staging GPA;
-    // for Capture/Restore `rdx` is the snapshot image buffer GPA (and `r10` its capacity), so a
-    // status write there would clobber the image header — skip it.
+    // For the "small" ops (Quiesce/Resume/DirtyArm) `rdx` is an optional `SnapshotStatus` staging
+    // GPA; for Capture/Restore `rdx` is the snapshot image buffer GPA (and `r10` its capacity);
+    // `SnapDirtySync` writes the dirty bitmap to `rdx` and its own `SnapshotStatus` to `r10`, so a
+    // generic status write here would clobber those buffers — skip it.
     let small_op = matches!(
         snap_op,
         Some(hv_abi::SnapshotOp::SnapQuiesce)
             | Some(hv_abi::SnapshotOp::SnapResume)
             | Some(hv_abi::SnapshotOp::SnapDirtyArm)
-            | Some(hv_abi::SnapshotOp::SnapDirtySync)
     );
     if small_op && status_gpa != 0 {
         let result_code = match &res {

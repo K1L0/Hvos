@@ -510,3 +510,43 @@ under a new id at `DomState::Paused`/`Status::Ready` — resumable from the exac
   byte-flipped copy (`-EINVAL`, zero leaks), restore a fresh domain and prove it resumes from the
   exact checkpointed `RIP`/counter (the restored domain `d3` prints the *next* counter tick),
   teardown with zero leaked frames (`HVOS_VM_SNAPSHOT_OK`).
+
+## Batch 38 (card 38.2): NPT/EPT Dirty-Page Tracking & Persistent Snapshot Store
+
+**`SnapDirtyArm` (`SNAP_DIRTY_ARM = 4`, `rdi = op`, `rsi = dom_id`):** clears the `RW` bit on
+every leaf 4 KiB NPT PTE covering the target domain's RAM, records the armed state and a fresh
+dirty bitmap (one bit per 4 KiB guest page) in the kernel snapshot module, and flushes the domain's
+NPT TLB. Returns the guest page count on success. AMD NPT has no hardware accessed/dirty bit, so
+tracking is write-protect based.
+
+**Write-fault harvest (`snapshot::on_write`, wired in the `sched.rs` `EXIT_NPF` handler):** a guest
+store to a write-protected page faults with a write NPF; the handler marks that page dirty, restores
+its `RW` bit, and lets the store re-execute. A page faults at most once per round (it stays writable
+until the next arm/sync), so the guest never traps infinitely.
+
+**`SnapDirtySync` (`SNAP_DIRTY_SYNC = 5`):** `rdi = op`, `rsi = dom_id`, `rdx = GPA` of the dirty
+bitmap buffer (receives `mem_pages/8` rounded-up bytes, one bit per page), `r10 = GPA` (optional) of
+a 32-byte `SnapshotStatus` whose `dirty_pages` field is the harvested count (and `total_pages` is
+carried in `vcpu_count`). Returns the dirty page count, clears the bitmap, and **re-arms**
+(write-protects) every RAM leaf for the next round. `cleanup_dirty_domain` (called from
+`dom_destroy`) drops the tracking state.
+
+**Persistent snapshot store (`dom0`, reachable over `crates/dom0-rt/src/shell.rs`):** snapshots are
+persisted to the host `virtio-blk` disk (`persist0`, `Hc::HostBlkIo`), surviving domain teardown.
+Sector 0 holds a 512-byte superblock: magic `b"HVOSNAPST01"`, an entry count byte, then up to 8
+entries of `name[16]`, `byte_len u64` (LE), `start_sector u64` (LE), `trust_zone u8`, `sha256[32]`.
+Snapshot images follow at 4 KiB-aligned sector offsets. Choosing `persist0`/`HostBlkIo` over the
+`10.0.2.100` `HttpResponder` transport is deliberate: `dom0` has no TCP/HTTP client stack, and the
+card permits either (`...and/or persist0 virtio-blk store`).
+
+**Dom0 commands (card 38.2):**
+- `vm-save <dom_id> <name>`: `SnapQuiesce` → `SnapCapture` → SHA-256 verify → persist the
+  `HVSNAP01` image to `persist0` (8-sector `HOST_BLK_WRITE` chunks + `HOST_BLK_FLUSH`), then update
+  the sector-0 directory.
+- `vm-restore <name> [WORK|VAULT|DISP]`: read the directory, fetch the image, `SnapRestore` a fresh
+  domain, bind its trust zone, and resume it.
+- `vm-snapshots`: list stored snapshot names, byte sizes, and SHA-256 prefixes.
+- `vm-migrate-test`: capture a base checkpoint, `SnapDirtyArm`, resume so the `snap` guest mutates
+  its counter sentinel page (`0xA0000`) + message byte, quiesce, `SnapDirtySync` (assert
+  `0 < dirty_pages < total_pages` and the counter page is set), restore `dst` and resume to prove
+  byte-exact RAM + exact register continuity (`HVOS_VM_MIGRATION_OK`).

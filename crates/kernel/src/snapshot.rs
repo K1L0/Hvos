@@ -19,7 +19,21 @@
 use hv_abi::{Errno, HvResult};
 
 use crate::domain::{Domain, Status, TABLE, VcpuState};
-use crate::mem3::HhdmMem;
+use crate::mem3::{HhdmMem, HostTables};
+
+/// Per-domain NPT write-protect dirty-page state (card 38.2). Keyed by domain id; a domain's
+/// entry is armed by `dirty_arm` and torn down by `cleanup_dirty_domain` (called from
+/// `dom_destroy`). The bitmap is one bit per 4 KiB guest page (`total_pages` bits).
+struct DirtyTrack {
+    armed: bool,
+    /// One bit per guest RAM page, `bit p` = page `p` was written since the last arm/sync.
+    bitmap: alloc::vec::Vec<u64>,
+}
+
+/// Global dirty-tracking table. Domains are capped small (a 1 MiB test domain = 256 pages, one
+/// 8-byte word spans 256 bits), so the bitmap is a handful of words.
+static DIRTY: crate::smp::IrqSpinLock<alloc::vec::Vec<(u32, DirtyTrack)>> =
+    crate::smp::IrqSpinLock::new(alloc::vec::Vec::new());
 
 /// Serially copy every mapped 4 KiB guest page of `d` into `img`, starting at `mem_offset`, in
 /// deterministic GPA order. Callers guarantee `img` has room for `d.mem_pages()` pages after
@@ -373,4 +387,232 @@ pub fn restore(hhdm: u64, caller: &Domain, buf_gpa: u64, buf_cap: u64) -> HvResu
     }
 
     Ok(new_id as u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// NPT/EPT dirty-page tracking (card 38.2).
+//
+// AMD NPT has no hardware accessed/dirty bit, so dirty tracking is write-protect based: `dirty_arm`
+// clears the `RW` bit on every leaf 4 KiB PTE covering the domain's RAM. A guest store then faults
+// with a write NPF; the fault handler (`on_write`) marks that page dirty, restores the `RW` bit,
+// and lets the store re-execute. One round therefore faults at most once per written page (no
+// infinite trap): the page stays writable until the *next* `dirty_arm` / `dirty_sync` re-arms it.
+//
+// The migrated/captured test domains are 1024 KiB, which `map_range(.., Size2M)` maps as 256 x
+// 4 KiB leaves (a 2 MiB leaf would overrun the 1 MiB extent), so dirty tracking operates directly
+// on the natural 4 KiB PT leaf entries — no large-page splitting is required for the supported path.
+// ---------------------------------------------------------------------------------------------
+
+/// Iterate the domain's NPT 4 KiB leaf PTEs covering its RAM, invoking `f(gpa, &mut pte)` for each.
+/// Returns the leaf count on success. Fails if any RAM leaf is a large (2 MiB) page (unsupported).
+fn for_each_ram_leaf<F: FnMut(u64, &mut u64)>(
+    hhdm: u64,
+    d: &Domain,
+    mut f: F,
+) -> Result<u64, Errno> {
+    use npt::{ADDR_MASK, LARGE, P};
+    let mut mem = HostTables { hhdm };
+    let mem_pages = d.mem_pages();
+    let mut count = 0u64;
+    for page in 0..mem_pages {
+        let gpa = page * 4096;
+        // Walk PML4 -> PDPT -> PD -> PT to the 4 KiB leaf.
+        let mut table = d.npt.root();
+        for level in (2..=4).rev() {
+            let idx = ((gpa >> (12 + 9 * (level - 1))) & 0x1ff) as usize;
+            let entry = npt::TableMem::table(&mut mem, table)[idx];
+            if entry & P == 0 {
+                return Err(Errno::Fault);
+            }
+            if level <= 3 && entry & LARGE != 0 {
+                return Err(Errno::Busy); // 2 MiB leaf: unsupported for dirty tracking
+            }
+            table = entry & ADDR_MASK;
+        }
+        let pt = npt::TableMem::table(&mut mem, table);
+        let idx = ((gpa >> 12) & 0x1ff) as usize;
+        if pt[idx] & P == 0 {
+            return Err(Errno::Fault);
+        }
+        f(gpa, &mut pt[idx]);
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Flush the domain's NPT TLB (write through the VMCB TLB_CTL field, as `grant.rs` does).
+fn flush_tlb(d: &Domain) {
+    d.vcpu.view().set_u32(svm_defs::OFF_TLB_CTL, 1);
+}
+
+/// `SnapDirtyArm` (card 38.2): clear the `RW` bit on every 4 KiB leaf covering the domain's RAM and
+/// record the armed state + a fresh bitmap. Emits `TRACE_SNAPSHOT` (via the caller dispatcher).
+pub fn dirty_arm(hhdm: u64, dom_id: u32) -> Result<u64, Errno> {
+    use npt::RW;
+    let total_pages = {
+        let mut t = TABLE.lock();
+        let d = t
+            .doms
+            .iter_mut()
+            .find(|d| d.id == dom_id)
+            .ok_or(Errno::NoEnt)?;
+        if d.status != Status::Ready {
+            return Err(Errno::Busy);
+        }
+        for_each_ram_leaf(hhdm, d, |_gpa, pte| {
+            *pte &= !RW;
+        })?;
+        flush_tlb(d);
+        d.mem_pages()
+    };
+    let words = total_pages.div_ceil(64) as usize;
+    let bm = alloc::vec![0u64; words];
+    let mut dirty = DIRTY.lock();
+    dirty.retain(|(id, _)| *id != dom_id);
+    dirty.push((
+        dom_id,
+        DirtyTrack {
+            armed: true,
+            bitmap: bm,
+        },
+    ));
+    Ok(total_pages)
+}
+
+/// Mark `gpa` (a 4 KiB-aligned write-fault address within the domain's RAM) as dirty and restore
+/// its write permission so the guest store may re-execute without trapping again this round.
+pub fn on_write(hhdm: u64, d: &Domain, gpa: u64) -> bool {
+    use npt::RW;
+    let page = (gpa / 4096) as usize;
+    let mut dirty = DIRTY.lock();
+    let Some(entry) = dirty.iter_mut().find(|(id, _)| *id == d.id) else {
+        return false;
+    };
+    if !entry.1.armed {
+        return false;
+    }
+    // Record the dirty bit, then restore write access on the leaf PTE so the store completes.
+    let word = page / 64;
+    if word < entry.1.bitmap.len() {
+        entry.1.bitmap[word] |= 1u64 << (page % 64);
+    }
+    drop(dirty);
+    // Restore the RW bit (the page must still be read-only at fault time; a concurrent restore is
+    // harmless — we just re-set it).
+    let _ = for_each_ram_leaf(hhdm, d, |g, pte| {
+        if g == gpa & !0xFFF {
+            *pte |= RW;
+        }
+    });
+    flush_tlb(d);
+    true
+}
+
+/// `SnapDirtySync` (card 38.2): harvest the dirty bitmap, write it (one bit per page) plus a
+/// `SnapshotStatus` to dom0 RAM, then re-arm (write-protect) for the next round. `out_bitmap_gpa`
+/// receives `mem_pages/8` (rounded up) bytes; `out_status_gpa` (optional) receives the status.
+pub fn dirty_sync(
+    hhdm: u64,
+    caller: &Domain,
+    dom_id: u32,
+    out_bitmap_gpa: u64,
+    out_status_gpa: u64,
+) -> Result<u64, Errno> {
+    use npt::RW;
+    // Harvest under the dirty lock, then re-arm.
+    let total_pages = {
+        let mut t = TABLE.lock();
+        let d = t
+            .doms
+            .iter_mut()
+            .find(|d| d.id == dom_id)
+            .ok_or(Errno::NoEnt)?;
+        if d.status != Status::Ready {
+            return Err(Errno::Busy);
+        }
+        d.mem_pages()
+    };
+    let byte_len = total_pages.div_ceil(8) as usize;
+    let mut bitmap_bytes = alloc::vec![0u8; byte_len];
+    let dirty_pages = {
+        let mut dirty = DIRTY.lock();
+        let Some(entry) = dirty.iter_mut().find(|(id, _)| *id == dom_id) else {
+            return Err(Errno::NoSys); // never armed
+        };
+        let mut n = 0u32;
+        for p in 0..total_pages as usize {
+            let word = p / 64;
+            let bit = word < entry.1.bitmap.len() && entry.1.bitmap[word] & (1u64 << (p % 64)) != 0;
+            if bit {
+                bitmap_bytes[p / 8] |= 1 << (p % 8);
+                n += 1;
+            }
+        }
+        n
+    };
+    // Re-arm for the next round (write-protect every RAM leaf and zero the bitmap).
+    {
+        let mut t = TABLE.lock();
+        let d = t
+            .doms
+            .iter_mut()
+            .find(|d| d.id == dom_id)
+            .ok_or(Errno::NoEnt)?;
+        for_each_ram_leaf(hhdm, d, |_gpa, pte| {
+            *pte &= !RW;
+        })?;
+        flush_tlb(d);
+    }
+    {
+        let mut dirty = DIRTY.lock();
+        if let Some((_, entry)) = dirty.iter_mut().find(|(id, _)| *id == dom_id) {
+            entry.armed = true;
+            entry.bitmap.iter_mut().for_each(|w| *w = 0);
+        }
+    }
+    // Write the bitmap + status to dom0.
+    let is_empty = !caller
+        .extents
+        .covers(out_bitmap_gpa, bitmap_bytes.len() as u64);
+    if out_bitmap_gpa != 0 && !is_empty {
+        gmem::copy_to_guest(
+            &caller.extents,
+            &mut HhdmMem { hhdm },
+            out_bitmap_gpa,
+            &bitmap_bytes,
+        )
+        .map_err(|_| Errno::Fault)?;
+    }
+    if out_status_gpa != 0 {
+        let status = hv_abi::SnapshotStatus {
+            result: 0,
+            op: hv_abi::SNAP_DIRTY_SYNC as u32,
+            dom_id,
+            _pad: 0,
+            total_bytes: byte_len as u64,
+            vcpu_count: total_pages.div_ceil(8) as u32,
+            dirty_pages,
+            _pad2: [0u8; 8],
+        };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&status as *const hv_abi::SnapshotStatus).cast::<u8>(),
+                core::mem::size_of::<hv_abi::SnapshotStatus>(),
+            )
+        };
+        gmem::copy_to_guest(
+            &caller.extents,
+            &mut HhdmMem { hhdm },
+            out_status_gpa,
+            bytes,
+        )
+        .map_err(|_| Errno::Fault)?;
+    }
+    Ok(dirty_pages as u64)
+}
+
+/// Drop all dirty-tracking state for a domain being destroyed (called from `dom_destroy`).
+pub fn cleanup_dirty_domain(dom_id: u32) {
+    let mut dirty = DIRTY.lock();
+    dirty.retain(|(id, _)| *id != dom_id);
 }
