@@ -503,6 +503,18 @@ pub const PKG_VERSION_MAX: usize = 16;
 /// Largest package payload (`Hc::DomPkgOp` `Register`/`Verify`) the registry accepts.
 pub const PKG_PAYLOAD_MAX: usize = 262_144;
 
+/// Payload format code for a byte-exact (already-archive/raw) payload (`card 40.0`).
+pub const PKG_FMT_RAW: u32 = 0;
+/// Payload format code for a `.tar.gz` overlay archive (`card 40.0`).
+pub const PKG_FMT_TAR_GZ: u32 = 1;
+/// Payload format code for an Alpine `.apk` bundle (`card 40.0`).
+pub const PKG_FMT_APK: u32 = 2;
+/// Bit mask covering the payload-format code (`PkgHeader.flags` bits `0..=3`, `card 40.0`).
+pub const PKG_FMT_MASK: u32 = 0xF;
+/// Request that the guest unpack agent run the package's post-install hook (`PkgHeader.flags`
+/// bit `4`, `card 40.0`).
+pub const PKG_FLAG_RUN_HOOK: u32 = 1 << 4;
+
 /// Trust-zone bit for packages usable by `[WORK]` domains.
 pub const PKG_ZONE_WORK: u32 = 1 << 0;
 /// Trust-zone bit for packages usable by `[VAULT]` domains.
@@ -535,7 +547,7 @@ pub struct PkgHeader {
     pub magic: [u8; 8],
     /// Manifest format version (`PKG_VERSION`).
     pub version: u32,
-    /// Package flags (reserved, 0).
+    /// Package flags (`PKG_FMT_*` in bits `0..=3`, `PKG_FLAG_RUN_HOOK` in bit `4`).
     pub flags: u32,
     /// Bitmask of trust zones allowed to load the package (`PKG_ZONE_*`).
     pub allowed_zones_mask: u32,
@@ -589,6 +601,17 @@ impl PkgHeader {
     /// `payload` is exactly `payload_len` bytes and its SHA-256 equals `sha256`.
     pub fn sha256_matches(&self, payload: &[u8]) -> bool {
         payload.len() == self.payload_len as usize && sha256(payload) == self.sha256
+    }
+
+    /// The payload-format code carried in `flags` bits `0..=3` (`PKG_FMT_RAW`, `PKG_FMT_TAR_GZ`
+    /// or `PKG_FMT_APK`).
+    pub fn pkg_format(&self) -> u32 {
+        self.flags & PKG_FMT_MASK
+    }
+
+    /// Whether `PKG_FLAG_RUN_HOOK` (run the post-install hook) is set in `flags`.
+    pub fn has_run_hook(&self) -> bool {
+        self.flags & PKG_FLAG_RUN_HOOK != 0
     }
 
     /// Full structural validation: magic/version, non-empty valid zone mask, bounded payload
@@ -2037,6 +2060,38 @@ mod linux_abi_tests {
         let round = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<PkgHeader>()) };
         assert_eq!(round, hdr);
         assert!(round.validate(payload));
+    }
+
+    #[test]
+    fn pkg_format_and_hook_flags() {
+        // Format codes and the hook flag occupy disjoint bit ranges.
+        assert_eq!(PKG_FMT_RAW, 0);
+        assert_eq!(PKG_FMT_TAR_GZ, 1);
+        assert_eq!(PKG_FMT_APK, 2);
+        assert_eq!(PKG_FMT_MASK, 0xF);
+        assert_eq!(PKG_FLAG_RUN_HOOK, 1 << 4);
+
+        // Default header has no format bit or hook flag set.
+        let mut hdr = PkgHeader::default();
+        assert_eq!(hdr.pkg_format(), PKG_FMT_RAW);
+        assert!(!hdr.has_run_hook());
+
+        // Setting format bits is read back through `pkg_format()`; the hook flag does not leak
+        // into the format field and vice-versa.
+        hdr.flags = PKG_FMT_APK;
+        assert_eq!(hdr.pkg_format(), PKG_FMT_APK);
+        assert!(!hdr.has_run_hook());
+        assert_eq!(hdr.flags & PKG_FLAG_RUN_HOOK, 0);
+
+        hdr.flags = PKG_FMT_TAR_GZ | PKG_FLAG_RUN_HOOK;
+        assert_eq!(hdr.pkg_format(), PKG_FMT_TAR_GZ);
+        assert!(hdr.has_run_hook());
+
+        // An unknown format code (3..=15) is still faithfully reported and does not set the hook.
+        hdr.flags = 0xB;
+        assert_eq!(hdr.pkg_format(), 0xB);
+        assert!(!hdr.has_run_hook());
+        assert_eq!(hdr.flags & PKG_FMT_MASK, 0xB);
     }
 }
 

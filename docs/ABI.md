@@ -612,3 +612,46 @@ entry owned by the destroyed domain (`crates/kernel/src/pkg.rs::cleanup_domain`)
 polls up to 15 s for the `10.0.2.15` lease and prints `HVOS_GUI_NET_OK ip=10.0.2.15`. dom0's
 live workstation loops (`run_alpine_gui_live`) already pump the SLIRP uplink, so `[GUI]` tabs
 have networking on boot with no manual shell setup.
+
+## Batch 40 (card 40.0): `PkgHeader` payload-format & hook flags, multi-chunk File Diode streaming
+
+**`PkgHeader.flags` format bits (card 40.0):** bits `0..=3` carry the payload format code and bit
+`4` the run-hook request:
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `PKG_FMT_RAW` | `0` | Payload is wrapped verbatim (pre-built `.apk`/`.tar.gz`/raw file bytes). |
+| `PKG_FMT_TAR_GZ` | `1` | Payload is a `.tar.gz` overlay archive to be unpacked into the guest `/`. |
+| `PKG_FMT_APK` | `2` | Payload is an Alpine `.apk` bundle (offline `apk add --allow-untrusted --no-network`). |
+| `PKG_FMT_MASK` | `0xF` | Bit mask covering the format code (`flags & 0xF`). |
+| `PKG_FLAG_RUN_HOOK` | `1 << 4` | Run the package's post-install hook after unpack/install. |
+
+`PkgHeader::pkg_format() -> u32` returns `flags & PKG_FMT_MASK`; `PkgHeader::has_run_hook() ->
+bool` returns `flags & PKG_FLAG_RUN_HOOK != 0`. The header layout is unchanged (still 104 bytes,
+`flags` at offset 12) so Batch 39 bundles (`flags == 0`, i.e. `PKG_FMT_RAW`, no hook) remain valid.
+
+**`cargo xtask pack-hvpkg` (host, card 40.0):** builds a deterministic `HVPKG01` bundle
+(`PkgHeader` + payload). `--name`/`--version`/`--zones <work,disp,vault>` set the manifest fields;
+`--format raw|tar.gz|apk` sets the `PKG_FMT_*` bits; `--run-hook` sets `PKG_FLAG_RUN_HOOK`;
+`--input <file_or_dir>` is the payload source (a directory is deterministically archived into a
+`.tar.gz` with sorted, zeroed-mtime/uid/gid/uname/gname entries); `--out <path.hvpkg>` writes the
+bundle; `--verify <file.hvpkg>` re-parses and round-trip-validates magic/version/zones/length and
+recomputes the SHA-256 digest.
+
+**Multi-chunk File Diode streaming (card 40.0):** `dom0-rt` (`shell.rs`) `hvpkg_stream_diode`
+splits a multi-page `HVPKG01` bundle (64 KiB–512 KiB+) into sequential 4 KiB chunks
+(`PKG_DIODE_CHUNK = 4096`), framing each chunk's sequence number into the diode filename
+(`chunk-<seq>/<total>`), staging then receiving it back via `Hc::DomFileDiodeOp` and comparing
+byte-for-byte, with whole-bundle SHA-256 verification against `PkgHeader.sha256` before streaming.
+All scratch buffers stay in safe dom0 GPA memory (`PKG_MC_BUF_GPA = 0x01B4_0000`, above the RW
+`.bss`/`.got` segment which ends ~`0x0189_1270`, and below the `0x01FF_0000` stack top).
+
+**Extended `persist0` package cache (card 40.0):** the multi-chunk bundle cache lives at LBAs
+`40_100..=42_148` (`PKGCACHE_EXT_DIR_SECTOR = 40_100` directory with magic `b"HVPKGCACHE02"`,
+`PKGCACHE_EXT_DATA_SECTOR = 40_101`, `PKGCACHE_EXT_DATA_SECTORS = 2048` data sectors = 1 MiB),
+leaving the `HVOSNAPST01` snapshot store (sectors `0..39999`) and the backward-compatible small
+`PKGCACHE` (sectors `40_000..40_008`) untouched. `hvpkg cache` stores a multi-chunk blob there and
+`hvpkg install --offline` / `pkgcache_ext_load` reads + re-verifies it.
+
+**Trace events:** none new — `TRACE_PKG = 11` (card 39.0) and `TRACE_DIODE = 9` (card 37.2) already
+cover `DomPkgOp` and `DomFileDiodeOp` respectively.

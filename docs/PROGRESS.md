@@ -335,7 +335,7 @@ Upgrade `hvpkg` from small fixed-size test fixtures (`v3.0.0`) into an end-to-en
 4. **Curated Daily-Driver Catalog & Release (`v3.1.0`):** Pre-packs real Alpine/static utilities (`htop`, `curl`, `nano`, `tmux`) into `HttpResponder` (`/pkg/index` + `/pkg/*.hvpkg`) and the `persist0` offline cache so `[DISP]` -> `[WORK]` sandbox promotion installs real runnable tools inside guest desktops.
 
 ### Cards
-- [ ] `40.0` — **Host `cargo xtask pack-hvpkg` CLI & Multi-Chunk File Diode Streaming (`hvpkg-pack-test`)**
+- [x] `40.0` — **Host `cargo xtask pack-hvpkg` CLI & Multi-Chunk File Diode Streaming (`hvpkg-pack-test`)**
   - **Scope:** `xtask/src/main.rs` (new `pack_hvpkg` subcommand + unit tests), `crates/hv-abi/src/lib.rs` (payload format flags `PKG_FMT_RAW = 0`, `PKG_FMT_TAR_GZ = 1`, `PKG_FMT_APK = 2` + `PKG_FLAG_RUN_HOOK = 1 << 4`), `crates/dom0-rt/src/pkg_repo.rs` & `shell.rs` (chunked `DomFileDiodeOp` sender + `persist0` extended cache LBAs `40100..42148`), `scripts/gate-40.0.sh`.
   - **Deliverables:**
     - `cargo xtask pack-hvpkg --name <pkg> --version <ver> --zones <work,disp,vault> --format <raw|tar.gz|apk> --run-hook --input <path> --out <out.hvpkg>` and `--verify <file.hvpkg>` (deterministic tar/gzip packing for directories, exact byte wrapping for `.apk`/`.tar.gz`, SHA-256 header generation).

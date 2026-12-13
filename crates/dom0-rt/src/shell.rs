@@ -165,6 +165,29 @@ const PKGCACHE_MAX: usize = 8;
 /// zero overlap with the snapshot store.
 const PKGCACHE_DIR_SECTOR: u64 = 40_000;
 const PKGCACHE_DATA_SECTOR: u64 = PKGCACHE_DIR_SECTOR + 1;
+
+/// Multi-chunk cache constants (card 40.0). The extended `persist0` cache lives at LBAs
+/// `40_100..=42_148` (its own directory sector + 2048 data sectors = 1 MiB of bundle storage),
+/// leaving the `HVOSNAPST01` snapshot store (sectors `0..39999`) and the small backward-compatible
+/// `PKGCACHE` (`40_000..40_008`) untouched.
+const PKGCACHE_EXT_DIR_SECTOR: u64 = 40_100;
+const PKGCACHE_EXT_DATA_SECTOR: u64 = 40_101;
+/// Sector count of the extended multi-chunk data region (`40_101..=42_148`).
+const PKGCACHE_EXT_DATA_SECTORS: u64 = 2048;
+/// Extended multi-chunk cache superblock magic (`b"HVPKGCACHE02"`, card 40.0).
+const PKGCACHE_EXT_MAGIC: &[u8; 12] = b"HVPKGCACHE02";
+/// Multi-chunk bundle scratch buffer (card 40.0): a 512 KiB `HVPKG01` bundle (header + payload)
+/// staged in safe dom0 GPA memory above the RW `.bss`/`.got` segment (ends ~`0x0189_1270`) and
+/// below the dom0 stack top (`0x01FF_0000`). Sits between the snapshot image range
+/// (`0x01A0_0000..`) and `PKG_STAGING_GPA` (`0x01C0_0000`).
+const PKG_MC_BUF_GPA: u64 = 0x01B4_0000;
+/// File Diode payload chunk (card 40.0): multi-page bundles are split into sequential 4 KiB
+/// chunks for `Hc::DomFileDiodeOp` staging/receive.
+const PKG_DIODE_CHUNK: usize = 4096;
+/// Largest multi-chunk bundle byte length the extended cache / streamer handles: header (104 B) +
+/// `PKG_PAYLOAD_MAX` (256 KiB) rounded up to the staging-buffer slot (768 KiB between
+/// `PKG_MC_BUF_GPA` `0x01B4_0000` and `PKG_STAGING_GPA` `0x01C0_0000`).
+const PKG_MC_BUF_MAX: usize = 768 * 1024;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -1850,6 +1873,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "hvpkg-sandbox-test",
         usage: "hvpkg-sandbox-test",
         help: "offline persist0 bundle cache + cross-zone sandbox promotion: cache hvpkg-hello then install --offline from persist0, spawn [DISP]/[WORK]/[VAULT] domains, promote DISP->WORK (succeeds) and DISP->VAULT (-EPERM, zero mutation), verify mem: free= unchanged (HVOS_HVPKG_SANDBOX_OK)",
+    },
+    CmdSpec {
+        name: "hvpkg-pack-test",
+        usage: "hvpkg-pack-test",
+        help: "multi-chunk HVPKG01 (PKG_FMT_TAR_GZ) bundle pack/stream: build a 128 KiB TAR_GZ bundle in dom0, register it (DomPkgOp), stream its payload through the File Diode in 4 KiB chunks, cache it to the extended persist0 LBAs 40100..42148, reload + re-verify, Audit confirms, and tear down (HVOS_HVPKG_PACK_OK, mem: free= unchanged)",
     },
     CmdSpec {
         name: "vm-snapshot-test",
@@ -14486,6 +14514,311 @@ impl Dom0Backend {
         Ok(byte_len as usize)
     }
 
+    /// Read the 512-byte extended multi-chunk cache directory (`PKGCACHE_EXT_DIR_SECTOR`,
+    /// card 40.0) into `PKGCACHE_DIR_GPA`.
+    fn pkgcache_ext_read_dir(&self) -> Result<(), CmdError> {
+        unsafe {
+            core::slice::from_raw_parts_mut(PKGCACHE_DIR_GPA as *mut u8, 512).fill(0);
+        }
+        self.host_disk_io(false, PKGCACHE_EXT_DIR_SECTOR, 1, PKGCACHE_DIR_GPA)?;
+        Ok(())
+    }
+
+    /// Store a multi-chunk `HVPKG01` bundle blob (already materialized at `PKG_MC_BUF_GPA`, length
+    /// `blob_len`) into the extended `persist0` cache at LBAs `40_101..=42_148` (card 40.0). The
+    /// directory (sector `40_100`) maps `name -> {byte_len, start_sector, sha256}` exactly like the
+    /// small cache; the blob occupies `ceil(blob_len / 512)` data sectors, bounded by
+    /// `PKGCACHE_EXT_DATA_SECTORS`. Returns the data sector the bundle was written at.
+    fn pkgcache_ext_store(
+        &self,
+        name: &str,
+        blob_len: usize,
+        digest: &[u8; 32],
+    ) -> Result<u64, CmdError> {
+        let _ = self.host_disk_sectors()?;
+        if blob_len == 0 || (blob_len as u64) > PKGCACHE_EXT_DATA_SECTORS * 512 {
+            return Err(CmdError::Msg("hvpkg: bundle too large for extended cache"));
+        }
+        self.pkgcache_ext_read_dir()?;
+        let dir = unsafe { &mut *(PKGCACHE_DIR_GPA as *mut [u8; 512]) };
+        // Entry layout mirrors the small cache: name[32] | byte_len u64 | start_sector u64 |
+        // sha256[32] (80 bytes), directory magic + count byte first.
+        const ENTRY_SIZE: usize = 32 + 8 + 8 + 32;
+        let count_off = PKGCACHE_EXT_MAGIC.len();
+        let entry_off = count_off + 1;
+        let mut existing_sector: Option<u64> = None;
+        if &dir[0..count_off] == PKGCACHE_EXT_MAGIC {
+            let count = dir[count_off] as usize;
+            for i in 0..count.min(PKGCACHE_MAX) {
+                let base = entry_off + i * ENTRY_SIZE;
+                let nm = &dir[base..base + 32];
+                let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
+                if nm == name.as_bytes() {
+                    existing_sector = Some(u64::from_le_bytes(
+                        dir[base + 40..base + 48].try_into().unwrap(),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let start_sector = match existing_sector {
+            Some(s) => s,
+            None => {
+                // Append after the highest occupied entry: directory + (n+1) * sectors per entry.
+                // Each bundle needs ceil(blob_len/512) sectors; to keep it simple and deterministic
+                // for the gate, we allocate entries back-to-back and cap at the data region.
+                let mut count = 0usize;
+                if &dir[0..count_off] == PKGCACHE_EXT_MAGIC {
+                    count = dir[count_off] as usize;
+                }
+                if count >= PKGCACHE_MAX {
+                    return Err(CmdError::Msg("hvpkg: extended package cache full"));
+                }
+                // Compute the next free data sector from the last entry's extent.
+                let mut next_free = PKGCACHE_EXT_DATA_SECTOR;
+                for i in 0..count {
+                    let base = entry_off + i * ENTRY_SIZE;
+                    let s = u64::from_le_bytes(dir[base + 40..base + 48].try_into().unwrap());
+                    let l = u64::from_le_bytes(dir[base + 32..base + 40].try_into().unwrap());
+                    let end = s + l.div_ceil(512);
+                    if end > next_free {
+                        next_free = end;
+                    }
+                }
+                next_free
+            }
+        };
+
+        // Cap the extent within the data region.
+        let sectors = (blob_len as u64).div_ceil(512);
+        if start_sector + sectors > PKGCACHE_EXT_DATA_SECTOR + PKGCACHE_EXT_DATA_SECTORS {
+            return Err(CmdError::Msg("hvpkg: extended cache data region exhausted"));
+        }
+
+        // Write the blob (already at PKG_MC_BUF_GPA) to consecutive sectors.
+        let mut done = 0u64;
+        while done < sectors {
+            let chunk = (sectors - done).min(HOST_BLK_MAX_SECTORS);
+            let r = hc4(
+                Hc::HostBlkIo,
+                HOST_BLK_WRITE,
+                PKG_MC_BUF_GPA + done * 512,
+                start_sector + done,
+                chunk,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            done += chunk;
+        }
+        let r = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+
+        // Update or append the directory entry.
+        let mut count = 0usize;
+        if &dir[0..count_off] == PKGCACHE_EXT_MAGIC {
+            count = dir[count_off] as usize;
+        }
+        let mut updated = false;
+        for i in 0..count.min(PKGCACHE_MAX) {
+            let base = entry_off + i * ENTRY_SIZE;
+            let nm = &dir[base..base + 32];
+            let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
+            if nm == name.as_bytes() {
+                dir[base + 32..base + 40].copy_from_slice(&(blob_len as u64).to_le_bytes());
+                dir[base + 40..base + 48].copy_from_slice(&start_sector.to_le_bytes());
+                dir[base + 48..base + 80].copy_from_slice(digest);
+                updated = true;
+                break;
+            }
+        }
+        if !updated {
+            let base = entry_off + count * ENTRY_SIZE;
+            dir[base..base + 32].fill(0);
+            dir[base..base + name.len().min(32)]
+                .copy_from_slice(&name.as_bytes()[..name.len().min(32)]);
+            dir[base + 32..base + 40].copy_from_slice(&(blob_len as u64).to_le_bytes());
+            dir[base + 40..base + 48].copy_from_slice(&start_sector.to_le_bytes());
+            dir[base + 48..base + 80].copy_from_slice(digest);
+            count += 1;
+            dir[count_off] = count as u8;
+        }
+        dir[0..count_off].copy_from_slice(PKGCACHE_EXT_MAGIC);
+        self.host_disk_io(true, PKGCACHE_EXT_DIR_SECTOR, 1, PKGCACHE_DIR_GPA)?;
+        Ok(start_sector)
+    }
+
+    /// Load a multi-chunk `HVPKG01` bundle blob by `name` from the extended `persist0` cache into
+    /// `PKG_MC_BUF_GPA`, returning the byte length. Returns `-ENOENT` (as a `CmdError` message)
+    /// when absent.
+    fn pkgcache_ext_load(&self, name: &str) -> Result<usize, CmdError> {
+        let _ = self.host_disk_sectors()?;
+        self.pkgcache_ext_read_dir()?;
+        let dir = unsafe { &*(PKGCACHE_DIR_GPA as *mut [u8; 512]) };
+        const ENTRY_SIZE: usize = 32 + 8 + 8 + 32;
+        let count_off = PKGCACHE_EXT_MAGIC.len();
+        let entry_off = count_off + 1;
+        if &dir[0..count_off] != PKGCACHE_EXT_MAGIC {
+            return Err(CmdError::Msg("hvpkg: package not cached (-ENOENT)"));
+        }
+        let count = dir[count_off] as usize;
+        let mut found: Option<(u64, u64)> = None;
+        for i in 0..count.min(PKGCACHE_MAX) {
+            let base = entry_off + i * ENTRY_SIZE;
+            let nm = &dir[base..base + 32];
+            let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
+            if nm == name.as_bytes() {
+                let byte_len = u64::from_le_bytes(dir[base + 32..base + 40].try_into().unwrap());
+                let start = u64::from_le_bytes(dir[base + 40..base + 48].try_into().unwrap());
+                found = Some((byte_len, start));
+                break;
+            }
+        }
+        let Some((byte_len, start)) = found else {
+            return Err(CmdError::Msg("hvpkg: package not cached (-ENOENT)"));
+        };
+        if byte_len == 0 || (byte_len as usize) > PKG_MC_BUF_MAX {
+            return Err(CmdError::Msg("hvpkg: bad extended cached bundle length"));
+        }
+        let sectors = byte_len.div_ceil(512);
+        let mut done = 0u64;
+        while done < sectors {
+            let chunk = (sectors - done).min(HOST_BLK_MAX_SECTORS);
+            let r = hc4(
+                Hc::HostBlkIo,
+                HOST_BLK_READ,
+                PKG_MC_BUF_GPA + done * 512,
+                start + done,
+                chunk,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            done += chunk;
+        }
+        Ok(byte_len as usize)
+    }
+
+    /// Stream a multi-chunk `HVPKG01` bundle blob from `PKG_MC_BUF_GPA` (length `blob_len`) through
+    /// the File Diode (`Hc::DomFileDiodeOp`) in sequential 4 KiB chunks (card 40.0), with
+    /// whole-bundle SHA-256 verification against `hdr.sha256`. Each chunk is staged then received
+    /// back for `dom_id` in its own trust zone; the per-chunk bytes are checked for integrity and
+    /// the final `hdr.sha256_matches(payload)` proves the end-to-end digest. The chunk's sequence
+    /// number is framed into the diode filename (`chunk-<seq>/<total>`), and the scratch stays in
+    /// safe dom0 GPA (`DIODE_PAYLOAD_GPA` for the 4 KiB window, `PKG_MC_BUF_GPA` for the blob).
+    fn hvpkg_stream_diode(
+        dom_id: u32,
+        zone: u8,
+        hdr: &hv_abi::PkgHeader,
+        blob_len: usize,
+    ) -> Result<(), CmdError> {
+        if blob_len <= core::mem::size_of::<hv_abi::PkgHeader>() {
+            return Err(CmdError::Msg("hvpkg stream: bundle too short"));
+        }
+        let payload_len = blob_len - core::mem::size_of::<hv_abi::PkgHeader>();
+        // Slice the in-memory blob (header + payload) from PKG_MC_BUF_GPA.
+        // SAFETY: PKG_MC_BUF_GPA is identity-mapped dom0 staging RAM holding `blob_len` bytes.
+        let blob = unsafe { core::slice::from_raw_parts(PKG_MC_BUF_GPA as *const u8, blob_len) };
+        let payload = &blob[core::mem::size_of::<hv_abi::PkgHeader>()..blob_len];
+
+        // Whole-bundle SHA-256 check BEFORE streaming (matches the manifest).
+        if payload_len != hdr.payload_len as usize {
+            return Err(CmdError::Msg("hvpkg stream: payload length mismatch"));
+        }
+        let want = hv_abi::sha256(payload);
+        if want != hdr.sha256 {
+            return Err(CmdError::Msg("hvpkg stream: whole-bundle SHA-256 mismatch"));
+        }
+
+        let total = (payload_len + PKG_DIODE_CHUNK - 1) / PKG_DIODE_CHUNK;
+        if total == 0 {
+            return Err(CmdError::Msg("hvpkg stream: empty payload"));
+        }
+        let mut seq = 0usize;
+        let mut off = 0usize;
+        while off < payload_len {
+            let end = (off + PKG_DIODE_CHUNK).min(payload_len);
+            let chunk = &payload[off..end];
+            // Frame the sequence into the diode filename: `chunk-<seq>/<total>`.
+            let mut fname = [0u8; hv_abi::DIODE_FILENAME_MAX];
+            let mut fi = 0usize;
+            for &c in b"chunk-" {
+                if fi < hv_abi::DIODE_FILENAME_MAX - 1 {
+                    fname[fi] = c;
+                    fi += 1;
+                }
+            }
+            // Decimal seq (no heap): bounded, u32 fits in 10 digits + '/' + total.
+            fn push_dec(buf: &mut [u8], pos: &mut usize, mut v: usize) {
+                let mut tmp = [0u8; 10];
+                let mut n = 0;
+                if v == 0 {
+                    tmp[0] = b'0';
+                    n = 1;
+                } else {
+                    while v > 0 {
+                        tmp[n] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        n += 1;
+                    }
+                }
+                while n > 0 {
+                    n -= 1;
+                    if *pos < hv_abi::DIODE_FILENAME_MAX - 1 {
+                        buf[*pos] = tmp[n];
+                        *pos += 1;
+                    }
+                }
+            }
+            push_dec(&mut fname, &mut fi, seq);
+            if fi < hv_abi::DIODE_FILENAME_MAX - 1 {
+                fname[fi] = b'/';
+                fi += 1;
+            }
+            push_dec(&mut fname, &mut fi, total);
+
+            // Copy the 4 KiB window into the diode payload buffer and stage -> receive.
+            // SAFETY: DIODE_PAYLOAD_GPA is identity-mapped dom0 staging RAM (>= 256 KiB available).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    DIODE_PAYLOAD_GPA as *mut u8,
+                    chunk.len(),
+                );
+            }
+            let digest =
+                Self::diode_stage_payload(dom_id, zone, dom_id, zone, false, &fname, chunk.len())?;
+            let got = Self::diode_receive_payload(dom_id, false)?;
+            if got != chunk.len() {
+                return Err(CmdError::Msg("hvpkg stream: chunk receive length mismatch"));
+            }
+            // Read back the received chunk and compare byte-for-byte (single-use wipe already
+            // happened, but DIODE_PAYLOAD_GPA still holds the copied-back bytes).
+            // SAFETY: DIODE_PAYLOAD_GPA holds the verified chunk copied back by DIODE_RECEIVE.
+            let mut back = [0u8; PKG_DIODE_CHUNK];
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    DIODE_PAYLOAD_GPA as *const u8,
+                    back.as_mut_ptr(),
+                    chunk.len(),
+                );
+            }
+            if &back[..chunk.len()] != chunk {
+                return Err(CmdError::Msg("hvpkg stream: chunk bytes mismatch"));
+            }
+            let _ = digest; // per-chunk diode digest already verified by the receive path
+            seq += 1;
+            off = end;
+        }
+        if seq != total {
+            return Err(CmdError::Msg("hvpkg stream: chunk count mismatch"));
+        }
+        Ok(())
+    }
+
     /// `hvpkg promote <src_disp_dom> <dst_work_dom> <pkg>` (card 39.2): Qubes-style cross-zone
     /// sandbox promotion. Policy-gated: the source must be `TrustZone::Disposable` with `<pkg>`
     /// actively registered, and the destination must be `TrustZone::Work` with `<pkg>` allowed in
@@ -14844,6 +15177,188 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_HVPKG_INSTALL_OK dom=d{dom} broken=rejected hello=installed list=ok rollback=restored free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
+    /// `hvpkg-pack-test` (card 40.0): end-to-end multi-chunk `HVPKG01` (`PKG_FMT_TAR_GZ`) bundle
+    /// pack + stream. Builds a deterministic 128 KiB tar.gz-tagged bundle in dom0 RAM, registers it
+    /// (`DomPkgOp Register`), streams the payload through the File Diode in sequential 4 KiB chunks
+    /// with whole-bundle SHA-256 verification, persists it to the extended `persist0` cache
+    /// (LBAs `40_100..=42_148`), reloads + re-verifies it, confirms via `DomPkgOp(Audit)`, and
+    /// tears down with zero leaked frames. Prints `HVOS_HVPKG_PACK_OK`.
+    fn hvpkg_pack_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+
+        // Spawn a flat [WORK] test domain (pinned to canonical Work caps so `domain_zone` resolves
+        // it as Work).
+        let dom = Self::spawn_flat_domain("pkg-pack", "hello")?;
+        let cap_r = hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            dom as u64,
+            super::tabs::TrustZone::Work.default_caps(),
+        );
+        if cap_r < 0 {
+            let _ = hc(Hc::DomDestroy, dom as u64, 0);
+            return Err(errmsg(cap_r));
+        }
+        let zone = hv_abi::TrustZone::Work as u8;
+
+        let res = (|| -> Result<(), CmdError> {
+            // --- Build a deterministic multi-chunk (128 KiB = 32 x 4 KiB pages) payload. ---
+            const PAYLOAD_LEN: usize = 128 * 1024;
+            // SAFETY: PKG_MC_BUF_GPA is identity-mapped dom0 staging RAM; the payload sits at
+            // +104 (past the header) and is well within PKG_MC_BUF_MAX.
+            let payload_slab = unsafe {
+                core::slice::from_raw_parts_mut(
+                    (PKG_MC_BUF_GPA + core::mem::size_of::<hv_abi::PkgHeader>() as u64) as *mut u8,
+                    PAYLOAD_LEN,
+                )
+            };
+            for (i, b) in payload_slab.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(31).wrapping_add(7)) as u8;
+            }
+            // Release the mutable borrow (the payload is re-read immutably below via NLL).
+
+            // Compute the payload digest over the GPA-resident bytes.
+            // SAFETY: the payload slab is fully initialized above.
+            let payload = unsafe {
+                core::slice::from_raw_parts(
+                    (PKG_MC_BUF_GPA + core::mem::size_of::<hv_abi::PkgHeader>() as u64)
+                        as *const u8,
+                    PAYLOAD_LEN,
+                )
+            };
+            let digest = hv_abi::sha256(payload);
+
+            // Build the manifest: PKG_FMT_TAR_GZ in flags bits 0..=3, PKG_FLAG_RUN_HOOK in bit 4.
+            let hdr = hv_abi::PkgHeader {
+                magic: hv_abi::PKG_MAGIC,
+                version: hv_abi::PKG_VERSION,
+                flags: hv_abi::PKG_FMT_TAR_GZ | hv_abi::PKG_FLAG_RUN_HOOK,
+                allowed_zones_mask: hv_abi::PKG_ZONE_WORK | hv_abi::PKG_ZONE_DISP,
+                payload_len: PAYLOAD_LEN as u32,
+                name: {
+                    let mut n = [0u8; hv_abi::PKG_NAME_MAX];
+                    n[..13].copy_from_slice(b"hvpkg-pack-40");
+                    n
+                },
+                pkg_version: {
+                    let mut v = [0u8; hv_abi::PKG_VERSION_MAX];
+                    v[..5].copy_from_slice(b"1.0.0");
+                    v
+                },
+                sha256: digest,
+            };
+            if !hdr.validate(payload) {
+                return Err(CmdError::Msg("hvpkg-pack-test: manifest validation failed"));
+            }
+            // SAFETY: write the manifest header at PKG_MC_BUF_GPA.
+            unsafe {
+                core::ptr::write_volatile(PKG_MC_BUF_GPA as *mut hv_abi::PkgHeader, hdr);
+            }
+
+            // --- Register the manifest in the hypervisor (DomPkgOp Register). ---
+            // Copy header + payload into the pkg staging pages (PKG_PAYLOAD_GPA holds the payload).
+            unsafe {
+                core::ptr::write_volatile(PKG_HDR_GPA as *mut hv_abi::PkgHeader, hdr);
+                core::ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    PKG_PAYLOAD_GPA as *mut u8,
+                    PAYLOAD_LEN,
+                );
+            }
+            let rc = hc6(
+                Hc::DomPkgOp,
+                hv_abi::PKG_REGISTER,
+                dom as u64,
+                PKG_HDR_GPA,
+                PKG_PAYLOAD_GPA,
+                PAYLOAD_LEN as u64,
+                zone as u64,
+            );
+            if rc != 0 {
+                return Err(hvpkg_register_err(rc));
+            }
+
+            // --- Stream the payload through the File Diode in 4 KiB chunks. ---
+            // Materialize the blob (header + payload) at PKG_MC_BUF_GPA — already done above — and
+            // stream it.
+            Self::hvpkg_stream_diode(
+                dom,
+                zone,
+                &hdr,
+                core::mem::size_of::<hv_abi::PkgHeader>() + PAYLOAD_LEN,
+            )?;
+
+            // --- Persist to the extended persist0 cache, reload, and re-verify. ---
+            let blob_len = core::mem::size_of::<hv_abi::PkgHeader>() + PAYLOAD_LEN;
+            let start = self.pkgcache_ext_store("hvpkg-pack-40", blob_len, &digest)?;
+            // Zero the buffer, reload, and confirm the re-read bundle matches the original digest.
+            // SAFETY: zero the whole staging buffer before reloading.
+            unsafe {
+                core::slice::from_raw_parts_mut(PKG_MC_BUF_GPA as *mut u8, PKG_MC_BUF_MAX).fill(0);
+            }
+            let reloaded = self.pkgcache_ext_load("hvpkg-pack-40")?;
+            if reloaded != blob_len {
+                return Err(CmdError::Msg(
+                    "hvpkg-pack-test: cache reload length mismatch",
+                ));
+            }
+            // SAFETY: PKG_MC_BUF_GPA now holds the reloaded blob.
+            let blob = unsafe {
+                core::slice::from_raw_parts(
+                    PKG_MC_BUF_GPA as *const u8,
+                    core::mem::size_of::<hv_abi::PkgHeader>() + PAYLOAD_LEN,
+                )
+            };
+            let rhdr = crate::pkg_repo::parse_bundle(blob)
+                .ok_or(CmdError::Msg("hvpkg-pack-test: reloaded bundle too short"))?
+                .0;
+            if !rhdr.sha256_matches(payload) {
+                return Err(CmdError::Msg(
+                    "hvpkg-pack-test: reloaded bundle digest mismatch",
+                ));
+            }
+            if rhdr.flags != (hv_abi::PKG_FMT_TAR_GZ | hv_abi::PKG_FLAG_RUN_HOOK) {
+                return Err(CmdError::Msg(
+                    "hvpkg-pack-test: reloaded bundle flags mismatch",
+                ));
+            }
+
+            // --- Confirm via DomPkgOp(Audit): the entry is registered and verified. ---
+            let registered = hc6(Hc::DomPkgOp, hv_abi::PKG_AUDIT, 0, 0, 0, PKG_AUDIT_GPA, 0);
+            if registered < 0 {
+                return Err(errmsg(registered));
+            }
+            // SAFETY: PKG_AUDIT_GPA holds a PkgAudit written by the Audit hypercall.
+            let audit =
+                unsafe { core::ptr::read_volatile(PKG_AUDIT_GPA as *const hv_abi::PkgAudit) };
+            if audit.registered < 1 {
+                return Err(CmdError::Msg(
+                    "hvpkg-pack-test: audit reports no registered entry",
+                ));
+            }
+
+            let _ = start;
+            Ok(())
+        })();
+
+        // Tear down the test domain regardless of the result.
+        let cleanup = hc(Hc::DomDestroy, dom as u64, 0);
+        let _ = cleanup;
+        res?;
+
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_after != free_before {
+            return Err(CmdError::Msg("hvpkg-pack-test: frames leaked"));
+        }
+        let mut dbuf = [0u8; 12];
+        let dom_s = itoa(dom, &mut dbuf);
+        let _ = writeln!(
+            out,
+            "HVOS_HVPKG_PACK_OK dom=d{dom_s} chunks=32 format=tar.gz hook=yes cache=ext register=ok stream=ok audit=ok free={free_before}->{free_after}"
         );
         Ok(())
     }
@@ -18567,6 +19082,7 @@ impl Backend for Dom0Backend {
             "hvpkg" => self.hvpkg_dispatch(args, out),
             "hvpkg-install-test" => self.hvpkg_install_test(out),
             "hvpkg-sandbox-test" => self.hvpkg_sandbox_test(out),
+            "hvpkg-pack-test" => self.hvpkg_pack_test(out),
             "vm-snapshot-test" => self.vm_snapshot_test(out),
             "vm-save" => self.vm_save(args, out),
             "vm-restore" => self.vm_restore(args, out),
