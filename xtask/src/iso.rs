@@ -481,6 +481,7 @@ fn write_linux_guest(
         TERM_DISK_HEAD,
         ALPINE_DISK,
         ALPINE_DISK_HEAD,
+        "hvpkg-probe.tar.gz",
     ] {
         if !Path::new(&format!("{LINUX_GUEST_DIR}/{name}")).exists() {
             write(name, Vec::new())?;
@@ -3389,6 +3390,201 @@ fn build_hvos_clip() -> Result<Vec<u8>, String> {
     fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
 }
 
+/// Deterministic `.tar.gz` bytes of the `hvpkg-probe` tool bundle (card 40.1): two files —
+/// `usr/local/bin/hvpkg-probe` (a POSIX shell script) and
+/// `usr/share/hvpkg/hvpkg-probe/post-install.sh` (its run-hook). Entries are sorted and use
+/// zeroed mtime/uid/gid/uname/gname; gzip uses `mtime=0, OS=Unix`, so the payload is
+/// byte-for-byte reproducible. `dom0` embeds these bytes (via `include_bytes!`) as the package
+/// payload and computes the `PkgHeader` SHA-256 over them at build time.
+const HVPKG_PROBE_SCRIPT: &str = "#!/bin/sh\n# hvpkg-probe (card 40.1): the executable installed and executed inside [DISP] and [WORK].\necho \"HVPKG_PROBE_RAN $(id -u) $(uname -m)\"\n";
+const HVPKG_PROBE_HOOK: &str = "#!/bin/sh\n# hvpkg-probe post-install hook (run when PKG_FLAG_RUN_HOOK is set).\necho HVPKG_PROBE_HOOK_RAN\n";
+
+fn build_hvpkg_probe_targz() -> Result<Vec<u8>, String> {
+    // Build a deterministic ustar tar of the two files, then gzip with a zeroed mtime.
+    use std::io::Write;
+    let mut tar = Vec::new();
+    let mut add = |name: &str, data: &[u8], mode: u32| -> Result<(), String> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        let mode_str = format!("{:07o}\0", mode);
+        h[100..108].copy_from_slice(mode_str.as_bytes());
+        h[108..116].copy_from_slice(b"0000000\0"); // uid
+        h[116..124].copy_from_slice(b"0000000\0"); // gid
+        let size_str = format!("{:011o}\0", data.len());
+        h[124..136].copy_from_slice(size_str.as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0"); // mtime zeroed
+        h[148..156].copy_from_slice(b"        ");
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        let cks = format!("{:06o}\0 ", sum);
+        h[148..156].copy_from_slice(cks.as_bytes());
+        tar.extend_from_slice(&h);
+        tar.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        tar.extend_from_slice(&vec![0u8; pad]);
+        Ok(())
+    };
+    add(
+        "usr/local/bin/hvpkg-probe",
+        HVPKG_PROBE_SCRIPT.as_bytes(),
+        0o755,
+    )?;
+    add(
+        "usr/share/hvpkg/hvpkg-probe/post-install.sh",
+        HVPKG_PROBE_HOOK.as_bytes(),
+        0o755,
+    )?;
+    tar.extend_from_slice(&[0u8; 1024]); // end-of-archive
+
+    let mut enc = flate2::GzBuilder::new()
+        .mtime(0)
+        .operating_system(3)
+        .write(Vec::new(), flate2::Compression::default());
+    enc.write_all(&tar).map_err(|e| e.to_string())?;
+    enc.finish().map_err(|e| e.to_string())
+}
+
+/// Write `target/linux-guest/hvpkg-probe.tar.gz` so `dom0-rt`'s `include_bytes!` can embed it.
+fn stage_hvpkg_probe_targz() -> Result<(), String> {
+    let path = format!("{LINUX_GUEST_DIR}/hvpkg-probe.tar.gz");
+    fs::write(&path, build_hvpkg_probe_targz()?).map_err(|e| format!("failed to write {path}: {e}"))
+}
+
+/// Guest `/sbin/hvpkg-agent` (card 40.1): a POSIX `sh` daemon that polls the File Diode inbox
+/// (vsock CID 2 port 1236, via the existing `/usr/local/bin/hvos-recv` helper) for incoming
+/// `HVPKG01` bundles delivered as `<path>\n<bytes>` frames. dom0 pushes a `.meta` frame
+/// (`<name>\n<payload_len>\n<total_chunks>\n`), sequential `chunk-<seq>` frames (raw bundle bytes,
+/// header + payload, in order), and a `.end` sentinel frame. The agent reassembles the
+/// `PkgHeader` + payload into `/tmp/hvpkg-staging/`, verifies the `HVPKG01` magic and the SHA-256
+/// digest, extracts `PKG_FMT_TAR_GZ` payloads into `/` (running the post-install hook when
+/// `PKG_FLAG_RUN_HOOK` is set) or installs `PKG_FMT_APK` payloads offline, then prints
+/// `HVPKG_GUEST_INSTALLED <name>` to `/dev/ttyS0` and records `/var/lib/hvpkg/<name>.installed`.
+///
+/// `PkgHeader` layout: magic `HVPKG01\0` at offset 0, flags u32 LE at 12, allowed_zones u32 LE at
+/// 16, payload_len u32 LE at 20, name[32] at 24, sha256[32] at 72. `PKG_FMT_TAR_GZ = 1`,
+/// `PKG_FMT_APK = 2`, `PKG_FLAG_RUN_HOOK = 1 << 4`.
+const HVPKG_AGENT: &str = r#"#!/bin/sh
+# hvpkg-agent (card 40.1) — reassemble + verify + unpack incoming HVPKG01 bundles.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+ST=/tmp/hvpkg-staging
+RCV=/usr/local/bin/hvos-recv
+mkdir -p "$ST" /var/lib/hvpkg 2>/dev/null || true
+: > /tmp/hvpkg-agent.log 2>/dev/null || true
+log() { echo "hvpkg-agent: $*" >> /tmp/hvpkg-agent.log; }
+
+# Decode a 4-byte little-endian u32 at byte offset `off` of a file, via od (native LE on x86_64).
+u32le() { od -An -N4 -j"$2" -tu4 "$1" 2>/dev/null | tr -d ' \n'; }
+# Hex of the 32-byte SHA-256 digest at offset 72 (od -tx1 -> space-separated hex, strip spaces).
+hexsha() { od -An -N32 -j72 -tx1 "$1" 2>/dev/null | tr -d ' \n'; }
+# Size of a file (busybox-safe).
+fsize() { wc -c < "$1" 2>/dev/null | tr -d ' \n'; }
+
+# Pull one frame: hvos-recv does a single vsock GET and writes the body (after the first `\n`
+# path prefix) to the embedded path. Returns non-zero (empty inbox) immediately when nothing is
+# queued, so we sleep and retry.
+pull_once() { "$RCV" 2>/dev/null; }
+
+while true; do
+  # 1. Wait for the .meta frame (path embedded by dom0 = $ST/.meta).
+  rm -f "$ST"/.meta "$ST"/.end "$ST"/chunk-* "$ST"/bundle.bin "$ST"/payload.bin 2>/dev/null || true
+  i=0
+  while [ $i -lt 600 ] && [ ! -s "$ST/.meta" ]; do
+    pull_once
+    i=$((i+1))
+    [ ! -s "$ST/.meta" ] && sleep 0 || true
+  done
+  [ -s "$ST/.meta" ] || continue
+
+  # Parse .meta: line 1 = name, line 2 = payload_len, line 3 = total chunks.
+  NAME=$(head -n1 "$ST/.meta" | tr -d '\r\n')
+  PLEN=$(sed -n '2p' "$ST/.meta" | tr -d ' \r\n')
+  NCHUNKS=$(sed -n '3p' "$ST/.meta" | tr -d ' \r\n')
+  log "meta name=$NAME plen=$PLEN chunks=$NCHUNKS"
+  [ -n "$NAME" ] && [ -n "$NCHUNKS" ] || continue
+
+  # 2. Pull until we have all chunk files and the .end sentinel.
+  i=0
+  while [ $i -lt 1200 ]; do
+    pull_once
+    # count how many chunk files we have so far
+    have=0
+    for f in "$ST"/chunk-*; do [ -s "$f" ] && have=$((have+1)); done
+    if [ -s "$ST/.end" ] && [ "$have" -ge "$NCHUNKS" ]; then
+      break
+    fi
+    i=$((i+1))
+  done
+  log "chunks: have=$have want=$NCHUNKS end=$([ -s "$ST/.end" ] && echo yes || echo no)"
+
+  # 3. Reassemble chunk-0..chunk-(N-1) in order.
+  BUNDLE="$ST/bundle.bin"
+  : > "$BUNDLE"
+  seq=0
+  while [ $seq -lt "$NCHUNKS" ]; do
+    cat "$ST/chunk-$seq" >> "$BUNDLE" 2>/dev/null
+    seq=$((seq+1))
+  done
+  [ -s "$BUNDLE" ] || continue
+
+  # 4. Verify HVPKG01 magic (first 7 bytes = "HVPKG01").
+  MAGIC=$(od -An -N7 -td1 "$BUNDLE" 2>/dev/null | tr -s ' \n' ' ')
+  log "magic-bytes=[$MAGIC]"
+  MAGIC=$(head -c 7 "$BUNDLE")
+  if [ "$MAGIC" != "HVPKG01" ]; then log "bad magic $MAGIC"; continue; fi
+  log "magic ok"
+
+  # 5. Re-derive payload_len from the header and compare sizes (belt-and-suspenders).
+  PCKLEN=$(u32le "$BUNDLE" 20)
+  total=$((104 + PCKLEN))
+  got=$(fsize "$BUNDLE")
+  if [ "$got" != "$total" ]; then log "size mismatch got=$got want=$total"; continue; fi
+  log "size ok: $got"
+
+  # 6. SHA-256 verify the payload against the header digest.
+  WANT=$(hexsha "$BUNDLE")
+  HAVE=$(dd if="$BUNDLE" bs=1 skip=104 2>/dev/null | sha256sum | cut -d' ' -f1)
+  if [ "$WANT" != "$HAVE" ]; then
+    log "sha256 mismatch want=$WANT have=$HAVE; drop"
+    continue
+  fi
+  log "sha256 ok"
+
+  FLAGS=$(u32le "$BUNDLE" 12)
+  log "name=$NAME flags=$FLAGS"
+
+  # 7. Unpack by format (flags bits 0..=3).
+  DD="$ST/payload.bin"
+  dd if="$BUNDLE" bs=1 skip=104 of="$DD" 2>/dev/null
+  fmt=$((FLAGS & 15))
+  if [ "$fmt" = "1" ]; then
+    # PKG_FMT_TAR_GZ
+    tar -xzf "$DD" -C / 2>>/tmp/hvpkg-agent.log || { log "tar failed"; continue; }
+  elif [ "$fmt" = "2" ]; then
+    # PKG_FMT_APK
+    apk add --repositories-file=/dev/null --allow-untrusted --no-network "$DD" 2>>/tmp/hvpkg-agent.log \
+      || { log "apk add failed"; continue; }
+  else
+    log "unknown format $fmt; drop"; continue
+  fi
+
+  # 8. Optional post-install hook (flags bit 4 = PKG_FLAG_RUN_HOOK).
+  if [ $((FLAGS & 16)) = "16" ]; then
+    HOOK="/usr/share/hvpkg/$NAME/post-install.sh"
+    if [ -x "$HOOK" ]; then
+      "$HOOK" >>/tmp/hvpkg-agent.log 2>&1 || log "hook failed (ignored)"
+    else
+      log "hook missing: $HOOK"
+    fi
+  fi
+
+  echo "$NAME-installed" > "/var/lib/hvpkg/$NAME.installed" 2>/dev/null || true
+  sync
+  echo "HVPKG_GUEST_INSTALLED $NAME" > /dev/ttyS0
+done
+"#;
+
 /// Compile [`VSOCK_PING_C`] into `target/linux-guest/vsock-ping` and return the ELF bytes.
 fn build_vsock_ping() -> Result<Vec<u8>, String> {
     let src = format!("{LINUX_GUEST_DIR}/vsock-ping.c");
@@ -4101,7 +4297,17 @@ const ALPINE_REPOSITORIES: &str = "http://10.0.2.100/alpine/v3.21/main\nhttps://
 /// Self-check run by the Alpine `/sbin/init` when the command line has `hvos_alpine_check=1`
 /// (card 24.0). Spliced into `TERM_INIT` right after the devpts mount, so every other `hvos_*`
 /// arm of that script keeps working on the Alpine rootfs.
-const ALPINE_CHECK: &str = r#"case " $(cat /proc/cmdline) " in
+const ALPINE_CHECK: &str = r#"# Card 40.1: launch /sbin/hvpkg-agent in the background when the cmdline requests it (dom0
+# sets hvos_hvpkg_agent=1 only for [WORK]/[DISP], never [VAULT]). Runs before the test arms so the
+# agent is polling the vsock inbox by the time dom0 delivers the bundle.
+case " $(cat /proc/cmdline) " in
+  *" hvos_hvpkg_agent=1 "*)
+    if [ -x /sbin/hvpkg-agent ]; then
+      /sbin/hvpkg-agent >/dev/null 2>&1 &
+    fi
+    ;;
+esac
+case " $(cat /proc/cmdline) " in
   *" hvos_alpine_check=1 "*)
     ok=1
     grep -qx 'ID=alpine' /etc/os-release && echo HVOS_ALPINE_OS_RELEASE_OK || ok=0
@@ -4692,6 +4898,30 @@ HVOS_EOF
     sync
     exec poweroff -f
     ;;
+  *" hvos_hvpkg_real_app="*)
+    # Card 40.1: wait for /sbin/hvpkg-agent (started by the init preamble) to reassemble, verify
+    # and unpack the hvpkg-probe bundle delivered by dom0 over the vsock inbox, then execute the
+    # installed binary and power off. The agent prints HVPKG_GUEST_INSTALLED + writes the marker.
+    zone=
+    for t in $(cat /proc/cmdline); do case "$t" in hvos_hvpkg_real_app=*) zone=${t#hvos_hvpkg_real_app=} ;; esac; done
+    i=0
+    while [ $i -lt 600 ]; do
+      if [ -f /var/lib/hvpkg/hvpkg-probe.installed ]; then
+        if [ -x /usr/local/bin/hvpkg-probe ]; then
+          /usr/local/bin/hvpkg-probe
+          echo "HVPKG_PROBE_EXEC_OK zone=$zone"
+          sync
+          exec poweroff -f
+        fi
+        echo HVOS_HVPKG_PROBE_NOT_EXEC
+        exec sleep 3600
+      fi
+      i=$((i + 1))
+      sleep 1
+    done
+    echo HVOS_HVPKG_REAL_APP_TIMEOUT
+    exec sleep 3600
+    ;;
 esac
 "#;
 
@@ -4905,6 +5135,8 @@ fn build_alpine_rootfs_in(
     inject("usr/local/bin/hvos-send", &send, 0o755)?;
     let recv = build_hvos_recv()?;
     inject("usr/local/bin/hvos-recv", &recv, 0o755)?;
+    let agent = HVPKG_AGENT.as_bytes().to_vec();
+    inject("sbin/hvpkg-agent", &agent, 0o755)?;
     inject("sbin/init", alpine_init()?.as_bytes(), 0o755)?;
     inject("etc/resolv.conf", ALPINE_RESOLV_CONF.as_bytes(), 0o644)?;
     inject(
@@ -5033,6 +5265,8 @@ fn build_alpine_guest_inner() -> Result<(), String> {
     let _ = fs::remove_file(&img_new);
     let _ = fs::remove_file(&head_new);
     let (img_changed, head_changed) = swapped?;
+    // Card 40.1: stage the deterministic hvpkg-probe `.tar.gz` that dom0-rt embeds.
+    stage_hvpkg_probe_targz()?;
     println!(
         "build-alpine-guest: {img} sha256 {} ({})",
         sha256_file(&img)?,

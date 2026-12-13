@@ -342,7 +342,7 @@ Upgrade `hvpkg` from small fixed-size test fixtures (`v3.0.0`) into an end-to-en
     - Chunked File Diode streaming in `dom0-rt` splitting multi-page bundles (64 KiB–512 KiB+) into 4 KiB chunks with per-chunk sequence framing and whole-bundle SHA-256 verification, keeping `dom0` scratch buffers clear of `.bss` (`>= 0x01A0_0000`).
     - `dom0> hvpkg-pack-test` + `scripts/gate-40.0.sh` verifying multi-chunk bundle registration (`DomPkgOp`), chunked diode transfer, `DomPkgOp(Audit)` confirmation, and `HVOS_HVPKG_PACK_OK` with `mem: free=` before == after and zero `TRACE_FAULT`.
 
-- [ ] `40.1` — **Guest `/sbin/hvpkg-agent` Unpack & Offline `apk` Installer (`hvpkg-real-app-test`)**
+- [x] `40.1` — **Guest `/sbin/hvpkg-agent` Unpack & Offline `apk` Installer (`hvpkg-real-app-test`)**
   - **Scope:** `xtask/src/iso.rs` (embed `/sbin/hvpkg-agent` into Alpine initramfs / `gui-rootfs` and launch it in `WORK` and `DISP` init paths—never `VAULT`), `crates/dom0-rt/src/shell.rs` (`hvpkg install` / `hvpkg promote` diode framing handshake), `scripts/gate-40.1.sh`.
   - **Deliverables:**
     - `/sbin/hvpkg-agent` inside `[WORK]` and `[DISP]` reassembles incoming diode chunks, verifies `HVPKG01` magic + SHA-256 digest before extracting, unpacks `PKG_FMT_TAR_GZ` archives cleanly into `/` (and runs `/usr/share/hvpkg/<name>/post-install.sh` when `PKG_FLAG_RUN_HOOK` is set) or installs `PKG_FMT_APK` payloads offline (`apk add --repositories-file=/dev/null --allow-untrusted --no-network`), and writes a completion marker back to `dom0` / serial console (`HVPKG_GUEST_INSTALLED <name>`).

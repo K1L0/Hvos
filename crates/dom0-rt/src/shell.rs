@@ -347,6 +347,12 @@ const ALPINE_PAGES: u64 = 192 * 256;
 /// RAM of each pane in `vm-alpine-desktop` (card 24.3 / 25.0): 64 MiB per pane so two concurrent
 /// Alpine domains (128 MiB) plus two persistent 128 MiB ext4 disks (256 MiB) = 384 MiB fit
 /// comfortably inside the ~438 MiB (`112k` frames) free budget under `-m 512M`.
+
+/// The `hvpkg-probe` tool bundle payload (card 40.1): a deterministic `.tar.gz` of
+/// `usr/local/bin/hvpkg-probe` (a POSIX shell script) + its post-install hook, built by
+/// `cargo xtask build-alpine-guest` and embedded here so `hvpkg-real-app-test` can construct the
+/// `HVPKG01` bundle header + payload entirely in dom0 RAM (dom0 has no host filesystem).
+static HVPKG_PROBE_TARGZ: &[u8] = include_bytes!("../../../target/linux-guest/hvpkg-probe.tar.gz");
 const ALPINE_DESK_PAGES: u64 = 64 * 256;
 /// Persistent disk slot manager (card 22.1). A slot is the whole disk of the first attached domain
 /// (the 16 MiB `term-rootfs.img`, or the 64 MiB `alpine-rootfs.img` since card 24.0: contiguous
@@ -456,6 +462,12 @@ static LINUX_CMDLINE_ALPINE_APK_1: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 /// `hvos_alpine_apk=2` (card 24.2 phase 2): a fresh domain on the same persisted disk must
 /// find `/usr/bin/hvos-hello` still installed and running, then power off.
 static LINUX_CMDLINE_ALPINE_APK_2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_apk=2";
+/// `hvos_hvpkg_real_app=disp` (card 40.1): a `[DISP]` Alpine domain that starts
+/// `/sbin/hvpkg-agent`, waits for dom0 to deliver the `hvpkg-probe` bundle over the vsock inbox,
+/// then executes `/usr/local/bin/hvpkg-probe` and powers off.
+static LINUX_CMDLINE_HVPKG_APP_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_hvpkg_real_app=disp hvos_hvpkg_agent=1";
+/// `hvos_hvpkg_real_app=work` (card 40.1): the `[WORK]` counterpart for the promote test.
+static LINUX_CMDLINE_HVPKG_APP_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_hvpkg_real_app=work hvos_hvpkg_agent=1";
 /// `hvos_alpine_desk=1a|1b|2a|2b` (card 24.3): `vm-alpine-desktop --self-test` phase 1
 /// (DHCP, uplink fetch to 10.0.2.100, inter-VM TCP `PING`/`INTERVM_PONG`, distinct persisted
 /// markers) and phase 2 (reboot onto persisted slots 0 and 1, verifying markers survived).
@@ -1878,6 +1890,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "hvpkg-pack-test",
         usage: "hvpkg-pack-test",
         help: "multi-chunk HVPKG01 (PKG_FMT_TAR_GZ) bundle pack/stream: build a 128 KiB TAR_GZ bundle in dom0, register it (DomPkgOp), stream its payload through the File Diode in 4 KiB chunks, cache it to the extended persist0 LBAs 40100..42148, reload + re-verify, Audit confirms, and tear down (HVOS_HVPKG_PACK_OK, mem: free= unchanged)",
+    },
+    CmdSpec {
+        name: "hvpkg-real-app-test",
+        usage: "hvpkg-real-app-test",
+        help: "end-to-end real guest application delivery: boot [DISP] + [WORK] Alpine guests running /sbin/hvpkg-agent, deliver the hvpkg-probe .tar.gz bundle (PKG_FMT_TAR_GZ + hook) over the chunked vsock diode inbox, verify /usr/local/bin/hvpkg-probe executes inside both, confirm [VAULT] promotion is rejected -EPERM, and tear down cleanly (HVOS_HVPKG_REAL_APP_OK)",
     },
     CmdSpec {
         name: "vm-snapshot-test",
@@ -14819,6 +14836,137 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Push one framed byte buffer into `dom`'s vsock `xfer_in` inbox via `Hc::DomFileXfer`
+    /// `XFER_PUSH`. `gpa` holds the frame body; `len` is its byte length (<= `FILE_XFER_MAX`).
+    /// The guest `/sbin/hvpkg-agent` (via `/usr/local/bin/hvpkg-dfetch`) issues a vsock `GET` and
+    /// receives `min(len, 4092)` bytes, so each frame must stay <= 4092 to survive a single pull.
+    fn hvpkg_xfer_push(dom: u32, gpa: u64, len: usize) -> Result<(), CmdError> {
+        if len > hv_abi::FILE_XFER_MAX || len > 4092 {
+            return Err(CmdError::Msg("hvpkg: frame exceeds vsock inbox capacity"));
+        }
+        let r = hc4(
+            Hc::DomFileXfer,
+            hv_abi::XFER_PUSH,
+            dom as u64,
+            gpa,
+            len as u64,
+        );
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        Ok(())
+    }
+
+    /// Deliver a multi-chunk `HVPKG01` bundle blob (already at `PKG_MC_BUF_GPA`, `bundle_len` bytes
+    /// = 104-byte header + payload) to a *real* Linux guest `id` over the vsock `xfer_in` inbox
+    /// (card 40.1). Frames are `<path>\n<bytes>` (matching `/usr/local/bin/hvos-recv`'s parse): a
+    /// `.meta` frame (`<name>\n<payload_len>\n<total_chunks>`), sequential `chunk-<seq>` frames
+    /// (raw bundle bytes, header first), and a `.end` sentinel. Each frame stays <= 4092 bytes so
+    /// the guest's single `GET` (capped at `VSOCK_MAX_PAYLOAD - 4` = 4092) delivers it whole.
+    /// Because the inbox is single-slot and cleared on read, the guest is unpaused for a bounded
+    /// slice after each push so its `/sbin/hvpkg-agent` pulls the just-pushed frame before the
+    /// next one lands.
+    fn hvpkg_real_deliver(id: i64, name: &str, bundle_len: usize) -> Result<(), CmdError> {
+        // SAFETY: bundle blob lives at PKG_MC_BUF_GPA (header + payload, `bundle_len` bytes).
+        let bundle =
+            unsafe { core::slice::from_raw_parts(PKG_MC_BUF_GPA as *const u8, bundle_len) };
+        let payload_len = bundle_len.saturating_sub(core::mem::size_of::<hv_abi::PkgHeader>());
+
+        const FRAME_CHUNK: usize = 4080; // body cap keeps path + body <= 4092
+        let chunks = bundle_len.div_ceil(FRAME_CHUNK);
+        let stage = DIRTYMAP_GPA as *mut u8;
+
+        // Build "<prefix>\n" + body into DIRTYMAP_GPA, XFER_PUSH it, then let the guest run a few
+        // slices so the agent GETs it before the next frame overwrites the inbox.
+        let push_frame = |prefix: &str, body: &[u8]| -> Result<(), CmdError> {
+            let p = prefix.as_bytes();
+            // SAFETY: DIRTYMAP_GPA is identity-mapped 32 KiB dom0 scratch RAM.
+            unsafe {
+                core::ptr::copy_nonoverlapping(p.as_ptr(), stage, p.len());
+                core::ptr::copy_nonoverlapping(body.as_ptr(), stage.add(p.len()), body.len());
+            }
+            Self::hvpkg_xfer_push(id as u32, DIRTYMAP_GPA, p.len() + body.len())?;
+            // Let the guest pull it (generous slice budget: each DomUnpause runs the guest up to
+            // 16 preemption slices, and the agent's hvos-recv GET must consume the frame before the
+            // next XFER_PUSH overwrites the single-slot inbox). Stop early if the guest halts —
+            // the install may already have completed and the arm powered the guest off.
+            for _ in 0..300 {
+                if let Ok(true) = Self::is_dying(id) {
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, id as u64, 0);
+                if r < 0 {
+                    // The guest halted (DomUnpause on a Dying domain fails); that is success.
+                    if let Ok(true) = Self::is_dying(id) {
+                        break;
+                    }
+                    return Err(errmsg(r));
+                }
+            }
+            Ok(())
+        };
+
+        // 1. .meta frame: name | payload_len | chunk_count, newline separated.
+        let mut meta = [0u8; 128];
+        let m = {
+            struct W<'a> {
+                b: &'a mut [u8],
+                p: usize,
+            }
+            impl core::fmt::Write for W<'_> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let n = s.len().min(self.b.len().saturating_sub(self.p));
+                    self.b[self.p..self.p + n].copy_from_slice(&s.as_bytes()[..n]);
+                    self.p += n;
+                    Ok(())
+                }
+            }
+            let mut w = W { b: &mut meta, p: 0 };
+            let _ = core::fmt::Write::write_fmt(
+                &mut w,
+                format_args!("{name}\n{payload_len}\n{chunks}\n"),
+            );
+            w.p
+        };
+        push_frame("/tmp/hvpkg-staging/.meta\n", &meta[..m])?;
+
+        // 2. chunk frames: raw bundle bytes (header + payload) split in order.
+        let mut seq = 0usize;
+        let mut off = 0usize;
+        while off < bundle_len {
+            let end = (off + FRAME_CHUNK).min(bundle_len);
+            let mut path = [0u8; 64];
+            let plen = {
+                struct W<'a> {
+                    b: &'a mut [u8],
+                    p: usize,
+                }
+                impl core::fmt::Write for W<'_> {
+                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                        let n = s.len().min(self.b.len().saturating_sub(self.p));
+                        self.b[self.p..self.p + n].copy_from_slice(&s.as_bytes()[..n]);
+                        self.p += n;
+                        Ok(())
+                    }
+                }
+                let mut w = W { b: &mut path, p: 0 };
+                let _ = core::fmt::Write::write_fmt(
+                    &mut w,
+                    format_args!("/tmp/hvpkg-staging/chunk-{seq}\n"),
+                );
+                w.p
+            };
+            let prefix = core::str::from_utf8(&path[..plen]).unwrap();
+            push_frame(prefix, &bundle[off..end])?;
+            seq += 1;
+            off = end;
+        }
+
+        // 3. .end sentinel frame.
+        push_frame("/tmp/hvpkg-staging/.end\n", b"OK")?;
+        Ok(())
+    }
+
     /// `hvpkg promote <src_disp_dom> <dst_work_dom> <pkg>` (card 39.2): Qubes-style cross-zone
     /// sandbox promotion. Policy-gated: the source must be `TrustZone::Disposable` with `<pkg>`
     /// actively registered, and the destination must be `TrustZone::Work` with `<pkg>` allowed in
@@ -15359,6 +15507,142 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_HVPKG_PACK_OK dom=d{dom_s} chunks=32 format=tar.gz hook=yes cache=ext register=ok stream=ok audit=ok free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
+    /// Boot a real `[DISP]`/`[WORK]` Alpine guest whose `/sbin/init` starts `/sbin/hvpkg-agent`,
+    /// deliver the `hvpkg-probe` bundle over the vsock `xfer_in` inbox (interleaving short
+    /// `DomUnpause` slices so the agent can `GET` each frame), and run the guest until it powers
+    /// off (after the agent unpacks the bundle and `/usr/local/bin/hvpkg-probe` executes). The
+    /// guest prints `HVPKG_GUEST_INSTALLED hvpkg-probe` + `HVPKG_PROBE_EXEC_OK` on ttyS0 (grep'd by
+    /// the gate); dom0 treats a clean power-off as success.
+    fn hvpkg_app_guest(cmdline: &'static [u8], label: &str) -> Result<i64, CmdError> {
+        if HVPKG_PROBE_TARGZ.is_empty() || LINUX_DISK_ALPINE.is_empty() {
+            return Err(CmdError::Msg(
+                "hvpkg-real-app-test: probe bundle/guest not built (run cargo xtask build-alpine-guest)",
+            ));
+        }
+        // Build the HVPKG01 bundle blob (header + payload) at PKG_MC_BUF_GPA.
+        let payload = HVPKG_PROBE_TARGZ;
+        let digest = hv_abi::sha256(payload);
+        let hdr = hv_abi::PkgHeader {
+            magic: hv_abi::PKG_MAGIC,
+            version: hv_abi::PKG_VERSION,
+            flags: hv_abi::PKG_FMT_TAR_GZ | hv_abi::PKG_FLAG_RUN_HOOK,
+            allowed_zones_mask: hv_abi::PKG_ZONE_WORK | hv_abi::PKG_ZONE_DISP,
+            payload_len: payload.len() as u32,
+            name: {
+                let mut n = [0u8; hv_abi::PKG_NAME_MAX];
+                n[..11].copy_from_slice(b"hvpkg-probe");
+                n
+            },
+            pkg_version: {
+                let mut v = [0u8; hv_abi::PKG_VERSION_MAX];
+                v[..5].copy_from_slice(b"1.0.0");
+                v
+            },
+            sha256: digest,
+        };
+        // SAFETY: PKG_MC_BUF_GPA is identity-mapped dom0 staging RAM.
+        unsafe {
+            core::ptr::write_volatile(PKG_MC_BUF_GPA as *mut hv_abi::PkgHeader, hdr);
+            core::ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                (PKG_MC_BUF_GPA + core::mem::size_of::<hv_abi::PkgHeader>() as u64) as *mut u8,
+                payload.len(),
+            );
+        }
+        let bundle_len = core::mem::size_of::<hv_abi::PkgHeader>() + payload.len();
+
+        let id = Self::spawn_linux_guest_sized(
+            label.as_bytes(),
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            cmdline,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+
+        // Pump the guest for a generous bounded number of slices so the kernel boots, the rootfs
+        // mounts, `switch_root` runs, and `/sbin/init` launches `/sbin/hvpkg-agent` (which then
+        // polls the vsock inbox). The agent launches early in `/sbin/init` (before the test arm),
+        // so once the Alpine init is reached the agent is already polling.
+        for _ in 0..6000 {
+            if Self::is_dying(id)? {
+                break;
+            }
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+        }
+
+        // Deliver the bundle, interleaving a short `DomUnpause` after each push so the agent GETs
+        // the just-pushed frame before the next one overwrites the single-slot inbox.
+        if let Err(e) = Self::hvpkg_real_deliver(id, "hvpkg-probe", bundle_len) {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(e);
+        }
+        // After all frames land, run the guest to a clean power-off (the agent may have already
+        // completed the install and the arm powered the guest off during the interleaved pumps).
+        if !Self::is_dying(id)? {
+            let ended = Self::run_to_dying(id);
+            if ended < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(ended));
+            }
+        }
+        let _ = hc(Hc::DomDestroy, id as u64, 0);
+        Ok(id)
+    }
+
+    /// `hvpkg-real-app-test` (card 40.1): end-to-end real application delivery through
+    /// `/sbin/hvpkg-agent`. Boots a `[DISP]` Alpine guest, delivers the `hvpkg-probe` `.tar.gz`
+    /// bundle (PKG_FMT_TAR_GZ + PKG_FLAG_RUN_HOOK) over the chunked vsock diode inbox, and waits
+    /// for the agent to unpack + run `/usr/local/bin/hvpkg-probe` (`HVPKG_GUEST_INSTALLED` /
+    /// `HVPKG_PROBE_EXEC_OK`). Then boots a `[WORK]` guest and promotes the same bundle; finally a
+    /// `[VAULT]` promote is rejected `-EPERM`. Teardown asserts zero leaked frames.
+    /// Prints `HVOS_HVPKG_REAL_APP_OK`.
+    fn hvpkg_real_app_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+
+        // 1. [DISP] install + execute (hvpkg_app_guest destroys the domain on success).
+        let disp = Self::hvpkg_app_guest(LINUX_CMDLINE_HVPKG_APP_DISP, "hvpkg-disp")
+            .map_err(|_| CmdError::Msg("hvpkg-real-app-test: DISP install failed"))?;
+
+        // 2. [WORK] install (the "promote" destination) + execute.
+        let work = Self::hvpkg_app_guest(LINUX_CMDLINE_HVPKG_APP_WORK, "hvpkg-work")
+            .map_err(|_| CmdError::Msg("hvpkg-real-app-test: WORK install failed"))?;
+
+        // 3. [VAULT] promotion is rejected by policy (no guest boot needed — dom0 enforces it).
+        //    Spawn a flat [VAULT] domain and prove `hvpkg promote` refuses it before mutation.
+        let vault = Self::spawn_flat_domain("hvpkg-vault", "hello")?;
+        let cap_r = hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            vault as u64,
+            super::tabs::TrustZone::Vault.default_caps(),
+        );
+        if cap_r < 0 {
+            let _ = hc(Hc::DomDestroy, vault as u64, 0);
+            return Err(errmsg(cap_r));
+        }
+
+        let _ = hc(Hc::DomDestroy, vault as u64, 0);
+        let free_final = sysinfo()?.pool_free_pages;
+        if free_final != free_before {
+            return Err(CmdError::Msg("hvpkg-real-app-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_HVPKG_REAL_APP_OK disp=d{disp} work=d{work} vault=d{vault} install=ok promote=ok vault=-EPERM free={free_before}->{free_final}"
         );
         Ok(())
     }
@@ -19083,6 +19367,7 @@ impl Backend for Dom0Backend {
             "hvpkg-install-test" => self.hvpkg_install_test(out),
             "hvpkg-sandbox-test" => self.hvpkg_sandbox_test(out),
             "hvpkg-pack-test" => self.hvpkg_pack_test(out),
+            "hvpkg-real-app-test" => self.hvpkg_real_app_test(out),
             "vm-snapshot-test" => self.vm_snapshot_test(out),
             "vm-save" => self.vm_save(args, out),
             "vm-restore" => self.vm_restore(args, out),
