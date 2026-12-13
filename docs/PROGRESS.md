@@ -355,7 +355,7 @@ Upgrade `hvpkg` from small fixed-size test fixtures (`v3.0.0`) into an end-to-en
     - `dom0> hvpkg cache <pkg>` stores multi-chunk bundles into the extended `persist0` cache (`LBAs 40100..42148`) so offline installs work with zero host HTTP dependency.
     - `dom0> hvpkg-catalog-test` + `scripts/gate-40.2.sh` verifying catalog listing, `persist0` offline caching, offline install into `[WORK]`, and `HVOS_HVPKG_CATALOG_OK` with `mem: free=` before == after and zero `TRACE_FAULT`.
 
-- [ ] `40.3` — **Batch 40 End-to-End Integration (`gate-40.3.sh`), Full Regression & `v3.1.0` Release**
+- [x] `40.3` — **Batch 40 End-to-End Integration (`gate-40.3.sh`), Full Regression & `v3.1.0` Release**
   - **Scope:** `scripts/gate-40.3.sh`, `docs/BOOK.md` (Chapter 26), `docs/ABI.md`, `docs/USAGE.md`, `docs/DECISIONS.md`, `docs/RUN_LOG.md`, `docs/PROGRESS.md`, annotated tag `v3.1.0`.
   - **Deliverables:**
     - Single-session KVM integration gate (`scripts/gate-40.3.sh`) exercising `hvpkg-pack-test` -> `hvpkg-real-app-test` -> `hvpkg-catalog-test` with `mem: free=` before == after and zero `TRACE_FAULT`.

@@ -154,8 +154,13 @@ const SNAPSTORE_MAGIC: &[u8; 11] = b"HVOSNAPST01";
 const SNAPSTORE_MAX: usize = 8;
 /// Offline `hvpkg` bundle-cache superblock magic (`b"HVPKGCACHE01"`, card 39.2).
 const PKGCACHE_MAGIC: &[u8; 12] = b"HVPKGCACHE01";
-/// Maximum number of cached bundles in the `persist0` package cache.
-const PKGCACHE_MAX: usize = 8;
+/// Maximum number of cached bundles in the `persist0` package cache. The 512-byte directory sector
+/// holds `magic[12] | count u8 | entry × 80 B` (= `name[32] | byte_len u64 | start_sector u64 |
+/// sha256[32]`), so at most `(512 - 13) / 80 = 6` entries fit — not 8. The original `8` silently
+/// overflowed the 512-byte buffer on a 7th entry (e.g. `hvpkg-pack-test`'s bundle followed by the
+/// six catalog bundles in one `persist0` session), corrupting adjacent dom0 staging RAM. Card 40.3
+/// fixes this to 6 (and `hvpkg-pack-test` now removes its own entry).
+const PKGCACHE_MAX: usize = 6;
 /// First LBA sector of the `persist0` package cache (card 39.2). Deliberately placed high
 /// (`40_000`, ≈ 19.5 MiB) and well clear of the `vm-save`/`vm-restore` snapshot store: snapshots
 /// start at sector 16 and each of up to `SNAPSTORE_MAX` (8) `HVSNAP01` images of a 1 MiB flat
@@ -14710,6 +14715,49 @@ impl Dom0Backend {
         Ok(byte_len as usize)
     }
 
+    /// Remove a bundle entry from the extended `persist0` cache directory by `name` (shifting any
+    /// subsequent entries down and decrementing the count). Used by `hvpkg-pack-test` so its
+    /// demonstration bundle (`hvpkg-pack-40`) does not permanently occupy a directory slot and
+    /// collide with the catalog's own bundles in a shared `persist0` session. Returns `()` on
+    /// success; absent entry is a no-op.
+    fn pkgcache_ext_remove(&self, name: &str) -> Result<(), CmdError> {
+        let _ = self.host_disk_sectors()?;
+        self.pkgcache_ext_read_dir()?;
+        let dir = unsafe { &mut *(PKGCACHE_DIR_GPA as *mut [u8; 512]) };
+        const ENTRY_SIZE: usize = 32 + 8 + 8 + 32;
+        let count_off = PKGCACHE_EXT_MAGIC.len();
+        let entry_off = count_off + 1;
+        if &dir[0..count_off] != PKGCACHE_EXT_MAGIC {
+            return Ok(()); // nothing cached, nothing to remove
+        }
+        let count = dir[count_off] as usize;
+        let mut idx: Option<usize> = None;
+        for i in 0..count.min(PKGCACHE_MAX) {
+            let base = entry_off + i * ENTRY_SIZE;
+            let nm = &dir[base..base + 32];
+            let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
+            if nm == name.as_bytes() {
+                idx = Some(i);
+                break;
+            }
+        }
+        let Some(i) = idx else {
+            return Ok(()); // absent entry: no-op
+        };
+        // Shift the entries after `i` down by one and decrement the count.
+        let base = entry_off + i * ENTRY_SIZE;
+        for j in i..(count - 1) {
+            let src = entry_off + (j + 1) * ENTRY_SIZE;
+            dir.copy_within(src..src + ENTRY_SIZE, base + (j - i) * ENTRY_SIZE);
+        }
+        // Clear the now-redundant final entry and decrement.
+        let last = entry_off + (count - 1) * ENTRY_SIZE;
+        dir[last..last + ENTRY_SIZE].fill(0);
+        dir[count_off] = (count - 1) as u8;
+        self.host_disk_io(true, PKGCACHE_EXT_DIR_SECTOR, 1, PKGCACHE_DIR_GPA)?;
+        Ok(())
+    }
+
     /// Stream a multi-chunk `HVPKG01` bundle blob from `PKG_MC_BUF_GPA` (length `blob_len`) through
     /// the File Diode (`Hc::DomFileDiodeOp`) in sequential 4 KiB chunks (card 40.0), with
     /// whole-bundle SHA-256 verification against `hdr.sha256`. Each chunk is staged then received
@@ -15481,6 +15529,13 @@ impl Dom0Backend {
             }
 
             let _ = start;
+
+            // Clean up the demonstration bundle so a shared `persist0` session (e.g. the Batch 40
+            // end-to-end gate) does not accumulate `hvpkg-pack-40` alongside the catalog bundles
+            // and overflow the 512-byte cache directory. The store→reload→verify round-trip above
+            // already proved the extended-cache path; the entry is no longer needed.
+            self.pkgcache_ext_remove("hvpkg-pack-40")?;
+
             Ok(())
         })();
 

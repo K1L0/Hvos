@@ -655,3 +655,36 @@ leaving the `HVOSNAPST01` snapshot store (sectors `0..39999`) and the backward-c
 
 **Trace events:** none new — `TRACE_PKG = 11` (card 39.0) and `TRACE_DIODE = 9` (card 37.2) already
 cover `DomPkgOp` and `DomFileDiodeOp` respectively.
+
+## Batch 40 (card 40.1): guest `/sbin/hvpkg-agent` unpack & real-guest delivery
+
+No new hypercall numbers or struct layouts. Card 40.1 adds the guest side of the package pipeline:
+- `/sbin/hvpkg-agent` (a POSIX `sh` daemon injected into the Alpine rootfs by `build-alpine-guest`,
+  launched from `/sbin/init` when the cmdline carries `hvos_hvpkg_agent=1` — dom0 sets it only for
+  `[WORK]`/`[DISP]`, never `[VAULT]`) polls the existing vsock inbox (`Hc::DomFileXfer` `XFER_PUSH`
+  → guest `xfer_in`, pulled by `/usr/local/bin/hvos-recv` `GET` on CID 2 port 1236), reassembles
+  `.meta`/`chunk-<seq>`/`.end` frames into an `HVPKG01` bundle, verifies the literal `HVPKG01` magic
+  and `sha256sum(payload)` against the `PkgHeader` digest, then unpacks `PKG_FMT_TAR_GZ` (running the
+  `PKG_FLAG_RUN_HOOK` post-install script) or `PKG_FMT_APK` (offline `apk add --allow-untrusted
+  --no-network`), printing `HVPKG_GUEST_INSTALLED <name>` and recording
+  `/var/lib/hvpkg/<name>.installed`.
+- dom0 (`shell.rs`) `hvpkg_real_deliver` frames a bundle (header + payload, `<= 4080`-byte pieces
+  each `<= 4092` so one guest `GET` delivers a whole frame) and pushes each frame followed by a
+  bounded `DomUnpause` slice budget so the single-slot inbox drains between frames.
+
+## Batch 40 (card 40.2): pre-built daily-driver catalog & extended offline cache
+
+No new hypercall numbers or struct layouts (the `PKG_FMT_*`/`PKG_FLAG_RUN_HOOK` flags and the
+`40_100..=42_148` extended cache were introduced in card 40.0). Card 40.2 adds, above the ABI:
+- `xtask/src/catalog.rs` (host): a single source of truth that generates the four curated
+  daily-driver bundles (`htop 3.3.0-r0`, `curl 8.14.1-r3`, `nano 8.2-r0`, `tmux 3.5a-r0`) as
+  deterministic `PKG_FMT_TAR_GZ | PKG_FLAG_RUN_HOOK` overlays; `build-alpine-gui`/`ensure_gui_rootfs`
+  stage the full `.hvpkg` bundles to `target/hvpkg-repo/` (served by `HttpResponder` `/pkg/index` +
+  `/pkg/<name>-<ver>.hvpkg`) and the raw `.tar.gz` payloads to `target/linux-guest/` (embedded in
+  dom0's in-ROM `pkg_repo` catalog via `include_bytes!`, since dom0 has no HTTP client).
+- `hvpkg search` lists the three fixtures plus the four daily-drivers (with `format=`); `hvpkg cache
+  [<pkg>|--all]` writes multi-chunk bundles to the extended `persist0` cache via `pkgcache_ext_store`;
+  `hvpkg install --offline` reads the extended cache first (`pkgcache_ext_load`) and falls back to the
+  small `40_000..40_008` cache. `hvpkg-catalog-test` (and `scripts/gate-40.2.sh`) deliver the cached
+  `htop` bundle to a `[WORK]` Alpine guest via `hvpkg_real_deliver` and verify `/usr/local/bin/htop`
+  runs (`HVOS_HVPKG_CATALOG_OK`, zero leaked frames, zero `TRACE_FAULT`).

@@ -28,8 +28,19 @@ cargo xtask build-linux-guest          # add --force to rebuild cached images
 
 ```bash
 cargo xtask build-alpine-guest         # add --force to rebuild
-cargo xtask build-alpine-gui           # builds target/alpine-gui/gui-rootfs.ext4 (Xorg fbdev + Openbox + PCManFM + Dillo)
+cargo xtask build-alpine-gui           # builds target/alpine-gui/gui-rootfs.ext4 (Xorg fbdev + Openbox + PCManFM + Dillo) + the four daily-driver `.hvpkg` bundles
+cargo xtask pack-hvpkg                 # build a deterministic HVPKG01 application bundle (see below)
 ```
+
+`cargo xtask pack-hvpkg` (card 40.0) builds a deterministic `HVPKG01` bundle (104-byte `PkgHeader` + payload) on the host:
+
+```bash
+cargo xtask pack-hvpkg --name <pkg> --version <ver> --zones <work,disp,vault> \
+  --format raw|tar.gz|apk [--run-hook] --input <file_or_dir> --out <out.hvpkg>
+cargo xtask pack-hvpkg --verify <out.hvpkg>      # re-parse + round-trip validate
+```
+
+`--format tar.gz` deterministically archives a directory (sorted entries, zeroed mtime/uid/gid/uname/gname, `mtime=0` gzip); `--format raw`/`apk` wrap the `--input` bytes verbatim. `--zones` sets `allowed_zones_mask` (`work`/`disp`/`vault`); `--run-hook` sets `PKG_FLAG_RUN_HOOK` (run the bundle's post-install hook). `--verify` re-checks magic/version/zones/length/SHA-256.
 
 Build the kernel, `dom0-rt`, and bootable `target/hvos.iso`:
 
