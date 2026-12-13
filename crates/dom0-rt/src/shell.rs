@@ -143,10 +143,28 @@ const PKG_NAME_GPA: u64 = PKG_STAGING_GPA + 0x100;
 const PKG_INFO_GPA: u64 = PKG_STAGING_GPA + 0x200;
 const PKG_AUDIT_GPA: u64 = PKG_STAGING_GPA + 0x300;
 const PKG_PAYLOAD_GPA: u64 = PKG_STAGING_GPA + 0x1000;
+/// Staging buffer for the offline `persist0` bundle cache (card 39.2): the on-disk directory
+/// (512 bytes) at `PKGCACHE_DIR_GPA` and a bundle blob (header + payload) at `PKGCACHE_BUF_GPA`.
+/// Sits above the `PKG_STAGING_GPA` range and below the dom0 stack top, clear of `.bss`.
+const PKGCACHE_DIR_GPA: u64 = 0x01D0_0000;
+const PKGCACHE_BUF_GPA: u64 = 0x01D0_0800;
 /// Snapshot-store superblock magic (`b"HVOSNAPST01"`, card 38.2).
 const SNAPSTORE_MAGIC: &[u8; 11] = b"HVOSNAPST01";
 /// Maximum number of persisted snapshots.
 const SNAPSTORE_MAX: usize = 8;
+/// Offline `hvpkg` bundle-cache superblock magic (`b"HVPKGCACHE01"`, card 39.2).
+const PKGCACHE_MAGIC: &[u8; 12] = b"HVPKGCACHE01";
+/// Maximum number of cached bundles in the `persist0` package cache.
+const PKGCACHE_MAX: usize = 8;
+/// First LBA sector of the `persist0` package cache (card 39.2). Deliberately placed high
+/// (`40_000`, ≈ 19.5 MiB) and well clear of the `vm-save`/`vm-restore` snapshot store: snapshots
+/// start at sector 16 and each of up to `SNAPSTORE_MAX` (8) `HVSNAP01` images of a 1 MiB flat
+/// domain is ~2050 sectors, so the snapshot region ends around sector 16 + 8 × 2050 ≈ 16_416.
+/// The cache occupies sector 40_000 (directory) plus one sector per bundled entry (sectors
+/// 40_001..=40_008), all comfortably inside the 65_536-sector (32 MiB) `persist0` image and with
+/// zero overlap with the snapshot store.
+const PKGCACHE_DIR_SECTOR: u64 = 40_000;
+const PKGCACHE_DATA_SECTOR: u64 = PKGCACHE_DIR_SECTOR + 1;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -1820,13 +1838,18 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "hvpkg",
-        usage: "hvpkg search | list [dom_id] | install <dom_id> <pkg> | rollback <dom_id> <pkg>",
-        help: "dom0 hvpkg package manager: search the built-in /pkg HVPKG01 catalog, list per-domain installed packages, install (magic/zone ACL/SHA-256 verified, pre-install HVSNAP01 checkpoint + File Diode payload stage), or rollback (SnapRestore + registry remove)",
+        usage: "hvpkg search | list [dom_id] | install [--offline] <dom_id> <pkg> | cache <pkg> | promote <src_disp> <dst_work> <pkg> | rollback <dom_id> <pkg>",
+        help: "dom0 hvpkg package manager: search the built-in /pkg HVPKG01 catalog, list per-domain installed packages, install (magic/zone ACL/SHA-256 verified, pre-install HVSNAP01 checkpoint + File Diode payload stage; --offline reads the persist0 bundle cache), cache a bundle to persist0, Qubes-style cross-zone promotion (DISP->WORK), or rollback (SnapRestore + registry remove)",
     },
     CmdSpec {
         name: "hvpkg-install-test",
         usage: "hvpkg-install-test",
         help: "end-to-end hvpkg lifecycle: spawn a test domain, reject hvpkg-broken, install hvpkg-hello (pre-install snapshot), list it, roll it back, and verify mem: free= unchanged (HVOS_HVPKG_INSTALL_OK)",
+    },
+    CmdSpec {
+        name: "hvpkg-sandbox-test",
+        usage: "hvpkg-sandbox-test",
+        help: "offline persist0 bundle cache + cross-zone sandbox promotion: cache hvpkg-hello then install --offline from persist0, spawn [DISP]/[WORK]/[VAULT] domains, promote DISP->WORK (succeeds) and DISP->VAULT (-EPERM, zero mutation), verify mem: free= unchanged (HVOS_HVPKG_SANDBOX_OK)",
     },
     CmdSpec {
         name: "vm-snapshot-test",
@@ -13985,16 +14008,46 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `hvpkg` subcommand router: `search` / `list [dom_id]` / `install <dom_id> <pkg>` /
-    /// `rollback <dom_id> <pkg>`.
+    /// `hvpkg` subcommand router: `search` / `list [dom_id]` / `install [--offline] <dom_id> <pkg>`
+    /// / `cache <pkg>` / `promote <src> <dst> <pkg>` / `rollback <dom_id> <pkg>`.
     fn hvpkg_dispatch(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         match args {
             [] | ["search"] => self.hvpkg_search(out),
             ["list"] => self.hvpkg_list(&[], out),
             ["list", dom] => self.hvpkg_list(&[dom], out),
-            ["install", dom, pkg] => self.hvpkg_install(&[dom, pkg], out),
+            ["install", dom, pkg] => self.hvpkg_install(&[dom, pkg], false, out),
+            ["install", "--offline", dom, pkg] => self.hvpkg_install(&[dom, pkg], true, out),
+            ["cache", pkg] => self.hvpkg_cache(&[pkg], out),
+            ["promote", src, dst, pkg] => self.hvpkg_promote(&[src, dst, pkg], out),
             ["rollback", dom, pkg] => self.hvpkg_rollback(&[dom, pkg], out),
             _ => Err(CmdError::Usage),
+        }
+    }
+
+    /// Resolve a domain's trust zone (`hv_abi::TrustZone` value) from its capability mask, by
+    /// exact-matching the canonical `tabs::TrustZone::default_caps()` masks (`CAP_NET_PEER` is the
+    /// single most discriminative bit; `CAP_CLIPBOARD_OUT`/`CAP_GRANT_OFFER` separate `[WORK]` from
+    /// the more restricted `[DISP]`). Unknown/errored domains fall back to `Work`.
+    fn domain_zone(dom_id: u32) -> u8 {
+        let caps = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, dom_id as u64, 0);
+        if caps < 0 {
+            return hv_abi::TrustZone::Work as u8;
+        }
+        let caps = caps as u64;
+        if caps == super::tabs::TrustZone::Vault.default_caps() {
+            hv_abi::TrustZone::Vault as u8
+        } else if caps == super::tabs::TrustZone::Disposable.default_caps() {
+            hv_abi::TrustZone::Disposable as u8
+        } else if caps == super::tabs::TrustZone::GuiWork.default_caps() {
+            hv_abi::TrustZone::Work as u8
+        } else if caps == super::tabs::TrustZone::Work.default_caps() {
+            hv_abi::TrustZone::Work as u8
+        } else if caps & hv_abi::CAP_NET_PEER == 0 {
+            // A `CAP_NET_PEER`-cleared mask that does not match a canonical zone: treat as a
+            // disposable sandbox (the most restrictive non-vault profile).
+            hv_abi::TrustZone::Disposable as u8
+        } else {
+            hv_abi::TrustZone::Dev as u8
         }
     }
 
@@ -14085,36 +14138,57 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `hvpkg install <dom_id> <pkg>`: validate the `HVPKG01` manifest (magic, trust-zone ACL,
-    /// SHA-256) *before* touching the domain, capture a pre-install `HVSNAP01` checkpoint, then
-    /// register the manifest in the hypervisor (Hc::DomPkgOp Register) and stage the payload via
-    /// the File Diode (Hc::DomFileDiodeOp). `hvpkg-broken` and zone violations are rejected with
-    /// zero state mutation.
-    fn hvpkg_install(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+    /// `hvpkg install [--offline] <dom_id> <pkg>`: validate the `HVPKG01` manifest (magic, trust-
+    /// zone ACL, SHA-256) *before* touching the domain, capture a pre-install `HVSNAP01`
+    /// checkpoint, then register the manifest in the hypervisor (Hc::DomPkgOp Register) and stage
+    /// the payload via the File Diode (Hc::DomFileDiodeOp). With `offline`, the bundle is read and
+    /// re-verified from the `persist0` package cache instead of the in-ROM catalog (`-ENOENT` when
+    /// not cached). `hvpkg-broken` and zone violations are rejected with zero state mutation.
+    fn hvpkg_install(
+        &self,
+        args: &[&str],
+        offline: bool,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
         if args.len() != 2 {
             return Err(CmdError::Usage);
         }
         let dom_id: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
         let pkg = args[1];
-        let bundle = crate::pkg_repo::find(pkg).ok_or(CmdError::Msg("hvpkg: unknown package"))?;
+        // Resolve the target domain's trust zone (the hypervisor re-checks the ACL on Register).
+        let zone = Self::domain_zone(dom_id);
+
+        // --- Obtain the bundle: offline cache, or the in-ROM catalog. ---
+        let (hdr, payload) = if offline {
+            let blob_len = self.pkgcache_read(pkg)?;
+            // SAFETY: the cache read deposited the bundle blob at PKGCACHE_BUF_GPA.
+            let blob =
+                unsafe { core::slice::from_raw_parts(PKGCACHE_BUF_GPA as *const u8, blob_len) };
+            let (ph, pl) = crate::pkg_repo::parse_bundle(blob)
+                .ok_or(CmdError::Msg("hvpkg: cached bundle too short"))?;
+            (ph, pl)
+        } else {
+            let b = crate::pkg_repo::find(pkg).ok_or(CmdError::Msg("hvpkg: unknown package"))?;
+            (b.header, b.payload)
+        };
+
+        let _ = payload; // (payload reference kept as a slice for the checks below)
 
         // --- Validate manifest + payload digest BEFORE touching the guest / registry. ---
-        let hdr = bundle.header;
         if !hdr.is_valid() {
             return Err(CmdError::Msg("hvpkg: bad manifest magic/version"));
         }
         if !hdr.zones_valid() {
             return Err(CmdError::Msg("hvpkg: bad allowed-zones mask"));
         }
-        // The test domains are flat and default to [WORK]; enforce the ACL in dom0 as a belt-and-
-        // braces check (the hypervisor Register re-checks it, mapping the TrustZone value to a bit).
-        let zone = hv_abi::TrustZone::Work;
-        if !hdr.zone_allows(zone as u8) {
+        // Enforce the ACL in dom0 as a belt-and-braces check (the hypervisor Register re-checks
+        // it, mapping the TrustZone value to a bit).
+        if !hdr.zone_allows(zone) {
             return Err(CmdError::Msg(
-                "hvpkg: package not allowed in target trust zone",
+                "hvpkg: package not allowed in target trust zone (-EPERM)",
             ));
         }
-        if !hdr.sha256_matches(bundle.payload) {
+        if !hdr.sha256_matches(payload) {
             return Err(CmdError::Msg("hvpkg: SHA-256 digest mismatch (tampered?)"));
         }
 
@@ -14151,9 +14225,9 @@ impl Dom0Backend {
         unsafe {
             core::ptr::write_volatile(PKG_HDR_GPA as *mut hv_abi::PkgHeader, hdr);
             core::ptr::copy_nonoverlapping(
-                bundle.payload.as_ptr(),
+                payload.as_ptr(),
                 PKG_PAYLOAD_GPA as *mut u8,
-                bundle.payload.len(),
+                payload.len(),
             );
         }
         let rc = hc6(
@@ -14162,7 +14236,7 @@ impl Dom0Backend {
             dom_id as u64,
             PKG_HDR_GPA,
             PKG_PAYLOAD_GPA,
-            bundle.payload.len() as u64,
+            payload.len() as u64,
             zone as u64,
         );
         if rc != 0 {
@@ -14173,28 +14247,22 @@ impl Dom0Backend {
         // keyed to the target domain).
         unsafe {
             core::ptr::copy_nonoverlapping(
-                bundle.payload.as_ptr(),
+                payload.as_ptr(),
                 DIODE_PAYLOAD_GPA as *mut u8,
-                bundle.payload.len(),
+                payload.len(),
             );
         }
-        let digest = Self::diode_stage_payload(
-            dom_id,
-            zone as u8,
-            dom_id,
-            zone as u8,
-            false,
-            bundle.payload,
-            bundle.payload.len(),
-        )?;
+        let digest =
+            Self::diode_stage_payload(dom_id, zone, dom_id, zone, false, payload, payload.len())?;
         if digest != hdr.sha256 {
             return Err(CmdError::Msg("hvpkg: diode stage digest mismatch"));
         }
 
+        let src = if offline { "persist0-cache" } else { "catalog" };
         let _ = writeln!(
             out,
-            "hvpkg: installed {pkg} into d{dom_id} (snapshot pre-hvpkg-{dom_id}-{pkg}, {} bytes)",
-            bundle.payload.len()
+            "hvpkg: installed {pkg} into d{dom_id} from {src} (snapshot pre-hvpkg-{dom_id}-{pkg}, {} bytes)",
+            payload.len()
         );
         Ok(())
     }
@@ -14249,6 +14317,439 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Read the 512-byte package-cache directory into `PKGCACHE_DIR_GPA`.
+    fn pkgcache_read_dir(&self) -> Result<(), CmdError> {
+        unsafe {
+            core::slice::from_raw_parts_mut(PKGCACHE_DIR_GPA as *mut u8, 512).fill(0);
+        }
+        self.host_disk_io(false, PKGCACHE_DIR_SECTOR, 1, PKGCACHE_DIR_GPA)?;
+        Ok(())
+    }
+
+    /// `hvpkg cache <pkg>` (card 39.2): SHA-256-verify the bundle from the in-ROM catalog, then
+    /// persist a magic-headered `HVPKGCACHE01` directory + `HVPKG01` bundle record to the
+    /// dedicated `persist0` LBA range (`PKGCACHE_DIR_SECTOR..`), clear of the snapshot store.
+    fn hvpkg_cache(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args.len() != 1 {
+            return Err(CmdError::Usage);
+        }
+        let pkg = args[0];
+        let bundle = crate::pkg_repo::find(pkg).ok_or(CmdError::Msg("hvpkg: unknown package"))?;
+        if !bundle.header.validate(bundle.payload) {
+            return Err(CmdError::Msg(
+                "hvpkg: SHA-256 verification failed (tampered?)",
+            ));
+        }
+        let _ = self.host_disk_sectors()?;
+
+        // Materialize header + payload into a single blob, selecting a per-entry data sector.
+        let mut blob = [0u8; 384];
+        let blob_len = crate::pkg_repo::bundle_bytes(&bundle, &mut blob);
+        // SAFETY: PKGCACHE_BUF_GPA is identity-mapped dom0 staging RAM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(blob.as_ptr(), PKGCACHE_BUF_GPA as *mut u8, blob_len);
+        }
+
+        // Read (or start) the directory.
+        self.pkgcache_read_dir()?;
+        let dir = unsafe { &mut *(PKGCACHE_DIR_GPA as *mut [u8; 512]) };
+        const ENTRY_SIZE: usize = 32 + 8 + 8 + 32; // name[32], byte_len u64, start_sector u64, sha256[32]
+        let count_off = PKGCACHE_MAGIC.len();
+        let entry_off = count_off + 1;
+        let mut count = dir[count_off] as usize;
+        let mut slot: Option<u64> = None;
+        for i in 0..count.min(PKGCACHE_MAX) {
+            let base = entry_off + i * ENTRY_SIZE;
+            let nm = &dir[base..base + 32];
+            let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
+            if nm == pkg.as_bytes() {
+                slot = Some(u64::from_le_bytes(
+                    dir[base + 40..base + 48].try_into().unwrap(),
+                ));
+                break;
+            }
+        }
+        let start_sector = match slot {
+            Some(s) => s,
+            None => {
+                if count >= PKGCACHE_MAX {
+                    return Err(CmdError::Msg("hvpkg: package cache full"));
+                }
+                PKGCACHE_DATA_SECTOR + count as u64
+            }
+        };
+
+        // Write the bundle blob to its data sector.
+        let sectors = (blob_len as u64).div_ceil(512);
+        let mut done = 0u64;
+        while done < sectors {
+            let chunk = (sectors - done).min(HOST_BLK_MAX_SECTORS);
+            let r = hc4(
+                Hc::HostBlkIo,
+                HOST_BLK_WRITE,
+                PKGCACHE_BUF_GPA + done * 512,
+                start_sector + done,
+                chunk,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            done += chunk;
+        }
+        let r = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+
+        // Update the directory entry (overwrite or append) and write it back.
+        let mut updated = false;
+        for i in 0..count.min(PKGCACHE_MAX) {
+            let base = entry_off + i * ENTRY_SIZE;
+            let nm = &dir[base..base + 32];
+            let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
+            if nm == pkg.as_bytes() {
+                dir[base + 32..base + 40].copy_from_slice(&(blob_len as u64).to_le_bytes());
+                dir[base + 40..base + 48].copy_from_slice(&start_sector.to_le_bytes());
+                dir[base + 48..base + 80].copy_from_slice(&bundle.header.sha256);
+                updated = true;
+                break;
+            }
+        }
+        if !updated {
+            let base = entry_off + count * ENTRY_SIZE;
+            dir[base..base + 32].fill(0);
+            dir[base..base + pkg.len().min(32)]
+                .copy_from_slice(&pkg.as_bytes()[..pkg.len().min(32)]);
+            dir[base + 32..base + 40].copy_from_slice(&(blob_len as u64).to_le_bytes());
+            dir[base + 40..base + 48].copy_from_slice(&start_sector.to_le_bytes());
+            dir[base + 48..base + 80].copy_from_slice(&bundle.header.sha256);
+            count += 1;
+            dir[count_off] = count as u8;
+        }
+        dir[0..PKGCACHE_MAGIC.len()].copy_from_slice(PKGCACHE_MAGIC);
+        self.host_disk_io(true, PKGCACHE_DIR_SECTOR, 1, PKGCACHE_DIR_GPA)?;
+
+        let _ = writeln!(
+            out,
+            "hvpkg: cached {pkg} ({blob_len} bytes at sector {start_sector})"
+        );
+        Ok(())
+    }
+
+    /// Look up a cached bundle by `name` and read its blob into `PKGCACHE_BUF_GPA`, returning the
+    /// blob byte length. Returns `-ENOENT` (as a `CmdError` message) when not cached.
+    fn pkgcache_read(&self, name: &str) -> Result<usize, CmdError> {
+        let _ = self.host_disk_sectors()?;
+        self.pkgcache_read_dir()?;
+        let dir = unsafe { &*(PKGCACHE_DIR_GPA as *mut [u8; 512]) };
+        if &dir[0..PKGCACHE_MAGIC.len()] != PKGCACHE_MAGIC {
+            return Err(CmdError::Msg("hvpkg: package not cached (-ENOENT)"));
+        }
+        const ENTRY_SIZE: usize = 32 + 8 + 8 + 32;
+        let count_off = PKGCACHE_MAGIC.len();
+        let entry_off = count_off + 1;
+        let count = dir[count_off] as usize;
+        let mut found: Option<(u64, u64)> = None;
+        for i in 0..count.min(PKGCACHE_MAX) {
+            let base = entry_off + i * ENTRY_SIZE;
+            let nm = &dir[base..base + 32];
+            let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
+            if nm == name.as_bytes() {
+                let byte_len = u64::from_le_bytes(dir[base + 32..base + 40].try_into().unwrap());
+                let start = u64::from_le_bytes(dir[base + 40..base + 48].try_into().unwrap());
+                found = Some((byte_len, start));
+                break;
+            }
+        }
+        let Some((byte_len, start)) = found else {
+            return Err(CmdError::Msg("hvpkg: package not cached (-ENOENT)"));
+        };
+        if byte_len == 0 || byte_len as usize > 384 {
+            return Err(CmdError::Msg("hvpkg: bad cached bundle length"));
+        }
+        let sectors = byte_len.div_ceil(512);
+        let mut done = 0u64;
+        while done < sectors {
+            let chunk = (sectors - done).min(HOST_BLK_MAX_SECTORS);
+            let r = hc4(
+                Hc::HostBlkIo,
+                HOST_BLK_READ,
+                PKGCACHE_BUF_GPA + done * 512,
+                start + done,
+                chunk,
+            );
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            done += chunk;
+        }
+        Ok(byte_len as usize)
+    }
+
+    /// `hvpkg promote <src_disp_dom> <dst_work_dom> <pkg>` (card 39.2): Qubes-style cross-zone
+    /// sandbox promotion. Policy-gated: the source must be `TrustZone::Disposable` with `<pkg>`
+    /// actively registered, and the destination must be `TrustZone::Work` with `<pkg>` allowed in
+    /// `PkgHeader.allowed_zones_mask`. On success it captures a pre-install `HVSNAP01` checkpoint,
+    /// stages the payload via the File Diode, and `DomPkgOp(Register)`s the manifest on the
+    /// destination. Promoting into `[VAULT]` or a `DISP`-only package is rejected with `-EPERM`
+    /// before touching the target domain.
+    fn hvpkg_promote(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args.len() != 3 {
+            return Err(CmdError::Usage);
+        }
+        let src: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
+        let dst: u32 = args[1].parse().map_err(|_| CmdError::Usage)?;
+        let pkg = args[2];
+
+        // --- Policy gate 1: source must be a disposable sandbox with the package registered. ---
+        let src_zone = Self::domain_zone(src);
+        if src_zone != hv_abi::TrustZone::Disposable as u8 {
+            return Err(CmdError::Msg(
+                "hvpkg promote: source domain is not a [DISP] sandbox (-EPERM)",
+            ));
+        }
+        // The source must have `<pkg>` actively registered (`DomPkgOp(Query)` -> `-ENOENT` is a
+        // denial, not a silent fallback).
+        let bundle = crate::pkg_repo::find(pkg).ok_or(CmdError::Msg("hvpkg: unknown package"))?;
+        unsafe {
+            core::ptr::write_volatile(PKG_NAME_GPA as *mut [u8; 32], bundle.header.name);
+        }
+        let q = hc6(
+            Hc::DomPkgOp,
+            hv_abi::PKG_QUERY,
+            src as u64,
+            PKG_NAME_GPA,
+            0,
+            PKG_INFO_GPA,
+            0,
+        );
+        if q != core::mem::size_of::<hv_abi::PkgInfo>() as i64 {
+            return Err(CmdError::Msg(
+                "hvpkg promote: package not registered in source sandbox",
+            ));
+        }
+
+        // --- Policy gate 2: destination must be [WORK] and allow `<pkg>` in its zone mask. ---
+        let dst_zone = Self::domain_zone(dst);
+        if dst_zone != hv_abi::TrustZone::Work as u8 {
+            return Err(CmdError::Msg(
+                "hvpkg promote: promoting into [VAULT]/[DEV] is not allowed (-EPERM)",
+            ));
+        }
+        if !bundle.header.zone_allows(dst_zone) {
+            return Err(CmdError::Msg(
+                "hvpkg promote: package not allowed in destination trust zone (-EPERM)",
+            ));
+        }
+
+        // --- Pre-install checkpoint on the destination (mirrors `install`). ---
+        if hc4(
+            Hc::DomSnapshotOp,
+            SNAP_QUIESCE,
+            dst as u64,
+            SNAPSHOT_STAGING_GPA,
+            0,
+        ) < 0
+        {
+            return Err(CmdError::Msg("hvpkg promote: SnapQuiesce failed"));
+        }
+        let captured = hc4(
+            Hc::DomSnapshotOp,
+            SNAP_CAPTURE,
+            dst as u64,
+            SNAP_IMG_GPA,
+            SNAP_IMG_CAP,
+        );
+        if captured < 0 {
+            return Err(errmsg(captured));
+        }
+        let snap_hdr = unsafe { core::ptr::read_volatile(SNAP_IMG_GPA as *const SnapshotHeader) };
+        if snap_hdr.magic != SNAPSHOT_MAGIC {
+            return Err(CmdError::Msg(
+                "hvpkg promote: bad pre-install snapshot magic",
+            ));
+        }
+
+        // --- Register on the destination + stage the payload via the File Diode. ---
+        unsafe {
+            core::ptr::write_volatile(PKG_HDR_GPA as *mut hv_abi::PkgHeader, bundle.header);
+            core::ptr::copy_nonoverlapping(
+                bundle.payload.as_ptr(),
+                PKG_PAYLOAD_GPA as *mut u8,
+                bundle.payload.len(),
+            );
+        }
+        let rc = hc6(
+            Hc::DomPkgOp,
+            hv_abi::PKG_REGISTER,
+            dst as u64,
+            PKG_HDR_GPA,
+            PKG_PAYLOAD_GPA,
+            bundle.payload.len() as u64,
+            dst_zone as u64,
+        );
+        if rc != 0 {
+            return Err(hvpkg_register_err(rc));
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bundle.payload.as_ptr(),
+                DIODE_PAYLOAD_GPA as *mut u8,
+                bundle.payload.len(),
+            );
+        }
+        let digest = Self::diode_stage_payload(
+            src,
+            src_zone,
+            dst,
+            dst_zone,
+            false,
+            bundle.payload,
+            bundle.payload.len(),
+        )?;
+        if digest != bundle.header.sha256 {
+            return Err(CmdError::Msg("hvpkg promote: diode stage digest mismatch"));
+        }
+
+        let _ = writeln!(
+            out,
+            "hvpkg: promoted {pkg} from d{src} [DISP] to d{dst} [WORK] (pre-install snapshot + register + diode stage)"
+        );
+        Ok(())
+    }
+
+    /// `hvpkg-sandbox-test` (card 39.2): end-to-end offline cache + cross-zone promotion. Exercises:
+    /// 1. `hvpkg cache hvpkg-hello` then `hvpkg install --offline` installs from `persist0`.
+    /// 2. Spawn `[DISP]`/`[WORK]`/`[VAULT]` test domains; `hvpkg install <disp> hvpkg-hello`;
+    ///    `hvpkg promote <disp> <work> hvpkg-hello` succeeds; `hvpkg promote <disp> <vault>` is
+    ///    rejected (`-EPERM`, zero mutation on `[VAULT]`).
+    /// 3. Clean up all test domains and assert `mem: free=` before == after. Prints
+    ///    `HVOS_HVPKG_SANDBOX_OK`.
+    fn hvpkg_sandbox_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+
+        // Spawn three flat test domains and assign trust-zone capability masks.
+        let disp = Self::spawn_flat_domain("sandbox-disp", "hello")?;
+        let work = Self::spawn_flat_domain("sandbox-work", "hello")?;
+        let vault = Self::spawn_flat_domain("sandbox-vault", "hello")?;
+        // Canonical trust-zone caps: [DISP] = Disposable (NET_PEER revoked + no CLIPBOARD_OUT),
+        // [WORK] = Work, [VAULT] = Vault (CLIP_IN|FILE_XFER only).
+        let kill_all = || {
+            drop(hc(Hc::DomDestroy, disp as u64, 0));
+            drop(hc(Hc::DomDestroy, work as u64, 0));
+            drop(hc(Hc::DomDestroy, vault as u64, 0));
+        };
+        if hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            disp as u64,
+            super::tabs::TrustZone::Disposable.default_caps(),
+        ) < 0
+        {
+            kill_all();
+            return Err(CmdError::Msg("hvpkg-sandbox-test: set disp caps failed"));
+        }
+        if hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            work as u64,
+            super::tabs::TrustZone::Work.default_caps(),
+        ) < 0
+        {
+            kill_all();
+            return Err(CmdError::Msg("hvpkg-sandbox-test: set work caps failed"));
+        }
+        if hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            vault as u64,
+            super::tabs::TrustZone::Vault.default_caps(),
+        ) < 0
+        {
+            kill_all();
+            return Err(CmdError::Msg("hvpkg-sandbox-test: set vault caps failed"));
+        }
+
+        let res = (|| -> Result<(), CmdError> {
+            let mut dbuf = [0u8; 12];
+            let disp_s = itoa(disp, &mut dbuf);
+            let mut wbuf = [0u8; 12];
+            let work_s = itoa(work, &mut wbuf);
+            let mut vbuf = [0u8; 12];
+            let vault_s = itoa(vault, &mut vbuf);
+
+            // 1. Cache + offline install.
+            self.hvpkg_cache(&["hvpkg-hello"], out)?;
+            self.hvpkg_install(&[disp_s, "hvpkg-hello"], true, out)?;
+
+            // 2. Promotion into [WORK] succeeds; into [VAULT] is rejected with zero mutation.
+            self.hvpkg_promote(&[disp_s, work_s, "hvpkg-hello"], out)?;
+            // [VAULT] promotion must fail before touching the domain.
+            if self
+                .hvpkg_promote(&[disp_s, vault_s, "hvpkg-hello"], out)
+                .is_ok()
+            {
+                return Err(CmdError::Msg(
+                    "hvpkg-sandbox-test: promoting into [VAULT] unexpectedly succeeded",
+                ));
+            }
+            // Verify [VAULT] has zero registry mutation (Query -> not present).
+            let hello = crate::pkg_repo::find("hvpkg-hello").unwrap();
+            unsafe {
+                core::ptr::write_volatile(PKG_NAME_GPA as *mut [u8; 32], hello.header.name);
+            }
+            let q = hc6(
+                Hc::DomPkgOp,
+                hv_abi::PKG_QUERY,
+                vault as u64,
+                PKG_NAME_GPA,
+                0,
+                PKG_INFO_GPA,
+                0,
+            );
+            if q != hv_abi::Errno::NoEnt as i64 {
+                return Err(CmdError::Msg(
+                    "hvpkg-sandbox-test: [VAULT] was mutated by promotion",
+                ));
+            }
+            // Verify [WORK] now has the package registered.
+            unsafe {
+                core::ptr::write_volatile(PKG_NAME_GPA as *mut [u8; 32], hello.header.name);
+            }
+            let qw = hc6(
+                Hc::DomPkgOp,
+                hv_abi::PKG_QUERY,
+                work as u64,
+                PKG_NAME_GPA,
+                0,
+                PKG_INFO_GPA,
+                0,
+            );
+            if qw != core::mem::size_of::<hv_abi::PkgInfo>() as i64 {
+                return Err(CmdError::Msg(
+                    "hvpkg-sandbox-test: [WORK] promotion did not register",
+                ));
+            }
+            Ok(())
+        })();
+
+        // 3. Tear down every test domain regardless of the result.
+        drop(hc(Hc::DomDestroy, disp as u64, 0));
+        drop(hc(Hc::DomDestroy, work as u64, 0));
+        drop(hc(Hc::DomDestroy, vault as u64, 0));
+        res?;
+
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_after != free_before {
+            return Err(CmdError::Msg("hvpkg-sandbox-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_HVPKG_SANDBOX_OK disp=d{disp} work=d{work} vault=d{vault} cache=ok offline=ok promote=ok vault=-EPERM free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
     /// `hvpkg-install-test` (card 39.1): end-to-end `hvpkg` lifecycle. Spawns a test domain, proves
     /// `hvpkg install <dom> hvpkg-broken` is rejected (tampered digest) with zero mutation, that
     /// `hvpkg install <dom> hvpkg-hello` succeeds and captures a pre-install snapshot, that
@@ -14265,7 +14766,10 @@ impl Dom0Backend {
         let dom_s = itoa(dom, &mut dom_buf);
 
         // 1. `hvpkg-broken` must be rejected before touching the guest (tampered SHA-256).
-        if self.hvpkg_install(&[dom_s, "hvpkg-broken"], out).is_ok() {
+        if self
+            .hvpkg_install(&[dom_s, "hvpkg-broken"], false, out)
+            .is_ok()
+        {
             let _ = hc(Hc::DomDestroy, dom as u64, 0);
             return Err(CmdError::Msg("hvpkg-install-test: hvpkg-broken accepted"));
         }
@@ -14280,7 +14784,7 @@ impl Dom0Backend {
         }
 
         // 2. `hvpkg-hello` must install cleanly (pre-install snapshot + register + diode stage).
-        self.hvpkg_install(&[dom_s, "hvpkg-hello"], out)?;
+        self.hvpkg_install(&[dom_s, "hvpkg-hello"], false, out)?;
 
         // 3. `hvpkg list <dom>` must report the installed package, and the registry must answer a
         //    `Query` for `hvpkg-hello` owned by `dom` with a full `PkgInfo`.
@@ -18025,6 +18529,7 @@ impl Backend for Dom0Backend {
             "pkg-abi-test" => self.pkg_abi_test(out),
             "hvpkg" => self.hvpkg_dispatch(args, out),
             "hvpkg-install-test" => self.hvpkg_install_test(out),
+            "hvpkg-sandbox-test" => self.hvpkg_sandbox_test(out),
             "vm-snapshot-test" => self.vm_snapshot_test(out),
             "vm-save" => self.vm_save(args, out),
             "vm-restore" => self.vm_restore(args, out),

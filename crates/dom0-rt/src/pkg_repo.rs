@@ -109,3 +109,26 @@ pub fn header_bytes(bundle: &Bundle) -> [u8; 104] {
     out.copy_from_slice(bytes);
     out
 }
+
+/// Concatenate a bundle's `HVPKG01` header and payload into a caller-supplied buffer, returning
+/// the total byte length (104 + payload). Used by `hvpkg cache` to persist a bundle to `persist0`
+/// and by `hvpkg install --offline` to re-read it. `buf` must hold at least `104 + payload.len()`.
+pub fn bundle_bytes(bundle: &Bundle, buf: &mut [u8]) -> usize {
+    let hdr = header_bytes(bundle);
+    let total = hdr.len() + bundle.payload.len();
+    buf[..hdr.len()].copy_from_slice(&hdr);
+    buf[hdr.len()..total].copy_from_slice(bundle.payload);
+    total
+}
+
+/// Split a cached `HVPKG01` bundle blob (header + payload) back into its `PkgHeader` and payload
+/// slice for re-verification. Returns `None` if the blob is shorter than a `PkgHeader`.
+pub fn parse_bundle(blob: &[u8]) -> Option<(PkgHeader, &[u8])> {
+    if blob.len() < core::mem::size_of::<PkgHeader>() {
+        return None;
+    }
+    // SAFETY: the blob is caller-provided bytes; a PkgHeader is repr(C) plain data. We validate
+    // magic/version on the parsed header before trusting any of its fields.
+    let header: PkgHeader = unsafe { core::ptr::read_unaligned(blob.as_ptr() as *const PkgHeader) };
+    Some((header, &blob[core::mem::size_of::<PkgHeader>()..]))
+}
