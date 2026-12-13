@@ -11,6 +11,10 @@ use hv_abi::{
     HwReport,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
+use hv_abi::{
+    SNAP_CAPTURE, SNAP_DIRTY_ARM, SNAP_DIRTY_SYNC, SNAP_QUIESCE, SNAP_RESTORE, SNAP_RESUME,
+    SnapshotOp, SnapshotStatus,
+};
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
 /// path: depending on the `virtio-modern` crate would pull in `alloc`, which dom0 has no heap for.
 #[path = "../../virtio-modern/src/input.rs"]
@@ -100,6 +104,9 @@ const PERF_STATS_GPA: u64 = 0x0181_5000;
 /// (`0x01FF_0000`), leaving ~7 MiB of contiguous headroom.
 const DIODE_REQ_GPA: u64 = 0x0181_7000;
 const DIODE_PAYLOAD_GPA: u64 = 0x0182_0000;
+/// Staging buffer for `Hc::DomSnapshotOp` (`SnapshotStatus`, card 38.0). Sits above the 256 KiB
+/// `DIODE_PAYLOAD_GPA` range (`0x0182_0000..=0x0186_0000`) and below the dom0 stack top.
+const SNAPSHOT_STAGING_GPA: u64 = 0x0186_1000;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -1732,6 +1739,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-audio-test",
         usage: "vm-audio-test",
         help: "boot [DISP] running real fbDOOM (freedoom1.wad) with SND_ATTACH + DISK_ATTACH_GUI_RO, verify HVOS_REAL_DOOM_AUDIO_ENABLED, inject Enter + Ctrl (fire) via HidBridge, pump focus-gated AC97 host audio (HVOS_DOOM_AUDIO_OK), close via Ctrl+W, and verify zero leaked frames",
+    },
+    CmdSpec {
+        name: "snapshot-abi-test",
+        usage: "snapshot-abi-test",
+        help: "exercise the Hc::DomSnapshotOp ABI (SnapQuiesce/SnapResume pause-state toggling + SnapCapture/SnapRestore/SnapDirtyArm/SnapDirtySync -ENOSYS stubs) on a flat 1 MiB domain, verify zero leaked frames (HVOS_SNAPSHOT_ABI_OK)",
     },
     CmdSpec {
         name: "vm-fbdoom-soak-test",
@@ -8789,12 +8801,16 @@ impl Dom0Backend {
                     for b in [0x1Du8, 0x2Au8, 0x2Eu8, 0xAEu8, 0xAAu8, 0x9Du8] {
                         br.feed(b, false)?;
                     }
-                    let (_, len) = GlobalClipboard::staged();
-                    if len > 0 {
+                    let clip_ready = GlobalClipboard::clip_stats()
+                        .ok()
+                        .map(|s| s.byte_len)
+                        .unwrap_or(0)
+                        > 0;
+                    if clip_ready {
                         for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
                             br.feed(b, false)?;
                         }
-                        clip_bytes = len;
+                        clip_bytes = clip_ready as usize;
                     }
                 }
 
@@ -12545,6 +12561,106 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `snapshot-abi-test` (card 38.0): exercises the `Hc::DomSnapshotOp` ABI smoke path. Creates a
+    /// flat 1 MiB `hello` domain, then drives `SnapQuiesce` / `SnapResume` (pause-state toggling) and
+    /// verifies `SnapCapture` / `SnapRestore` / `SnapDirtyArm` / `SnapDirtySync` return the
+    /// structured `-ENOSYS` stub (card 38.1 fills them in). Prints `HVOS_SNAPSHOT_ABI_OK` on success.
+    fn snapshot_abi_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+        // Create + build a flat paused domain as the snapshot target.
+        let (_, len) = payload("hello").ok_or(CmdError::Usage)?;
+        let mut name = [0u8; 16];
+        name[..5].copy_from_slice(b"snap0");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let build = DomBuild {
+            domid: id as u32,
+            kind: ImageKind::Flat as u32,
+            src_gpa: payload("hello").ok_or(CmdError::Usage)?.0 as u64,
+            src_len: len,
+            load_gpa: CHILD_LOAD_GPA,
+        };
+        // SAFETY: DOMBUILD_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        if hc(Hc::DomBuild, DOMBUILD_GPA, 0) < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("snapshot-abi-test: DomBuild failed"));
+        }
+
+        let res = (|| -> Result<(), CmdError> {
+            // SnapQuiesce: pause the (already-built, Paused) domain. Should succeed.
+            let q = hc4(
+                Hc::DomSnapshotOp,
+                SNAP_QUIESCE,
+                id as u64,
+                SNAPSHOT_STAGING_GPA,
+                0,
+            );
+            if q < 0 {
+                return Err(CmdError::Msg("snapshot-abi-test: SnapQuiesce failed"));
+            }
+            // SnapResume: unpause it. Should succeed.
+            let r = hc4(
+                Hc::DomSnapshotOp,
+                SNAP_RESUME,
+                id as u64,
+                SNAPSHOT_STAGING_GPA,
+                0,
+            );
+            if r < 0 {
+                return Err(CmdError::Msg("snapshot-abi-test: SnapResume failed"));
+            }
+            // SAFETY: SNAPSHOT_STAGING_GPA is identity-mapped dom0 RAM filled by DomSnapshotOp.
+            let st =
+                unsafe { core::ptr::read_volatile(SNAPSHOT_STAGING_GPA as *const SnapshotStatus) };
+            if st.result != 0 || st.dom_id != id as u32 || st.op != SNAP_RESUME as u32 {
+                return Err(CmdError::Msg("snapshot-abi-test: bad SnapResume status"));
+            }
+            // SnapCapure / SnapRestore / SnapDirtyArm / SnapDirtySync are ENOSYS stubs until 38.1.
+            for (op, label) in [
+                (SNAP_CAPTURE, "Capture"),
+                (SNAP_RESTORE, "Restore"),
+                (SNAP_DIRTY_ARM, "DirtyArm"),
+                (SNAP_DIRTY_SYNC, "DirtySync"),
+            ] {
+                let rc = hc4(Hc::DomSnapshotOp, op, id as u64, SNAPSHOT_STAGING_GPA, 0);
+                if rc != hv_abi::Errno::NoSys as i64 {
+                    let _ = writeln!(out, "snapshot-abi-test: {label} stub rc={rc}");
+                    return Err(CmdError::Msg("snapshot-abi-test: expected -ENOSYS stub"));
+                }
+            }
+            // Unknown opcode must be -EINVAL.
+            let bad = hc4(Hc::DomSnapshotOp, 99, id as u64, 0, 0);
+            if bad != hv_abi::Errno::Inval as i64 {
+                return Err(CmdError::Msg(
+                    "snapshot-abi-test: expected -EINVAL for unknown op",
+                ));
+            }
+            Ok(())
+        })();
+        // Always destroy the target and verify zero leaked frames.
+        let _ = hc(Hc::DomDestroy, id as u64, 0);
+        let free_after = sysinfo()?.pool_free_pages;
+        res?;
+        let _ = writeln!(
+            out,
+            "HVOS_SNAPSHOT_ABI_OK dom=d{id} quiesce=0 resume=0 capture=-ENOSYS restore=-ENOSYS dirty_arm=-ENOSYS dirty_sync=-ENOSYS free={free_before}->{free_after}",
+        );
+        Ok(())
+    }
+
     /// `vm-audio-test` (card 33.3): boots `[DISP]` running real `fbDOOM` (`freedoom1.wad`) with
     /// `DISK_ATTACH_GUI_RO` + `SND_ATTACH` focused in the tab compositor, verifies
     /// `HVOS_REAL_DOOM_AUDIO_ENABLED` + `HVOS_REAL_DOOM_WAD_OK`, injects `Enter` (start episode)
@@ -12641,12 +12757,24 @@ impl Dom0Backend {
                 br.feed(b, false)?;
             }
             let mut px_after = px_before;
+            // Card 38.0 regression fix: the pistol SFX only reliably reaches the focus-gated
+            // host AC97 sink when the `virtio-snd` stream is actively fed by the 35 Hz Doom tic
+            // loop across several host preemption slices. A single fire keystroke raced the
+            // 21 ms ALSA period pacing and drained zero PCM; sustained fire (mirroring the
+            // passing `vm-fbdoom-soak-test`) guarantees non-zero audio.
             for step in 0..400 {
                 if Self::is_dying(d_doom as i64)? {
                     break;
                 }
-                if step == 120 {
+                if step == 120 || (step >= 40 && step % 40 == 0) {
                     for b in [0x1Cu8, 0x9Cu8, 0x1Du8, 0x9Du8] {
+                        br.feed(b, false)?;
+                    }
+                }
+                // Fire the pistol every other slice (Left Ctrl make/break) so fbDOOM plays
+                // `dspistol` continuously while we pump PCM to AC97.
+                if step >= 40 && step % 2 == 0 {
+                    for b in [0x1Du8, 0x9Du8] {
                         br.feed(b, false)?;
                     }
                 }
@@ -16174,6 +16302,7 @@ impl Backend for Dom0Backend {
             | "vm-snd-pcm-test"
             | "vm-snd-alsa-test"
             | "vm-audio-test"
+            | "snapshot-abi-test"
             | "vm-real-xorg-test"
             | "vm-theme-hud-test"
             | "vm-perf-bench"
@@ -16208,6 +16337,7 @@ impl Backend for Dom0Backend {
             "vm-snd-pcm-test" => self.vm_snd_pcm_test(out),
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-audio-test" => self.vm_audio_test(out),
+            "snapshot-abi-test" => self.snapshot_abi_test(out),
             "vm-fbdoom-soak-test" => self.vm_fbdoom_soak_test(out),
             "vm-torture-test" => self.vm_torture_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),

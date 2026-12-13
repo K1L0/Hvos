@@ -51,6 +51,7 @@ pub enum Hc {
     DomSetVcpus = 46,
     DomClipboardOp = 47,
     DomFileDiodeOp = 48,
+    DomSnapshotOp = 49,
 }
 
 impl Hc {
@@ -93,6 +94,7 @@ impl Hc {
             46 => Self::DomSetVcpus,
             47 => Self::DomClipboardOp,
             48 => Self::DomFileDiodeOp,
+            49 => Self::DomSnapshotOp,
             _ => return None,
         })
     }
@@ -230,6 +232,222 @@ pub struct DiodeStageReq {
     pub payload_len: u64,
     /// Sanitized filename (NUL-terminated).
     pub filename: [u8; DIODE_FILENAME_MAX],
+}
+
+/// Sub-operations for `Hc::DomSnapshotOp` (card 38.0).
+///
+/// VM checkpoint/restore and dirty-page migration: a privileged `dom0` drives the state machine.
+/// `SnapQuiesce`/`SnapResume` pause and unpause domain vCPUs at a clean VMEXIT boundary;
+/// `SnapCapture`/`SnapRestore` serialize and restore full vCPU + device state; `SnapDirtyArm` /
+/// `SnapDirtySync` enable NPT/EPT write tracking and harvest the dirty guest-physical bitmap.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotOp {
+    /// Pause the target domain's vCPUs at a clean VMEXIT boundary.
+    SnapQuiesce = 0,
+    /// Unpause the target domain's vCPUs.
+    SnapResume = 1,
+    /// Serialize vCPU architectural/control state + LAPIC/PIC/PIT + guest physical page list +
+    /// SHA-256 digest into a caller-supplied staging buffer.
+    SnapCapture = 2,
+    /// Validate magic/version/SHA-256, allocate physical frames, map NPT/EPT pages, and hydrate
+    /// vCPU + device state from the staging buffer.
+    SnapRestore = 3,
+    /// Enable NPT/EPT write-tracking / dirty-bitmap scan for incremental migration.
+    SnapDirtyArm = 4,
+    /// Harvest the dirty GPA bitmap and reset write-protect bits.
+    SnapDirtySync = 5,
+}
+
+impl SnapshotOp {
+    pub fn from_u64(v: u64) -> Option<Self> {
+        Some(match v {
+            0 => Self::SnapQuiesce,
+            1 => Self::SnapResume,
+            2 => Self::SnapCapture,
+            3 => Self::SnapRestore,
+            4 => Self::SnapDirtyArm,
+            5 => Self::SnapDirtySync,
+            _ => return None,
+        })
+    }
+}
+
+/// `Hc::DomSnapshotOp` `SnapshotOp` opcode aliases.
+pub const SNAP_QUIESCE: u64 = SnapshotOp::SnapQuiesce as u64;
+pub const SNAP_RESUME: u64 = SnapshotOp::SnapResume as u64;
+pub const SNAP_CAPTURE: u64 = SnapshotOp::SnapCapture as u64;
+pub const SNAP_RESTORE: u64 = SnapshotOp::SnapRestore as u64;
+pub const SNAP_DIRTY_ARM: u64 = SnapshotOp::SnapDirtyArm as u64;
+pub const SNAP_DIRTY_SYNC: u64 = SnapshotOp::SnapDirtySync as u64;
+
+/// VM snapshot header magic: `b"HVSNAP01"`.
+pub const SNAPSHOT_MAGIC: [u8; 8] = *b"HVSNAP01";
+/// Snapshot format version (card 38.0).
+pub const SNAPSHOT_VERSION: u32 = 1;
+
+/// On-disk (caller-staged) snapshot header (`#[repr(C)]`, card 38.0). Immediately precedes the
+/// serialized vCPU state blob (`vcpu_state_offset`) and the guest physical memory image
+/// (`mem_offset`). The 32-byte `sha256` covers everything after this header.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotHeader {
+    /// Magic `b"HVSNAP01"`.
+    pub magic: [u8; 8],
+    /// Snapshot format version (`SNAPSHOT_VERSION`).
+    pub version: u32,
+    /// Domain id this snapshot belongs to.
+    pub dom_id: u32,
+    /// Trust zone the domain belongs to (`TrustZone`).
+    pub trust_zone: u8,
+    /// Padding to keep the following fields 8-byte aligned.
+    pub _pad: [u8; 7],
+    /// Number of vCPUs serialized.
+    pub vcpu_count: u32,
+    /// Guest physical memory page count.
+    pub mem_pages: u64,
+    /// Byte offset of the vCPU state blob from the start of the header.
+    pub vcpu_state_offset: u64,
+    /// Byte offset of the guest physical memory image from the start of the header.
+    pub mem_offset: u64,
+    /// SHA-256 digest of the serialized vCPU + memory payload (everything after this header).
+    pub sha256: [u8; 32],
+}
+
+impl SnapshotHeader {
+    /// Validate magic and version. Returns `None` when either does not match.
+    pub fn is_valid(&self) -> bool {
+        self.magic == SNAPSHOT_MAGIC && self.version == SNAPSHOT_VERSION
+    }
+}
+
+impl Default for SnapshotHeader {
+    fn default() -> Self {
+        Self {
+            magic: SNAPSHOT_MAGIC,
+            version: SNAPSHOT_VERSION,
+            dom_id: 0,
+            trust_zone: TrustZone::Work as u8,
+            _pad: [0u8; 7],
+            vcpu_count: 0,
+            mem_pages: 0,
+            vcpu_state_offset: 0,
+            mem_offset: 0,
+            sha256: [0u8; 32],
+        }
+    }
+}
+
+/// Serialized per-vCPU architectural state (`#[repr(C)]`, card 38.0). Captures the guest general
+/// purpose registers, control registers relevant to SVM, segment selectors/bases/limits/attrs,
+/// GDTR/IDTR, LAPIC base/SVR/TPR, and pending-interrupt state so a snapshot can be restored to an
+/// exactly-resumable vCPU.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VcpuSnapshotState {
+    /// vCPU id within the domain (`0..vcpu_count`).
+    pub vcpu_id: u32,
+    /// vCPU lifecycle state (`VCPU_STATE_*`).
+    pub state: u32,
+    /// General purpose registers.
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    /// Instruction pointer.
+    pub rip: u64,
+    /// Stack pointer.
+    pub rsp: u64,
+    /// RFLAGS.
+    pub rflags: u64,
+    /// Control registers.
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    /// Extended feature enable register.
+    pub efer: u64,
+    /// Code segment selector.
+    pub cs_sel: u16,
+    /// Data segment selector (DS).
+    pub ds_sel: u16,
+    /// Extended segment selector (ES).
+    pub es_sel: u16,
+    /// Stack segment selector (SS).
+    pub ss_sel: u16,
+    /// Stack segment selector (FS).
+    pub fs_sel: u16,
+    /// Stack segment selector (GS).
+    pub gs_sel: u16,
+    /// Padding to keep 8-byte alignment of the following `u64`.
+    pub _pad: [u8; 4],
+    /// GS base (mirrors `IA32_GS_BASE`).
+    pub gs_base: u64,
+    /// FS base (mirrors `IA32_FS_BASE`).
+    pub fs_base: u64,
+    /// Kernel GS base (mirrors `IA32_KERNEL_GS_BASE`).
+    pub kernel_gs_base: u64,
+    /// GDTR base.
+    pub gdtr_base: u64,
+    /// IDTR base.
+    pub idtr_base: u64,
+    /// GDTR limit.
+    pub gdtr_limit: u16,
+    /// IDTR limit.
+    pub idtr_limit: u16,
+    /// Padding to keep 8-byte alignment of the following `u64`.
+    pub _pad2: [u8; 4],
+    /// Task register selector.
+    pub tr_sel: u16,
+    /// Local descriptor table selector.
+    pub ldtr_sel: u16,
+    /// Padding to keep 8-byte alignment of the following `u64`.
+    pub _pad3: [u8; 4],
+    /// LAPIC base address.
+    pub lapic_base: u64,
+    /// LAPIC spurious-vector register.
+    pub lapic_svr: u32,
+    /// LAPIC task-priority register.
+    pub lapic_tpr: u32,
+    /// Interrupt request register (pending interrupts).
+    pub irr: u32,
+    /// In-service register (interrupts being serviced).
+    pub isr: u32,
+}
+
+/// `Hc::DomSnapshotOp` structured status returned by `SnapCapture` / `SnapRestore` and consulted
+/// by `dom0`. Pending the kernel snapshot module (card 38.1), only `SnapQuiesce` / `SnapResume`
+/// (domain pause state) are implemented and the remaining ops return `-ENOSYS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotStatus {
+    /// Result code (`0` = success, otherwise a negative `errno`).
+    pub result: i32,
+    /// `SnapshotOp` that produced this status.
+    pub op: u32,
+    /// Domain id the operation targeted.
+    pub dom_id: u32,
+    /// Padding to keep 8-byte alignment of the following `u64`.
+    pub _pad: u32,
+    /// Total snapshot size in bytes (vCPU state + memory), when a capture succeeded.
+    pub total_bytes: u64,
+    /// Number of vCPUs captured.
+    pub vcpu_count: u32,
+    /// Dirty GPA page count harvested by the last `SnapDirtySync`.
+    pub dirty_pages: u32,
+    /// Padding to keep the struct 8-byte aligned.
+    pub _pad2: [u8; 8],
 }
 
 #[repr(i64)]
@@ -617,6 +835,8 @@ pub const TRACE_FAULT: u16 = 7;
 pub const TRACE_CLIPBOARD: u16 = 8;
 /// Trace event kind: file diode operation (`TRACE_DIODE = 9`).
 pub const TRACE_DIODE: u16 = 9;
+/// Trace event kind: VM snapshot operation (`TRACE_SNAPSHOT = 10`).
+pub const TRACE_SNAPSHOT: u16 = 10;
 
 /// Platform hardware discovery report returned by `FOCUS_HW_INFO` (64 bytes, `#[repr(C)]`, card 35.1).
 #[repr(C)]
@@ -1223,7 +1443,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomClipboardOp as u64, 47);
         assert_eq!(Hc::from_u64(48), Some(Hc::DomFileDiodeOp));
         assert_eq!(Hc::DomFileDiodeOp as u64, 48);
-        assert_eq!(Hc::from_u64(49), None);
+        assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
+        assert_eq!(Hc::DomSnapshotOp as u64, 49);
+        assert_eq!(Hc::from_u64(50), None);
         assert_eq!(SND_ATTACH, 10);
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
@@ -1278,7 +1500,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(46), Some(Hc::DomSetVcpus));
         assert_eq!(Hc::from_u64(47), Some(Hc::DomClipboardOp));
         assert_eq!(Hc::from_u64(48), Some(Hc::DomFileDiodeOp));
-        assert_eq!(Hc::from_u64(49), None);
+        assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
+        assert_eq!(Hc::DomSnapshotOp as u64, 49);
+        assert_eq!(Hc::from_u64(50), None);
     }
 
     #[test]
@@ -1359,6 +1583,112 @@ mod linux_abi_tests {
         assert_eq!(TrustZone::Vault as u8, 1);
         assert_eq!(TrustZone::Disposable as u8, 2);
         assert_eq!(TrustZone::Dev as u8, 3);
+    }
+
+    #[test]
+    fn snapshot_op_numbers() {
+        assert_eq!(SnapshotOp::from_u64(0), Some(SnapshotOp::SnapQuiesce));
+        assert_eq!(SnapshotOp::from_u64(1), Some(SnapshotOp::SnapResume));
+        assert_eq!(SnapshotOp::from_u64(2), Some(SnapshotOp::SnapCapture));
+        assert_eq!(SnapshotOp::from_u64(3), Some(SnapshotOp::SnapRestore));
+        assert_eq!(SnapshotOp::from_u64(4), Some(SnapshotOp::SnapDirtyArm));
+        assert_eq!(SnapshotOp::from_u64(5), Some(SnapshotOp::SnapDirtySync));
+        assert_eq!(SnapshotOp::from_u64(6), None);
+        assert_eq!(SnapshotOp::SnapQuiesce as u64, 0);
+        assert_eq!(SnapshotOp::SnapResume as u64, 1);
+        assert_eq!(SnapshotOp::SnapCapture as u64, 2);
+        assert_eq!(SnapshotOp::SnapRestore as u64, 3);
+        assert_eq!(SnapshotOp::SnapDirtyArm as u64, 4);
+        assert_eq!(SnapshotOp::SnapDirtySync as u64, 5);
+        assert_eq!(SNAP_QUIESCE, 0);
+        assert_eq!(SNAP_RESUME, 1);
+        assert_eq!(SNAP_CAPTURE, 2);
+        assert_eq!(SNAP_RESTORE, 3);
+        assert_eq!(SNAP_DIRTY_ARM, 4);
+        assert_eq!(SNAP_DIRTY_SYNC, 5);
+        assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
+        assert_eq!(TRACE_SNAPSHOT, 10);
+    }
+
+    #[test]
+    fn snapshot_header_layout_and_validation() {
+        // magic(8) + version(4) + dom_id(4) + trust_zone(1) + _pad(7) + vcpu_count(4) + _pad(4)
+        // + mem_pages(8) + vcpu_state_offset(8) + mem_offset(8) + sha256(32)
+        // = 8 + 4 + 4 + 1 + 7 + 4 + 4 + 8 + 8 + 8 + 32 = 88 bytes, 8-aligned.
+        assert_eq!(core::mem::size_of::<SnapshotHeader>(), 88);
+        assert_eq!(core::mem::align_of::<SnapshotHeader>(), 8);
+
+        let mut hdr = SnapshotHeader::default();
+        assert!(hdr.is_valid());
+        assert_eq!(&hdr.magic, b"HVSNAP01");
+        assert_eq!(hdr.version, 1);
+
+        // A default header carries the canonical magic/version and validates.
+        hdr.dom_id = 0x42;
+        hdr.trust_zone = TrustZone::Vault as u8;
+        assert!(hdr.is_valid());
+
+        // Corrupted magic / wrong version must fail validation.
+        let mut bad_magic = hdr;
+        bad_magic.magic = *b"BOGUS001";
+        assert!(!bad_magic.is_valid());
+        let mut bad_version = hdr;
+        bad_version.version = 99;
+        assert!(!bad_version.is_valid());
+    }
+
+    #[test]
+    fn vcpu_snapshot_state_layout() {
+        assert_eq!(core::mem::align_of::<VcpuSnapshotState>(), 8);
+        assert_eq!(core::mem::size_of::<VcpuSnapshotState>(), 288);
+        assert_eq!(core::mem::size_of::<VcpuSnapshotState>() % 8, 0);
+        let s = VcpuSnapshotState::default();
+        assert_eq!(s.vcpu_id, 0);
+        assert_eq!(s.state, 0);
+        assert_eq!(s.cr3, 0);
+    }
+
+    #[test]
+    fn snapshot_status_layout() {
+        assert_eq!(core::mem::align_of::<SnapshotStatus>(), 8);
+        assert_eq!(core::mem::size_of::<SnapshotStatus>() % 8, 0);
+        let s = SnapshotStatus::default();
+        assert_eq!(s.result, 0);
+        assert_eq!(s.dom_id, 0);
+        assert_eq!(s.total_bytes, 0);
+        assert_eq!(s.dirty_pages, 0);
+    }
+
+    #[test]
+    fn snapshot_header_round_trip() {
+        // Byte round-trip: serialize a header to a byte buffer and read it back, verifying every
+        // field survives (card 38.0 "round-trip header serialization" requirement).
+        let hdr = SnapshotHeader {
+            magic: SNAPSHOT_MAGIC,
+            version: SNAPSHOT_VERSION,
+            dom_id: 7,
+            trust_zone: TrustZone::Disposable as u8,
+            _pad: [0u8; 7],
+            vcpu_count: 2,
+            mem_pages: 16384,
+            vcpu_state_offset: 88,
+            mem_offset: 88 + 2 * core::mem::size_of::<VcpuSnapshotState>() as u64,
+            sha256: [0xABu8; 32],
+        };
+        // SAFETY: `SnapshotHeader` is `#[repr(C)]` plain data with fully initialized fields.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&hdr as *const SnapshotHeader).cast::<u8>(),
+                core::mem::size_of::<SnapshotHeader>(),
+            )
+        };
+        // SAFETY: `bytes` is a valid, aligned, fully-initialized `SnapshotHeader` image.
+        let round = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<SnapshotHeader>()) };
+        assert_eq!(round, hdr);
+        assert!(round.is_valid());
+        assert_eq!(round.dom_id, 7);
+        assert_eq!(round.trust_zone, TrustZone::Disposable as u8);
+        assert_eq!(round.vcpu_count, 2);
     }
 }
 

@@ -313,7 +313,7 @@
 | 37.3 | `docs/BOOK.md` Chapter 23, `docs/USAGE.md`/`ABI.md` & `v2.8.0` parallel regression | done | gate-37.3 PASS (KVM, exit 0); full Batch 37 lifecycle (clipboard-policy-test + vm-clipboard-hotkey-test + vm-file-diode-test + clipboard status) with mem free=107019 before==after, zero TRACE_FAULT; cargo fmt --check clean; hv-abi + xtask tests pass; BOOK.md Chapter 23 + Preface v2.8.0 (Batches 0-37); ABI.md TRACE_CLIPBOARD=8/TRACE_DIODE=9 table rows added; v2.8.0 tagged |
 
 ## Batch 38 — VM Snapshots, Checkpoint/Restore & Dirty-Page Live Migration (`v2.9.0`)
-- [ ] `38.0` — Audio routing regression fix (`gate-33.4.sh`) & snapshot ABI (`Hc::DomSnapshotOp = 49`, `HVSNAP01`)
+- [x] `38.0` — Audio routing regression fix (`gate-33.4.sh`) & snapshot ABI (`Hc::DomSnapshotOp = 49`, `HVSNAP01`) | done | gate-38.0 PASS + gate-33.4 PASS (KVM, exit 0), `mem: free=` before==after, zero `TRACE_FAULT`; `Hc::DomSnapshotOp=49`, `SnapshotOp` (SnapQuiesce/Resume/Capture/Restore/DirtyArm/DirtySync), `TRACE_SNAPSHOT=10`, `SnapshotHeader`/`VcpuSnapshotState`, hv-abi 25/25; `snapshot-abi-test` + `dom_snapshot_op` quiesce/resume wired |
 - [ ] `38.1` — Kernel VM checkpoint capture & SHA-256 verified restore (`crates/kernel/src/snapshot.rs`)
 - [ ] `38.2` — `dom0` persistent `vm-save`/`vm-restore` & NPT/EPT dirty-page incremental migration (`vm-migrate-test`)
 - [ ] `38.3` — Batch 38 end-to-end integration, full regression suite & `v2.9.0` closeout

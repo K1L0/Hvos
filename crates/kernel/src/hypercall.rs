@@ -94,6 +94,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomClipboard) => dom_clipboard(hhdm, dom),
         Some(Hc::DomClipboardOp) => dom_clipboard_op(hhdm, dom),
         Some(Hc::DomFileDiodeOp) => dom_file_diode_op(hhdm, dom),
+        Some(Hc::DomSnapshotOp) => dom_snapshot_op(hhdm, dom),
         Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
         Some(Hc::DomSetVcpus) => dom_set_vcpus(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
@@ -293,6 +294,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomClipboard
             | Hc::DomClipboardOp
             | Hc::DomFileDiodeOp
+            | Hc::DomSnapshotOp
             | Hc::DomFileXfer
             | Hc::DomSetVcpus
     )
@@ -1941,6 +1943,88 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
         crate::host_audio::stop();
     } else {
         crate::host_audio::stop_for_dom(id);
+    }
+    Ok(0)
+}
+
+/// `Hc::DomSnapshotOp` (card 38.0): rdi = op (`SnapshotOp`), rsi = dom_id, rdx = optional GPA of a
+/// `SnapshotStatus` struct in dom0 RAM. A privileged (dom0-only) hypercall.
+///
+/// `SnapQuiesce` / `SnapResume` toggle the target domain's pause state (card 38.0); the remaining
+/// sub-operations (`SnapCapture` / `SnapRestore` / `SnapDirtyArm` / `SnapDirtySync`) are stubbed
+/// with a structured `SnapshotStatus` (result `-ENOSYS`) until the kernel snapshot module lands in
+/// card 38.1.
+fn dom_snapshot_op(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let id = domid_arg(dom.vcpu.regs.rsi)?;
+    let status_gpa = dom.vcpu.regs.rdx;
+
+    // Only a privileged caller may snapshot/restore arbitrary domains.
+    if !dom.privileged {
+        return Err(Errno::Perm);
+    }
+
+    let snap_op = hv_abi::SnapshotOp::from_u64(op);
+
+    // Record every snapshot operation in the flight recorder (card 38.0).
+    crate::trace::record_snapshot(dom.id as u16, dom.active_vcpu as u8, op as u16, id, 0);
+
+    let (result, dom_id_state) = match snap_op {
+        Some(hv_abi::SnapshotOp::SnapQuiesce) => {
+            // Pause the target domain's vCPUs at a clean VMEXIT boundary.
+            let mut t = TABLE.lock();
+            match t.doms.iter_mut().find(|d| d.id == id) {
+                Some(d) if d.status == Status::Ready => {
+                    d.state = hv_abi::DomState::Paused;
+                    (0i32, d.state as u32)
+                }
+                Some(_) => (Errno::Inval as i32, 0),
+                None => (Errno::NoEnt as i32, 0),
+            }
+        }
+        Some(hv_abi::SnapshotOp::SnapResume) => {
+            // Unpause the target domain's vCPUs.
+            let mut t = TABLE.lock();
+            match t.doms.iter_mut().find(|d| d.id == id) {
+                Some(d) if d.status == Status::Ready => {
+                    d.state = hv_abi::DomState::Running;
+                    (0i32, d.state as u32)
+                }
+                Some(_) => (Errno::Inval as i32, 0),
+                None => (Errno::NoEnt as i32, 0),
+            }
+        }
+        // Structured `-ENOSYS` stubs until card 38.1.
+        Some(op) => (Errno::NoSys as i32, op as u32),
+        None => return Err(Errno::Inval),
+    };
+
+    // Write a structured `SnapshotStatus` back to `dom0` when it supplied a staging GPA.
+    if status_gpa != 0 {
+        let status = hv_abi::SnapshotStatus {
+            result,
+            op: op as u32,
+            dom_id: id,
+            _pad: 0,
+            // Quiesce/Resume report the domain's resulting state; stubs report nothing.
+            total_bytes: dom_id_state as u64,
+            vcpu_count: 0,
+            dirty_pages: 0,
+            _pad2: [0u8; 8],
+        };
+        // SAFETY: `SnapshotStatus` is `#[repr(C)]` plain data with no uninitialized padding.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&status as *const hv_abi::SnapshotStatus).cast::<u8>(),
+                core::mem::size_of::<hv_abi::SnapshotStatus>(),
+            )
+        };
+        gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, status_gpa, bytes)
+            .map_err(|_| Errno::Fault)?;
+    }
+    if result < 0 {
+        // Negative result decodes to the corresponding errno.
+        return Err(hv_abi::Errno::from_i64(result as i64).unwrap_or(Errno::Inval));
     }
     Ok(0)
 }

@@ -44,6 +44,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 46 | DomSetVcpus |
 | 47 | DomClipboardOp |
 | 48 | DomFileDiodeOp |
+| 49 | DomSnapshotOp |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -451,3 +452,45 @@ diode operation (mirrors `TRACE_CLIPBOARD`).
 **Dom0 commands:** `send-file <src_dom> <dst_dom> <path> [--force-override]` and `vm-file-diode-test`
 (prints `HVOS_FILE_DIODE_OK`). Guest helpers: `/usr/local/bin/hvos-send <file>` /
 `/usr/local/bin/hvos-recv` (atomic `.part` -> `rename` into the target with `0600`).
+
+## Batch 38 (card 38.0): `Hc::DomSnapshotOp = 49` & VM Snapshot / Dirty-Page ABI
+
+**`Hc::DomSnapshotOp = 49`** (dom0-only): `rdi = op` (`SnapshotOp`), `rsi = dom_id`, `rdx = GPA` of a
+`SnapshotStatus` struct in `dom0` RAM (optional, `0` to skip). A privileged hypercall.
+
+**`SnapshotOp` values (in `rdi`):**
+| Value | Constant | Description |
+|-------|----------|-------------|
+| 0 | `SnapQuiesce` (`SNAP_QUIESCE`) | Pause the target domain's vCPUs at a clean VMEXIT boundary. |
+| 1 | `SnapResume` (`SNAP_RESUME`) | Unpause the target domain's vCPUs. |
+| 2 | `SnapCapture` (`SNAP_CAPTURE`) | Serialize vCPU VMCB/VMCS architectural + control state + LAPIC/PIC/PIT + guest physical page list + SHA-256 digest into a caller staging buffer. (`-ENOSYS` stub until 38.1.) |
+| 3 | `SnapRestore` (`SNAP_RESTORE`) | Validate magic/version/SHA-256, allocate frames, map NPT/EPT pages, hydrate vCPU + device state. (`-ENOSYS` stub until 38.1.) |
+| 4 | `SnapDirtyArm` (`SNAP_DIRTY_ARM`) | Enable NPT/EPT write-tracking / dirty-bitmap scan. (`-ENOSYS` stub until 38.1.) |
+| 5 | `SnapDirtySync` (`SNAP_DIRTY_SYNC`) | Harvest dirty GPA bitmap & reset write-protect bits. (`-ENOSYS` stub until 38.1.) |
+
+`SnapQuiesce` / `SnapResume` toggle `DomState` (`Paused`/`Running`) on the target (returning
+`-EINVAL`/`-ENOENT` for an unready or unknown domain); the remaining ops return `-ENOSYS` until the
+kernel snapshot module (`crates/kernel/src/snapshot.rs`) lands in card 38.1. Every op records a
+`TRACE_SNAPSHOT` flight-recorder event.
+
+**`SnapshotHeader` (88 bytes, `#[repr(C)]`, 8-aligned):** `magic [u8;8]` (`b"HVSNAP01"`),
+`version u32` (`SNAPSHOT_VERSION = 1`), `dom_id u32`, `trust_zone u8` + `_pad [u8;7]`,
+`vcpu_count u32`, `mem_pages u64`, `vcpu_state_offset u64`, `mem_offset u64`, `sha256 [u8;32]`
+(digest of everything after the header). `SNAPSHOT_MAGIC = b"HVSNAP01"`.
+
+**`VcpuSnapshotState` (288 bytes, `#[repr(C)]`, 8-aligned):** per-vCPU architectural state —
+`vcpu_id u32`, `state u32` (`VCPU_STATE_*`), GPRs (`rax..r15`), `rip`, `rsp`, `rflags`, `cr0/cr2/
+cr3/cr4`, `efer`, segment selectors (`cs/ds/es/ss/fs/gs` `u16`), `gs_base/fs_base/kernel_gs_base`,
+`gdtr_base/idtr_base`, `gdtr_limit/idtr_limit`, `tr_sel/ldtr_sel`, `lapic_base`, `lapic_svr`,
+`lapic_tpr`, `irr`, `isr`.
+
+**`SnapshotStatus` (32 bytes, `#[repr(C)]`, 8-aligned):** structured per-op status — `result i32`
+(`0` success or negative `errno`), `op u32`, `dom_id u32`, `total_bytes u64`, `vcpu_count u32`,
+`dirty_pages u32`.
+
+**Trace event:** `TRACE_SNAPSHOT = 10` records `(op, target_dom_id, result)` for every snapshot op.
+
+**Dom0 command:** `snapshot-abi-test` — creates a flat 1 MiB domain, drives `SnapQuiesce` /
+`SnapResume` pause-state toggling, verifies `SnapCapture`/`SnapRestore`/`SnapDirtyArm`/
+`SnapDirtySync` return the structured `-ENOSYS` stub and an unknown op returns `-EINVAL`, with zero
+leaked frames (`HVOS_SNAPSHOT_ABI_OK`).
