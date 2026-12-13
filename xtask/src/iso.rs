@@ -482,6 +482,11 @@ fn write_linux_guest(
         ALPINE_DISK,
         ALPINE_DISK_HEAD,
         "hvpkg-probe.tar.gz",
+        // Card 40.2: the four daily-driver `.tar.gz` payloads embedded by dom0's `pkg_repo`.
+        "hvpkg-htop.tar.gz",
+        "hvpkg-curl.tar.gz",
+        "hvpkg-nano.tar.gz",
+        "hvpkg-tmux.tar.gz",
     ] {
         if !Path::new(&format!("{LINUX_GUEST_DIR}/{name}")).exists() {
             write(name, Vec::new())?;
@@ -4920,6 +4925,29 @@ HVOS_EOF
       sleep 1
     done
     echo HVOS_HVPKG_REAL_APP_TIMEOUT
+    exec sleep 3600
+    ;;
+  *" hvos_hvpkg_catalog=1 "*)
+    # Card 40.2: wait for /sbin/hvpkg-agent to install the htop daily-driver bundle (delivered by
+    # dom0 over the vsock inbox), then execute /usr/local/bin/htop and verify its output before
+    # powering off. The agent records /var/lib/hvpkg/htop.installed; htop prints `HTOP_OK`.
+    i=0
+    while [ $i -lt 600 ]; do
+      if [ -f /var/lib/hvpkg/htop.installed ]; then
+        if [ -x /usr/local/bin/htop ]; then
+          out=$(/usr/local/bin/htop 2>&1)
+          echo "HVPKG_CATALOG_BIN_OK htop"
+          case "$out" in *HTOP_OK*) echo "HVPKG_CATALOG_RUN_OK htop" ;; *) echo "HVOS_HVPKG_CATALOG_NOT_EXEC"; exec sleep 3600 ;; esac
+          sync
+          exec poweroff -f
+        fi
+        echo HVOS_HVPKG_CATALOG_NOT_EXEC
+        exec sleep 3600
+      fi
+      i=$((i + 1))
+      sleep 1
+    done
+    echo HVOS_HVPKG_CATALOG_TIMEOUT
     exec sleep 3600
     ;;
 esac

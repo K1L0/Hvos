@@ -1,4 +1,5 @@
 mod alpine_gui;
+mod catalog;
 mod iso;
 mod pack_hvpkg;
 mod qemu;

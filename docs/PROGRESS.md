@@ -348,7 +348,7 @@ Upgrade `hvpkg` from small fixed-size test fixtures (`v3.0.0`) into an end-to-en
     - `/sbin/hvpkg-agent` inside `[WORK]` and `[DISP]` reassembles incoming diode chunks, verifies `HVPKG01` magic + SHA-256 digest before extracting, unpacks `PKG_FMT_TAR_GZ` archives cleanly into `/` (and runs `/usr/share/hvpkg/<name>/post-install.sh` when `PKG_FLAG_RUN_HOOK` is set) or installs `PKG_FMT_APK` payloads offline (`apk add --repositories-file=/dev/null --allow-untrusted --no-network`), and writes a completion marker back to `dom0` / serial console (`HVPKG_GUEST_INSTALLED <name>`).
     - `dom0> hvpkg-real-app-test` + `scripts/gate-40.1.sh` installing a real executable `.tar.gz` tool bundle into `[DISP]`, verifying the binary actually executes inside `[DISP]`, promoting it to `[WORK]`, verifying `[VAULT]` remains blocked (`-EPERM`), and printing `HVOS_HVPKG_REAL_APP_OK` with `mem: free=` before == after and zero `TRACE_FAULT`.
 
-- [ ] `40.2` — **Pre-Built Daily-Driver `.hvpkg` Catalog & Offline `persist0` Cache (`hvpkg-catalog-test`)**
+- [x] `40.2` — **Pre-Built Daily-Driver `.hvpkg` Catalog & Offline `persist0` Cache (`hvpkg-catalog-test`)**
   - **Scope:** `xtask/src/alpine_gui.rs` & `qemu.rs` (build/stage real `.hvpkg` bundles for `htop`, `curl`, `nano`, and `tmux` during `build-alpine-gui` / `HttpResponder` startup), `crates/dom0-rt/src/shell.rs` (`hvpkg search` live index query + `hvpkg cache --all` / `hvpkg install --offline` over LBAs `40100..42148`), `scripts/gate-40.2.sh`.
   - **Deliverables:**
     - `cargo xtask build-alpine-gui` produces real `.hvpkg` bundles (`htop`, `curl`, `nano`, `tmux`) using `pack-hvpkg` and serves them via `HttpResponder` (`/pkg/index` and `/pkg/<name>-<ver>.hvpkg`).

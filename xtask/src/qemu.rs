@@ -193,6 +193,9 @@ fn hvpkg_index_bytes() -> Vec<u8> {
             );
         }
     }
+    // Card 40.2: append the four curated daily-driver bundles (htop/curl/nano/tmux), generated
+    // deterministically by the shared catalog module so dom0's in-ROM catalog matches exactly.
+    index.push_str(&super::catalog::index_lines());
     index.into_bytes()
 }
 
@@ -434,15 +437,25 @@ impl ApkRepo {
         let (pkg, control_gz) = hvos_hello_apk_parts();
         let index = apkindex_bytes_for(pkg.len(), &control_gz);
         let hvpkg_index = hvpkg_index_bytes();
-        let hvpkg_bundles: Vec<(String, Vec<u8>)> = HVPKG_BUNDLES
-            .iter()
-            .map(|b| {
-                (
-                    format!("/pkg/{}-{}.hvpkg", b.name, b.version),
-                    hvpkg_bundle_bytes(b, b.name == "hvpkg-broken"),
-                )
-            })
-            .collect();
+        let hvpkg_bundles: Vec<(String, Vec<u8>)> = {
+            let mut v: Vec<(String, Vec<u8>)> = HVPKG_BUNDLES
+                .iter()
+                .map(|b| {
+                    (
+                        format!("/pkg/{}-{}.hvpkg", b.name, b.version),
+                        hvpkg_bundle_bytes(b, b.name == "hvpkg-broken"),
+                    )
+                })
+                .collect();
+            // Card 40.2: append the four curated daily-driver bundles so `/pkg/<name>-<ver>.hvpkg`
+            // serves htop/curl/nano/tmux out of the box.
+            for pkg in super::catalog::daily_drivers() {
+                if let Some(bytes) = super::catalog::bundle_bytes_for(pkg.name, pkg.version) {
+                    v.push((format!("/pkg/{}-{}.hvpkg", pkg.name, pkg.version), bytes));
+                }
+            }
+            v
+        };
         Self {
             index,
             pkg,
@@ -1476,6 +1489,18 @@ mod tests {
                 "missing {name}: {idx}"
             );
         }
+        // Card 40.2: the four daily-driver bundles appear in the live index.
+        for (name, ver) in [
+            ("htop", "3.3.0-r0"),
+            ("curl", "8.14.1-r3"),
+            ("nano", "8.2-r0"),
+            ("tmux", "3.5a-r0"),
+        ] {
+            assert!(
+                idx.contains(&format!("{name} {ver} zones=WORK|DISP sha256=")),
+                "missing daily-driver {name}: {idx}"
+            );
+        }
 
         // /pkg/hvpkg-hello-1.0.0.hvpkg returns header (magic) + payload.
         let (hello_head, hello_body) = fetch("/pkg/hvpkg-hello-1.0.0.hvpkg");
@@ -1492,6 +1517,25 @@ mod tests {
             broken_body.len(),
             104 + b"HVOS_HVPKG_BROKEN_PAYLOAD_v1".len()
         );
+
+        // Card 40.2: each daily-driver `/pkg/<name>-<ver>.hvpkg` endpoint serves a valid HVPKG01
+        // bundle whose digest matches its payload.
+        for (name, ver) in [
+            ("htop", "3.3.0-r0"),
+            ("curl", "8.14.1-r3"),
+            ("nano", "8.2-r0"),
+            ("tmux", "3.5a-r0"),
+        ] {
+            let (dd_head, dd_body) = fetch(&format!("/pkg/{name}-{ver}.hvpkg"));
+            assert!(dd_head.starts_with("HTTP/1.0 200 OK"), "{name}: {dd_head}");
+            assert_eq!(&dd_body[..8], b"HVPKG01\0", "{name}: bad magic");
+            let plen = u32::from_le_bytes(dd_body[20..24].try_into().unwrap()) as usize;
+            assert_eq!(dd_body.len(), 104 + plen, "{name}: length mismatch");
+            // SHA-256 (openssl) over the payload must match the header digest.
+            let digest = dd_body[72..104].to_vec();
+            let actual = super::openssl_dgst_binary("-sha256", &dd_body[104..]);
+            assert_eq!(digest, actual, "{name}: digest mismatch");
+        }
     }
 
     #[test]

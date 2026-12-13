@@ -557,6 +557,8 @@ pub fn sync_cyber_druid_theme(img_path: &str) -> Result<(), String> {
 /// (card 32.0 / 34.0).
 pub fn ensure_gui_rootfs() -> Result<(), String> {
     if Path::new(GUI_ROOTFS_OUT).exists() {
+        // Card 40.2: stage the daily-driver `.hvpkg` bundles even when the rootfs is already cached.
+        crate::catalog::ensure_daily_driver_bundles()?;
         return sync_cyber_druid_theme(GUI_ROOTFS_OUT);
     }
     let opts = AlpineGuiOpts {
@@ -584,12 +586,22 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("error: build-alpine-gui: {e}");
             return 1;
         }
+        // Card 40.2: stage the daily-driver `.hvpkg` bundles even on the cached-rootfs path.
+        if let Err(e) = crate::catalog::ensure_daily_driver_bundles() {
+            eprintln!("error: build-alpine-gui: {e}");
+            return 1;
+        }
         println!("build-alpine-gui: {GUI_ROOTFS_OUT} already exists (pass --force to rebuild)");
         return 0;
     }
     match build_rootfs(&opts) {
         Ok(()) => {
             println!("build-alpine-gui: wrote {GUI_ROOTFS_OUT} ({GUI_ROOTFS_MIB} MiB ext4)");
+            // Card 40.2: stage the four daily-driver `.hvpkg` bundles for the HttpResponder `/pkg/`.
+            if let Err(e) = crate::catalog::generate_daily_driver_bundles() {
+                eprintln!("error: build-alpine-gui: {e}");
+                return 1;
+            }
             0
         }
         Err(e) => {

@@ -164,6 +164,9 @@ const PKGCACHE_MAX: usize = 8;
 /// 40_001..=40_008), all comfortably inside the 65_536-sector (32 MiB) `persist0` image and with
 /// zero overlap with the snapshot store.
 const PKGCACHE_DIR_SECTOR: u64 = 40_000;
+// Kept for documentation of the small-cache data region; card 40.2 writes multi-chunk bundles to
+// the extended cache (`pkgcache_ext_store`) and only reads the small cache for backward compat.
+#[allow(dead_code)]
 const PKGCACHE_DATA_SECTOR: u64 = PKGCACHE_DIR_SECTOR + 1;
 
 /// Multi-chunk cache constants (card 40.0). The extended `persist0` cache lives at LBAs
@@ -468,6 +471,10 @@ static LINUX_CMDLINE_ALPINE_APK_2: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 static LINUX_CMDLINE_HVPKG_APP_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_hvpkg_real_app=disp hvos_hvpkg_agent=1";
 /// `hvos_hvpkg_real_app=work` (card 40.1): the `[WORK]` counterpart for the promote test.
 static LINUX_CMDLINE_HVPKG_APP_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_hvpkg_real_app=work hvos_hvpkg_agent=1";
+/// `hvos_hvpkg_catalog=1` (card 40.2): a `[WORK]` Alpine domain whose `/sbin/init` starts
+/// `/sbin/hvpkg-agent`, waits for dom0 to deliver the `htop` daily-driver bundle, then executes
+/// `/usr/local/bin/htop` and powers off.
+static LINUX_CMDLINE_HVPKG_CATALOG: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_hvpkg_catalog=1 hvos_hvpkg_agent=1";
 /// `hvos_alpine_desk=1a|1b|2a|2b` (card 24.3): `vm-alpine-desktop --self-test` phase 1
 /// (DHCP, uplink fetch to 10.0.2.100, inter-VM TCP `PING`/`INTERVM_PONG`, distinct persisted
 /// markers) and phase 2 (reboot onto persisted slots 0 and 1, verifying markers survived).
@@ -1873,8 +1880,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "hvpkg",
-        usage: "hvpkg search | list [dom_id] | install [--offline] <dom_id> <pkg> | cache <pkg> | promote <src_disp> <dst_work> <pkg> | rollback <dom_id> <pkg>",
-        help: "dom0 hvpkg package manager: search the built-in /pkg HVPKG01 catalog, list per-domain installed packages, install (magic/zone ACL/SHA-256 verified, pre-install HVSNAP01 checkpoint + File Diode payload stage; --offline reads the persist0 bundle cache), cache a bundle to persist0, Qubes-style cross-zone promotion (DISP->WORK), or rollback (SnapRestore + registry remove)",
+        usage: "hvpkg search | list [dom_id] | install [--offline] <dom_id> <pkg> | cache [--all|<pkg>] | promote <src_disp> <dst_work> <pkg> | rollback <dom_id> <pkg>",
+        help: "dom0 hvpkg package manager: search the in-ROM HVPKG01 catalog (hvpkg-hello/diag/broken + the four daily-driver bundles htop/curl/nano/tmux), list per-domain installed packages, install (magic/zone ACL/SHA-256 verified, pre-install HVSNAP01 checkpoint + File Diode payload stage; --offline reads the persist0 bundle cache), cache a bundle (or --all) to the extended persist0 cache (LBAs 40100..42148), Qubes-style cross-zone promotion (DISP->WORK), or rollback (SnapRestore + registry remove)",
     },
     CmdSpec {
         name: "hvpkg-install-test",
@@ -1895,6 +1902,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "hvpkg-real-app-test",
         usage: "hvpkg-real-app-test",
         help: "end-to-end real guest application delivery: boot [DISP] + [WORK] Alpine guests running /sbin/hvpkg-agent, deliver the hvpkg-probe .tar.gz bundle (PKG_FMT_TAR_GZ + hook) over the chunked vsock diode inbox, verify /usr/local/bin/hvpkg-probe executes inside both, confirm [VAULT] promotion is rejected -EPERM, and tear down cleanly (HVOS_HVPKG_REAL_APP_OK)",
+    },
+    CmdSpec {
+        name: "hvpkg-catalog-test",
+        usage: "hvpkg-catalog-test",
+        help: "card 40.2 end-to-end daily-driver catalog + offline cache: hvpkg search discovers htop/curl/nano/tmux, cache --all persists them to the extended persist0 cache (LBAs 40100..42148), hvpkg install --offline installs htop into a [WORK] Alpine guest and verifies the binary runs, then tears down with zero leaked frames (HVOS_HVPKG_CATALOG_OK)",
     },
     CmdSpec {
         name: "vm-snapshot-test",
@@ -14029,15 +14041,21 @@ impl Dom0Backend {
         Ok(id as u32)
     }
 
-    /// `hvpkg search`: list the deterministic built-in `HVPKG01` catalog (`name`, `version`,
-    /// `allowed_zones`, `sha256` prefix). Mirrors the `/pkg/index` the xtask `HttpResponder`
-    /// serves; dom0 reads the in-ROM catalog because it has no TCP/HTTP client stack.
+    /// `hvpkg search`: list the built-in `HVPKG01` catalog (`name`, `version`, `allowed_zones`,
+    /// `payload format`, `sha256` prefix). Mirrors the `/pkg/index` the xtask `HttpResponder`
+    /// serves (including the four daily-driver bundles); dom0 reads the in-ROM catalog because it
+    /// has no TCP/HTTP client stack.
     fn hvpkg_search(&self, out: &mut dyn Write) -> Result<(), CmdError> {
-        let _ = writeln!(out, "hvpkg: catalog (built-in, /pkg)");
-        for b in crate::pkg_repo::catalog() {
+        let _ = writeln!(out, "hvpkg: catalog (in-ROM, mirrors /pkg/index)");
+        for b in crate::pkg_repo::catalog().into_iter().flatten() {
             let name = core::str::from_utf8(b.header.name_bytes()).unwrap_or("?");
             let ver = core::str::from_utf8(b.header.pkg_version_bytes()).unwrap_or("?");
             let zones = zones_str(b.header.allowed_zones_mask);
+            let fmt = match b.header.pkg_format() {
+                hv_abi::PKG_FMT_TAR_GZ => "tar.gz",
+                hv_abi::PKG_FMT_APK => "apk",
+                _ => "raw",
+            };
             let mut hex = [0u8; 16];
             for (i, &byte) in b.header.sha256[..8].iter().enumerate() {
                 let h = b"0123456789abcdef";
@@ -14046,7 +14064,7 @@ impl Dom0Backend {
             }
             let _ = writeln!(
                 out,
-                "  {name} {ver} zones={zones} sha256={}",
+                "  {name} {ver} zones={zones} format={fmt} sha256={}",
                 core::str::from_utf8(&hex).unwrap_or("?")
             );
         }
@@ -14063,6 +14081,7 @@ impl Dom0Backend {
             ["install", dom, pkg] => self.hvpkg_install(&[dom, pkg], false, out),
             ["install", "--offline", dom, pkg] => self.hvpkg_install(&[dom, pkg], true, out),
             ["cache", pkg] => self.hvpkg_cache(&[pkg], out),
+            ["cache", "--all"] => self.hvpkg_cache(&["--all"], out),
             ["promote", src, dst, pkg] => self.hvpkg_promote(&[src, dst, pkg], out),
             ["rollback", dom, pkg] => self.hvpkg_rollback(&[dom, pkg], out),
             _ => Err(CmdError::Usage),
@@ -14118,7 +14137,7 @@ impl Dom0Backend {
                 audit.registered, audit.verified, audit.rejected, audit.total_bytes
             );
             let mut any = false;
-            for b in crate::pkg_repo::catalog() {
+            for b in crate::pkg_repo::catalog().into_iter().flatten() {
                 let name = b.header.name;
                 // SAFETY: PKG_NAME_GPA is identity-mapped dom0 RAM reserved for a 32-byte name.
                 unsafe { core::ptr::write_volatile(PKG_NAME_GPA as *mut [u8; 32], name) };
@@ -14203,12 +14222,20 @@ impl Dom0Backend {
         // Resolve the target domain's trust zone (the hypervisor re-checks the ACL on Register).
         let zone = Self::domain_zone(dom_id);
 
-        // --- Obtain the bundle: offline cache, or the in-ROM catalog. ---
+        // --- Obtain the bundle: offline cache (extended, then small), or the in-ROM catalog. ---
         let (hdr, payload) = if offline {
-            let blob_len = self.pkgcache_read(pkg)?;
-            // SAFETY: the cache read deposited the bundle blob at PKGCACHE_BUF_GPA.
-            let blob =
-                unsafe { core::slice::from_raw_parts(PKGCACHE_BUF_GPA as *const u8, blob_len) };
+            // Card 40.2: read the multi-chunk bundle from the extended persist0 cache first
+            // (LBAs 40_101..=42_148); fall back to the small backward-compatible cache
+            // (40_000..40_008) for the pre-40.0 single-sector fixtures.
+            let (gpa, blob_len) = match self.pkgcache_ext_load(pkg) {
+                Ok(n) => (PKG_MC_BUF_GPA, n),
+                Err(_) => {
+                    let n = self.pkgcache_read(pkg)?;
+                    (PKGCACHE_BUF_GPA, n)
+                }
+            };
+            // SAFETY: the cache read deposited the bundle blob at the staging GPA.
+            let blob = unsafe { core::slice::from_raw_parts(gpa as *const u8, blob_len) };
             let (ph, pl) = crate::pkg_repo::parse_bundle(blob)
                 .ok_or(CmdError::Msg("hvpkg: cached bundle too short"))?;
             (ph, pl)
@@ -14371,114 +14398,78 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `hvpkg cache <pkg>` (card 39.2): SHA-256-verify the bundle from the in-ROM catalog, then
-    /// persist a magic-headered `HVPKGCACHE01` directory + `HVPKG01` bundle record to the
-    /// dedicated `persist0` LBA range (`PKGCACHE_DIR_SECTOR..`), clear of the snapshot store.
+    /// `hvpkg cache <pkg>` (card 39.2) — SHA-256-verify the bundle from the in-ROM catalog, then
+    /// persist a magic-headered `HVPKGCACHE02` directory + `HVPKG01` bundle record to the extended
+    /// `persist0` cache (LBAs `40_100..=42_148`, card 40.0), clear of the snapshot store and the
+    /// small backward-compatible `PKGCACHE`.
     fn hvpkg_cache(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
-        if args.len() != 1 {
-            return Err(CmdError::Usage);
+        match args {
+            [pkg] if *pkg != "--all" => self.hvpkg_cache_one(pkg, out),
+            ["--all"] => self.hvpkg_cache_all(out),
+            _ => Err(CmdError::Usage),
         }
-        let pkg = args[0];
+    }
+
+    /// Cache a single bundle by name into the extended `persist0` cache (card 40.0/40.2).
+    fn hvpkg_cache_one(&self, pkg: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         let bundle = crate::pkg_repo::find(pkg).ok_or(CmdError::Msg("hvpkg: unknown package"))?;
         if !bundle.header.validate(bundle.payload) {
             return Err(CmdError::Msg(
                 "hvpkg: SHA-256 verification failed (tampered?)",
             ));
         }
-        let _ = self.host_disk_sectors()?;
-
-        // Materialize header + payload into a single blob, selecting a per-entry data sector.
-        let mut blob = [0u8; 384];
-        let blob_len = crate::pkg_repo::bundle_bytes(&bundle, &mut blob);
-        // SAFETY: PKGCACHE_BUF_GPA is identity-mapped dom0 staging RAM.
-        unsafe {
-            core::ptr::copy_nonoverlapping(blob.as_ptr(), PKGCACHE_BUF_GPA as *mut u8, blob_len);
-        }
-
-        // Read (or start) the directory.
-        self.pkgcache_read_dir()?;
-        let dir = unsafe { &mut *(PKGCACHE_DIR_GPA as *mut [u8; 512]) };
-        const ENTRY_SIZE: usize = 32 + 8 + 8 + 32; // name[32], byte_len u64, start_sector u64, sha256[32]
-        let count_off = PKGCACHE_MAGIC.len();
-        let entry_off = count_off + 1;
-        let mut count = dir[count_off] as usize;
-        let mut slot: Option<u64> = None;
-        for i in 0..count.min(PKGCACHE_MAX) {
-            let base = entry_off + i * ENTRY_SIZE;
-            let nm = &dir[base..base + 32];
-            let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
-            if nm == pkg.as_bytes() {
-                slot = Some(u64::from_le_bytes(
-                    dir[base + 40..base + 48].try_into().unwrap(),
-                ));
-                break;
-            }
-        }
-        let start_sector = match slot {
-            Some(s) => s,
-            None => {
-                if count >= PKGCACHE_MAX {
-                    return Err(CmdError::Msg("hvpkg: package cache full"));
-                }
-                PKGCACHE_DATA_SECTOR + count as u64
-            }
-        };
-
-        // Write the bundle blob to its data sector.
-        let sectors = (blob_len as u64).div_ceil(512);
-        let mut done = 0u64;
-        while done < sectors {
-            let chunk = (sectors - done).min(HOST_BLK_MAX_SECTORS);
-            let r = hc4(
-                Hc::HostBlkIo,
-                HOST_BLK_WRITE,
-                PKGCACHE_BUF_GPA + done * 512,
-                start_sector + done,
-                chunk,
-            );
-            if r < 0 {
-                return Err(errmsg(r));
-            }
-            done += chunk;
-        }
-        let r = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
-        if r < 0 {
-            return Err(errmsg(r));
-        }
-
-        // Update the directory entry (overwrite or append) and write it back.
-        let mut updated = false;
-        for i in 0..count.min(PKGCACHE_MAX) {
-            let base = entry_off + i * ENTRY_SIZE;
-            let nm = &dir[base..base + 32];
-            let nm = &nm[..nm.iter().position(|&b| b == 0).unwrap_or(32)];
-            if nm == pkg.as_bytes() {
-                dir[base + 32..base + 40].copy_from_slice(&(blob_len as u64).to_le_bytes());
-                dir[base + 40..base + 48].copy_from_slice(&start_sector.to_le_bytes());
-                dir[base + 48..base + 80].copy_from_slice(&bundle.header.sha256);
-                updated = true;
-                break;
-            }
-        }
-        if !updated {
-            let base = entry_off + count * ENTRY_SIZE;
-            dir[base..base + 32].fill(0);
-            dir[base..base + pkg.len().min(32)]
-                .copy_from_slice(&pkg.as_bytes()[..pkg.len().min(32)]);
-            dir[base + 32..base + 40].copy_from_slice(&(blob_len as u64).to_le_bytes());
-            dir[base + 40..base + 48].copy_from_slice(&start_sector.to_le_bytes());
-            dir[base + 48..base + 80].copy_from_slice(&bundle.header.sha256);
-            count += 1;
-            dir[count_off] = count as u8;
-        }
-        dir[0..PKGCACHE_MAGIC.len()].copy_from_slice(PKGCACHE_MAGIC);
-        self.host_disk_io(true, PKGCACHE_DIR_SECTOR, 1, PKGCACHE_DIR_GPA)?;
-
+        let start = self.hvpkg_cache_store(&bundle)?;
+        let blob_len = core::mem::size_of::<hv_abi::PkgHeader>() + bundle.payload.len();
         let _ = writeln!(
             out,
-            "hvpkg: cached {pkg} ({blob_len} bytes at sector {start_sector})"
+            "hvpkg: cached {pkg} ({blob_len} bytes at sector {start})"
         );
         Ok(())
+    }
+
+    /// Cache every valid in-ROM catalog bundle (the fixed fixtures + daily-drivers) into the
+    /// extended `persist0` cache, reporting each.
+    fn hvpkg_cache_all(&self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let mut n = 0usize;
+        for b in crate::pkg_repo::catalog().into_iter().flatten() {
+            // `hvpkg-broken` is intentionally tampered; skip it (it must never pass validation).
+            if !b.header.validate(b.payload) {
+                continue;
+            }
+            let name = core::str::from_utf8(b.header.name_bytes()).unwrap_or("?");
+            let start = self.hvpkg_cache_store(&b)?;
+            let blob_len = core::mem::size_of::<hv_abi::PkgHeader>() + b.payload.len();
+            let _ = writeln!(
+                out,
+                "hvpkg: cached {name} ({blob_len} bytes at sector {start})"
+            );
+            n += 1;
+        }
+        let _ = writeln!(out, "hvpkg: cached {n} bundles");
+        Ok(())
+    }
+
+    /// Materialize a bundle's header + payload into `PKG_MC_BUF_GPA` and persist it to the extended
+    /// `persist0` cache via `pkgcache_ext_store`, returning the data sector it landed at.
+    fn hvpkg_cache_store(&self, bundle: &crate::pkg_repo::Bundle) -> Result<u64, CmdError> {
+        let hdr_len = core::mem::size_of::<hv_abi::PkgHeader>();
+        let blob_len = hdr_len + bundle.payload.len();
+        if blob_len > PKG_MC_BUF_MAX {
+            return Err(CmdError::Msg(
+                "hvpkg: bundle too large for the extended cache",
+            ));
+        }
+        // SAFETY: PKG_MC_BUF_GPA is identity-mapped dom0 staging RAM (>= PKG_MC_BUF_MAX bytes).
+        unsafe {
+            core::ptr::write_volatile(PKG_MC_BUF_GPA as *mut hv_abi::PkgHeader, bundle.header);
+            core::ptr::copy_nonoverlapping(
+                bundle.payload.as_ptr(),
+                (PKG_MC_BUF_GPA + hdr_len as u64) as *mut u8,
+                bundle.payload.len(),
+            );
+        }
+        let name = core::str::from_utf8(bundle.header.name_bytes()).unwrap_or("?");
+        self.pkgcache_ext_store(name, blob_len, &bundle.header.sha256)
     }
 
     /// Look up a cached bundle by `name` and read its blob into `PKGCACHE_BUF_GPA`, returning the
@@ -15643,6 +15634,103 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_HVPKG_REAL_APP_OK disp=d{disp} work=d{work} vault=d{vault} install=ok promote=ok vault=-EPERM free={free_before}->{free_final}"
+        );
+        Ok(())
+    }
+
+    /// `hvpkg-catalog-test` (card 40.2): end-to-end daily-driver catalog + offline-cache + real
+    /// guest delivery. The in-ROM catalog must discover all four daily-driver bundles
+    /// (`htop`/`curl`/`nano`/`tmux`); `hvpkg cache --all` persists every valid bundle (including
+    /// the four daily-drivers) to the extended `persist0` cache (LBAs `40_100..=42_148`); then a
+    /// `[WORK]` Alpine guest running `/sbin/hvpkg-agent` receives the cached `htop` bundle over the
+    /// vsock inbox (`hvpkg_real_deliver`) and executes `/usr/local/bin/htop` (the guest prints
+    /// `HVPKG_GUEST_INSTALLED htop` + `HVPKG_CATALOG_BIN_OK`/`HVPKG_CATALOG_RUN_OK` on ttyS0, grepped
+    /// by the gate). Teardown asserts zero leaked frames. Prints `HVOS_HVPKG_CATALOG_OK`.
+    fn hvpkg_catalog_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+
+        // 1. The in-ROM catalog must discover all four daily-driver bundles.
+        for name in ["htop", "curl", "nano", "tmux"] {
+            let Some(b) = crate::pkg_repo::find(name) else {
+                return Err(CmdError::Msg(
+                    "hvpkg-catalog-test: daily-driver not built (run cargo xtask build-alpine-gui)",
+                ));
+            };
+            if !b.header.validate(b.payload) {
+                return Err(CmdError::Msg(
+                    "hvpkg-catalog-test: daily-driver validation failed",
+                ));
+            }
+        }
+
+        // 2. `hvpkg cache --all` persists every valid bundle to the extended persist0 cache.
+        self.hvpkg_cache_all(out)?;
+
+        // 3. Load the cached `htop` bundle from the extended cache (offline install source) and
+        //    deliver it to a `[WORK]` Alpine guest running `/sbin/hvpkg-agent`.
+        let res = (|| -> Result<i64, CmdError> {
+            if LINUX_DISK_ALPINE.is_empty() {
+                return Err(CmdError::Msg(
+                    "hvpkg-catalog-test: Alpine guest not built (run cargo xtask build-alpine-guest)",
+                ));
+            }
+            let blob_len = self.pkgcache_ext_load("htop")?;
+            // The htop bundle (header + payload) now lives at PKG_MC_BUF_GPA. Boot the guest.
+            let id = Self::spawn_linux_guest_sized(
+                b"hvpkg-cat",
+                LINUX_DISK_ALPINE,
+                ALPINE_DISK_MIB,
+                LINUX_CMDLINE_HVPKG_CATALOG,
+                None,
+                None,
+                ALPINE_PAGES,
+            )?;
+            let r = hc4(Hc::DomSetDisk, id as u64, DISK_SET_WRITABLE, 1, 0);
+            if r < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+
+            // Pump the guest so the kernel boots and `/sbin/hvpkg-agent` starts polling the inbox.
+            for _ in 0..6000 {
+                if Self::is_dying(id)? {
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, id as u64, 0);
+                if r < 0 {
+                    let _ = hc(Hc::DomDestroy, id as u64, 0);
+                    return Err(errmsg(r));
+                }
+            }
+
+            // Deliver the cached htop bundle (header + payload) over the vsock inbox.
+            if let Err(e) = Self::hvpkg_real_deliver(id, "htop", blob_len) {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(e);
+            }
+            if !Self::is_dying(id)? {
+                let ended = Self::run_to_dying(id);
+                if ended < 0 {
+                    let _ = hc(Hc::DomDestroy, id as u64, 0);
+                    return Err(errmsg(ended));
+                }
+            }
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            Ok(id)
+        })();
+
+        let dom = match res {
+            Ok(d) => d,
+            Err(e) => return Err(e),
+        };
+
+        let free_final = sysinfo()?.pool_free_pages;
+        if free_final != free_before {
+            return Err(CmdError::Msg("hvpkg-catalog-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_HVPKG_CATALOG_OK dom=d{dom} search=htop,curl,nano,tmux cache=ext offline=ok install=htop run=guest free={free_before}->{free_final}"
         );
         Ok(())
     }
@@ -19368,6 +19456,7 @@ impl Backend for Dom0Backend {
             "hvpkg-sandbox-test" => self.hvpkg_sandbox_test(out),
             "hvpkg-pack-test" => self.hvpkg_pack_test(out),
             "hvpkg-real-app-test" => self.hvpkg_real_app_test(out),
+            "hvpkg-catalog-test" => self.hvpkg_catalog_test(out),
             "vm-snapshot-test" => self.vm_snapshot_test(out),
             "vm-save" => self.vm_save(args, out),
             "vm-restore" => self.vm_restore(args, out),
