@@ -1958,6 +1958,8 @@ fn dom_snapshot_op(hhdm: u64, dom: &mut Domain) -> HvResult {
     let op = dom.vcpu.regs.rdi;
     let id = domid_arg(dom.vcpu.regs.rsi)?;
     let status_gpa = dom.vcpu.regs.rdx;
+    let buf_gpa = dom.vcpu.regs.rdx;
+    let buf_cap = dom.vcpu.regs.r10;
 
     // Only a privileged caller may snapshot/restore arbitrary domains.
     if !dom.privileged {
@@ -1969,17 +1971,17 @@ fn dom_snapshot_op(hhdm: u64, dom: &mut Domain) -> HvResult {
     // Record every snapshot operation in the flight recorder (card 38.0).
     crate::trace::record_snapshot(dom.id as u16, dom.active_vcpu as u8, op as u16, id, 0);
 
-    let (result, dom_id_state) = match snap_op {
+    let result: HvResult = match snap_op {
         Some(hv_abi::SnapshotOp::SnapQuiesce) => {
             // Pause the target domain's vCPUs at a clean VMEXIT boundary.
             let mut t = TABLE.lock();
             match t.doms.iter_mut().find(|d| d.id == id) {
                 Some(d) if d.status == Status::Ready => {
                     d.state = hv_abi::DomState::Paused;
-                    (0i32, d.state as u32)
+                    Ok(0)
                 }
-                Some(_) => (Errno::Inval as i32, 0),
-                None => (Errno::NoEnt as i32, 0),
+                Some(_) => Err(Errno::Inval),
+                None => Err(Errno::NoEnt),
             }
         }
         Some(hv_abi::SnapshotOp::SnapResume) => {
@@ -1988,26 +1990,47 @@ fn dom_snapshot_op(hhdm: u64, dom: &mut Domain) -> HvResult {
             match t.doms.iter_mut().find(|d| d.id == id) {
                 Some(d) if d.status == Status::Ready => {
                     d.state = hv_abi::DomState::Running;
-                    (0i32, d.state as u32)
+                    Ok(0)
                 }
-                Some(_) => (Errno::Inval as i32, 0),
-                None => (Errno::NoEnt as i32, 0),
+                Some(_) => Err(Errno::Inval),
+                None => Err(Errno::NoEnt),
             }
         }
-        // Structured `-ENOSYS` stubs until card 38.1.
-        Some(op) => (Errno::NoSys as i32, op as u32),
-        None => return Err(Errno::Inval),
+        Some(hv_abi::SnapshotOp::SnapCapture) => {
+            crate::snapshot::capture(hhdm, dom, id, buf_gpa, buf_cap)
+        }
+        Some(hv_abi::SnapshotOp::SnapRestore) => {
+            crate::snapshot::restore(hhdm, dom, buf_gpa, buf_cap)
+        }
+        // Structured `-ENOSYS` stubs until card 38.2.
+        Some(hv_abi::SnapshotOp::SnapDirtyArm) | Some(hv_abi::SnapshotOp::SnapDirtySync) => {
+            Err(Errno::NoSys)
+        }
+        None => Err(Errno::Inval),
     };
 
-    // Write a structured `SnapshotStatus` back to `dom0` when it supplied a staging GPA.
-    if status_gpa != 0 {
+    let res = result;
+    // For the "small" ops (Quiesce/Resume/Dirty*) `rdx` is an optional `SnapshotStatus` staging GPA;
+    // for Capture/Restore `rdx` is the snapshot image buffer GPA (and `r10` its capacity), so a
+    // status write there would clobber the image header — skip it.
+    let small_op = matches!(
+        snap_op,
+        Some(hv_abi::SnapshotOp::SnapQuiesce)
+            | Some(hv_abi::SnapshotOp::SnapResume)
+            | Some(hv_abi::SnapshotOp::SnapDirtyArm)
+            | Some(hv_abi::SnapshotOp::SnapDirtySync)
+    );
+    if small_op && status_gpa != 0 {
+        let result_code = match &res {
+            Ok(v) => *v as i64,
+            Err(e) => *e as i64,
+        };
         let status = hv_abi::SnapshotStatus {
-            result,
+            result: result_code.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             op: op as u32,
             dom_id: id,
             _pad: 0,
-            // Quiesce/Resume report the domain's resulting state; stubs report nothing.
-            total_bytes: dom_id_state as u64,
+            total_bytes: 0,
             vcpu_count: 0,
             dirty_pages: 0,
             _pad2: [0u8; 8],
@@ -2022,11 +2045,7 @@ fn dom_snapshot_op(hhdm: u64, dom: &mut Domain) -> HvResult {
         gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, status_gpa, bytes)
             .map_err(|_| Errno::Fault)?;
     }
-    if result < 0 {
-        // Negative result decodes to the corresponding errno.
-        return Err(hv_abi::Errno::from_i64(result as i64).unwrap_or(Errno::Inval));
-    }
-    Ok(0)
+    res
 }
 
 fn dom_info(d: &Domain) -> hv_abi::DomInfo {

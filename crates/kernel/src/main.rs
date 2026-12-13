@@ -68,6 +68,8 @@ mod shell;
 #[cfg(not(test))]
 mod smp;
 #[cfg(not(test))]
+mod snapshot;
+#[cfg(not(test))]
 mod trace;
 #[cfg(not(test))]
 mod uart16550;

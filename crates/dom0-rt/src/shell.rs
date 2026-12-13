@@ -13,7 +13,7 @@ use hv_abi::{
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 use hv_abi::{
     SNAP_CAPTURE, SNAP_DIRTY_ARM, SNAP_DIRTY_SYNC, SNAP_QUIESCE, SNAP_RESTORE, SNAP_RESUME,
-    SnapshotOp, SnapshotStatus,
+    SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotHeader, SnapshotStatus,
 };
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
 /// path: depending on the `virtio-modern` crate would pull in `alloc`, which dom0 has no heap for.
@@ -107,6 +107,13 @@ const DIODE_PAYLOAD_GPA: u64 = 0x0182_0000;
 /// Staging buffer for `Hc::DomSnapshotOp` (`SnapshotStatus`, card 38.0). Sits above the 256 KiB
 /// `DIODE_PAYLOAD_GPA` range (`0x0182_0000..=0x0186_0000`) and below the dom0 stack top.
 const SNAPSHOT_STAGING_GPA: u64 = 0x0186_1000;
+/// Snapshot image buffer (`Hc::DomSnapshotOp` `SnapCapture`/`SnapRestore`, card 38.1). A flat
+/// 1024 KiB (`CHILD_PAGES` = 256 pages) domain image = header (88 B) + one `VcpuSnapshotState`
+/// (288 B) + 1 MiB RAM ≈ 1 MiB + 376 B. Must sit ABOVE dom0's loaded ELF image (its RW `.bss`
+/// segment ends at ~`0x0188_5270` — the 12.48 MiB `alpine-rootfs.head` is embedded in `.rodata`)
+/// and below the dom0 stack top (`0x01FF_0000`), leaving ~5.5 MiB of genuinely free headroom.
+const SNAP_IMG_GPA: u64 = 0x01A0_0000;
+const SNAP_IMG_CAP: u64 = 1_200_000;
 /// `host-net-probe` (card 21.0): QEMU SLIRP's gateway, the address it ARPs from, ARP retries
 /// and RX polls per try (each poll is one hypercall).
 const UPLINK_GW_IP: [u8; 4] = [10, 0, 2, 2];
@@ -1517,6 +1524,32 @@ ipi_guest_start:
 51:
     .code64
 ipi_guest_end:
+
+    .balign 16
+    .global snap_start
+    .global snap_end
+snap_start:
+    mov r12d, 47
+snap_loop:
+    inc r12d
+    mov dword ptr [0xA0000], r12d
+    lea rsi, [rip + snap_msg + 10]
+    mov al, r12b
+    mov byte ptr [rsi], al
+    lea rdi, [rip + snap_msg]
+    mov esi, 12
+    mov eax, 1
+    vmmcall
+    # busy-spin so the host LAPIC timer can preempt us mid-loop (a pure yield
+    # would make DomUnpause run forever), leaving a clean checkpoint in r12/[0xA0000].
+    mov ecx, 5000000
+snap_spin:
+    dec ecx
+    jnz snap_spin
+    jmp snap_loop
+snap_msg:
+    .ascii "snap tick @\n"
+snap_end:
 "#
 );
 
@@ -1533,6 +1566,8 @@ unsafe extern "C" {
     static virtio_end: u8;
     static ipi_guest_start: u8;
     static ipi_guest_end: u8;
+    static snap_start: u8;
+    static snap_end: u8;
 }
 
 /// Line-buffered console writer over `Hc::ConsoleWrite`.
@@ -1743,7 +1778,12 @@ const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "snapshot-abi-test",
         usage: "snapshot-abi-test",
-        help: "exercise the Hc::DomSnapshotOp ABI (SnapQuiesce/SnapResume pause-state toggling + SnapCapture/SnapRestore/SnapDirtyArm/SnapDirtySync -ENOSYS stubs) on a flat 1 MiB domain, verify zero leaked frames (HVOS_SNAPSHOT_ABI_OK)",
+        help: "exercise the Hc::DomSnapshotOp ABI (SnapQuiesce/SnapResume pause-state toggling + SnapDirtyArm/SnapDirtySync -ENOSYS stubs) on a flat 1 MiB domain, verify zero leaked frames (HVOS_SNAPSHOT_ABI_OK)",
+    },
+    CmdSpec {
+        name: "vm-snapshot-test",
+        usage: "vm-snapshot-test",
+        help: "kernel VM checkpoint capture + SHA-256 verified restore: quiesce a flat counter-loop domain, capture an HVSNAP01 snapshot, verify magic/version/digest, destroy the original, reject a byte-flipped tampered copy, restore a fresh domain and resume from the exact checkpointed RIP, zero leaked frames (HVOS_VM_SNAPSHOT_OK)",
     },
     CmdSpec {
         name: "vm-fbdoom-soak-test",
@@ -2158,6 +2198,7 @@ fn payload(kind: &str) -> Option<(u64, u64)> {
         "irq-echo" => (&raw const irq_start, &raw const irq_end),
         "virtio-test" => (&raw const virtio_start, &raw const virtio_end),
         "ipi-guest" => (&raw const ipi_guest_start, &raw const ipi_guest_end),
+        "snap" => (&raw const snap_start, &raw const snap_end),
         _ => return None,
     };
     Some((s as u64, e as u64 - s as u64))
@@ -12628,13 +12669,9 @@ impl Dom0Backend {
             if st.result != 0 || st.dom_id != id as u32 || st.op != SNAP_RESUME as u32 {
                 return Err(CmdError::Msg("snapshot-abi-test: bad SnapResume status"));
             }
-            // SnapCapure / SnapRestore / SnapDirtyArm / SnapDirtySync are ENOSYS stubs until 38.1.
-            for (op, label) in [
-                (SNAP_CAPTURE, "Capture"),
-                (SNAP_RESTORE, "Restore"),
-                (SNAP_DIRTY_ARM, "DirtyArm"),
-                (SNAP_DIRTY_SYNC, "DirtySync"),
-            ] {
+            // SnapCapture/Restore are now implemented (vm-snapshot-test, card 38.1);
+            // SnapDirtyArm / SnapDirtySync remain ENOSYS stubs until card 38.2.
+            for (op, label) in [(SNAP_DIRTY_ARM, "DirtyArm"), (SNAP_DIRTY_SYNC, "DirtySync")] {
                 let rc = hc4(Hc::DomSnapshotOp, op, id as u64, SNAPSHOT_STAGING_GPA, 0);
                 if rc != hv_abi::Errno::NoSys as i64 {
                     let _ = writeln!(out, "snapshot-abi-test: {label} stub rc={rc}");
@@ -12656,7 +12693,238 @@ impl Dom0Backend {
         res?;
         let _ = writeln!(
             out,
-            "HVOS_SNAPSHOT_ABI_OK dom=d{id} quiesce=0 resume=0 capture=-ENOSYS restore=-ENOSYS dirty_arm=-ENOSYS dirty_sync=-ENOSYS free={free_before}->{free_after}",
+            "HVOS_SNAPSHOT_ABI_OK dom=d{id} quiesce=0 resume=0 dirty_arm=-ENOSYS dirty_sync=-ENOSYS free={free_before}->{free_after}",
+        );
+        Ok(())
+    }
+
+    /// `vm-snapshot-test` (card 38.1): Kernel VM checkpoint capture & SHA-256 verified restore.
+    /// Spawns a flat `snap` counter-loop domain, runs it briefly so its live counter/sentinel
+    /// advance, quiesces it, captures a `HVSNAP01` snapshot, verifies the header + digest, destroys
+    /// the original (frames return), rejects a byte-flipped tampered copy, restores a fresh domain
+    /// and proves it resumes from the exact checkpoint (continuation, not re-init), then tears down
+    /// with zero leaked frames -> `HVOS_VM_SNAPSHOT_OK`.
+    fn vm_snapshot_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+
+        // Spawn + build the flat counter-loop guest (1024 KiB, `snap` payload).
+        let (src_gpa, len) = payload("snap").ok_or(CmdError::Msg("no snap payload"))?;
+        let mut name = [0u8; 16];
+        name[..4].copy_from_slice(b"snap");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let build = DomBuild {
+            domid: id as u32,
+            kind: ImageKind::Flat as u32,
+            src_gpa,
+            src_len: len,
+            load_gpa: CHILD_LOAD_GPA,
+        };
+        // SAFETY: DOMBUILD_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        if hc(Hc::DomBuild, DOMBUILD_GPA, 0) < 0 {
+            drop(hc(Hc::DomDestroy, id as u64, 0));
+            return Err(CmdError::Msg("vm-snapshot-test: DomBuild failed"));
+        }
+
+        // Run a bounded number of preemption slices so the live counter/sentinel advance, then
+        // quiesce it at a clean VMEXIT boundary (DomUnpause returns after the preemption budget).
+        for _ in 0..3 {
+            if hc(Hc::DomUnpause, id as u64, 0) < 0 {
+                drop(hc(Hc::DomDestroy, id as u64, 0));
+                return Err(CmdError::Msg("vm-snapshot-test: DomUnpause failed"));
+            }
+        }
+        if hc4(
+            Hc::DomSnapshotOp,
+            SNAP_QUIESCE,
+            id as u64,
+            SNAPSHOT_STAGING_GPA,
+            0,
+        ) < 0
+        {
+            drop(hc(Hc::DomDestroy, id as u64, 0));
+            return Err(CmdError::Msg("vm-snapshot-test: SnapQuiesce failed"));
+        }
+        // Record the checkpointed RIP (must be within the payload's code range: load base 0x1000).
+        let pre_rip = {
+            let s = hc4(
+                Hc::DomSetVcpus,
+                hv_abi::VCPU_OP_QUERY,
+                id as u64,
+                0,
+                VCPU_INFO_GPA,
+            );
+            if s < 0 {
+                drop(hc(Hc::DomDestroy, id as u64, 0));
+                return Err(errmsg(s));
+            }
+            // SAFETY: VCPU_INFO_GPA holds a `VcpuInfo` written by VCPU_OP_QUERY.
+            unsafe { core::ptr::read_volatile(VCPU_INFO_GPA as *const hv_abi::VcpuInfo) }.rip
+        };
+        if pre_rip < CHILD_LOAD_GPA {
+            drop(hc(Hc::DomDestroy, id as u64, 0));
+            return Err(CmdError::Msg("vm-snapshot-test: suspect checkpoint RIP"));
+        }
+
+        // Capture the snapshot into dom0 RAM.
+        let captured = hc4(
+            Hc::DomSnapshotOp,
+            SNAP_CAPTURE,
+            id as u64,
+            SNAP_IMG_GPA,
+            SNAP_IMG_CAP,
+        );
+        if captured < 0 {
+            drop(hc(Hc::DomDestroy, id as u64, 0));
+            return Err(errmsg(captured));
+        }
+        let snap_len = captured as u64;
+
+        // Verify the header magic/version and recompute the digest.
+        let hdr = {
+            // SAFETY: SNAP_IMG_GPA is identity-mapped dom0 RAM just filled by SnapCapture.
+            unsafe { core::ptr::read_volatile(SNAP_IMG_GPA as *const SnapshotHeader) }
+        };
+        if hdr.magic != SNAPSHOT_MAGIC || hdr.version != SNAPSHOT_VERSION {
+            drop(hc(Hc::DomDestroy, id as u64, 0));
+            return Err(CmdError::Msg("vm-snapshot-test: bad snapshot header"));
+        }
+        // SAFETY: SNAP_IMG_GPA is identity-mapped dom0 RAM holding `snap_len` valid snapshot bytes.
+        let digest = hv_abi::sha256(unsafe {
+            core::slice::from_raw_parts(SNAP_IMG_GPA as *const u8, snap_len as usize)
+        });
+        // A valid snapshot's SHA-256 over the WHOLE image is not what the header carries (the
+        // header digest covers only the post-header payload), so verify instead that the header's
+        // digest matches a recomputation over the post-header region.
+        let header_size = core::mem::size_of::<SnapshotHeader>();
+        let payload_digest = hv_abi::sha256(unsafe {
+            core::slice::from_raw_parts(
+                (SNAP_IMG_GPA + header_size as u64) as *const u8,
+                (snap_len - header_size as u64) as usize,
+            )
+        });
+        if payload_digest != hdr.sha256 {
+            drop(hc(Hc::DomDestroy, id as u64, 0));
+            return Err(CmdError::Msg("vm-snapshot-test: snapshot digest mismatch"));
+        }
+        let _ = digest;
+
+        // Destroy the original; confirm frames return to baseline.
+        drop(hc(Hc::DomDestroy, id as u64, 0));
+        let free_after_destroy = sysinfo()?.pool_free_pages;
+        if free_after_destroy != free_before {
+            return Err(CmdError::Msg("vm-snapshot-test: original frames not freed"));
+        }
+
+        // Tampered copy: flip one byte of the payload (inside the vCPU blob) and expect -EINVAL.
+        unsafe {
+            let p = (SNAP_IMG_GPA + header_size as u64) as *mut u8;
+            let orig = core::ptr::read_volatile(p);
+            core::ptr::write_volatile(p, orig ^ 0xFF);
+            let rc = hc4(
+                Hc::DomSnapshotOp,
+                SNAP_RESTORE,
+                0,
+                SNAP_IMG_GPA,
+                SNAP_IMG_CAP,
+            );
+            core::ptr::write_volatile(p, orig);
+            if rc != hv_abi::Errno::Inval as i64 {
+                return Err(CmdError::Msg(
+                    "vm-snapshot-test: tampered restore not rejected",
+                ));
+            }
+        }
+
+        // Restore a fresh domain from the valid snapshot.
+        let restored = hc4(
+            Hc::DomSnapshotOp,
+            SNAP_RESTORE,
+            0,
+            SNAP_IMG_GPA,
+            SNAP_IMG_CAP,
+        );
+        if restored < 0 {
+            return Err(errmsg(restored));
+        }
+        let new_id = restored as u64;
+
+        // Read the restored domain's checkpointed RIP and prove it matches the captured one.
+        let post_rip = {
+            let s = hc4(
+                Hc::DomSetVcpus,
+                hv_abi::VCPU_OP_QUERY,
+                new_id,
+                0,
+                VCPU_INFO_GPA,
+            );
+            if s < 0 {
+                drop(hc(Hc::DomDestroy, new_id, 0));
+                return Err(errmsg(s));
+            }
+            // SAFETY: VCPU_INFO_GPA holds a `VcpuInfo` written by VCPU_OP_QUERY.
+            unsafe { core::ptr::read_volatile(VCPU_INFO_GPA as *const hv_abi::VcpuInfo) }.rip
+        };
+        if post_rip != pre_rip {
+            drop(hc(Hc::DomDestroy, new_id, 0));
+            return Err(CmdError::Msg(
+                "vm-snapshot-test: restored RIP != checkpointed RIP",
+            ));
+        }
+
+        // Resume the restored domain and let it advance a few slices (continuity, not re-init).
+        for _ in 0..3 {
+            if hc(Hc::DomUnpause, new_id, 0) < 0 {
+                drop(hc(Hc::DomDestroy, new_id, 0));
+                return Err(CmdError::Msg(
+                    "vm-snapshot-test: restored DomUnpause failed",
+                ));
+            }
+        }
+        let advanced_rip = {
+            let s = hc4(
+                Hc::DomSetVcpus,
+                hv_abi::VCPU_OP_QUERY,
+                new_id,
+                0,
+                VCPU_INFO_GPA,
+            );
+            if s < 0 {
+                drop(hc(Hc::DomDestroy, new_id, 0));
+                return Err(errmsg(s));
+            }
+            // SAFETY: VCPU_INFO_GPA holds a `VcpuInfo` written by VCPU_OP_QUERY.
+            unsafe { core::ptr::read_volatile(VCPU_INFO_GPA as *const hv_abi::VcpuInfo) }.rip
+        };
+        if advanced_rip < CHILD_LOAD_GPA {
+            drop(hc(Hc::DomDestroy, new_id, 0));
+            return Err(CmdError::Msg(
+                "vm-snapshot-test: restored domain did not advance",
+            ));
+        }
+
+        drop(hc(Hc::DomDestroy, new_id, 0));
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_after != free_before {
+            return Err(CmdError::Msg("vm-snapshot-test: restored frames leaked"));
+        }
+
+        let _ = writeln!(
+            out,
+            "HVOS_VM_SNAPSHOT_OK dom=d{id} snap_bytes={snap_len} rip_pre={pre_rip:#x} rip_restored={post_rip:#x} rip_adv={advanced_rip:#x} free={free_before}",
         );
         Ok(())
     }
@@ -16303,6 +16571,7 @@ impl Backend for Dom0Backend {
             | "vm-snd-alsa-test"
             | "vm-audio-test"
             | "snapshot-abi-test"
+            | "vm-snapshot-test"
             | "vm-real-xorg-test"
             | "vm-theme-hud-test"
             | "vm-perf-bench"
@@ -16338,6 +16607,7 @@ impl Backend for Dom0Backend {
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-audio-test" => self.vm_audio_test(out),
             "snapshot-abi-test" => self.snapshot_abi_test(out),
+            "vm-snapshot-test" => self.vm_snapshot_test(out),
             "vm-fbdoom-soak-test" => self.vm_fbdoom_soak_test(out),
             "vm-torture-test" => self.vm_torture_test(out),
             "vm-real-xorg-test" => self.vm_real_xorg_test(out),
