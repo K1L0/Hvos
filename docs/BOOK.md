@@ -4,7 +4,7 @@
 
 ## Preface
 
-hvOS `v2.7.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 36 milestone batches (Batches 0–36) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` (`CyberDruid` theme + root menu + pre-warmed fontconfig) + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]` with persistent `/home` on NVMe), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard with `Ctrl+Shift+V` policy-gated paste, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style Cyber-Druid `32px` HUD multi-tab compositor with dirty-rect `virtio-gpu` scanout blits, `Ctrl+N` / `[+ TAB]` launcher overlay, lock-free xAPIC `EOI`/`TPR` & `RDTSC` VMEXIT fast-paths, paravirtualized VirtIO 1.0 PCI devices (`virtio-snd` PCM audio -> focus-isolated host Intel AC97 DMA mixer), L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence. Batch 36 (`v2.7.0`) adds a lock-free per-CPU flight recorder (`hv-trace`), `virtio-snd` TX ring backpressure with sample-drop semantics, `fbDOOM` 25-second sustained-playback stability, and a multi-tab torture gate (`vm-torture-test`) exercising 20 rapid focus cycles and 5× close/reopen cycles with zero `TRACE_FAULT` events and zero frame leaks.
+hvOS `v2.8.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no_std]`, `x86_64-unknown-none`) targeting AMD-V (SVM + Nested Page Tables). Built incrementally across 37 milestone batches (Batches 0–37) under strict verification gates, it boots via Limine, brings up SMP Application Processors (`INIT-SIPI-SIPI`), isolates a privileged `dom0` control domain (`crates/dom0-rt`) and an unprivileged `sys-net` driver domain (`CAP_NET_DRV` + `hvchan` SPSC packet rings), and runs multi-vCPU Alpine Linux (`nproc == 2`), real `Xorg :0` + `Openbox` (`CyberDruid` theme + root menu + pre-warmed fontconfig) + `xterm` + `PCManFM` (`2 vCPUs`, `256 MiB` `[GUI]` with persistent `/home` on NVMe), real playable `fbDOOM` (`freedoom1.wad`) with live ALSA SFX audio, and `term-rootfs` containers concurrently across physical cores via zero-RAM-overhead read-only `/dev/vdb` `gui-rootfs.ext4` overlay mounts, Qubes-style capability compartmentalization (`DomCaps`, `sec-audit`, `dom0`-mediated clipboard with `Ctrl+Shift+V` policy-gated paste, default-deny `qrexec` `vm-copy` / `hvos.OpenInDispVM`), a browser-style Cyber-Druid `32px` HUD multi-tab compositor with dirty-rect `virtio-gpu` scanout blits, `Ctrl+N` / `[+ TAB]` launcher overlay, lock-free xAPIC `EOI`/`TPR` & `RDTSC` VMEXIT fast-paths, paravirtualized VirtIO 1.0 PCI devices (`virtio-snd` PCM audio -> focus-isolated host Intel AC97 DMA mixer), L2/L3 NAT virtual switching with RFC 2131 DHCPv4 over bare-metal PCIe Intel `e1000e` (`8086:10D3`) or QEMU SLIRP, and bare-metal PCIe NVMe persistence. Batch 36 (`v2.7.0`) adds a lock-free per-CPU flight recorder (`hv-trace`), `virtio-snd` TX ring backpressure with sample-drop semantics, `fbDOOM` 25-second sustained-playback stability, and a multi-tab torture gate (`vm-torture-test`) exercising 20 rapid focus cycles and 5× close/reopen cycles with zero `TRACE_FAULT` events and zero frame leaks. Batch 37 (`v2.8.0`) adds a hypervisor-gated cross-domain clipboard (`Hc::DomClipboardOp = 47`) with a trust-zone ACL matrix and single-use latch/paste semantics, a `dom0` hotkey broker (`Ctrl+Shift+C`/`Ctrl+Shift+V`/`Ctrl+Shift+X`) with zero-on-consume memory hygiene, and a chunked inter-VM file diode (`Hc::DomFileDiodeOp = 48`) with path sanitization and SHA-256 verification, all under a full Batches 32–37 regression suite with zero leaked physical frames and zero `TRACE_FAULT` entries.
 
 ```
 +-------------------------------------------------------------------------+
@@ -19,7 +19,7 @@ hvOS `v2.7.0` is a bare-metal `x86_64` Type-1 hypervisor written in Rust (`#![no
 |  Fast-Path xAPIC EOI/TPR & RDTSC | Dirty-Rect Gpu2d | 32px Cyber-Druid  |
 |  DomCaps + SecAudit | vPCI (00:00..08) | VirtioSnd + AC97 host_audio    |
 +------------------------------------+------------------------------------+
-                                     | VMMCALL (Hc 0..=46)
+                                     | VMMCALL (Hc 0..=48)
      +-------------------------------+-------------------------------+
      |                               |                               |
 +----v------------------------+ +----v------------------+ +----------v----+
@@ -549,3 +549,81 @@ Card 36.2 introduces the ultimate stress gate: **`vm-torture-test`**, which spaw
 - VMEXIT storm handling (20 focus cycles × 4 tabs × GPUIRQ/INPUT/NET events = thousands of VMEXITs).
 
 **Gate:** `scripts/gate-36.2.sh` runs under KVM Q35 `-smp 4 -m 2048M` and asserts `HVOS_TORTURE_STRESS_OK` with zero leaked frames and zero `TRACE_FAULT` entries in the trace dump.
+
+---
+
+## Chapter 23: Hypervisor-Gated Cross-Domain Clipboard & Inter-VM File Diode
+
+Chapter 23 (Batch 37, `v2.8.0`) closes the trust-boundary story begun in Chapter 13: where Batch 27's `dom0`-mediated clipboard (Chapter 13) moved bytes via `virtio-vsock` through `dom0` RAM, Batch 37 moves the *policy* into the hypervisor itself — a **globally-staged cross-domain clipboard** (`Hc::DomClipboardOp = 47`) with a trust-zone ACL matrix and single-use latch/paste semantics, a `dom0` **hotkey broker** (`Ctrl+Shift+C`/`Ctrl+Shift+V`/`Ctrl+Shift+X`) with zero-on-consume memory hygiene, and a **chunked inter-VM file diode** (`Hc::DomFileDiodeOp = 48`) with path sanitization and SHA-256 verification.
+
+### 23.1 Trust-Zone Clipboard Policy Matrix & Single-Use Latch/Paste Semantics (Card 37.0)
+
+Batch 37 introduces a **hypervisor-global clipboard staging buffer** (`crates/kernel/src/clipboard.rs`) with a per-domain private staging slot and a single global slot. Unlike Batch 27's `Hc::DomClipboard` (vsock `pull`/`push` relays through `dom0`), `Hc::DomClipboardOp` stages the payload in hypervisor-owned memory and *enforces the policy in the hypervisor* on every `PASTE`.
+
+**`Hc::DomClipboardOp = 47` (dom0-only) — `ClipboardOp` state machine:**
+| Value | Constant | Description |
+|-------|----------|-------------|
+| 0 | `CLIPBOARD_COPY` | Stage `len` bytes into `src_dom_id`'s private slot (max 64 KiB, zero-padded on clear). |
+| 1 | `CLIPBOARD_LATCH` | Promote a source domain's staged buffer into the global slot with `src_dom_id` + `src_zone` metadata. |
+| 2 | `CLIPBOARD_PASTE` | Copy the global buffer into the target's receive buffer **only** if a single-use paste token was granted for `(src_zone -> dst_zone)`; clears the global buffer immediately on consumption. |
+| 3 | `CLIPBOARD_WIPE` | Zeroes the global slot and every per-domain staging buffer. |
+| 4 | `CLIPBOARD_STATS` | Returns byte length, `src_dom_id`, `src_zone`, latch/paste/deny counters via a 48-byte `ClipboardStats`. |
+
+**Trust zones** (`TrustZone::Work` 0, `Vault` 1, `Disposable` 2, `Dev` 3) drive the ACL:
+- Same-zone paste is always allowed.
+- `WORK` ↔ `VAULT` (upgrade/downgrade) is allowed.
+- `DEV` → `VAULT` is allowed (backbone move).
+- `DISPOSABLE` → `VAULT` requires the `CLIPBOARD_ALLOW_DOWNGRADE_UPGRADE` override flag (bit 48 of the packed `r10`), otherwise denied (`-EPERM`).
+- Cross-zone read without a latch (empty global buffer) → `-ENOENT`.
+- A second `PASTE` without re-latch → `-ENOENT` (the global buffer auto-wipes on consumption).
+
+Every clipboard operation emits a `TRACE_CLIPBOARD = 8` flight-recorder event recording `(op, src_dom_id, dst_dom_id, result_code)`, auditable alongside Batch 36's `hv-trace`.
+
+### 23.2 `dom0` Hotkey Broker (`Ctrl+Shift+C` / `Ctrl+Shift+V`) & Zero-On-Consume Memory Hygiene (Card 37.1)
+
+Card 37.1 wires the hypervisor clipboard state machine into the compositor `HidBridge` hotkey router (`crates/virtio-modern/src/input.rs` `Hotkeys`):
+
+- **`Ctrl+Shift+C` → `KeyAction::ClipCopy`**: pulls the focused guest's `clip_out` buffer (`Hc::DomClipboard` `CLIP_PULL`, vsock port 1235) into dom0 RAM, `CLIP_OP_COPY`-s it into the domain's private slot, then `CLIP_OP_LATCH` promotes it with `src_zone = trust_zone.abi_zone()`. The status-bar badge updates to `[CLIP: <ZONE> <N>B]` (zone codes `0=WORK`, `1=VAULT`, `2=DISP`, `3=DEV`). Payload bytes never reach an unfocused domain — they transit only `dom0` RAM and hypervisor staging buffers.
+- **`Ctrl+Shift+V` → `KeyAction::ClipPaste`**: authorizes a single-use paste via `CLIP_OP_PASTE` with `(max_len | (dst_zone << 40))` in `r10`. The hypervisor enforces the trust-zone ACL and auto-wipes the global buffer on consumption; a second paste without re-latch returns `-ENOENT`. `dom0` types the sanitized text into the focused guest and clears the badge.
+- **`Ctrl+Shift+X` → `KeyAction::ClipWipe`**: immediately zeroes the global clipboard and every per-domain staging buffer via `CLIP_OP_WIPE`, resetting the badge.
+
+The **zero-on-consume memory hygiene** guarantee is the linchpin: consumption (`PASTE`) and `WIPE` both `write_volatile`-zero the staging bytes *before* returning, so a cross-zone read can never re-derive a prior payload, and the `mem: free=` count returns to baseline with zero leaked frames.
+
+`dom0> clipboard status|wipe` exposes the state (`CLIP_OP_STATS` / `CLIP_OP_WIPE`), and the guest helper `/bin/hvos-clip copy|paste` bridges the vsock clipboard channel. `vm-clipboard-hotkey-test` drives the broker end-to-end with three 1 MiB flat domains (`[WORK]`, `[VAULT]`, `[DISP]`): `[WORK]` stages a 25-byte sentinel, `Ctrl+Shift+C` latches it (`Work` zone), `[DISP]` cannot read it (`-EPERM` without consuming the buffer), focus switches to `[VAULT]`, `Ctrl+Shift+V` delivers the exact sentinel and auto-wipes, `Ctrl+Shift+X` zeroes the counters — `HVOS_CLIPBOARD_HOTKEY_OK`, zero leaked frames.
+
+### 23.3 Chunked Inter-VM File Diode (`/Incoming/<src>/`), Path Sanitization & SHA-256 Verification (Card 37.2)
+
+Card 37.2 adds a **`qvm-copy`-style one-way file diode** (`crates/kernel/src/diode.rs`) for transferring files between VMs with the destination's trust zone enforced in the hypervisor. A single bounded **256 KiB staging slot** (`DIODE_STAGING_MAX`, spinlock, `no_std`) holds the payload bytes, a sanitized filename, source/destination domain ids, source/destination trust zones, and the SHA-256 digest of the payload.
+
+**`Hc::DomFileDiodeOp = 48` (dom0-only) — `FileDiodeOp` state machine:**
+| Value | Constant | Description |
+|-------|----------|-------------|
+| 0 | `DIODE_STAGE` | Stages payload + filename + src/dst metadata from a 168-byte `DiodeStageReq`; computes SHA-256. Returns byte length. |
+| 1 | `DIODE_AUTHORIZE` | Records the explicit `dom0` authorization required for `WORK -> VAULT` (and `DEV -> VAULT`) backbone moves. |
+| 2 | `DIODE_RECEIVE` | Verifies SHA-256, copies the payload to the receive buffer, single-use wipes. Returns byte length. |
+| 3 | `DIODE_WIPE` | Unconditionally zeroes the staging buffer and resets counters. |
+| 4 | `DIODE_STATS` | Returns a 60-byte `DiodeStats` (byte_len, src/dst ids/zones, stage/receive/deny counts, SHA-256 digest). |
+
+**Path sanitization:** the destination path is reconstructed as `/Incoming/<src>/<basename>` — the source domain id is trusted only as a directory component, and the filename is reduced to its sanitized basename (no `..`, no separators, no NUL), so a malicious source cannot escape the destination's `Incoming` tree.
+
+**Directional trust-zone ACLs (enforced on receive):**
+- Same-zone transfers are always allowed.
+- `WORK -> VAULT` (and `DEV -> VAULT` backbone) require `DIODE_AUTHORIZE`.
+- `DISPOSABLE -> VAULT` is denied (`-EPERM`) unless `DIODE_ALLOW_DISPOSABLE_TO_VAULT` (`--force-override`) is supplied.
+- An unprompted cross-domain read (destination mismatch or empty slot) is denied (`-EPERM`/`-ENOENT`).
+
+Every diode operation emits a `TRACE_DIODE = 9` event (mirroring `TRACE_CLIPBOARD`). **SHA-256** is a pure `no_std` FIPS 180-4 implementation (`hv_abi::sha256`, streaming `Sha256` state) shared by the kernel (`diode.rs`) and `dom0` (`shell.rs`) so digests match end-to-end; a successful `DIODE_RECEIVE` verifies the digest, copies, and zeroes the staging buffer (`write_volatile`/`write_bytes`) — single-use delivery.
+
+`dom0> send-file <src> <dst> <path> [--force-override]` stages a transfer; `vm-file-diode-test` drives the full policy proof (`HVOS_FILE_DIODE_OK`); guest helpers `/usr/local/bin/hvos-send`/`hvos-recv` perform atomic `.part` → `rename` into the target with mode `0600`.
+
+### 23.4 Adversarial Testing & `hv-trace` Policy Audit Coverage
+
+Batch 37's gates are adversarial by construction, exercising the *negative* paths, not just the happy path. `clipboard-policy-test` (gate-37.0), `vm-clipboard-hotkey-test` (gate-37.1), and `vm-file-diode-test` (gate-37.2) each assert:
+
+- **Unprompted cross-domain reads are denied** (`-EPERM`/`-ENOENT`) *without consuming* the staged buffer.
+- **Single-use delivery**: a second `PASTE`/`RECEIVE` without re-latch/re-stage returns `-ENOENT`.
+- **Privilege-boundary denials** are logged to the security audit ring (`[sec-audit]`) and the flight recorder (`TRACE_CLIPBOARD`/`TRACE_DIODE`), so `hv-trace dump` can reconstruct *why* a transfer was blocked.
+- **Zero leaked frames**: `mem: free=` before == after on every gate.
+- **Zero `TRACE_FAULT` entries**: no double faults, bad-address page faults, or bad-hypercall `#GP` during the entire lifecycle.
+
+`scripts/gate-37.3.sh` is the `v2.8.0` closeout gate: it runs `cargo test -p hv-abi` and `cargo test -p xtask`, builds the `--dom0-shell` ISO, then drives the full Batch 37 lifecycle (`clipboard-policy-test`, `vm-clipboard-hotkey-test`, `vm-file-diode-test`, `clipboard status`) in a single KVM Q35 `-smp 4` run, asserting all three `HVOS_*_OK` markers, `mem: free=` before == after, and zero `TRACE_FAULT` entries.

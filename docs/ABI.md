@@ -293,6 +293,8 @@ arg1: u32          // second argument
 | 5 | `TRACE_GPU_BLIT` | `flags=force_full` (0/1), `arg0=pixels_blitted` |
 | 6 | `TRACE_IRQ_INJECT` | `flags=vector`, `arg0=target_vcpu` |
 | 7 | `TRACE_FAULT` | `flags=vector`, `arg0=error_code`, `arg1=rip` |
+| 8 | `TRACE_CLIPBOARD` | Card 37.0: `op` in `flags`, `src_dom_id` in `arg0`, `dst_dom_id \| (result << 16)` in `arg1` |
+| 9 | `TRACE_DIODE` | Card 37.2: `op` in `flags`, `src_dom_id` in `arg0`, `dst_dom_id \| (result << 16)` in `arg1` (mirrors `TRACE_CLIPBOARD`) |
 
 **`Hc::DomSetFocus = 34` trace sub-ops (dom0-only, card 36.0):**
 - `FOCUS_TRACE_DUMP = 14`: `rdi = count` (entries per CPU to dump; `0` = stats headers only). Dumps last `count` entries per active CPU to host serial console. Returns number of CPUs dumped.

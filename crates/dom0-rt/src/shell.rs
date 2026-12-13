@@ -770,6 +770,18 @@ impl GlobalClipboard {
             unsafe {
                 core::ptr::copy_nonoverlapping(DIRTYMAP_GPA as *const u8, out.as_mut_ptr(), len);
             }
+            // Preserve the Batch 27 vsock round-trip: deliver the same bytes into the guest's
+            // `clip_in` buffer (`Hc::DomClipboard` `CLIP_PUSH`, vsock port 1235) so guest
+            // `/bin/hvos-clip get` sees the paste (relied upon by `vm-alpine-desktop --gui-test`).
+            // Real guests read the typed text; the vsock path keeps the guest clipboard API in sync.
+            let pushed = hc4(
+                Hc::DomClipboard,
+                hv_abi::CLIP_PUSH,
+                u64::from(dom_id),
+                DIRTYMAP_GPA,
+                len as u64,
+            );
+            let _ = pushed;
         }
         // Single-use: the global buffer is already wiped by consumption; clear the badge too.
         let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
@@ -8567,7 +8579,16 @@ impl Dom0Backend {
                     for b in [0x1Du8, 0x2Au8, 0x2Eu8, 0xAEu8, 0xAAu8, 0x9Du8] {
                         br.feed(b, false)?;
                     }
-                    if GlobalClipboard::staged().1 > 0 {
+                    // Card 37.1: Ctrl+Shift+C latches the focused tab's staged clipboard into the
+                    // hypervisor global slot (`Hc::DomClipboardOp` `CLIP_OP_LATCH`), not into the
+                    // legacy dom0 `GLOBAL_CLIP` static. Probe the hypervisor slot via
+                    // `CLIP_OP_STATS` and paste only once the latch is staged.
+                    if GlobalClipboard::clip_stats()
+                        .ok()
+                        .map(|s| s.byte_len)
+                        .unwrap_or(0)
+                        > 0
+                    {
                         // Ctrl+Shift+V (0x1D + 0x2A + 0x2F)
                         for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
                             br.feed(b, false)?;
