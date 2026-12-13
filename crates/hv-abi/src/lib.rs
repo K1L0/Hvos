@@ -755,7 +755,10 @@ pub struct SplashReq {
     pub label: [u8; 12],
     /// Valid byte count in `label` (`0..=12`).
     pub label_len: u8,
-    pub _pad: [u8; 3],
+    /// `1` renders the halted form (`[<label>] domain halted (check serial log)`) instead of the
+    /// booting form (`Booting [<label>] desktop...`); `0` is the booting form (card 38.4).
+    pub halted: u8,
+    pub _pad: [u8; 2],
 }
 
 /// `HwReport.cpu_flags` bit 0: AMD SVM supported (`CPUID 0x8000_0001 ECX[2]`).

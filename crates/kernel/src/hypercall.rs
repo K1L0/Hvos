@@ -857,6 +857,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
         hv_abi::FOCUS_DRAW_SPLASH => {
             let req = read_struct::<hv_abi::SplashReq>(hhdm, dom, dom.vcpu.regs.rdi)?;
             let label_len = (req.label_len as usize).min(req.label.len());
+            let halted = req.halted != 0;
             crate::fb::with_host_fb(|fb| {
                 fb.map(|fb| {
                     gpu2d::render_boot_splash(
@@ -866,6 +867,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                         req.w,
                         req.h,
                         &req.label[..label_len],
+                        halted,
                     )
                 })
             })

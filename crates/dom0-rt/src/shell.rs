@@ -5461,7 +5461,9 @@ impl Dom0Backend {
 
     /// Render a `dom0` boot-splash inside every *visible* tab whose guest has not flushed a single
     /// GPU scanout yet (`Booting [<label>] desktop...`), so the user never stares at a blank pane
-    /// while Xorg/Openbox (or fbDOOM) initializes (card 38.3).
+    /// while Xorg/Openbox (or fbDOOM) initializes (card 38.3). When a tab's guest has already
+    /// halted or exited without flushing anything, it renders `[<label>] domain halted (check
+    /// serial log)` instead of leaving a stale "Booting ..." (card 38.4).
     fn draw_boot_splashes(tm: &super::tabs::TabManager) -> Result<(), CmdError> {
         for slot in 0..super::tabs::MAX_TABS {
             let Some(tab) = tm.tab(slot) else { continue };
@@ -5476,6 +5478,7 @@ impl Dom0Backend {
             }
             let label = tab.label;
             let label_len = (tab.label_len as usize).min(label.len());
+            let halted = Self::is_dying(tab.dom_id as i64)?;
             let mut splash = SplashReq {
                 x: rect.0,
                 y: rect.1,
@@ -5483,7 +5486,8 @@ impl Dom0Backend {
                 h: rect.3,
                 label: [0u8; 12],
                 label_len: label_len as u8,
-                _pad: [0; 3],
+                halted: u8::from(halted),
+                _pad: [0; 2],
             };
             splash.label[..label_len].copy_from_slice(&label[..label_len]);
             // SAFETY: `SPLASH_GPA` is identity-mapped dom0 RAM reserved for `SplashReq`.
@@ -15890,11 +15894,17 @@ impl TabSession {
         // Pick Alpine (128 MiB disk) when interactive and >= 210 MiB free; otherwise use the
         // 16 MiB term-rootfs (same /sbin/init with udhcpc + hvos-fbterm) so 3-4 tabs fit in 512M.
         // For Doom/Xorg profiles (which have cmdline_override), force Alpine to ensure sufficient
-        // disk space for gui-rootfs attachments and fbDOOM/Xorg dependencies.
+        // disk space for gui-rootfs attachments and fbDOOM/Xorg dependencies. Card 38.4 also forces
+        // Alpine for the real-Xorg paths (`LINUX_CMDLINE_REAL_XORG_TEST`, `LINUX_CMDLINE_GUI_OPENBOX`,
+        // `LINUX_CMDLINE_APPS_GUI`) so Xorg runs on a rootfs whose `/usr/lib` already exists — the
+        // guest `/init` then bind-mounts `/mnt/gui/usr/lib/xorg` and the `Xorg` module tree resolves.
         let is_gui_profile = cmdline_override.is_some_and(|c| {
             c == LINUX_CMDLINE_GUI_DOOM
                 || c == LINUX_CMDLINE_GUI_DOOM_HARNESS
                 || c == LINUX_CMDLINE_GUI_OPENBOX_LIVE
+                || c == LINUX_CMDLINE_REAL_XORG_TEST
+                || c == LINUX_CMDLINE_GUI_OPENBOX
+                || c == LINUX_CMDLINE_APPS_GUI
         });
         let use_alpine = (!self.lightweight_disk || is_gui_profile)
             && (cmdline_override.is_none() || is_gui_profile)

@@ -1835,25 +1835,54 @@ for t in $(cat /proc/cmdline); do
 done
 case "$fscale" in 2) fscale="--scale 2" ;; *) fscale= ;; esac
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
-# Card 32.0: when read-only gui-rootfs.ext4 (/dev/vdb) is attached, mount it at /mnt/gui and
-# expose binaries, libraries, /usr/share, and /etc entries seamlessly inside the guest.
-if [ -b /dev/vdb ]; then
+# Card 32.0 / 38.4: locate the read-only `gui-rootfs.ext4` volume and mount it at `/mnt/gui`,
+# then expose Xorg binaries, libraries, `/usr/lib/xorg/modules`, `/usr/share`, and `/etc` entries
+# seamlessly inside the guest. Instead of assuming a hardcoded block device node (`/dev/vdb`),
+# scan every `/dev/vd*` for the volume that carries `/usr/bin/Xorg` and `/usr/lib/xorg/modules`,
+# so attaching `persist0`/`nvme0` alongside `gui0` or shifting the guest `virtio-blk` slot order
+# never breaks the `/mnt/gui` mount.
+gui_dev=""
+mkdir -p /mnt/gui 2>/dev/null || true
+for dev in /dev/vd*; do
+  [ -b "$dev" ] || continue
+  if mount -t ext4 -o ro "$dev" /mnt/gui 2>/dev/null; then
+    if [ -x /mnt/gui/usr/bin/Xorg ] && [ -d /mnt/gui/usr/lib/xorg/modules ]; then
+      gui_dev="$dev"
+      break
+    fi
+    umount /mnt/gui 2>/dev/null || true
+  fi
+done
+if [ -n "$gui_dev" ]; then
   mkdir -p /mnt/gui /var /run 2>/dev/null || true
   mount -t tmpfs tmpfs /tmp 2>/dev/null || true
   mount -t tmpfs tmpfs /var 2>/dev/null || true
   mount -t tmpfs tmpfs /run 2>/dev/null || true
-  if mount -t ext4 -o ro /dev/vdb /mnt/gui 2>/dev/null; then
+  # The scan loop already left `gui_dev` mounted read-only at `/mnt/gui` (it breaks without
+  # unmounting); re-mount defensively in case nothing is mounted yet, then gate everything on the
+  # volume actually being reachable (`/usr/bin/Xorg` + the module tree), not on `/proc/mounts` text.
+  mount -t ext4 -o ro "$gui_dev" /mnt/gui 2>/dev/null || true
+  if [ -x /mnt/gui/usr/bin/Xorg ] && [ -d /mnt/gui/usr/lib/xorg/modules ]; then
     export PATH="$PATH:/mnt/gui/usr/bin:/mnt/gui/bin"
     export LD_LIBRARY_PATH="/mnt/gui/usr/lib:/mnt/gui/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export HOME=/root
     export XDG_CONFIG_HOME=/root/.config
     export XDG_RUNTIME_DIR=/tmp
-    mkdir -p /lib /usr/bin /usr/share /etc/init.d /root/.config /var/log /tmp/.X11-unix /run 2>/dev/null || true
+    mkdir -p /lib /usr/bin /usr/lib /usr/share /etc/init.d /root/.config /var/log /tmp/.X11-unix /run 2>/dev/null || true
     chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
     [ -e /etc/passwd ] || echo "root:x:0:0:root:/root:/bin/sh" >/etc/passwd 2>/dev/null || true
     [ -e /etc/group ] || echo "root:x:0:root" >/etc/group 2>/dev/null || true
     [ -e /mnt/gui/lib/ld-musl-x86_64.so.1 ] && [ ! -e /lib/ld-musl-x86_64.so.1 ] && ln -sf /mnt/gui/lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1 2>/dev/null || true
     [ -d /mnt/gui/usr/lib ] && [ ! -e /usr/lib ] && ln -sf /mnt/gui/usr/lib /usr/lib 2>/dev/null || true
+    # Card 38.4: Xorg resolves its driver/input/extension `.so`s through the compiled-in
+    # ModulePath `/usr/lib/xorg/modules`. `/usr/lib` already exists (with the Alpine rootfs's own
+    # libraries) on `vm-alpine-desktop` domains, so the whole-directory symlink above is skipped;
+    # bind-mount `/usr/lib/xorg` (modules + protocol.txt) so `modesetting_drv.so`, `fbdev_drv.so`,
+    # `evdev_drv.so`, `libinput_drv.so`, and `libglx.so` always resolve before `Xorg :0` starts.
+    mkdir -p /usr/lib/xorg 2>/dev/null || true
+    if [ -d /mnt/gui/usr/lib/xorg ]; then
+      mount --bind /mnt/gui/usr/lib/xorg /usr/lib/xorg 2>/dev/null || ln -sf /mnt/gui/usr/lib/xorg/modules /usr/lib/xorg/modules 2>/dev/null || true
+    fi
     [ -d /mnt/gui/usr/libexec ] && [ ! -e /usr/libexec ] && ln -sf /mnt/gui/usr/libexec /usr/libexec 2>/dev/null || true
     [ -d /mnt/gui/usr/sbin ] && [ ! -e /usr/sbin ] && ln -sf /mnt/gui/usr/sbin /usr/sbin 2>/dev/null || true
     for b in Xorg openbox openbox-session xterm pcmanfm dillo fbdoom xprop xkbcomp xsetroot aplay; do
@@ -2304,12 +2333,13 @@ case " $(cat /proc/cmdline) " in
     exec poweroff -f
     ;;
   *" hvos_gui_disk_test=1 "*)
-    # Card 32.0: verify read-only /dev/vdb (gui-rootfs.ext4) mounted at /mnt/gui with freedoom1.wad.
-    if ! grep -q '/dev/vdb /mnt/gui ext4 ro' /proc/mounts; then
+    # Card 32.0 / 38.4: verify the read-only gui-rootfs (scanned across /dev/vd*) is mounted at
+    # /mnt/gui with freedoom1.wad and the Xorg module tree reachable.
+    if ! grep -q '/mnt/gui ext4 ro' /proc/mounts; then
       echo HVOS_GUI_ROOTFS_MOUNT_FAIL
       exec sleep 3600
     fi
-    if [ ! -s /mnt/gui/usr/share/doom/freedoom1.wad ] || [ ! -s /usr/share/doom/freedoom1.wad ] || [ ! -r /mnt/gui/etc/xorg-hvos.conf ]; then
+    if [ ! -s /mnt/gui/usr/share/doom/freedoom1.wad ] || [ ! -s /usr/share/doom/freedoom1.wad ] || [ ! -r /mnt/gui/etc/xorg-hvos.conf ] || [ ! -d /usr/lib/xorg/modules ]; then
       echo HVOS_GUI_ROOTFS_MOUNT_FAIL
       exec sleep 3600
     fi
@@ -2318,7 +2348,7 @@ case " $(cat /proc/cmdline) " in
       exec sleep 3600
     fi
     ncpu=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
-    echo "HVOS_GUI_ROOTFS_MOUNT_OK dev=/dev/vdb mount=/mnt/gui wad=/mnt/gui/usr/share/doom/freedoom1.wad ro=1 nproc=$ncpu"
+    echo "HVOS_GUI_ROOTFS_MOUNT_OK dev=${gui_dev:-/dev/vdb} mount=/mnt/gui wad=/mnt/gui/usr/share/doom/freedoom1.wad ro=1 nproc=$ncpu"
     sync
     exec poweroff -f
     ;;

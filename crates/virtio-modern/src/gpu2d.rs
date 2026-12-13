@@ -1388,8 +1388,19 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
 /// Render a `dom0` boot-splash message inside the rectangle `(x, y, w, h)` of the host
 /// framebuffer (card 38.3): draws `Booting [<label>] desktop...` centered so the user never
 /// stares at a blank pane while a tab's guest (e.g. Xorg/Openbox) is still initializing and has
-/// not issued a single GPU scanout flush. Returns the number of non-zero pixels written.
-pub fn render_boot_splash(fb: &mut HostFb, x: u32, y: u32, w: u32, h: u32, label: &[u8]) -> u32 {
+/// not issued a single GPU scanout flush. When `halted` is set (card 38.4), it instead draws
+/// `[<label>] domain halted (check serial log)` so a tab whose guest died/flushed nothing before
+/// exiting never leaves a stale "Booting ..." on screen. Returns the number of non-zero pixels
+/// written.
+pub fn render_boot_splash(
+    fb: &mut HostFb,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    label: &[u8],
+    halted: bool,
+) -> u32 {
     struct SplashPainter<'a, 'b> {
         fb: &'a mut HostFb<'b>,
         written: u32,
@@ -1422,16 +1433,29 @@ pub fn render_boot_splash(fb: &mut HostFb, x: u32, y: u32, w: u32, h: u32, label
             cx
         }
     }
-    let mut msg = [0u8; 40];
+    let mut msg = [0u8; 48];
     let mut n = 0usize;
-    for &b in b"Booting ["
-        .iter()
-        .chain(label.iter())
-        .chain(b"] desktop...".iter())
-    {
-        if n < msg.len() {
-            msg[n] = b;
-            n += 1;
+    if halted {
+        for &b in b"["
+            .iter()
+            .chain(label.iter())
+            .chain(b"] domain halted (check serial log)".iter())
+        {
+            if n < msg.len() {
+                msg[n] = b;
+                n += 1;
+            }
+        }
+    } else {
+        for &b in b"Booting ["
+            .iter()
+            .chain(label.iter())
+            .chain(b"] desktop...".iter())
+        {
+            if n < msg.len() {
+                msg[n] = b;
+                n += 1;
+            }
         }
     }
     let msg = &msg[..n];
