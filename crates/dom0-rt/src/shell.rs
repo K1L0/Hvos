@@ -4,11 +4,11 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_TABS, FOCUS_FB_INFO,
-    FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT, FOCUS_INJECT, FOCUS_NONE, FOCUS_POLL_HID,
-    FOCUS_QUERY, FOCUS_SET, FOCUS_TRACE_CLEAR, FOCUS_TRACE_DUMP, HW_CPU_AVIC, HW_CPU_INVARIANT_TSC,
-    HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM, HW_NIC_E1000E, HW_NIC_PCI_OTHER, HW_NIC_VIRTIO, HwInfo,
-    HwReport,
+    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_SPLASH, FOCUS_DRAW_TABS,
+    FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT, FOCUS_INJECT, FOCUS_NONE,
+    FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, FOCUS_TRACE_CLEAR, FOCUS_TRACE_DUMP, HW_CPU_AVIC,
+    HW_CPU_INVARIANT_TSC, HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM, HW_NIC_E1000E, HW_NIC_PCI_OTHER,
+    HW_NIC_VIRTIO, HwInfo, HwReport, SplashReq,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 use hv_abi::{
@@ -31,8 +31,8 @@ use hv_abi::{
 };
 use hv_abi::{
     HOST_BLK_FLAG_HAS_MAGIC, HOST_BLK_FLAG_IS_NVME, HOST_BLK_FLAG_SAFE_RO, HOST_BLK_FLUSH,
-    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_INFO, HOST_BLK_MAX_SECTORS, HOST_BLK_NVME_FORMAT,
-    HOST_BLK_NVME_SET_SAFE_RO, HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS,
+    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_GUI_INFO, HOST_BLK_INFO, HOST_BLK_MAX_SECTORS,
+    HOST_BLK_NVME_FORMAT, HOST_BLK_NVME_SET_SAFE_RO, HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS,
     HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE, HVOS_NVME_MAGIC,
 };
 use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
@@ -98,6 +98,9 @@ const VCPU_INFO_GPA: u64 = 0x0181_4000;
 const MADT_BUF_GPA: u64 = 0x0181_4100;
 /// Staging buffer for `Hc::DomSetFocus(FOCUS_PERF_STATS)` (`PerfStats`, card 34.1).
 const PERF_STATS_GPA: u64 = 0x0181_5000;
+/// Staging buffer for `Hc::DomSetFocus(FOCUS_DRAW_SPLASH)` (`SplashReq`, card 38.3). Free between
+/// `PERF_STATS_GPA` (0x0181_5000) and `HwInfo` (0x0181_6000).
+const SPLASH_GPA: u64 = 0x0181_5800;
 /// Staging buffers for the inter-VM file diode (`Hc::DomFileDiodeOp`, card 37.2): a 168-byte
 /// `DiodeStageReq` and a payload receive buffer (up to `DIODE_STAGING_MAX` = 256 KiB). Both sit
 /// above the documented `0x0181_6000` `HwInfo` staging page and far below the dom0 stack top
@@ -2061,8 +2064,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-alpine-desktop",
-        usage: "vm-alpine-desktop [--persist] [--font-scale 1|2] [--tabs | --gui | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test | --gui-test | --apps-test | --showcase-test]",
-        help: "persistent networked HiDPI Alpine Linux desktop: two Alpine panes (domA 10.0.2.15 slot 0, domB 10.0.2.16 slot 1) with 1:1 native-aspect scanouts, NetSwitch + SLIRP uplink, and 128 MiB ext4 disks; --tabs launches 1264x752 1:1 WORK+VAULT; --gui launches 256 MiB Xorg/Openbox [GUI] + air-gapped [VAULT]; --self-test/--workstation-test/--smp-test/--qubes-test/--tabs-test/--sysnet-test/--gui-test/--apps-test/--showcase-test run automated KVM gates",
+        usage: "vm-alpine-desktop [--font-scale 1|2] [--gui | --term | --tabs | --self-test | --workstation-test | --smp-test | --qubes-test | --tabs-test | --sysnet-test | --gui-test | --apps-test | --showcase-test]",
+        help: "defaults (no flags) to the live Xorg/Openbox GUI workstation when NVMe + gui-rootfs are attached; --term is the legacy 2-pane fanout; --tabs launches 1264x752 1:1 WORK+VAULT; --gui launches 256 MiB Xorg/Openbox [GUI] + air-gapped [VAULT]; --self-test/--workstation-test/--smp-test/--qubes-test/--tabs-test/--sysnet-test/--gui-test/--apps-test/--showcase-test run automated KVM gates",
     },
     CmdSpec {
         name: "vm-alpine-clock-test",
@@ -5447,6 +5450,49 @@ impl Dom0Backend {
         Self::draw_tab_bar(tm)
     }
 
+    /// True when the host has a writable NVMe/persist0 disk *and* the read-only `gui-rootfs.ext4`
+    /// drive attached — i.e. a GUI workstation host (card 38.3). `HOST_BLK_GUI_INFO` returns the
+    /// `gui-rootfs` sector count (or `NoEnt` when absent); `HOST_BLK_INFO` reports persist0/NVMe.
+    fn gui_workstation_available() -> bool {
+        let gui = hc4(Hc::HostBlkIo, HOST_BLK_GUI_INFO, 0, 0, 0);
+        let persist = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        gui > 0 && persist > 0
+    }
+
+    /// Render a `dom0` boot-splash inside every *visible* tab whose guest has not flushed a single
+    /// GPU scanout yet (`Booting [<label>] desktop...`), so the user never stares at a blank pane
+    /// while Xorg/Openbox (or fbDOOM) initializes (card 38.3).
+    fn draw_boot_splashes(tm: &super::tabs::TabManager) -> Result<(), CmdError> {
+        for slot in 0..super::tabs::MAX_TABS {
+            let Some(tab) = tm.tab(slot) else { continue };
+            let Some((rect, _border, visible)) = tm.compute_viewport(slot) else {
+                continue;
+            };
+            if !visible {
+                continue;
+            }
+            if Self::flushed_px(tab.dom_id as i64)? != 0 {
+                continue;
+            }
+            let label = tab.label;
+            let label_len = (tab.label_len as usize).min(label.len());
+            let mut splash = SplashReq {
+                x: rect.0,
+                y: rect.1,
+                w: rect.2,
+                h: rect.3,
+                label: [0u8; 12],
+                label_len: label_len as u8,
+                _pad: [0; 3],
+            };
+            splash.label[..label_len].copy_from_slice(&label[..label_len]);
+            // SAFETY: `SPLASH_GPA` is identity-mapped dom0 RAM reserved for `SplashReq`.
+            unsafe { core::ptr::write_volatile(SPLASH_GPA as *mut SplashReq, splash) };
+            let _ = hc(Hc::DomSetFocus, SPLASH_GPA, FOCUS_DRAW_SPLASH);
+        }
+        Ok(())
+    }
+
     /// `vm-desktop` (card 17.3): the interactive side-by-side session. Boots `app-gfx.img`
     /// (left pane, blue border) and `app-gfx-alt.img` (right pane, emerald border) under the
     /// top status bar, drives the host HID bridge (live i8042 polling plus a scripted
@@ -5998,6 +6044,20 @@ impl Dom0Backend {
         if args == ["--tabs"] {
             let lay = DeskLayout::native(font2)?;
             return Self::run_alpine_tabs_live(lay, out);
+        }
+        // Card 38.3: bare `vm-alpine-desktop` (no flags) now defaults to the live Xorg/Openbox
+        // GUI workstation (`run_alpine_gui_live`) when the host has NVMe/persist0 *and* the
+        // read-only `gui-rootfs.ext4` attached; `--term` selects the legacy 2-pane `HVOS-TERM`
+        // developer split instead.
+        if args.is_empty() && Self::gui_workstation_available() {
+            let lay = DeskLayout::native(font2)?;
+            return Self::run_alpine_gui_live(lay, out);
+        }
+        if args == ["--term"] {
+            let lay = DeskLayout::native(font2)?;
+            let n = self.run_desktop_live(&mut [-1, -1], None, true, true, None, None, lay, out)?;
+            let _ = writeln!(out, "alpine-desktop: {n} loop iterations");
+            return Ok(());
         }
         let (selftest, wstest, smptest, qubestest, persist) = match args {
             [] => (false, false, false, false, false),
@@ -8422,6 +8482,7 @@ impl Dom0Backend {
                     break;
                 }
                 let _ = br.drain_tab_actions(&mut sess)?;
+                Self::draw_boot_splashes(&sess.tm)?;
                 for slot in 0..super::tabs::MAX_TABS {
                     if let Some(tab) = sess.tm.tab(slot) {
                         let id = tab.dom_id as i64;
@@ -8515,6 +8576,7 @@ impl Dom0Backend {
                     break;
                 }
                 let _ = br.drain_tab_actions(&mut sess)?;
+                Self::draw_boot_splashes(&sess.tm)?;
                 for slot in 0..super::tabs::MAX_TABS {
                     if let Some(tab) = sess.tm.tab(slot) {
                         let id = tab.dom_id as i64;
@@ -15935,6 +15997,12 @@ impl TabSession {
             .tm
             .compact_remove(idx)
             .ok_or(CmdError::Msg("tab-close: no tab at that index"))?;
+        // Card 38.3: closing a `DISP`/Doom tab (a disposable fbDOOM pane, not a persistent zone)
+        // returns focus to the first remaining tab (`Tab 1 [GUI]`) rather than the adjacent pane,
+        // so `run_alpine_gui_live` never jumps back to `dom0>` merely because fbDOOM exited.
+        if matches!(entry.profile, super::tabs::TabProfile::Doom) || entry.is_disposable {
+            let _ = self.tm.select_tab(1);
+        }
         if !entry.is_disposable
             && let Some(slot) = entry.slot_opt
         {

@@ -1346,6 +1346,9 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
         }
     }
 
+    // Card 38.3: compact hotkey hints, drawn last (lowest right-side priority) so they are the
+    // first element to drop when the bar is narrow and the telemetry HUD / clipboard badge
+    // already occupy the right edge. Anchored just left of the existing right-side elements.
     if let Some((src_id, bytes)) = clip
         && bytes > 0
     {
@@ -1367,8 +1370,77 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
             p.rect(cx, 3, w, 26, BAR_BADGE_BG);
             p.text(cx + 6, 8, l.bytes(), BAR_TEXT);
             p.outline(cx, 3, w, 26, 2, HUD_AMBER);
+            right_edge = cx.saturating_sub(8);
         }
     }
+
+    // Card 38.3: compact hotkey hints, right-aligned to the left of the telemetry/CLIP badges.
+    // Deliberately short so they coexist with the telemetry HUD and clipboard badge on 1280px.
+    const HINTS: &[u8] = b"Ctrl+1..3 | Ctrl+Shift+D | Ctrl+Shift+C/V | Ctrl+Shift+Q";
+    let hint_w = 12 + HINTS.len() as u32 * FONT_W;
+    let hint_x = right_edge.saturating_sub(hint_w);
+    if hint_x > left_end.saturating_add(6) {
+        p.text(hint_x + 6, 8, HINTS, BAR_TEXT_DIM);
+    }
+    p.written
+}
+
+/// Render a `dom0` boot-splash message inside the rectangle `(x, y, w, h)` of the host
+/// framebuffer (card 38.3): draws `Booting [<label>] desktop...` centered so the user never
+/// stares at a blank pane while a tab's guest (e.g. Xorg/Openbox) is still initializing and has
+/// not issued a single GPU scanout flush. Returns the number of non-zero pixels written.
+pub fn render_boot_splash(fb: &mut HostFb, x: u32, y: u32, w: u32, h: u32, label: &[u8]) -> u32 {
+    struct SplashPainter<'a, 'b> {
+        fb: &'a mut HostFb<'b>,
+        written: u32,
+    }
+    impl SplashPainter<'_, '_> {
+        fn put(&mut self, x: u32, y: u32, rgb: u32) {
+            if x >= self.fb.width || y >= self.fb.height {
+                return;
+            }
+            let off = y as usize * self.fb.pitch as usize + x as usize * 4;
+            if let Some(px) = self.fb.pixels.get_mut(off..off + 4) {
+                px.copy_from_slice(&rgb.to_le_bytes());
+                if rgb != 0 {
+                    self.written += 1;
+                }
+            }
+        }
+        fn text(&mut self, x: u32, y: u32, s: &[u8], rgb: u32) -> u32 {
+            let mut cx = x;
+            for &c in s {
+                for (row, bits) in glyph(c).iter().enumerate() {
+                    for col in 0..FONT_W {
+                        if bits & (0x80 >> col) != 0 {
+                            self.put(cx + col, y + row as u32, rgb);
+                        }
+                    }
+                }
+                cx = cx.saturating_add(FONT_W);
+            }
+            cx
+        }
+    }
+    let mut msg = [0u8; 40];
+    let mut n = 0usize;
+    for &b in b"Booting ["
+        .iter()
+        .chain(label.iter())
+        .chain(b"] desktop...".iter())
+    {
+        if n < msg.len() {
+            msg[n] = b;
+            n += 1;
+        }
+    }
+    let msg = &msg[..n];
+    let msg_w = msg.len() as u32 * FONT_W;
+    let msg_h = FONT_H;
+    let cx = x.saturating_add(w.saturating_sub(msg_w) / 2);
+    let cy = y.saturating_add(h.saturating_sub(msg_h) / 2);
+    let mut p = SplashPainter { fb, written: 0 };
+    p.text(cx, cy, msg, HUD_CYAN);
     p.written
 }
 

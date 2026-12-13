@@ -550,3 +550,21 @@ card permits either (`...and/or persist0 virtio-blk store`).
   its counter sentinel page (`0xA0000`) + message byte, quiesce, `SnapDirtySync` (assert
   `0 < dirty_pages < total_pages` and the counter page is set), restore `dst` and resume to prove
   byte-exact RAM + exact register continuity (`HVOS_VM_MIGRATION_OK`).
+
+## Batch 38 (card 38.3): Workstation UX polish (`FOCUS_DRAW_SPLASH = 16`, `HOST_BLK_GUI_INFO = 7`)
+
+No new hypercall *number* beyond `Hc::DomSnapshotOp = 49`; card 38.3 adds two dom0-only sub-ops to
+existing multiplexed calls:
+
+- `Hc::DomSetFocus = 34` op `FOCUS_DRAW_SPLASH = 16` (dom0-only): `rdi` = GPA of a 24-byte
+  `SplashReq` (`x`, `y`, `w`, `h` viewport rect + `label[12]`/`label_len`). Renders
+  `Booting [<label>] desktop...` centered in that rect so a tab whose guest has not flushed a GPU
+  scanout yet never shows a blank pane. Returns non-zero pixels written (`NoEnt` without a host fb).
+- `Hc::HostBlkIo = 38` op `HOST_BLK_GUI_INFO = 7` (dom0-only): returns the sector count of the
+  attached read-only `gui-rootfs.ext4` (`VIRTIO_BLK_F_RO`) drive, or `NoEnt` when absent. Lets the
+  bare `vm-alpine-desktop` dispatcher detect a GUI workstation host (NVMe/persist0 + `gui-rootfs`)
+  without spawning a guest probe.
+
+The Cyber-Druid `32px` top HUD (`FOCUS_DRAW_TABS`) now draws compact right-aligned hotkey hints
+(`Ctrl+1..3 | Ctrl+Shift+D | Ctrl+Shift+C/V | Ctrl+Shift+Q`) at the lowest priority — they drop
+first when the telemetry HUD or `[CLIP: …]` badge occupies the right edge on a narrow bar.

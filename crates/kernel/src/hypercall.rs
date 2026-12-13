@@ -854,6 +854,24 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 .map(u64::from)
                 .ok_or(Errno::NoEnt)
         }
+        hv_abi::FOCUS_DRAW_SPLASH => {
+            let req = read_struct::<hv_abi::SplashReq>(hhdm, dom, dom.vcpu.regs.rdi)?;
+            let label_len = (req.label_len as usize).min(req.label.len());
+            crate::fb::with_host_fb(|fb| {
+                fb.map(|fb| {
+                    gpu2d::render_boot_splash(
+                        fb,
+                        req.x,
+                        req.y,
+                        req.w,
+                        req.h,
+                        &req.label[..label_len],
+                    )
+                })
+            })
+            .map(u64::from)
+            .ok_or(Errno::NoEnt)
+        }
         hv_abi::FOCUS_HW_INFO => {
             let out = crate::pci::hw_info();
             // SAFETY: `HwInfo` is `#[repr(C)]` with explicit padding fields; its byte view is valid.
@@ -1101,6 +1119,7 @@ fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
             Ok(0)
         }
         hv_abi::HOST_BLK_SAFEGUARD_STATUS => Ok(crate::host_blk::safeguard_status()),
+        hv_abi::HOST_BLK_GUI_INFO => crate::host_blk::gui_sectors().ok_or(Errno::NoEnt),
         hv_abi::HOST_BLK_NVME_FORMAT => {
             if sector != hv_abi::HOST_BLK_FORMAT_CONFIRM_MAGIC {
                 return Err(Errno::Perm);

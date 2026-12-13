@@ -735,6 +735,28 @@ pub const FOCUS_TRACE_DUMP: u64 = 14;
 /// `Hc::DomSetFocus` op (card 36.0, dom0-only): clear all per-CPU flight recorder ring buffers.
 /// Returns 0.
 pub const FOCUS_TRACE_CLEAR: u64 = 15;
+/// `Hc::DomSetFocus` op (card 38.3, dom0-only): render a `dom0` boot-splash message inside the
+/// rectangle carried by `SplashReq` (`rdi` = GPA of a 24-byte `SplashReq`). Used by the tabbed
+/// workstation to show `Booting [<label>] desktop...` inside any tab whose guest has not flushed
+/// a single GPU scanout yet, so the user never stares at a blank pane while Xorg initializes.
+pub const FOCUS_DRAW_SPLASH: u64 = 16;
+
+/// Boot-splash request for `Hc::DomSetFocus` op `FOCUS_DRAW_SPLASH = 16` (24 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SplashReq {
+    /// Drainable region top-left (`x`, `y`) inside the host framebuffer (the tab's viewport).
+    pub x: u32,
+    pub y: u32,
+    /// Drainable region size (`w`, `h`); the message is centered in this rect.
+    pub w: u32,
+    pub h: u32,
+    /// Short ASCII tab label (e.g. `"GUI"`, `"VAULT"`, `"DISP"`), zero-padded.
+    pub label: [u8; 12],
+    /// Valid byte count in `label` (`0..=12`).
+    pub label_len: u8,
+    pub _pad: [u8; 3],
+}
 
 /// `HwReport.cpu_flags` bit 0: AMD SVM supported (`CPUID 0x8000_0001 ECX[2]`).
 pub const HW_CPU_SVM: u32 = 1 << 0;
@@ -968,6 +990,10 @@ pub const HOST_BLK_NVME_FORMAT: u64 = 5;
 /// read-only safeguard; `rdx = 0` unlocks only if `HVOSNVME` magic is present or
 /// `r10 == HOST_BLK_UNSAFE_OVERRIDE_MAGIC`, else returns `Perm`).
 pub const HOST_BLK_NVME_SET_SAFE_RO: u64 = 6;
+/// `Hc::HostBlkIo` op (card 38.3, dom0-only): report the sector count of the attached read-only
+/// `gui-rootfs.ext4` drive (`HOST_BLK` `VIRTIO_BLK_F_RO`), or `NoEnt` when none is attached. Lets
+/// `dom0` detect a GUI workstation host (NVMe + `gui-rootfs`) without spawning a guest probe.
+pub const HOST_BLK_GUI_INFO: u64 = 7;
 /// Status flag bit 0: active host block backend is bare-metal NVMe.
 pub const HOST_BLK_FLAG_IS_NVME: u64 = 1 << 0;
 /// Status flag bit 1: NVMe safe-probe guard is active (`safe_ro = true`, writes blocked with `-EPERM`).
