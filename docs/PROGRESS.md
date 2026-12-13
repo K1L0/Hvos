@@ -324,3 +324,9 @@
 - [ ] `39.1` — `dom0> hvpkg` CLI (`install`/`list`/`rollback`) with automatic `HVSNAP01` pre-install checkpoints
 - [ ] `39.2` — Offline `persist0` bundle cache & `[DISP]` -> `[WORK]` sandbox promotion (`hvpkg-sandbox-test`)
 - [ ] `39.3` — Batch 39 end-to-end integration, full regression suite & `v3.0.0` release closeout
+
+## Batch 39 — `hvpkg` Package & Template Bundle Manager (`v3.0.0`)
+- [ ] `39.0` — Define `hvpkg` package manifest & hypercall ABI (`Hc::DomPkgOp = 50`, `HVPKG01`, `TRACE_PKG = 11`) + auto-bringup `eth0` in `[GUI]` (`pkg-abi-test`)
+- [ ] `39.1` — `dom0> hvpkg` CLI (`search`/`list`/`install`/`rollback`) with `HttpResponder` repo & automatic `HVSNAP01` pre-install checkpoints
+- [ ] `39.2` — Offline `persist0` bundle cache & `[DISP]` -> `[WORK]` sandbox promotion (`hvpkg-sandbox-test`)
+- [ ] `39.3` — Batch 39 end-to-end integration (`gate-39.3.sh`), full regression suite & `v3.0.0` release closeout
