@@ -45,6 +45,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 47 | DomClipboardOp |
 | 48 | DomFileDiodeOp |
 | 49 | DomSnapshotOp |
+| 50 | DomPkgOp |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -63,6 +64,9 @@ Offsets below are bytes; buffers in calls are guest-physical addresses, never ho
 | DomBuild | 32 | domid 0:u32, kind 4:u32, src_gpa 8:u64, src_len 16:u64, load_gpa 24:u64 |
 | LinuxLoadReq | 72 | dom_id 0:u32, disk_cap_mib 4:u32, bzimage_gpa 8:u64, bzimage_len 16:u64, initrd_gpa 24:u64, initrd_len 32:u64, cmdline_gpa 40:u64, cmdline_len 48:u64, disk_gpa 56:u64, disk_len 64:u64 |
 | VcpuInfo | 32 | vcpu_id 0:u32, apic_id 4:u32, state 8:u32, nr_vcpus 12:u32, vmcb_pa 16:u64, rip 24:u64 |
+| PkgHeader | 104 | magic 0:[u8;8], version 8:u32, flags 12:u32, allowed_zones_mask 16:u32, payload_len 20:u32, name 24:[u8;32], pkg_version 56:[u8;16], sha256 72:[u8;32] |
+| PkgInfo | 96 | name 0:[u8;32], pkg_version 32:[u8;16], allowed_zones_mask 48:u32, payload_len 52:u32, sha256 56:[u8;32], owner_dom 88:u32, verify_count 92:u32 |
+| PkgAudit | 32 | registered 0:u32, verified 4:u32, rejected 8:u32, removed 12:u32, total_bytes 16:u64, deny_count 24:u32, _pad 28:u32 |
 
 ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
 Padding must be initialized before copying a structure to a guest.
@@ -568,3 +572,43 @@ existing multiplexed calls:
 The Cyber-Druid `32px` top HUD (`FOCUS_DRAW_TABS`) now draws compact right-aligned hotkey hints
 (`Ctrl+1..3 | Ctrl+Shift+D | Ctrl+Shift+C/V | Ctrl+Shift+Q`) at the lowest priority — they drop
 first when the telemetry HUD or `[CLIP: …]` badge occupies the right edge on a narrow bar.
+
+## Batch 39 (card 39.0): `Hc::DomPkgOp = 50` — `hvpkg` Package Manifest ABI
+
+**`Hc::DomPkgOp = 50`** (dom0-only, privileged): the `hvpkg` package registry. Entries are keyed
+by `(owner_dom_id, name)` and store the manifest metadata only (name, version, digest, zone mask,
+payload length) — never the payload bytes. Every call emits a `TRACE_PKG` flight-recorder event.
+
+| Register | `rdi` | `rsi` | `rdx` | `r10` | `r8` | `r9` |
+|---|---|---|---|---|---|---|
+| argument | `PkgOp` | owner `dom_id` (`0` = caller) | GPA of `PkgHeader` | GPA of payload | payload capacity | trust zone (`TrustZone` value) |
+| result | `Register`/`Verify`/`Remove` -> `0`, `Query` -> bytes written (96), `Audit` -> live entry count | | | | | |
+
+`PkgOp` (u64): `Register = 0`, `Query = 1`, `Verify = 2`, `Audit = 3`, `Remove = 4`.
+`Query`/`Remove` take `rdx` = GPA of a 32-byte name (no header needed); `Query` writes a
+`PkgInfo` to `r8`, `Audit` writes a `PkgAudit` to `r8`.
+
+**`PkgHeader`** (`104` bytes, `#[repr(C)]`): `magic = b"HVPKG01\0"`, `version = 1`,
+`flags` (reserved 0), `allowed_zones_mask`, `payload_len` (`<= PKG_PAYLOAD_MAX = 262_144`),
+`name[32]`, `pkg_version[16]`, `sha256[32]` covering exactly the `payload_len` payload bytes.
+
+**Trust-zone mask:** `PKG_ZONE_WORK = 1<<0`, `PKG_ZONE_VAULT = 1<<1`, `PKG_ZONE_DISP = 1<<2`,
+`PKG_ZONE_ALL = 7`. `TrustZone::Dev` (3) has no package bit — a manifest cannot authorize the
+driver domain. `Register` rejects a zone not named in `allowed_zones_mask` with `-EPERM`.
+
+**Errors:** bad magic/version, empty or out-of-range zone mask, `payload_len` beyond
+`PKG_PAYLOAD_MAX`/capacity, an empty name or a SHA-256 mismatch -> `-EINVAL`; zone-mask denial ->
+`-EPERM`; duplicate `(dom_id, name)` -> `-EEXIST`; full table -> `-ENOMEM`; missing entry
+(`Query`/`Verify`/`Remove`) -> `-ENOENT`; unknown `PkgOp` -> `-EINVAL`. `dom_destroy` drops every
+entry owned by the destroyed domain (`crates/kernel/src/pkg.rs::cleanup_domain`).
+
+**Trace event:** `TRACE_PKG = 11` records `(op, owner_dom_id, encoded result)` per call.
+
+**Smoke test:** `dom0> pkg-abi-test` (flat 1 MiB domain, `-m 512M` gate) verifies
+`HVOS_PKG_ABI_OK ... free=` before == after and zero `TRACE_FAULT`.
+
+**[GUI] eth0 auto-bringup (card 39.0):** the guest `/init` `hvos_gui=openbox` arm now runs
+`ip link set lo up` and `ip link set eth0 up && udhcpc -i eth0 -b -q` in the background, then
+polls up to 15 s for the `10.0.2.15` lease and prints `HVOS_GUI_NET_OK ip=10.0.2.15`. dom0's
+live workstation loops (`run_alpine_gui_live`) already pump the SLIRP uplink, so `[GUI]` tabs
+have networking on boot with no manual shell setup.

@@ -77,6 +77,17 @@ fn hc4(n: Hc, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     rax as i64
 }
 
+/// Hypercall with five arguments (RDX, R10, R8, R9) — the `Hc::DomPkgOp` register convention.
+fn hc6(n: Hc, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let mut rax = n as u64;
+    // SAFETY: VMMCALL is the hypervisor ABI (docs/ABI.md); it only changes RAX.
+    unsafe {
+        asm!("vmmcall", inout("rax") rax, in("rdi") a0, in("rsi") a1,
+             in("rdx") a2, in("r10") a3, in("r8") a4, in("r9") a5, options(nostack));
+    }
+    rax as i64
+}
+
 /// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
 const CHUNK: usize = 128;
 /// Request struct for `Hc::GrantMap`, in dom0 RAM after the other staging buffers.
@@ -122,6 +133,16 @@ const SNAP_IMG_CAP: u64 = 1_200_000;
 const SNAPSHOT_DIRTY_BITMAP_GPA: u64 = 0x0186_2000;
 /// Staging page for a persistent snapshot store entry (superblock directory, card 38.2).
 const SNAPSTORE_DIR_GPA: u64 = 0x0186_3000;
+/// Staging page for `Hc::DomPkgOp` (card 39.0): the 104-byte `PkgHeader` at +0x000, a 32-byte
+/// `hvpkg` name at +0x100, a 96-byte `PkgInfo` at +0x200, a 32-byte `PkgAudit` at +0x300 and a
+/// 512-byte manifest payload at +0x1000. Above dom0's RW `.bss` (ends ~`0x0188_5270`) and above
+/// the 1.2 MiB snapshot image range (`0x01A0_0000`), below the `0x01FF_0000` stack top.
+const PKG_STAGING_GPA: u64 = 0x01C0_0000;
+const PKG_HDR_GPA: u64 = PKG_STAGING_GPA;
+const PKG_NAME_GPA: u64 = PKG_STAGING_GPA + 0x100;
+const PKG_INFO_GPA: u64 = PKG_STAGING_GPA + 0x200;
+const PKG_AUDIT_GPA: u64 = PKG_STAGING_GPA + 0x300;
+const PKG_PAYLOAD_GPA: u64 = PKG_STAGING_GPA + 0x1000;
 /// Snapshot-store superblock magic (`b"HVOSNAPST01"`, card 38.2).
 const SNAPSTORE_MAGIC: &[u8; 11] = b"HVOSNAPST01";
 /// Maximum number of persisted snapshots.
@@ -1791,6 +1812,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "snapshot-abi-test",
         usage: "snapshot-abi-test",
         help: "exercise the Hc::DomSnapshotOp ABI (SnapQuiesce/SnapResume pause-state toggling + SnapDirtyArm/SnapDirtySync -ENOSYS stubs) on a flat 1 MiB domain, verify zero leaked frames (HVOS_SNAPSHOT_ABI_OK)",
+    },
+    CmdSpec {
+        name: "pkg-abi-test",
+        usage: "pkg-abi-test",
+        help: "exercise the Hc::DomPkgOp ABI (HVPKG01 Register/Query/Verify/Audit/Remove on a flat domain, rejecting bad magic / tampered SHA-256 / disallowed trust zone) and verify zero leaked frames (HVOS_PKG_ABI_OK)",
     },
     CmdSpec {
         name: "vm-snapshot-test",
@@ -12810,6 +12836,265 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `pkg-abi-test` (card 39.0): exercises the `Hc::DomPkgOp` `hvpkg` registry ABI. Creates a
+    /// flat 1 MiB domain, registers a valid `HVPKG01` manifest (Register), reads it back (Query),
+    /// re-validates the digest (Verify), audits the counters (Audit), rejects a bad magic, a
+    /// tampered payload (`-EINVAL`) and a disallowed trust zone (`-EPERM`), removes the entry,
+    /// re-registers it, and proves `dom_destroy` drops the entry. Prints `HVOS_PKG_ABI_OK`.
+    fn pkg_abi_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+        // Flat owner domain for the registry entry.
+        let (_, len) = payload("hello").ok_or(CmdError::Usage)?;
+        let mut name = [0u8; 16];
+        name[..4].copy_from_slice(b"pkg0");
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let build = DomBuild {
+            domid: id as u32,
+            kind: ImageKind::Flat as u32,
+            src_gpa: payload("hello").ok_or(CmdError::Usage)?.0 as u64,
+            src_len: len,
+            load_gpa: CHILD_LOAD_GPA,
+        };
+        // SAFETY: DOMBUILD_GPA is identity-mapped dom0 RAM reserved for this request.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        if hc(Hc::DomBuild, DOMBUILD_GPA, 0) < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("pkg-abi-test: DomBuild failed"));
+        }
+        let owner = id as u64;
+
+        const MANIFEST: &[u8] = b"HVOS_PKG_PAYLOAD_39_0";
+        let mut hdr = hv_abi::PkgHeader::default();
+        hdr.name[..8].copy_from_slice(b"pkg-39-0");
+        hdr.pkg_version[..3].copy_from_slice(b"1.0");
+        hdr.allowed_zones_mask = hv_abi::PKG_ZONE_WORK;
+        hdr.payload_len = MANIFEST.len() as u32;
+        hdr.sha256 = hv_abi::sha256(MANIFEST);
+        let write_hdr = |h: &hv_abi::PkgHeader| {
+            // SAFETY: PKG_HDR_GPA is identity-mapped dom0 RAM reserved for the `PkgHeader`.
+            unsafe { core::ptr::write_volatile(PKG_HDR_GPA as *mut hv_abi::PkgHeader, *h) };
+        };
+        let write_payload = |p: &[u8]| {
+            // SAFETY: PKG_PAYLOAD_GPA is identity-mapped dom0 RAM reserved for the payload.
+            unsafe {
+                core::ptr::copy_nonoverlapping(p.as_ptr(), PKG_PAYLOAD_GPA as *mut u8, p.len())
+            };
+        };
+        let write_name = |n: &[u8; hv_abi::PKG_NAME_MAX]| {
+            // SAFETY: PKG_NAME_GPA is identity-mapped dom0 RAM reserved for the 32-byte name.
+            unsafe { core::ptr::write_volatile(PKG_NAME_GPA as *mut [u8; 32], *n) };
+        };
+        let pk = |op: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64| {
+            hc6(Hc::DomPkgOp, op, a1, a2, a3, a4, a5)
+        };
+        let cap = MANIFEST.len() as u64;
+        let zone_work = hv_abi::TrustZone::Work as u64;
+
+        let res = (|| -> Result<(), CmdError> {
+            write_payload(MANIFEST);
+            write_hdr(&hdr);
+            let rc = pk(
+                hv_abi::PKG_REGISTER,
+                owner,
+                PKG_HDR_GPA,
+                PKG_PAYLOAD_GPA,
+                cap,
+                zone_work,
+            );
+            if rc != 0 {
+                let _ = writeln!(out, "pkg-abi-test: Register rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: Register failed"));
+            }
+
+            write_name(&hdr.name);
+            let rc = pk(hv_abi::PKG_QUERY, owner, PKG_NAME_GPA, 0, PKG_INFO_GPA, 0);
+            if rc as usize != core::mem::size_of::<hv_abi::PkgInfo>() {
+                let _ = writeln!(out, "pkg-abi-test: Query rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: Query failed"));
+            }
+            // SAFETY: PKG_INFO_GPA holds a `PkgInfo` written by the Query hypercall.
+            let info = unsafe { core::ptr::read_volatile(PKG_INFO_GPA as *const hv_abi::PkgInfo) };
+            if &info.name[..8] != b"pkg-39-0"
+                || info.owner_dom != id as u32
+                || info.payload_len != MANIFEST.len() as u32
+                || info.allowed_zones_mask != hv_abi::PKG_ZONE_WORK
+                || info.sha256 != hdr.sha256
+            {
+                return Err(CmdError::Msg("pkg-abi-test: bad Query result"));
+            }
+
+            let rc = pk(
+                hv_abi::PKG_VERIFY,
+                owner,
+                PKG_HDR_GPA,
+                PKG_PAYLOAD_GPA,
+                cap,
+                zone_work,
+            );
+            if rc != 0 {
+                let _ = writeln!(out, "pkg-abi-test: Verify rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: Verify failed"));
+            }
+
+            let registered = pk(hv_abi::PKG_AUDIT, owner, 0, 0, PKG_AUDIT_GPA, 0);
+            if registered < 1 {
+                let _ = writeln!(out, "pkg-abi-test: Audit rc={registered}");
+                return Err(CmdError::Msg("pkg-abi-test: Audit failed"));
+            }
+            // SAFETY: PKG_AUDIT_GPA holds a `PkgAudit` written by the Audit hypercall.
+            let audit =
+                unsafe { core::ptr::read_volatile(PKG_AUDIT_GPA as *const hv_abi::PkgAudit) };
+            if audit.registered < 1
+                || audit.verified < 1
+                || audit.total_bytes < MANIFEST.len() as u64
+            {
+                let _ = writeln!(
+                    out,
+                    "pkg-abi-test: bad Audit registered={} verified={} bytes={}",
+                    audit.registered, audit.verified, audit.total_bytes
+                );
+                return Err(CmdError::Msg("pkg-abi-test: bad Audit counters"));
+            }
+
+            // Bad magic must be rejected with -EINVAL.
+            let mut bad = hdr;
+            bad.magic = *b"HVPKG02\0";
+            write_hdr(&bad);
+            let rc = pk(
+                hv_abi::PKG_REGISTER,
+                owner,
+                PKG_HDR_GPA,
+                PKG_PAYLOAD_GPA,
+                cap,
+                zone_work,
+            );
+            if rc != hv_abi::Errno::Inval as i64 {
+                let _ = writeln!(out, "pkg-abi-test: bad magic rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: bad magic not -EINVAL"));
+            }
+
+            // A tampered payload (valid header, corrupted bytes) must be -EINVAL.
+            let mut tampered = [0u8; 32];
+            tampered[..MANIFEST.len()].copy_from_slice(MANIFEST);
+            tampered[0] ^= 0xFF;
+            write_hdr(&hdr);
+            write_payload(&tampered[..MANIFEST.len()]);
+            let rc = pk(
+                hv_abi::PKG_REGISTER,
+                owner,
+                PKG_HDR_GPA,
+                PKG_PAYLOAD_GPA,
+                cap,
+                zone_work,
+            );
+            if rc != hv_abi::Errno::Inval as i64 {
+                let _ = writeln!(out, "pkg-abi-test: tampered rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: tampered payload not -EINVAL"));
+            }
+            // Verify must reject the tampered payload too.
+            let rc = pk(
+                hv_abi::PKG_VERIFY,
+                owner,
+                PKG_HDR_GPA,
+                PKG_PAYLOAD_GPA,
+                cap,
+                zone_work,
+            );
+            if rc != hv_abi::Errno::Inval as i64 {
+                let _ = writeln!(out, "pkg-abi-test: verify-tampered rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: verify tampered not -EINVAL"));
+            }
+            write_payload(MANIFEST);
+
+            // A manifest that does not allow [WORK] must be -EPERM for a WORK-owned domain.
+            let mut vault_only = hdr;
+            vault_only.allowed_zones_mask = hv_abi::PKG_ZONE_VAULT;
+            write_hdr(&vault_only);
+            let rc = pk(
+                hv_abi::PKG_REGISTER,
+                owner,
+                PKG_HDR_GPA,
+                PKG_PAYLOAD_GPA,
+                cap,
+                zone_work,
+            );
+            if rc != hv_abi::Errno::Perm as i64 {
+                let _ = writeln!(out, "pkg-abi-test: zone rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: disallowed zone not -EPERM"));
+            }
+            write_hdr(&hdr);
+
+            // Remove drops the entry; a second Remove is -ENOENT.
+            let rc = pk(hv_abi::PKG_REMOVE, owner, PKG_NAME_GPA, 0, 0, 0);
+            if rc != 0 {
+                let _ = writeln!(out, "pkg-abi-test: Remove rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: Remove failed"));
+            }
+            let rc = pk(hv_abi::PKG_QUERY, owner, PKG_NAME_GPA, 0, PKG_INFO_GPA, 0);
+            if rc != hv_abi::Errno::NoEnt as i64 {
+                let _ = writeln!(out, "pkg-abi-test: query-after-remove rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: removed entry still queryable"));
+            }
+
+            // Unknown sub-op must be -EINVAL.
+            let rc = pk(99, owner, PKG_HDR_GPA, 0, 0, 0);
+            if rc != hv_abi::Errno::Inval as i64 {
+                let _ = writeln!(out, "pkg-abi-test: unknown op rc={rc}");
+                return Err(CmdError::Msg("pkg-abi-test: unknown op not -EINVAL"));
+            }
+            Ok(())
+        })();
+
+        // Re-register so `dom_destroy` has an entry to clean up, then destroy.
+        if res.is_ok() {
+            write_hdr(&hdr);
+            write_payload(MANIFEST);
+            let _ = pk(
+                hv_abi::PKG_REGISTER,
+                owner,
+                PKG_HDR_GPA,
+                PKG_PAYLOAD_GPA,
+                cap,
+                zone_work,
+            );
+        }
+        let destroy = hc(Hc::DomDestroy, owner, 0);
+        let mut cleanup_ok = destroy == 0;
+        if res.is_ok() {
+            let rc = pk(hv_abi::PKG_QUERY, owner, PKG_NAME_GPA, 0, PKG_INFO_GPA, 0);
+            cleanup_ok &= rc == hv_abi::Errno::NoEnt as i64;
+        }
+        let free_after = sysinfo()?.pool_free_pages;
+        res?;
+        if !cleanup_ok {
+            return Err(CmdError::Msg(
+                "pkg-abi-test: registry entry survived dom_destroy",
+            ));
+        }
+        if free_after != free_before {
+            return Err(CmdError::Msg("pkg-abi-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_PKG_ABI_OK dom=d{id} register=ok query=ok verify=ok audit=ok remove=ok \
+             bad_magic=-EINVAL tampered=-EINVAL zone=-EPERM cleanup=ok free={free_before}->{free_after}",
+        );
+        Ok(())
+    }
+
     /// `vm-snapshot-test` (card 38.1): Kernel VM checkpoint capture & SHA-256 verified restore.
     /// Spawns a flat `snap` counter-loop domain, runs it briefly so its live counter/sentinel
     /// advance, quiesces it, captures a `HVSNAP01` snapshot, verifies the header + digest, destroys
@@ -17238,6 +17523,7 @@ impl Backend for Dom0Backend {
             | "vm-snd-alsa-test"
             | "vm-audio-test"
             | "snapshot-abi-test"
+            | "pkg-abi-test"
             | "vm-snapshot-test"
             | "vm-real-xorg-test"
             | "vm-theme-hud-test"
@@ -17274,6 +17560,7 @@ impl Backend for Dom0Backend {
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-audio-test" => self.vm_audio_test(out),
             "snapshot-abi-test" => self.snapshot_abi_test(out),
+            "pkg-abi-test" => self.pkg_abi_test(out),
             "vm-snapshot-test" => self.vm_snapshot_test(out),
             "vm-save" => self.vm_save(args, out),
             "vm-restore" => self.vm_restore(args, out),

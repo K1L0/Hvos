@@ -61,6 +61,8 @@ mod payloads6;
 #[cfg(not(test))]
 mod pci;
 #[cfg(not(test))]
+mod pkg;
+#[cfg(not(test))]
 mod sched;
 #[cfg(not(test))]
 #[cfg(feature = "shell")]

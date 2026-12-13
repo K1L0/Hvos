@@ -52,6 +52,7 @@ pub enum Hc {
     DomClipboardOp = 47,
     DomFileDiodeOp = 48,
     DomSnapshotOp = 49,
+    DomPkgOp = 50,
 }
 
 impl Hc {
@@ -95,6 +96,7 @@ impl Hc {
             47 => Self::DomClipboardOp,
             48 => Self::DomFileDiodeOp,
             49 => Self::DomSnapshotOp,
+            50 => Self::DomPkgOp,
             _ => return None,
         })
     }
@@ -448,6 +450,211 @@ pub struct SnapshotStatus {
     pub dirty_pages: u32,
     /// Padding to keep the struct 8-byte aligned.
     pub _pad2: [u8; 8],
+}
+
+/// Sub-operations for `Hc::DomPkgOp` (card 39.0): the privileged `hvpkg` package registry.
+///
+/// `dom0` registers an `HVPKG01` manifest on behalf of a domain, verifies a staged payload
+/// against a registered manifest, audits the registry, and removes entries. Entries are keyed by
+/// `(owner_dom_id, name)` and dropped with the domain on `dom_destroy`.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PkgOp {
+    /// Validate an `HVPKG01` manifest + payload digest and insert a registry entry.
+    Register = 0,
+    /// Look up a registry entry by name and copy its `PkgInfo` to the caller.
+    Query = 1,
+    /// Re-validate a payload against its registered manifest SHA-256 (`-EINVAL` on tamper).
+    Verify = 2,
+    /// Report registry counters (`PkgAudit`).
+    Audit = 3,
+    /// Drop a registry entry by name.
+    Remove = 4,
+}
+
+impl PkgOp {
+    pub fn from_u64(v: u64) -> Option<Self> {
+        Some(match v {
+            0 => Self::Register,
+            1 => Self::Query,
+            2 => Self::Verify,
+            3 => Self::Audit,
+            4 => Self::Remove,
+            _ => return None,
+        })
+    }
+}
+
+/// `Hc::DomPkgOp` `PkgOp` opcode aliases.
+pub const PKG_REGISTER: u64 = PkgOp::Register as u64;
+pub const PKG_QUERY: u64 = PkgOp::Query as u64;
+pub const PKG_VERIFY: u64 = PkgOp::Verify as u64;
+pub const PKG_AUDIT: u64 = PkgOp::Audit as u64;
+pub const PKG_REMOVE: u64 = PkgOp::Remove as u64;
+
+/// `hvpkg` manifest magic `b"HVPKG01\0"` (8 bytes, NUL-padded).
+pub const PKG_MAGIC: [u8; 8] = *b"HVPKG01\0";
+/// `hvpkg` manifest format version (card 39.0).
+pub const PKG_VERSION: u32 = 1;
+/// Manifest `name` field capacity (NUL-padded).
+pub const PKG_NAME_MAX: usize = 32;
+/// Manifest `pkg_version` field capacity (NUL-padded).
+pub const PKG_VERSION_MAX: usize = 16;
+/// Largest package payload (`Hc::DomPkgOp` `Register`/`Verify`) the registry accepts.
+pub const PKG_PAYLOAD_MAX: usize = 262_144;
+
+/// Trust-zone bit for packages usable by `[WORK]` domains.
+pub const PKG_ZONE_WORK: u32 = 1 << 0;
+/// Trust-zone bit for packages usable by `[VAULT]` domains.
+pub const PKG_ZONE_VAULT: u32 = 1 << 1;
+/// Trust-zone bit for packages usable by `[DISP]` (disposable) domains.
+pub const PKG_ZONE_DISP: u32 = 1 << 2;
+/// Every trust-zone bit (`PKG_ZONE_WORK | PKG_ZONE_VAULT | PKG_ZONE_DISP`).
+pub const PKG_ZONE_ALL: u32 = PKG_ZONE_WORK | PKG_ZONE_VAULT | PKG_ZONE_DISP;
+
+/// Bit position in a `PkgHeader.allowed_zones_mask` for a `TrustZone` value (`0..=3`).
+///
+/// `TrustZone::Dev` (3) has no package bit: a manifest cannot authorize packages for the
+/// unprivileged driver domain.
+pub const fn pkg_zone_bit(zone: u8) -> u32 {
+    match zone {
+        0 => PKG_ZONE_WORK,
+        1 => PKG_ZONE_VAULT,
+        2 => PKG_ZONE_DISP,
+        _ => 0,
+    }
+}
+
+/// `hvpkg` package manifest header (`104 bytes`, `#[repr(C)]`, card 39.0).
+///
+/// Followed immediately by `payload_len` bytes of payload; `sha256` covers exactly those bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PkgHeader {
+    /// Magic `b"HVPKG01\0"`.
+    pub magic: [u8; 8],
+    /// Manifest format version (`PKG_VERSION`).
+    pub version: u32,
+    /// Package flags (reserved, 0).
+    pub flags: u32,
+    /// Bitmask of trust zones allowed to load the package (`PKG_ZONE_*`).
+    pub allowed_zones_mask: u32,
+    /// Payload byte length (`<= PKG_PAYLOAD_MAX`).
+    pub payload_len: u32,
+    /// Package name (NUL-padded).
+    pub name: [u8; PKG_NAME_MAX],
+    /// Package version string (NUL-padded).
+    pub pkg_version: [u8; PKG_VERSION_MAX],
+    /// SHA-256 digest of the `payload_len` payload bytes.
+    pub sha256: [u8; 32],
+}
+
+impl PkgHeader {
+    /// Magic and format version both match.
+    pub fn is_valid(&self) -> bool {
+        self.magic == PKG_MAGIC && self.version == PKG_VERSION
+    }
+
+    /// The allowed-zone mask is non-empty and carries no bits outside `PKG_ZONE_ALL`.
+    pub fn zones_valid(&self) -> bool {
+        self.allowed_zones_mask != 0 && (self.allowed_zones_mask & !PKG_ZONE_ALL) == 0
+    }
+
+    /// A domain in `zone` may load this package.
+    pub fn zone_allows(&self, zone: u8) -> bool {
+        let bit = pkg_zone_bit(zone);
+        bit != 0 && (self.allowed_zones_mask & bit) != 0
+    }
+
+    /// NUL-padded name with trailing NULs stripped (first `PKG_NAME_MAX` bytes).
+    pub fn name_bytes(&self) -> &[u8] {
+        let end = self
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(PKG_NAME_MAX);
+        &self.name[..end]
+    }
+
+    /// NUL-padded version string with trailing NULs stripped.
+    pub fn pkg_version_bytes(&self) -> &[u8] {
+        let end = self
+            .pkg_version
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(PKG_VERSION_MAX);
+        &self.pkg_version[..end]
+    }
+
+    /// `payload` is exactly `payload_len` bytes and its SHA-256 equals `sha256`.
+    pub fn sha256_matches(&self, payload: &[u8]) -> bool {
+        payload.len() == self.payload_len as usize && sha256(payload) == self.sha256
+    }
+
+    /// Full structural validation: magic/version, non-empty valid zone mask, bounded payload
+    /// length, non-empty name, and a matching payload digest.
+    pub fn validate(&self, payload: &[u8]) -> bool {
+        self.is_valid()
+            && self.zones_valid()
+            && (self.payload_len as usize) <= PKG_PAYLOAD_MAX
+            && self.name.iter().any(|&b| b != 0)
+            && self.sha256_matches(payload)
+    }
+}
+
+impl Default for PkgHeader {
+    fn default() -> Self {
+        Self {
+            magic: PKG_MAGIC,
+            version: PKG_VERSION,
+            flags: 0,
+            allowed_zones_mask: PKG_ZONE_ALL,
+            payload_len: 0,
+            name: [0u8; PKG_NAME_MAX],
+            pkg_version: [0u8; PKG_VERSION_MAX],
+            sha256: [0u8; 32],
+        }
+    }
+}
+
+/// Registry entry snapshot returned by `Hc::DomPkgOp` `Query` (`96 bytes`, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PkgInfo {
+    /// Registered package name (NUL-padded).
+    pub name: [u8; PKG_NAME_MAX],
+    /// Registered package version (NUL-padded).
+    pub pkg_version: [u8; PKG_VERSION_MAX],
+    /// Trust-zone mask the manifest allows.
+    pub allowed_zones_mask: u32,
+    /// Registered payload byte length.
+    pub payload_len: u32,
+    /// Registered payload digest.
+    pub sha256: [u8; 32],
+    /// Domain that owns the registry entry.
+    pub owner_dom: u32,
+    /// Number of successful `Verify` calls since registration.
+    pub verify_count: u32,
+}
+
+/// Registry counters returned by `Hc::DomPkgOp` `Audit` (`32 bytes`, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PkgAudit {
+    /// Entries currently registered.
+    pub registered: u32,
+    /// Successful `Verify` calls since boot.
+    pub verified: u32,
+    /// Rejected `Register`/`Verify` calls (bad magic/digest/zone) since boot.
+    pub rejected: u32,
+    /// `Remove` calls that dropped an entry since boot.
+    pub removed: u32,
+    /// Total registered payload bytes across live entries.
+    pub total_bytes: u64,
+    /// Zone-mask denials (`-EPERM`) since boot.
+    pub deny_count: u32,
+    /// Padding to keep the struct 8-byte aligned.
+    pub _pad: u32,
 }
 
 #[repr(i64)]
@@ -862,6 +1069,8 @@ pub const TRACE_CLIPBOARD: u16 = 8;
 pub const TRACE_DIODE: u16 = 9;
 /// Trace event kind: VM snapshot operation (`TRACE_SNAPSHOT = 10`).
 pub const TRACE_SNAPSHOT: u16 = 10;
+/// Trace event kind: `hvpkg` package registry operation (`TRACE_PKG = 11`, card 39.0).
+pub const TRACE_PKG: u16 = 11;
 
 /// Platform hardware discovery report returned by `FOCUS_HW_INFO` (64 bytes, `#[repr(C)]`, card 35.1).
 #[repr(C)]
@@ -1474,7 +1683,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomFileDiodeOp as u64, 48);
         assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
         assert_eq!(Hc::DomSnapshotOp as u64, 49);
-        assert_eq!(Hc::from_u64(50), None);
+        assert_eq!(Hc::from_u64(51), None);
         assert_eq!(SND_ATTACH, 10);
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
@@ -1531,7 +1740,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(48), Some(Hc::DomFileDiodeOp));
         assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
         assert_eq!(Hc::DomSnapshotOp as u64, 49);
-        assert_eq!(Hc::from_u64(50), None);
+        assert_eq!(Hc::from_u64(51), None);
     }
 
     #[test]
@@ -1718,6 +1927,116 @@ mod linux_abi_tests {
         assert_eq!(round.dom_id, 7);
         assert_eq!(round.trust_zone, TrustZone::Disposable as u8);
         assert_eq!(round.vcpu_count, 2);
+    }
+
+    fn pkg_header(payload: &[u8], zones: u32) -> PkgHeader {
+        let mut hdr = PkgHeader::default();
+        hdr.allowed_zones_mask = zones;
+        hdr.payload_len = payload.len() as u32;
+        hdr.name[..7].copy_from_slice(b"hvos-gt");
+        hdr.pkg_version[..3].copy_from_slice(b"1.0");
+        hdr.sha256 = sha256(payload);
+        hdr
+    }
+
+    #[test]
+    fn pkg_op_numbers() {
+        assert_eq!(PkgOp::from_u64(0), Some(PkgOp::Register));
+        assert_eq!(PkgOp::from_u64(1), Some(PkgOp::Query));
+        assert_eq!(PkgOp::from_u64(2), Some(PkgOp::Verify));
+        assert_eq!(PkgOp::from_u64(3), Some(PkgOp::Audit));
+        assert_eq!(PkgOp::from_u64(4), Some(PkgOp::Remove));
+        assert_eq!(PkgOp::from_u64(5), None);
+        assert_eq!(PKG_REGISTER, 0);
+        assert_eq!(PKG_QUERY, 1);
+        assert_eq!(PKG_VERIFY, 2);
+        assert_eq!(PKG_AUDIT, 3);
+        assert_eq!(PKG_REMOVE, 4);
+        assert_eq!(Hc::DomPkgOp as u64, 50);
+        assert_eq!(Hc::from_u64(50), Some(Hc::DomPkgOp));
+        assert_eq!(TRACE_PKG, 11);
+        assert_eq!(&PKG_MAGIC, b"HVPKG01\0");
+        assert_eq!(PKG_VERSION, 1);
+        assert_eq!(PKG_ZONE_WORK, 1);
+        assert_eq!(PKG_ZONE_VAULT, 2);
+        assert_eq!(PKG_ZONE_DISP, 4);
+        assert_eq!(PKG_ZONE_ALL, 7);
+        assert_eq!(pkg_zone_bit(TrustZone::Work as u8), PKG_ZONE_WORK);
+        assert_eq!(pkg_zone_bit(TrustZone::Vault as u8), PKG_ZONE_VAULT);
+        assert_eq!(pkg_zone_bit(TrustZone::Disposable as u8), PKG_ZONE_DISP);
+        assert_eq!(pkg_zone_bit(TrustZone::Dev as u8), 0);
+    }
+
+    #[test]
+    fn pkg_header_layout_and_validation() {
+        // magic(8) + version(4) + flags(4) + allowed_zones_mask(4) + payload_len(4)
+        // + name(32) + pkg_version(16) + sha256(32) = 104 bytes, 4-aligned.
+        assert_eq!(core::mem::size_of::<PkgHeader>(), 104);
+        assert_eq!(core::mem::align_of::<PkgHeader>(), 4);
+        assert_eq!(core::mem::size_of::<PkgInfo>(), 96);
+        assert_eq!(core::mem::align_of::<PkgInfo>(), 4);
+        assert_eq!(core::mem::size_of::<PkgAudit>(), 32);
+        assert_eq!(core::mem::align_of::<PkgAudit>(), 8);
+
+        let payload = b"HVOS_PKG_PAYLOAD";
+        let hdr = pkg_header(payload, PKG_ZONE_WORK | PKG_ZONE_VAULT);
+        assert!(hdr.is_valid());
+        assert!(hdr.zones_valid());
+        assert!(hdr.zone_allows(TrustZone::Work as u8));
+        assert!(hdr.zone_allows(TrustZone::Vault as u8));
+        assert!(!hdr.zone_allows(TrustZone::Disposable as u8));
+        assert!(!hdr.zone_allows(TrustZone::Dev as u8));
+        assert_eq!(hdr.name_bytes(), b"hvos-gt");
+        assert_eq!(hdr.pkg_version_bytes(), b"1.0");
+        assert!(hdr.sha256_matches(payload));
+        assert!(hdr.validate(payload));
+
+        // Bad magic / wrong version fail structural validation.
+        let mut bad = hdr;
+        bad.magic = *b"HVPKG02\0";
+        assert!(!bad.is_valid());
+        assert!(!bad.validate(payload));
+        let mut bad = hdr;
+        bad.version = 2;
+        assert!(!bad.is_valid());
+
+        // Empty or out-of-range zone masks are rejected.
+        let mut bad = hdr;
+        bad.allowed_zones_mask = 0;
+        assert!(!bad.zones_valid());
+        assert!(!bad.validate(payload));
+        let mut bad = hdr;
+        bad.allowed_zones_mask = 1 << 7;
+        assert!(!bad.zones_valid());
+
+        // Tampered payload / length / digest all fail the digest check.
+        assert!(!hdr.sha256_matches(b"hvos_pkg_payload"));
+        assert!(!hdr.validate(b"HVOS_PKG_PAYLOA"));
+        let mut bad = hdr;
+        bad.sha256[0] ^= 0xFF;
+        assert!(!bad.validate(payload));
+
+        // A header with no name is not registrable.
+        let mut bad = hdr;
+        bad.name = [0u8; PKG_NAME_MAX];
+        assert!(!bad.validate(payload));
+    }
+
+    #[test]
+    fn pkg_header_round_trip() {
+        let payload = b"manifest-round-trip";
+        let hdr = pkg_header(payload, PKG_ZONE_ALL);
+        // SAFETY: `PkgHeader` is `#[repr(C)]` plain data with fully initialized fields.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&hdr as *const PkgHeader).cast::<u8>(),
+                core::mem::size_of::<PkgHeader>(),
+            )
+        };
+        // SAFETY: `bytes` is a valid, fully-initialized `PkgHeader` image (4-aligned).
+        let round = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<PkgHeader>()) };
+        assert_eq!(round, hdr);
+        assert!(round.validate(payload));
     }
 }
 

@@ -95,6 +95,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomClipboardOp) => dom_clipboard_op(hhdm, dom),
         Some(Hc::DomFileDiodeOp) => dom_file_diode_op(hhdm, dom),
         Some(Hc::DomSnapshotOp) => dom_snapshot_op(hhdm, dom),
+        Some(Hc::DomPkgOp) => dom_pkg_op(hhdm, dom),
         Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
         Some(Hc::DomSetVcpus) => dom_set_vcpus(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
@@ -295,6 +296,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomClipboardOp
             | Hc::DomFileDiodeOp
             | Hc::DomSnapshotOp
+            | Hc::DomPkgOp
             | Hc::DomFileXfer
             | Hc::DomSetVcpus
     )
@@ -1951,6 +1953,7 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
     crate::clipboard::cleanup_domain_clipboard(id);
     crate::diode::cleanup_domain_diode(id);
     crate::snapshot::cleanup_dirty_domain(id);
+    crate::pkg::cleanup_domain(id);
     let victim = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
@@ -2068,6 +2071,111 @@ fn dom_snapshot_op(hhdm: u64, dom: &mut Domain) -> HvResult {
         gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, status_gpa, bytes)
             .map_err(|_| Errno::Fault)?;
     }
+    res
+}
+
+/// Read a raw 32-byte `hvpkg` name field from the caller's address space.
+fn read_pkg_name(hhdm: u64, dom: &Domain, gpa: u64) -> Result<[u8; hv_abi::PKG_NAME_MAX], Errno> {
+    let mut name = [0u8; hv_abi::PKG_NAME_MAX];
+    gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, gpa, &mut name)
+        .map_err(|_| Errno::Fault)?;
+    Ok(name)
+}
+
+/// `Hc::DomPkgOp` (card 39.0): privileged `hvpkg` package registry.
+///
+/// - `rdi` = `PkgOp` (`Register`/`Query`/`Verify`/`Audit`/`Remove`)
+/// - `rsi` = owner domain id (`0` = the caller)
+/// - `rdx` = GPA of an `HVPKG01` `PkgHeader` (Register/Verify) or of a 32-byte name (Query/Remove)
+/// - `r10` = payload GPA (Register/Verify)
+/// - `r8`  = payload capacity (Register/Verify) or the `PkgInfo`/`PkgAudit` output GPA (Query/Audit)
+/// - `r9`  = trust zone of the owner domain (low byte; owner zone must be in the manifest mask)
+///
+/// Results: `Register`/`Verify`/`Remove` -> `0`, `Query` -> bytes written,
+/// `Audit` -> live entry count. Every call emits a `TRACE_PKG` flight-recorder event.
+fn dom_pkg_op(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    let owner = if dom.vcpu.regs.rsi == 0 {
+        dom.id
+    } else {
+        domid_arg(dom.vcpu.regs.rsi)?
+    };
+    let arg_gpa = dom.vcpu.regs.rdx;
+    let payload_gpa = dom.vcpu.regs.r10;
+    let out_or_cap = dom.vcpu.regs.r8;
+    let zone = (dom.vcpu.regs.r9 & 0xff) as u8;
+
+    let res = (|| -> HvResult {
+        match hv_abi::PkgOp::from_u64(op) {
+            Some(hv_abi::PkgOp::Register) | Some(hv_abi::PkgOp::Verify) => {
+                let header: hv_abi::PkgHeader = read_struct(hhdm, dom, arg_gpa)?;
+                let len = header.payload_len as usize;
+                if len > hv_abi::PKG_PAYLOAD_MAX || len as u64 > out_or_cap {
+                    return Err(Errno::Inval);
+                }
+                let mut payload = alloc::vec![0u8; len];
+                if len != 0 {
+                    gmem::copy_from_guest(
+                        &dom.extents,
+                        &HhdmMem { hhdm },
+                        payload_gpa,
+                        &mut payload,
+                    )
+                    .map_err(|_| Errno::Fault)?;
+                }
+                if op == hv_abi::PKG_REGISTER {
+                    crate::pkg::register(owner, zone, &header, &payload)
+                } else {
+                    crate::pkg::verify(owner, &header, &payload)
+                }
+            }
+            Some(hv_abi::PkgOp::Query) => {
+                let name = read_pkg_name(hhdm, dom, arg_gpa)?;
+                let info = crate::pkg::query(owner, &name)?;
+                if out_or_cap == 0 {
+                    return Err(Errno::Inval);
+                }
+                // SAFETY: `PkgInfo` is `#[repr(C)]` plain data with no uninitialized padding.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&info as *const hv_abi::PkgInfo).cast::<u8>(),
+                        core::mem::size_of::<hv_abi::PkgInfo>(),
+                    )
+                };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, out_or_cap, bytes)
+                    .map_err(|_| Errno::Fault)?;
+                Ok(core::mem::size_of::<hv_abi::PkgInfo>() as u64)
+            }
+            Some(hv_abi::PkgOp::Audit) => {
+                let st = crate::pkg::audit();
+                if out_or_cap == 0 {
+                    return Err(Errno::Inval);
+                }
+                // SAFETY: `PkgAudit` is `#[repr(C)]` plain data with no uninitialized padding.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&st as *const hv_abi::PkgAudit).cast::<u8>(),
+                        core::mem::size_of::<hv_abi::PkgAudit>(),
+                    )
+                };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, out_or_cap, bytes)
+                    .map_err(|_| Errno::Fault)?;
+                Ok(st.registered as u64)
+            }
+            Some(hv_abi::PkgOp::Remove) => {
+                let name = read_pkg_name(hhdm, dom, arg_gpa)?;
+                crate::pkg::remove(owner, &name)
+            }
+            None => Err(Errno::Inval),
+        }
+    })();
+    crate::trace::record_pkg(
+        dom.id as u16,
+        dom.active_vcpu as u8,
+        op as u16,
+        owner,
+        hv_abi::encode(res) as u32,
+    );
     res
 }
 

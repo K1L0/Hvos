@@ -2148,6 +2148,20 @@ case " $(cat /proc/cmdline) " in
   *" hvos_gui=openbox "*)
     # Card 30.1 / 32.1: real Xorg :0 + Openbox + xterm + PCManFM session via /mnt/gui,
     # keeping /bin/hvos-openbox-fb only as an offline fallback when X11 binaries are absent.
+    # Card 39.0: auto-bringup lo/eth0 in the [GUI] path so the tab receives its 10.0.2.15
+    # DHCP lease on boot (dom0's live loops pump the SLIRP uplink) without manual shell setup.
+    ip link set lo up 2>/dev/null || true
+    ( ip link set eth0 up 2>/dev/null && udhcpc -i eth0 -b -q 2>/dev/null ) &
+    (
+      gui_net_i=0
+      while [ $gui_net_i -lt 15 ]; do
+        if ip addr show eth0 2>/dev/null | grep -q 'inet 10\.0\.2\.15'; then
+          echo "HVOS_GUI_NET_OK ip=10.0.2.15"
+          break
+        fi
+        gui_net_i=$((gui_net_i + 1)); sleep 1
+      done
+    ) &
     fb_sz="1264,752"
     if [ -r /sys/class/graphics/fb0/virtual_size ]; then
       fb_sz=$(cat /sys/class/graphics/fb0/virtual_size)
