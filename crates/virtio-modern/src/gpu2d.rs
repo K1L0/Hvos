@@ -1557,7 +1557,7 @@ pub fn render_tab_launcher(fb: &mut HostFb, selected: Option<usize>) -> u32 {
         (b"[1] Work (CLI)", HUD_GREEN),
         (b"[2] Vault (Air-Gapped)", HUD_CRIMSON),
         (b"[3] Gui (X11 Desktop)", HUD_CYAN),
-        (b"[4] Disp (Freedoom)", HUD_AMBER),
+        (b"[4] Disp (Openbox Desktop)", HUD_AMBER),
     ];
     for (i, (label, accent)) in ITEMS.iter().enumerate() {
         let ry = my + 52 + (i as u32) * 36;

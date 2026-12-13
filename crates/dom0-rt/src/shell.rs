@@ -14759,8 +14759,21 @@ impl Dom0Backend {
     fn hvpkg_install_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         let free_before = sysinfo()?.pool_free_pages;
 
-        // Spawn a deterministic flat test domain (Paused/Ready).
+        // Spawn a deterministic flat test domain (Paused/Ready) and pin it to the canonical
+        // [WORK] trust-zone caps so `domain_zone()` resolves it as Work (hvpkg-hello is
+        // WORK|DISP). Flat domains otherwise default to CAP_ALL, which maps to Dev and is
+        // rejected by the manifest zone ACL (card 39.2/39.3).
         let dom = Self::spawn_flat_domain("pkg", "hello")?;
+        let cap_r = hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            dom as u64,
+            super::tabs::TrustZone::Work.default_caps(),
+        );
+        if cap_r < 0 {
+            let _ = hc(Hc::DomDestroy, dom as u64, 0);
+            return Err(errmsg(cap_r));
+        }
         // A small stack buffer for the domain id (no heap in dom0); `u32` decimal needs <= 10 chars.
         let mut dom_buf = [0u8; 12];
         let dom_s = itoa(dom, &mut dom_buf);
@@ -16998,13 +17011,25 @@ impl TabSession {
         Ok((idx, id, port))
     }
 
-    /// Opens an ephemeral `1264x752` tab running the legacy auto-exiting `/bin/hvos-doom` harness
+    /// Opens an ephemeral 1264x752 tab running the legacy auto-exiting `/bin/hvos-doom` harness
     /// for backward-compatible Batch 30/31 gates (`vm-doom-test`, `--gui-test`, `--smp-test`).
     fn doom_tab_open_harness(&mut self) -> Result<(usize, u32, u8), CmdError> {
         let (_, _, tw, th) = self.tm.tabbed_rect();
         let (idx, id, port, _) =
             self.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM_HARNESS), Some((tw, th)))?;
         Ok((idx, id, port))
+    }
+
+    /// Opens an ephemeral Alpine/Openbox `[DISP]` desktop (`xterm` + `PCManFM`, card 39.3): a
+    /// clean disposable tab booting `hvos_gui=openbox` with `gui-rootfs.ext4` on `/dev/vdb`,
+    /// zero `persist0`/NVMe writeback, and clean `Ctrl+W` teardown. This replaces fbDOOM as the
+    /// `Ctrl+N` `[+ TAB]` launcher `[4] Disp` default when `gui-rootfs` is attached.
+    fn disp_desktop_open(&mut self) -> Result<(usize, u32, u8), CmdError> {
+        self.tab_open_profile(
+            super::tabs::TrustZone::Disposable,
+            super::tabs::TabProfile::Xorg,
+            false,
+        )
     }
 
     fn prewarm_dispvm(&mut self, slices: u32) -> Result<i64, CmdError> {
@@ -17261,7 +17286,10 @@ impl TabSession {
         // Card 38.3: closing a `DISP`/Doom tab (a disposable fbDOOM pane, not a persistent zone)
         // returns focus to the first remaining tab (`Tab 1 [GUI]`) rather than the adjacent pane,
         // so `run_alpine_gui_live` never jumps back to `dom0>` merely because fbDOOM exited.
-        if matches!(entry.profile, super::tabs::TabProfile::Doom) || entry.is_disposable {
+        if matches!(entry.profile, super::tabs::TabProfile::Doom)
+            || entry.is_disposable
+            || entry.trust_zone == super::tabs::TrustZone::Disposable
+        {
             let _ = self.tm.select_tab(1);
         }
         if !entry.is_disposable
@@ -17580,7 +17608,16 @@ impl HidBridge {
                     let _ = sess.tab_open_profile(TrustZone::GuiWork, TabProfile::Xorg, false)?;
                 }
                 4 => {
-                    let _ = sess.doom_tab_open()?;
+                    // Card 39.3: `Ctrl+N` `[4] Disp` now launches a clean ephemeral Alpine/Openbox
+                    // desktop (`xterm` + `PCManFM`, `TrustZone::Disposable`, zero persist writeback)
+                    // when `gui-rootfs` is attached, instead of fbDOOM. Falls back to the legacy
+                    // fbDOOM tab when no `gui-rootfs` drive is present (explicit `doom-tab` /
+                    // `Ctrl+Shift+D` still spawn fbDOOM directly and are unaffected).
+                    if Dom0Backend::gui_workstation_available() {
+                        let _ = sess.disp_desktop_open()?;
+                    } else {
+                        let _ = sess.doom_tab_open()?;
+                    }
                 }
                 _ => {}
             }
