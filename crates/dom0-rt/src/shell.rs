@@ -1819,6 +1819,16 @@ const COMMANDS: &[CmdSpec] = &[
         help: "exercise the Hc::DomPkgOp ABI (HVPKG01 Register/Query/Verify/Audit/Remove on a flat domain, rejecting bad magic / tampered SHA-256 / disallowed trust zone) and verify zero leaked frames (HVOS_PKG_ABI_OK)",
     },
     CmdSpec {
+        name: "hvpkg",
+        usage: "hvpkg search | list [dom_id] | install <dom_id> <pkg> | rollback <dom_id> <pkg>",
+        help: "dom0 hvpkg package manager: search the built-in /pkg HVPKG01 catalog, list per-domain installed packages, install (magic/zone ACL/SHA-256 verified, pre-install HVSNAP01 checkpoint + File Diode payload stage), or rollback (SnapRestore + registry remove)",
+    },
+    CmdSpec {
+        name: "hvpkg-install-test",
+        usage: "hvpkg-install-test",
+        help: "end-to-end hvpkg lifecycle: spawn a test domain, reject hvpkg-broken, install hvpkg-hello (pre-install snapshot), list it, roll it back, and verify mem: free= unchanged (HVOS_HVPKG_INSTALL_OK)",
+    },
+    CmdSpec {
         name: "vm-snapshot-test",
         usage: "vm-snapshot-test",
         help: "kernel VM checkpoint capture + SHA-256 verified restore: quiesce a flat counter-loop domain, capture an HVSNAP01 snapshot, verify magic/version/digest, destroy the original, reject a byte-flipped tampered copy, restore a fresh domain and resume from the exact checkpointed RIP, zero leaked frames (HVOS_VM_SNAPSHOT_OK)",
@@ -2204,6 +2214,50 @@ pub(super) fn errmsg(r: i64) -> CmdError {
         -22 => "invalid argument",
         _ => "hypercall failed",
     })
+}
+
+/// Render an `allowed_zones_mask` as a compact `WORK|VAULT|DISP` (or `?`) string for `hvpkg
+/// search` output. Returns a `&'static str` so it needs no heap.
+fn zones_str(mask: u32) -> &'static str {
+    match mask & hv_abi::PKG_ZONE_ALL {
+        7 => "WORK|VAULT|DISP",
+        5 => "WORK|DISP",
+        1 => "WORK",
+        2 => "VAULT",
+        4 => "DISP",
+        _ => "?",
+    }
+}
+
+/// Format a `u32` into a caller-supplied `[u8; N]` buffer (no heap), returning the decimal digits
+/// as `&str`. `u32::MAX` needs at most 10 digits.
+fn itoa<'a>(mut v: u32, buf: &'a mut [u8]) -> &'a str {
+    let mut end = buf.len();
+    if v == 0 {
+        buf[0] = b'0';
+        return core::str::from_utf8(&buf[..1]).unwrap();
+    }
+    while v > 0 {
+        end -= 1;
+        buf[end] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    core::str::from_utf8(&buf[end..]).unwrap()
+}
+
+/// Translate a `DomPkgOp(Register)` result into a descriptive error, keeping the raw errno.
+fn hvpkg_register_err(rc: i64) -> CmdError {
+    match hv_abi::Errno::from_i64(rc) {
+        Some(hv_abi::Errno::Perm) => {
+            CmdError::Msg("hvpkg: package not allowed in target trust zone (-EPERM)")
+        }
+        Some(hv_abi::Errno::Inval) => {
+            CmdError::Msg("hvpkg: invalid manifest or SHA-256 mismatch (-EINVAL)")
+        }
+        Some(hv_abi::Errno::Exist) => CmdError::Msg("hvpkg: package already installed (-EEXIST)"),
+        Some(hv_abi::Errno::NoMem) => CmdError::Msg("hvpkg: registry full (-ENOMEM)"),
+        _ => errmsg(rc),
+    }
 }
 
 fn sysinfo() -> Result<SysInfo, CmdError> {
@@ -13869,6 +13923,414 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Spawn a flat 1 MiB domain (name `<tag>`, payload `kind`) and leave it Paused/Ready so it
+    /// can be snapshotted, package-registered, or destroyed by the caller. (Shared helper reused
+    /// by the `hvpkg` card-39.1 commands and `hvpkg-install-test`.)
+    fn spawn_flat_domain(tag: &str, kind: &str) -> Result<u32, CmdError> {
+        let (src_gpa, len) = payload(kind).ok_or(CmdError::Msg("no payload"))?;
+        let mut name = [0u8; 16];
+        let l = tag.as_bytes().len().min(15);
+        name[..l].copy_from_slice(&tag.as_bytes()[..l]);
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 staging RAM.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let build = DomBuild {
+            domid: id as u32,
+            kind: ImageKind::Flat as u32,
+            src_gpa,
+            src_len: len,
+            load_gpa: CHILD_LOAD_GPA,
+        };
+        // SAFETY: DOMBUILD_GPA is identity-mapped dom0 staging RAM.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        if hc(Hc::DomBuild, DOMBUILD_GPA, 0) < 0 {
+            drop(hc(Hc::DomDestroy, id as u64, 0));
+            return Err(CmdError::Msg("spawn_flat_domain: DomBuild failed"));
+        }
+        Ok(id as u32)
+    }
+
+    /// `hvpkg search`: list the deterministic built-in `HVPKG01` catalog (`name`, `version`,
+    /// `allowed_zones`, `sha256` prefix). Mirrors the `/pkg/index` the xtask `HttpResponder`
+    /// serves; dom0 reads the in-ROM catalog because it has no TCP/HTTP client stack.
+    fn hvpkg_search(&self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let _ = writeln!(out, "hvpkg: catalog (built-in, /pkg)");
+        for b in crate::pkg_repo::catalog() {
+            let name = core::str::from_utf8(b.header.name_bytes()).unwrap_or("?");
+            let ver = core::str::from_utf8(b.header.pkg_version_bytes()).unwrap_or("?");
+            let zones = zones_str(b.header.allowed_zones_mask);
+            let mut hex = [0u8; 16];
+            for (i, &byte) in b.header.sha256[..8].iter().enumerate() {
+                let h = b"0123456789abcdef";
+                hex[i * 2] = h[(byte >> 4) as usize];
+                hex[i * 2 + 1] = h[(byte & 0xF) as usize];
+            }
+            let _ = writeln!(
+                out,
+                "  {name} {ver} zones={zones} sha256={}",
+                core::str::from_utf8(&hex).unwrap_or("?")
+            );
+        }
+        Ok(())
+    }
+
+    /// `hvpkg` subcommand router: `search` / `list [dom_id]` / `install <dom_id> <pkg>` /
+    /// `rollback <dom_id> <pkg>`.
+    fn hvpkg_dispatch(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        match args {
+            [] | ["search"] => self.hvpkg_search(out),
+            ["list"] => self.hvpkg_list(&[], out),
+            ["list", dom] => self.hvpkg_list(&[dom], out),
+            ["install", dom, pkg] => self.hvpkg_install(&[dom, pkg], out),
+            ["rollback", dom, pkg] => self.hvpkg_rollback(&[dom, pkg], out),
+            _ => Err(CmdError::Usage),
+        }
+    }
+
+    /// `hvpkg list [dom_id]`: report the hypervisor package registry. With no argument it prints
+    /// the `PkgAudit` counters plus the live domains; with `<dom_id>` it queries the registry for
+    /// every catalog bundle name owned by that domain and prints the installed entries.
+    fn hvpkg_list(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args.len() > 1 {
+            return Err(CmdError::Usage);
+        }
+        // Registry counters (Audit writes PkgAudit to PKG_AUDIT_GPA, returns live entry count).
+        let registered = hc6(Hc::DomPkgOp, hv_abi::PKG_AUDIT, 0, 0, 0, PKG_AUDIT_GPA, 0);
+        if registered < 0 {
+            return Err(errmsg(registered));
+        }
+        // SAFETY: PKG_AUDIT_GPA holds a PkgAudit written by the Audit hypercall.
+        let audit = unsafe { core::ptr::read_volatile(PKG_AUDIT_GPA as *const hv_abi::PkgAudit) };
+        if let Some(dom) = args.first() {
+            let dom_id: u32 = dom.parse().map_err(|_| CmdError::Usage)?;
+            let _ = writeln!(
+                out,
+                "hvpkg: installed on d{dom_id} (registry: {} entries, {} verified, {} rejected, {} bytes)",
+                audit.registered, audit.verified, audit.rejected, audit.total_bytes
+            );
+            let mut any = false;
+            for b in crate::pkg_repo::catalog() {
+                let name = b.header.name;
+                // SAFETY: PKG_NAME_GPA is identity-mapped dom0 RAM reserved for a 32-byte name.
+                unsafe { core::ptr::write_volatile(PKG_NAME_GPA as *mut [u8; 32], name) };
+                let rc = hc6(
+                    Hc::DomPkgOp,
+                    hv_abi::PKG_QUERY,
+                    dom_id as u64,
+                    PKG_NAME_GPA,
+                    0,
+                    PKG_INFO_GPA,
+                    0,
+                );
+                if rc == core::mem::size_of::<hv_abi::PkgInfo>() as i64 {
+                    // SAFETY: PKG_INFO_GPA holds a PkgInfo written by the Query hypercall.
+                    let info =
+                        unsafe { core::ptr::read_volatile(PKG_INFO_GPA as *const hv_abi::PkgInfo) };
+                    let ver = core::str::from_utf8(
+                        &info.pkg_version
+                            [..info.pkg_version.iter().position(|&c| c == 0).unwrap_or(16)],
+                    )
+                    .unwrap_or("?");
+                    let nm = core::str::from_utf8(
+                        &info.name[..info.name.iter().position(|&c| c == 0).unwrap_or(32)],
+                    )
+                    .unwrap_or("?");
+                    let _ = writeln!(
+                        out,
+                        "  {nm} {ver} zones={:#x} payload={}B verify_count={}",
+                        info.allowed_zones_mask, info.payload_len, info.verify_count
+                    );
+                    any = true;
+                }
+            }
+            if !any {
+                let _ = writeln!(out, "  (no packages)");
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "hvpkg: registry registered={} verified={} rejected={} removed={} bytes={} deny={}",
+                audit.registered,
+                audit.verified,
+                audit.rejected,
+                audit.removed,
+                audit.total_bytes,
+                audit.deny_count,
+            );
+            let mut infos = [None; MAX_DOMS];
+            let n = dom_list(&mut infos)?.min(MAX_DOMS);
+            for slot in infos.iter().take(n) {
+                if let Some(info) = slot {
+                    let _ = writeln!(
+                        out,
+                        "  d{} {} {}",
+                        info.id,
+                        state_str(info.state),
+                        name_str(&info.name)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `hvpkg install <dom_id> <pkg>`: validate the `HVPKG01` manifest (magic, trust-zone ACL,
+    /// SHA-256) *before* touching the domain, capture a pre-install `HVSNAP01` checkpoint, then
+    /// register the manifest in the hypervisor (Hc::DomPkgOp Register) and stage the payload via
+    /// the File Diode (Hc::DomFileDiodeOp). `hvpkg-broken` and zone violations are rejected with
+    /// zero state mutation.
+    fn hvpkg_install(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args.len() != 2 {
+            return Err(CmdError::Usage);
+        }
+        let dom_id: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
+        let pkg = args[1];
+        let bundle = crate::pkg_repo::find(pkg).ok_or(CmdError::Msg("hvpkg: unknown package"))?;
+
+        // --- Validate manifest + payload digest BEFORE touching the guest / registry. ---
+        let hdr = bundle.header;
+        if !hdr.is_valid() {
+            return Err(CmdError::Msg("hvpkg: bad manifest magic/version"));
+        }
+        if !hdr.zones_valid() {
+            return Err(CmdError::Msg("hvpkg: bad allowed-zones mask"));
+        }
+        // The test domains are flat and default to [WORK]; enforce the ACL in dom0 as a belt-and-
+        // braces check (the hypervisor Register re-checks it, mapping the TrustZone value to a bit).
+        let zone = hv_abi::TrustZone::Work;
+        if !hdr.zone_allows(zone as u8) {
+            return Err(CmdError::Msg(
+                "hvpkg: package not allowed in target trust zone",
+            ));
+        }
+        if !hdr.sha256_matches(bundle.payload) {
+            return Err(CmdError::Msg("hvpkg: SHA-256 digest mismatch (tampered?)"));
+        }
+
+        // --- Automatic pre-install HVSNAP01 checkpoint (in-memory slot) ---
+        // SnapQuiesce the (already Paused/Ready) domain idempotently, then capture.
+        if hc4(
+            Hc::DomSnapshotOp,
+            SNAP_QUIESCE,
+            dom_id as u64,
+            SNAPSHOT_STAGING_GPA,
+            0,
+        ) < 0
+        {
+            return Err(CmdError::Msg("hvpkg: SnapQuiesce failed"));
+        }
+        let captured = hc4(
+            Hc::DomSnapshotOp,
+            SNAP_CAPTURE,
+            dom_id as u64,
+            SNAP_IMG_GPA,
+            SNAP_IMG_CAP,
+        );
+        if captured < 0 {
+            return Err(errmsg(captured));
+        }
+        // SAFETY: SNAP_IMG_GPA holds an HVSNAP01 image just written by SnapCapture.
+        let snap_hdr = unsafe { core::ptr::read_volatile(SNAP_IMG_GPA as *const SnapshotHeader) };
+        if snap_hdr.magic != SNAPSHOT_MAGIC {
+            return Err(CmdError::Msg("hvpkg: bad pre-install snapshot magic"));
+        }
+
+        // --- Register in the hypervisor + stage the payload through the File Diode. ---
+        // Write manifest header + payload into the pkg staging pages.
+        unsafe {
+            core::ptr::write_volatile(PKG_HDR_GPA as *mut hv_abi::PkgHeader, hdr);
+            core::ptr::copy_nonoverlapping(
+                bundle.payload.as_ptr(),
+                PKG_PAYLOAD_GPA as *mut u8,
+                bundle.payload.len(),
+            );
+        }
+        let rc = hc6(
+            Hc::DomPkgOp,
+            hv_abi::PKG_REGISTER,
+            dom_id as u64,
+            PKG_HDR_GPA,
+            PKG_PAYLOAD_GPA,
+            bundle.payload.len() as u64,
+            zone as u64,
+        );
+        if rc != 0 {
+            return Err(hvpkg_register_err(rc));
+        }
+        // Stage the verified payload into the domain's diode slot (the demonstrable "delivery"
+        // path; dom0 has no guest filesystem, so the payload lands in the hypervisor diode slot
+        // keyed to the target domain).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bundle.payload.as_ptr(),
+                DIODE_PAYLOAD_GPA as *mut u8,
+                bundle.payload.len(),
+            );
+        }
+        let digest = Self::diode_stage_payload(
+            dom_id,
+            zone as u8,
+            dom_id,
+            zone as u8,
+            false,
+            bundle.payload,
+            bundle.payload.len(),
+        )?;
+        if digest != hdr.sha256 {
+            return Err(CmdError::Msg("hvpkg: diode stage digest mismatch"));
+        }
+
+        let _ = writeln!(
+            out,
+            "hvpkg: installed {pkg} into d{dom_id} (snapshot pre-hvpkg-{dom_id}-{pkg}, {} bytes)",
+            bundle.payload.len()
+        );
+        Ok(())
+    }
+
+    /// `hvpkg rollback <dom_id> <pkg>`: restore the `pre-hvpkg-<dom_id>-<pkg>` in-memory HVSNAP01
+    /// checkpoint via SnapRestore (a fresh domain), destroy the original, and remove the package
+    /// registry entry (Hc::DomPkgOp Remove).
+    fn hvpkg_rollback(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args.len() != 2 {
+            return Err(CmdError::Usage);
+        }
+        let dom_id: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
+        let pkg = args[1];
+        let bundle = crate::pkg_repo::find(pkg).ok_or(CmdError::Msg("hvpkg: unknown package"))?;
+
+        // Remove the registry entry (owned by `dom_id`, keyed by name). `-ENOENT` is acceptable
+        // (nothing to remove), but any other negative result is an error.
+        unsafe {
+            core::ptr::write_volatile(PKG_NAME_GPA as *mut [u8; 32], bundle.header.name);
+        }
+        let rc = hc6(
+            Hc::DomPkgOp,
+            hv_abi::PKG_REMOVE,
+            dom_id as u64,
+            PKG_NAME_GPA,
+            0,
+            0,
+            0,
+        );
+        if rc < 0 && rc != hv_abi::Errno::NoEnt as i64 {
+            return Err(errmsg(rc));
+        }
+
+        // Restore the pre-install HVSNAP01 checkpoint into a fresh domain, then destroy the
+        // original (its frames return to the pool, so `mem: free=` is unchanged overall).
+        let restored = hc4(
+            Hc::DomSnapshotOp,
+            SNAP_RESTORE,
+            0,
+            SNAP_IMG_GPA,
+            SNAP_IMG_CAP,
+        );
+        if restored < 0 {
+            return Err(errmsg(restored));
+        }
+        let new_id = restored as u64;
+        drop(hc(Hc::DomDestroy, dom_id as u64, 0));
+        let _ = writeln!(
+            out,
+            "hvpkg: rolled back {pkg} on d{dom_id} -> d{new_id} (pre-install HVSNAP01 restored, registry entry removed)"
+        );
+        Ok(())
+    }
+
+    /// `hvpkg-install-test` (card 39.1): end-to-end `hvpkg` lifecycle. Spawns a test domain, proves
+    /// `hvpkg install <dom> hvpkg-broken` is rejected (tampered digest) with zero mutation, that
+    /// `hvpkg install <dom> hvpkg-hello` succeeds and captures a pre-install snapshot, that
+    /// `hvpkg list <dom>` shows the package, and that `hvpkg rollback <dom> hvpkg-hello` restores
+    /// pre-install state and removes the registry entry — all with `mem: free=` unchanged.
+    /// Prints `HVOS_HVPKG_INSTALL_OK`.
+    fn hvpkg_install_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+
+        // Spawn a deterministic flat test domain (Paused/Ready).
+        let dom = Self::spawn_flat_domain("pkg", "hello")?;
+        // A small stack buffer for the domain id (no heap in dom0); `u32` decimal needs <= 10 chars.
+        let mut dom_buf = [0u8; 12];
+        let dom_s = itoa(dom, &mut dom_buf);
+
+        // 1. `hvpkg-broken` must be rejected before touching the guest (tampered SHA-256).
+        if self.hvpkg_install(&[dom_s, "hvpkg-broken"], out).is_ok() {
+            let _ = hc(Hc::DomDestroy, dom as u64, 0);
+            return Err(CmdError::Msg("hvpkg-install-test: hvpkg-broken accepted"));
+        }
+        // A rejected install must leave no registry entry (Audit reports zero registered).
+        let registered = hc6(Hc::DomPkgOp, hv_abi::PKG_AUDIT, 0, 0, 0, PKG_AUDIT_GPA, 0);
+        let audit = unsafe { core::ptr::read_volatile(PKG_AUDIT_GPA as *const hv_abi::PkgAudit) };
+        if registered < 0 || audit.registered != 0 {
+            let _ = hc(Hc::DomDestroy, dom as u64, 0);
+            return Err(CmdError::Msg(
+                "hvpkg-install-test: broken install mutated registry",
+            ));
+        }
+
+        // 2. `hvpkg-hello` must install cleanly (pre-install snapshot + register + diode stage).
+        self.hvpkg_install(&[dom_s, "hvpkg-hello"], out)?;
+
+        // 3. `hvpkg list <dom>` must report the installed package, and the registry must answer a
+        //    `Query` for `hvpkg-hello` owned by `dom` with a full `PkgInfo`.
+        self.hvpkg_list(&[dom_s], out)?;
+        let hello = crate::pkg_repo::find("hvpkg-hello").unwrap();
+        unsafe {
+            core::ptr::write_volatile(PKG_NAME_GPA as *mut [u8; 32], hello.header.name);
+        }
+        let rc = hc6(
+            Hc::DomPkgOp,
+            hv_abi::PKG_QUERY,
+            dom as u64,
+            PKG_NAME_GPA,
+            0,
+            PKG_INFO_GPA,
+            0,
+        );
+        if rc != core::mem::size_of::<hv_abi::PkgInfo>() as i64 {
+            let _ = hc(Hc::DomDestroy, dom as u64, 0);
+            return Err(CmdError::Msg(
+                "hvpkg-install-test: installed package not queryable",
+            ));
+        }
+
+        // 4. `hvpkg rollback <dom> hvpkg-hello`: exercise the exposed command (restores the
+        //    pre-install HVSNAP01 checkpoint into a fresh domain + removes the registry entry).
+        self.hvpkg_rollback(&[dom_s, "hvpkg-hello"], out)?;
+
+        // 5. Destroy the restored pre-install domain (SnapRestore names it "snap-restored");
+        //    prove zero leaked frames.
+        let mut ids = [None; MAX_DOMS];
+        let n = dom_list(&mut ids)?.min(MAX_DOMS);
+        for slot in ids.iter().take(n) {
+            if let Some(info) = slot {
+                if name_str(&info.name) == "snap-restored" {
+                    drop(hc(Hc::DomDestroy, info.id as u64, 0));
+                }
+            }
+        }
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_after != free_before {
+            return Err(CmdError::Msg("hvpkg-install-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_HVPKG_INSTALL_OK dom=d{dom} broken=rejected hello=installed list=ok rollback=restored free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
     /// `vm-audio-test` (card 33.3): boots `[DISP]` running real `fbDOOM` (`freedoom1.wad`) with
     /// `DISK_ATTACH_GUI_RO` + `SND_ATTACH` focused in the tab compositor, verifies
     /// `HVOS_REAL_DOOM_AUDIO_ENABLED` + `HVOS_REAL_DOOM_WAD_OK`, injects `Enter` (start episode)
@@ -17561,6 +18023,8 @@ impl Backend for Dom0Backend {
             "vm-audio-test" => self.vm_audio_test(out),
             "snapshot-abi-test" => self.snapshot_abi_test(out),
             "pkg-abi-test" => self.pkg_abi_test(out),
+            "hvpkg" => self.hvpkg_dispatch(args, out),
+            "hvpkg-install-test" => self.hvpkg_install_test(out),
             "vm-snapshot-test" => self.vm_snapshot_test(out),
             "vm-save" => self.vm_save(args, out),
             "vm-restore" => self.vm_restore(args, out),

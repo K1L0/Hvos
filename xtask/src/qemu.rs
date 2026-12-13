@@ -67,6 +67,135 @@ pub const APK_PKG_PATH: &str = "/alpine/v3.21/main/x86_64/hvos-hello-1.0.0-r0.ap
 /// Key filename under `/etc/apk/keys/` used to verify signatures.
 const APK_SIGN_KEY_NAME: &str = "hvos-test@local.rsa.pub";
 
+/// HTTP path for the `hvpkg` package index (card 39.1).
+pub const HVPKG_INDEX_PATH: &str = "/pkg/index";
+/// HTTP path prefix for deterministic `.hvpkg` bundle downloads: `/pkg/<name>-<ver>.hvpkg`.
+pub const HVPKG_PKG_PREFIX: &str = "/pkg/";
+
+/// `hvpkg` manifest magic (`b"HVPKG01\0"`, 8 bytes) and format version (card 39.0), mirroring
+/// `hv_abi::PKG_MAGIC` / `hv_abi::PKG_VERSION` so the bytes served by `HttpResponder` are
+/// byte-compatible with what `dom0`'s built-in `pkg_repo` catalog validates.
+const HVPKG_MAGIC: [u8; 8] = *b"HVPKG01\0";
+const HVPKG_VERSION: u32 = 1;
+const HVPKG_NAME_MAX: usize = 32;
+const HVPKG_VERSION_MAX: usize = 16;
+const HVPKG_ZONE_WORK: u32 = 1 << 0;
+const HVPKG_ZONE_VAULT: u32 = 1 << 1;
+const HVPKG_ZONE_DISP: u32 = 1 << 2;
+
+/// A deterministic `hvpkg` bundle: the 104-byte `PkgHeader` manifest followed by the payload.
+struct HvpkgBundle {
+    name: &'static str,
+    version: &'static str,
+    zones: u32,
+    payload: &'static [u8],
+}
+
+/// The three deterministic `hvpkg` bundles the `/pkg/*` responder endpoints serve (card 39.1):
+/// `hvpkg-hello` (WORK|DISP), `hvpkg-diag` (WORK), and an intentionally tampered-SHA256
+/// `hvpkg-broken` (valid header, digest that does NOT match its payload).
+const HVPKG_BUNDLES: &[HvpkgBundle] = &[
+    HvpkgBundle {
+        name: "hvpkg-hello",
+        version: "1.0.0",
+        zones: HVPKG_ZONE_WORK | HVPKG_ZONE_DISP,
+        payload: b"HVOS_HVPKG_HELLO_PAYLOAD_v1",
+    },
+    HvpkgBundle {
+        name: "hvpkg-diag",
+        version: "1.0.0",
+        zones: HVPKG_ZONE_WORK,
+        payload: b"HVOS_HVPKG_DIAG_PAYLOAD_v1",
+    },
+    HvpkgBundle {
+        name: "hvpkg-broken",
+        version: "1.0.0",
+        zones: HVPKG_ZONE_WORK,
+        payload: b"HVOS_HVPKG_BROKEN_PAYLOAD_v1",
+    },
+];
+
+fn hvpkg_pad<const N: usize>(s: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    let src = s.as_bytes();
+    let n = src.len().min(N);
+    out[..n].copy_from_slice(&src[..n]);
+    out
+}
+
+/// Serialize `bundle` into a 104-byte `PkgHeader`. `tampered` corrupts the SHA-256 digest so the
+/// resulting manifest validates its magic/version/zones but fails the payload digest check
+/// (matching `dom0`'s built-in `hvpkg-broken` fixture).
+fn hvpkg_header(bundle: &HvpkgBundle, tampered: bool) -> [u8; 104] {
+    let mut digest = openssl_dgst_binary("-sha256", bundle.payload);
+    if tampered {
+        digest[0] ^= 0xFF;
+    }
+    let mut h = [0u8; 104];
+    h[0..8].copy_from_slice(&HVPKG_MAGIC);
+    h[8..12].copy_from_slice(&HVPKG_VERSION.to_le_bytes());
+    h[12..16].copy_from_slice(&0u32.to_le_bytes()); // flags (reserved)
+    h[16..20].copy_from_slice(&bundle.zones.to_le_bytes());
+    h[20..24].copy_from_slice(&(bundle.payload.len() as u32).to_le_bytes());
+    h[24..24 + HVPKG_NAME_MAX].copy_from_slice(&hvpkg_pad::<HVPKG_NAME_MAX>(bundle.name));
+    h[56..56 + HVPKG_VERSION_MAX].copy_from_slice(&hvpkg_pad::<HVPKG_VERSION_MAX>(bundle.version));
+    h[72..72 + 32].copy_from_slice(&digest);
+    h
+}
+
+/// Full `.hvpkg` file bytes for a bundle: 104-byte header + payload.
+fn hvpkg_bundle_bytes(bundle: &HvpkgBundle, tampered: bool) -> Vec<u8> {
+    let mut out = hvpkg_header(bundle, tampered).to_vec();
+    out.extend_from_slice(bundle.payload);
+    out
+}
+
+/// The `/pkg/index` body: a deterministic line per bundle (`name version zones=W|D sha256=<prefix>`).
+fn hvpkg_index_bytes() -> Vec<u8> {
+    let mut index = String::new();
+    for b in HVPKG_BUNDLES {
+        let mut zones = String::new();
+        for (bit, label) in [
+            (HVPKG_ZONE_WORK, "WORK"),
+            (HVPKG_ZONE_VAULT, "VAULT"),
+            (HVPKG_ZONE_DISP, "DISP"),
+        ] {
+            if b.zones & bit != 0 {
+                if !zones.is_empty() {
+                    zones.push('|');
+                }
+                zones.push_str(label);
+            }
+        }
+        let digest = openssl_dgst_binary("-sha256", b.payload);
+        let tampered = b.name == "hvpkg-broken";
+        use std::fmt::Write as _;
+        if tampered {
+            // A tampered bundle's served digest is the corrupted one (first byte flipped).
+            let mut d = digest.clone();
+            d[0] ^= 0xFF;
+            let _ = write!(
+                index,
+                "{} {} zones={} sha256={}\n",
+                b.name,
+                b.version,
+                zones,
+                hex_encode(&d)
+            );
+        } else {
+            let _ = write!(
+                index,
+                "{} {} zones={} sha256={}\n",
+                b.name,
+                b.version,
+                zones,
+                hex_encode(&digest)
+            );
+        }
+    }
+    index.into_bytes()
+}
+
 /// Build a ustar tar archive from `(name, data, mode, typeflag)` entries.
 /// When `end_of_archive` is false (like `abuild-tar --cut`), the two trailing
 /// 512-byte zero blocks are omitted so another gzipped tar stream can follow.
@@ -295,13 +424,31 @@ struct HttpResponder {
 struct ApkRepo {
     index: Vec<u8>,
     pkg: Vec<u8>,
+    /// `/pkg/index` body and `/pkg/<name>-<ver>.hvpkg` bytes (card 39.1), prebuilt once.
+    hvpkg_index: Vec<u8>,
+    hvpkg_bundles: Vec<(String, Vec<u8>)>,
 }
 
 impl ApkRepo {
     fn build() -> Self {
         let (pkg, control_gz) = hvos_hello_apk_parts();
         let index = apkindex_bytes_for(pkg.len(), &control_gz);
-        Self { index, pkg }
+        let hvpkg_index = hvpkg_index_bytes();
+        let hvpkg_bundles: Vec<(String, Vec<u8>)> = HVPKG_BUNDLES
+            .iter()
+            .map(|b| {
+                (
+                    format!("/pkg/{}-{}.hvpkg", b.name, b.version),
+                    hvpkg_bundle_bytes(b, b.name == "hvpkg-broken"),
+                )
+            })
+            .collect();
+        Self {
+            index,
+            pkg,
+            hvpkg_index,
+            hvpkg_bundles,
+        }
     }
 }
 
@@ -368,6 +515,25 @@ fn serve_conn(mut s: TcpStream, repo: Arc<ApkRepo>, stop: Arc<AtomicBool>) {
                     repo.pkg.len()
                 );
                 s.write_all(head.as_bytes()).is_ok() && s.write_all(&repo.pkg).is_ok()
+            }
+            HVPKG_INDEX_PATH => {
+                let head = format!(
+                    "{proto} 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                    repo.hvpkg_index.len()
+                );
+                s.write_all(head.as_bytes()).is_ok() && s.write_all(&repo.hvpkg_index).is_ok()
+            }
+            _ if path.starts_with(HVPKG_PKG_PREFIX) => {
+                match repo.hvpkg_bundles.iter().find(|(p, _)| p == path) {
+                    Some((_, bytes)) => {
+                        let head = format!(
+                            "{proto} 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                            bytes.len()
+                        );
+                        s.write_all(head.as_bytes()).is_ok() && s.write_all(bytes).is_ok()
+                    }
+                    None => s.write_all(HOST_HTTP_RESPONSE).is_ok(),
+                }
             }
             _ => s.write_all(HOST_HTTP_RESPONSE).is_ok(),
         };
@@ -1278,6 +1444,54 @@ mod tests {
         let (pkg_head, pkg_body) = fetch(super::APK_PKG_PATH);
         assert!(pkg_head.starts_with("HTTP/1.0 200 OK"), "{pkg_head}");
         assert_eq!(pkg_body, super::hvos_hello_apk());
+    }
+
+    #[test]
+    fn responder_serves_hvpkg_endpoints() {
+        use std::io::{Read, Write};
+        let r = super::HttpResponder::start().unwrap();
+        let port = r.port;
+        let fetch = |path: &str| {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = format!("GET {path} HTTP/1.0\r\nHost: 10.0.2.100\r\n\r\n");
+            c.write_all(req.as_bytes()).unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            let split = got
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP response missing header separator");
+            let head = std::str::from_utf8(&got[..split]).unwrap().to_string();
+            let body = got[split + 4..].to_vec();
+            (head, body)
+        };
+
+        // /pkg/index returns the deterministic catalog.
+        let (idx_head, idx_body) = fetch(super::HVPKG_INDEX_PATH);
+        assert!(idx_head.starts_with("HTTP/1.0 200 OK"), "{idx_head}");
+        let idx = std::str::from_utf8(&idx_body).unwrap();
+        for name in ["hvpkg-hello", "hvpkg-diag", "hvpkg-broken"] {
+            assert!(
+                idx.contains(&format!("{name} 1.0.0 zones=")),
+                "missing {name}: {idx}"
+            );
+        }
+
+        // /pkg/hvpkg-hello-1.0.0.hvpkg returns header (magic) + payload.
+        let (hello_head, hello_body) = fetch("/pkg/hvpkg-hello-1.0.0.hvpkg");
+        assert!(hello_head.starts_with("HTTP/1.0 200 OK"), "{hello_head}");
+        assert_eq!(&hello_body[..8], b"HVPKG01\0");
+        assert_eq!(hello_body.len(), 104 + b"HVOS_HVPKG_HELLO_PAYLOAD_v1".len());
+
+        // /pkg/hvpkg-broken-1.0.0.hvpkg is served (valid magic) but its digest is tampered; the
+        // consumer (dom0 hvpkg) rejects it by the manifest SHA-256 before touching any domain.
+        let (broken_head, broken_body) = fetch("/pkg/hvpkg-broken-1.0.0.hvpkg");
+        assert!(broken_head.starts_with("HTTP/1.0 200 OK"), "{broken_head}");
+        assert_eq!(&broken_body[..8], b"HVPKG01\0");
+        assert_eq!(
+            broken_body.len(),
+            104 + b"HVOS_HVPKG_BROKEN_PAYLOAD_v1".len()
+        );
     }
 
     #[test]

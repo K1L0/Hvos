@@ -10,6 +10,8 @@ mod compositor;
 #[cfg(feature = "shell")]
 mod dhcp_client;
 #[cfg(feature = "shell")]
+mod pkg_repo;
+#[cfg(feature = "shell")]
 mod shell;
 #[cfg(feature = "shell")]
 mod sys_net;
