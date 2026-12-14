@@ -2224,13 +2224,16 @@ case " $(cat /proc/cmdline) " in
     export DISPLAY=:0
     export XDG_CONFIG_HOME=/root/.config
     export XDG_CACHE_HOME=/root/.cache
-    export XDG_RUNTIME_DIR=/run
+    mkdir -p /root/.cache /tmp/runtime-root 2>/dev/null || true
+    chmod 0700 /tmp/runtime-root 2>/dev/null || true
+    export XDG_RUNTIME_DIR=/tmp/runtime-root
     export XDG_CURRENT_DESKTOP=XFCE
     export XDG_SESSION_TYPE=x11
     export GTK_THEME=adw-gtk3-dark
-    mkdir -p /root/.cache /run/dbus 2>/dev/null || true
+    mkdir -p /run/dbus 2>/dev/null || true
     # `apk add --no-scripts` skips the post-install cache builders; compile them into tmpfs
-    # (`/var` is writable) and point GLib/GDK at the results.
+    # (`/var` is writable) and point GLib/GDK at the results. The icon/mime caches themselves
+    # are pre-built into `xfce-rootfs.ext4` by `build-alpine-xfce`.
     mkdir -p /var/lib/hvos-gschemas /var/lib/hvos-pixbuf 2>/dev/null || true
     if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ]; then
       glib-compile-schemas --targetdir=/var/lib/hvos-gschemas /usr/share/glib-2.0/schemas >/var/log/gschemas.log 2>&1 || true
@@ -2261,30 +2264,85 @@ case " $(cat /proc/cmdline) " in
     # Paint the Cyber-Druid midnight root before the session starts so the whole framebuffer is
     # flushed (xfdesktop repaints it afterwards with `~/Desktop` icons).
     xsetroot -display :0 -solid '#0B0F17' 2>/dev/null || true
-    dbus-launch --exit-with-session startxfce4 >/var/log/xfce-session.log 2>&1 &
-    i=0; xfce=0; panel=0; wm=0
-    while [ $i -lt 40 ]; do
-      xfce=0; panel=0; wm=0
+    # True when the root window contains more than one pixel value (i.e. the XFCE panel and/or
+    # desktop icons actually rendered, not just the solid xsetroot fill). Reads an `xwd` dump of
+    # the live root window; the XWD pixel data starts after `header_size + ncolors * 12`.
+    fb_nonsolid() {
+      xwd -display :0 -root -out /tmp/hvos-root.xwd >/dev/null 2>&1 || return 1
+      [ -s /tmp/hvos-root.xwd ] || return 1
+      be32() {
+        x=$(dd if=/tmp/hvos-root.xwd bs=1 skip="$1" count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        [ -n "$x" ] || return 1
+        echo $((0x$x))
+      }
+      hdr=$(be32 0) || return 1
+      h=$(be32 20) || return 1
+      bpl=$(be32 48) || return 1
+      nc=$(be32 76) || return 1
+      fsz=$(wc -c < /tmp/hvos-root.xwd 2>/dev/null | tr -d ' \n')
+      [ -n "$fsz" ] || return 1
+      skip=$((hdr + nc * 12))
+      bytes=$((bpl * h))
+      [ $((skip + bytes)) -le "$fsz" ] || return 1
+      tail -c +$((skip + 1)) /tmp/hvos-root.xwd 2>/dev/null | head -c "$bytes" \
+        | od -An -tx4 -v | awk '{for(i=1;i<=NF;i++){if(n==0){v=$i;n=1} else if($i!=v){found=1;exit}}} END{if(found)exit 0;exit 1}'
+    }
+    scan_xfce() {
+      xfce=0; panel=0; wm=0; desk=0
       for p in /proc/[0-9]*/comm; do
         c=$(cat "$p" 2>/dev/null || true)
         case "$c" in
           xfce4-session) xfce=1 ;;
           xfce4-panel) panel=1 ;;
           xfwm4) wm=1 ;;
+          xfdesktop) desk=1 ;;
         esac
       done
-      if [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ]; then break; fi
+    }
+    fallback=0
+    dbus-launch --exit-with-session startxfce4 >/tmp/xfce.log 2>&1 &
+    i=0; xfce=0; panel=0; wm=0; desk=0; wm_ok=0; desk_ok=0; drawn=0; ff=0
+    [ -x /usr/bin/firefox-esr ] && ff=1
+    while [ $i -lt 90 ]; do
+      scan_xfce
+      wm_ok=0
+      xprop -display :0 -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && wm_ok=1
+      desk_ok=0
+      xprop -display :0 -root XFCE_DESKTOP_WINDOW 2>/dev/null | grep -q 'window id' && desk_ok=1
+      drawn=0
+      if [ $panel -eq 1 ] && [ $wm -eq 1 ] && [ $desk -eq 1 ]; then fb_nonsolid && drawn=1; fi
+      if [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ] && [ $desk -eq 1 ] && [ $wm_ok -eq 1 ] && [ $desk_ok -eq 1 ] && [ $drawn -eq 1 ]; then break; fi
+      # In container/initramfs mode startxfce4 can exit immediately; fall back to launching the
+      # window manager, panel and desktop explicitly under a private `dbus-run-session`.
+      if [ $i -eq 10 ] && [ $xfce -eq 0 ] && [ $fallback -eq 0 ]; then
+        fallback=1
+        echo "HVOS_REAL_XFCE_FALLBACK startxfce4-exited"
+        dbus-run-session -- sh -c '
+          export DISPLAY=:0 HOME=/root XDG_CONFIG_HOME=/root/.config XDG_CACHE_HOME=/root/.cache XDG_RUNTIME_DIR=/tmp/runtime-root XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=x11 GTK_THEME=adw-gtk3-dark
+          xfwm4 --replace --compositor=off --sm-client-disable >/tmp/xfwm4.log 2>&1 &
+          sleep 1
+          xfce4-panel --disable-wm-check >/tmp/xfce4-panel.log 2>&1 &
+          xfdesktop --disable-wm-check >/tmp/xfdesktop.log 2>&1 &
+          wait
+        ' >/tmp/xfce-fallback.log 2>&1 &
+      fi
       i=$((i+1)); sleep 1
     done
-    ff=0
-    [ -x /usr/bin/firefox-esr ] && ff=1
-    if [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ] && [ $ff -eq 1 ]; then
+    if [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ] && [ $desk -eq 1 ] && [ $wm_ok -eq 1 ] && [ $desk_ok -eq 1 ] && [ $drawn -eq 1 ] && [ $ff -eq 1 ]; then
       echo "HVOS_REAL_XFCE_SESSION_OK display=:0 xfce=1 panel=1 firefox=1"
     else
-      echo "HVOS_REAL_XFCE_FAIL xfce=$xfce panel=$panel wm=$wm firefox=$ff"
-      tail -20 /var/log/xfce-session.log /var/log/xorg.log 2>/dev/null
+      echo "HVOS_REAL_XFCE_FAIL xfce=$xfce panel=$panel wm=$wm desk=$desk wm_ok=$wm_ok desk_ok=$desk_ok drawn=$drawn firefox=$ff"
+      tail -20 /tmp/xfce.log /tmp/xfwm4.log /tmp/xfce4-panel.log /tmp/xfdesktop.log /var/log/xorg.log 2>/dev/null
     fi
     sleep 2
+    # Confirm the session stayed up (and was still drawing) after the settle delay.
+    scan_xfce
+    stable=1
+    { [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ] && [ $desk -eq 1 ]; } || stable=0
+    fb_nonsolid || stable=0
+    if [ $stable -eq 0 ]; then
+      echo "HVOS_REAL_XFCE_FAIL session-stopped xfce=$xfce panel=$panel wm=$wm desk=$desk"
+    fi
     if [ $xfce_live -eq 1 ]; then
       wait "$xorg_pid" 2>/dev/null
       exec sleep 3600

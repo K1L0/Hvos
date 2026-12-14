@@ -422,3 +422,12 @@
   `hvpkg-pack-40` entry and `hvpkg-catalog-test` adds four). Delete that untracked
   `target/qemu-test/*-persist.img` artifact (or the whole `target/qemu-test/` cache) before rerunning a
   package gate; it is not a source regression.
+- XFCE rendering fix (post-v3.3.0): `XFCE_PKGS` now also installs `adwaita-icon-theme`,
+  `adwaita-xfce-icon-theme`, `xrdb`, `xwd`, and `build_xfce_rootfs` runs host `update-mime-database`
+  plus `gtk-update-icon-cache` on `hicolor`/`Adwaita` into the image (the `apk --no-scripts` build
+  otherwise left GTK spinning on icon/theme directory scans). The guest `hvos_gui=xfce` arm uses a
+  private `0700` `XDG_RUNTIME_DIR=/tmp/runtime-root`, validates the live session with a non-solid
+  `xwd` root-window dump before `HVOS_REAL_XFCE_SESSION_OK`, and has an explicit
+  `dbus-run-session` fallback. `crates/kernel/src/virtio.rs` logs `[virtio-gpu] scanout flush:`
+  on each real flush up to flush 32 (still one line per flush) so later renders such as the XFCE
+  panel/desktop are observable instead of only the first nonzero `xsetroot` fill.

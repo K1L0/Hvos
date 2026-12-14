@@ -847,7 +847,7 @@ impl VirtioGpu {
                 }
             }
             let mut resp = [0u8; gpu::DISPLAY_INFO_LEN];
-            let before = self.g2d.stats.nonzero_px;
+            let before_flush = self.g2d.stats.flushes;
             let tiled_before = self.g2d.stats.tiled_px;
             let g2d = &mut self.g2d;
             let is_info = req.len() >= gpu::HDR_LEN
@@ -859,7 +859,8 @@ impl VirtioGpu {
             } else {
                 crate::fb::with_host_fb(|fb| g2d.handle_ctrl(&req, ram, fb, &mut resp))
             };
-            if before == 0 && self.g2d.stats.nonzero_px != 0 {
+            let flushed = self.g2d.stats.flushes != before_flush;
+            if flushed && self.g2d.stats.flushes <= 32 {
                 let s = &self.g2d.stats;
                 arch_x86_64::serial_println!(
                     "[virtio-gpu] scanout flush: flushes={} px={} nonzero={} checksum=0x{:08x}",

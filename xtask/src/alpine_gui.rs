@@ -1325,6 +1325,10 @@ pub const XFCE_PKGS: &[&str] = &[
     "xfce4-terminal",
     "thunar",
     "adw-gtk3",
+    "adwaita-icon-theme",
+    "adwaita-xfce-icon-theme",
+    "xrdb",
+    "xwd",
     "firefox-esr",
     "alsa-lib",
     "alsa-utils",
@@ -1709,6 +1713,21 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     let _ = Command::new("fc-cache")
         .args(["-f", "-y", &stage_dir])
         .status();
+    // `apk --no-scripts` also skipped the shared-mime-info and icon-theme cache builders.
+    // Generate them on the host so GtkIconTheme/XDG lookups don't have to scan every
+    // icon/PNG/XPM directory on each desktop start (and xfdesktop can resolve file icons).
+    let mime_dir = format!("{stage_dir}/usr/share/mime");
+    if Path::new(&mime_dir).is_dir() {
+        let _ = Command::new("update-mime-database").arg(&mime_dir).status();
+    }
+    for theme in ["hicolor", "Adwaita"] {
+        let dir = format!("{stage_dir}/usr/share/icons/{theme}");
+        if Path::new(&dir).is_dir() {
+            let _ = Command::new("gtk-update-icon-cache")
+                .args(["-q", "-f", "-t", &dir])
+                .status();
+        }
+    }
 
     // Deterministic ext4 image populated from `stage_dir`.
     let _ = fs::remove_dir_all(format!("{stage_dir}/var/cache/apk"));
@@ -1847,6 +1866,10 @@ mod tests {
             "gcompat",
             "firefox-esr",
             "adw-gtk3",
+            "adwaita-icon-theme",
+            "adwaita-xfce-icon-theme",
+            "xrdb",
+            "xwd",
             "alsa-utils",
             "font-dejavu",
         ]
