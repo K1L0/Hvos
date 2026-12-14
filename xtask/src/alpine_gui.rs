@@ -5,7 +5,7 @@
 //! `1264x752x32`) and `/etc/init.d/hvos-openbox` for `hvos_gui=openbox`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const GUI_ROOTFS_DIR: &str = "target/alpine-gui";
@@ -1728,6 +1728,9 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
                 .status();
         }
     }
+    // `apk --no-scripts` also skipped the GLib schema and gdk-pixbuf loader caches, which the
+    // guest `/init` otherwise rebuilds into tmpfs (~15-20 s) on every XFCE boot.
+    prebake_xfce_caches(&stage_dir);
 
     // Deterministic ext4 image populated from `stage_dir`.
     let _ = fs::remove_dir_all(format!("{stage_dir}/var/cache/apk"));
@@ -1760,6 +1763,197 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         .map_err(|e| format!("rename {tmp_img} -> {XFCE_ROOTFS_OUT}: {e}"))?;
     let _ = fs::remove_dir_all(&stage_dir);
     Ok(())
+}
+
+/// Finds the host `gdk-pixbuf-query-loaders` binary and its matching loader module directory.
+fn find_gdk_pixbuf_query_loaders() -> Option<(PathBuf, PathBuf)> {
+    let mut candidates = Vec::new();
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            candidates.push(dir.join("gdk-pixbuf-query-loaders"));
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/usr/lib") {
+        for entry in entries.flatten() {
+            candidates.push(entry.path().join("gdk-pixbuf-2.0/gdk-pixbuf-query-loaders"));
+        }
+    }
+    candidates.push(PathBuf::from(
+        "/usr/lib/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders",
+    ));
+    for tool in candidates {
+        if !tool.is_file() {
+            continue;
+        }
+        let Some(root) = tool.parent() else {
+            continue;
+        };
+        let loaders = root.join("2.10.0/loaders");
+        if loaders.is_dir() {
+            return Some((tool, loaders));
+        }
+    }
+    None
+}
+
+fn loader_key(name: &str) -> String {
+    let stem = name
+        .strip_prefix("libpixbufloader-")
+        .or_else(|| name.strip_prefix("libpixbufloader_"))
+        .unwrap_or(name);
+    stem.strip_suffix(".so")
+        .unwrap_or(stem)
+        .to_ascii_lowercase()
+}
+
+/// Rewrites a `gdk-pixbuf-query-loaders` dump so every module path points into the staged
+/// `/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/` tree, keeping only loaders staged in the image.
+fn rewrite_loaders_cache(dump: &str, staged_loaders: &[String]) -> String {
+    let mut out = String::new();
+    let mut block: Vec<&str> = Vec::new();
+    let flush = |out: &mut String, block: &mut Vec<&str>| {
+        if block.is_empty() {
+            return;
+        }
+        let path_line = block[0];
+        let module = path_line
+            .trim()
+            .trim_start_matches('"')
+            .trim_end_matches('"');
+        let base = module.rsplit('/').next().unwrap_or(module);
+        let key = loader_key(base);
+        if let Some(staged) = staged_loaders.iter().find(|name| loader_key(name) == key) {
+            out.push_str(&format!(
+                "\"/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/{staged}\"\n"
+            ));
+            for line in &block[1..] {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        block.clear();
+    };
+    for line in dump.lines() {
+        let is_module_path = line.starts_with('"') && line.ends_with(".so\"") && line.contains('/');
+        if is_module_path {
+            flush(&mut out, &mut block);
+            block.push(line);
+        } else if line.is_empty() {
+            flush(&mut out, &mut block);
+        } else if block.is_empty() && line.starts_with('#') {
+            out.push_str(line);
+            out.push('\n');
+        } else if !block.is_empty() {
+            block.push(line);
+        }
+    }
+    flush(&mut out, &mut block);
+    out
+}
+
+/// Pre-bakes the GLib schema cache and gdk-pixbuf loader cache into the staged XFCE rootfs.
+fn prebake_xfce_caches(stage_dir: &str) {
+    let schemas_dir = format!("{stage_dir}/usr/share/glib-2.0/schemas");
+    if Path::new(&schemas_dir).is_dir() {
+        match Command::new("glib-compile-schemas")
+            .arg(&schemas_dir)
+            .status()
+        {
+            Ok(status) if status.success() => {
+                println!("build-alpine-xfce: pre-baked {schemas_dir}/gschemas.compiled");
+            }
+            Ok(status) => {
+                eprintln!(
+                    "build-alpine-xfce: warning: glib-compile-schemas failed ({status}); \
+                     guest will rebuild schemas at runtime"
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "build-alpine-xfce: warning: glib-compile-schemas unavailable ({e}); \
+                     guest will rebuild schemas at runtime"
+                );
+            }
+        }
+    }
+
+    let loaders_dir = format!("{stage_dir}/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders");
+    let cache_path = format!("{stage_dir}/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache");
+    if !Path::new(&loaders_dir).is_dir() {
+        return;
+    }
+    let staged_loaders: Vec<String> = match fs::read_dir(&loaders_dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                (name.ends_with(".so") && e.path().is_file()).then_some(name)
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("build-alpine-xfce: warning: cannot list {loaders_dir}: {e}");
+            return;
+        }
+    };
+    if staged_loaders.is_empty() {
+        return;
+    }
+    let Some((tool, host_loaders)) = find_gdk_pixbuf_query_loaders() else {
+        eprintln!(
+            "build-alpine-xfce: warning: host gdk-pixbuf-query-loaders not found; \
+             guest will build loaders.cache at runtime"
+        );
+        return;
+    };
+    // Query the host's (glibc) loader modules for their metadata, then rewrite every path to
+    // the staged Alpine modules by loader name.
+    let host_sos: Vec<PathBuf> = match fs::read_dir(&host_loaders) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "so"))
+            .collect(),
+        Err(e) => {
+            eprintln!(
+                "build-alpine-xfce: warning: cannot list host loaders {}: {e}",
+                host_loaders.display()
+            );
+            return;
+        }
+    };
+    if host_sos.is_empty() {
+        eprintln!("build-alpine-xfce: warning: no host gdk-pixbuf loader modules found");
+        return;
+    }
+    match Command::new(&tool).args(&host_sos).output() {
+        Ok(out) if out.status.success() => {
+            let dump = String::from_utf8_lossy(&out.stdout);
+            let rewritten = rewrite_loaders_cache(&dump, &staged_loaders);
+            if rewritten.trim().is_empty() {
+                eprintln!(
+                    "build-alpine-xfce: warning: rewritten loaders.cache is empty; \
+                     guest will build it at runtime"
+                );
+            } else if let Err(e) = fs::write(&cache_path, rewritten) {
+                eprintln!(
+                    "build-alpine-xfce: warning: failed to write {cache_path}: {e}; \
+                     guest will build it at runtime"
+                );
+            } else {
+                println!("build-alpine-xfce: pre-baked {cache_path}");
+            }
+        }
+        Ok(out) => {
+            eprintln!(
+                "build-alpine-xfce: warning: gdk-pixbuf-query-loaders failed ({})",
+                out.status
+            );
+        }
+        Err(e) => {
+            eprintln!("build-alpine-xfce: warning: cannot run gdk-pixbuf-query-loaders: {e}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1894,6 +2088,32 @@ mod tests {
         assert_eq!(XFCE_ROOTFS_OUT, "target/alpine-xfce/xfce-rootfs.ext4");
         assert_eq!(XFCE_SKEL_DIR, "/etc/hvos/hvos-xfce-skel");
         assert!((512..=1024).contains(&XFCE_ROOTFS_MIB));
+    }
+
+    #[test]
+    fn loaders_cache_rewrites_to_staged_paths_by_loader_name() {
+        let dump = "# header\n\
+\"/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-svg.so\"\n\
+\"svg\" 8 \"gdk-pixbuf\" \"Scalable Vector Graphics\" \"LGPL\"\n\
+\"image/svg+xml\" \"\"\n\
+\"svg\" \"\"\n\
+\"<svg\" \"\" 100\n\
+\n\
+\"/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-missing.so\"\n\
+\"missing\" 4 \"gdk-pixbuf\" \"Missing\" \"LGPL\"\n\
+\"image/x-missing\" \"\"\n\
+\"missing\" \"\"\n\
+\"MISS\" \"\" 100\n";
+        let staged = vec![
+            "libpixbufloader_svg.so".to_string(),
+            "libpixbufloader-png.so".to_string(),
+        ];
+        let out = rewrite_loaders_cache(dump, &staged);
+        assert!(out.contains("# header"));
+        assert!(out.contains("\"/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader_svg.so\""));
+        assert!(out.contains("\"svg\" 8 \"gdk-pixbuf\""));
+        assert!(!out.contains("libpixbufloader-svg.so"));
+        assert!(!out.contains("libpixbufloader-missing.so"));
     }
 
     #[test]

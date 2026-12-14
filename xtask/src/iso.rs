@@ -2231,17 +2231,22 @@ case " $(cat /proc/cmdline) " in
     export XDG_SESSION_TYPE=x11
     export GTK_THEME=adw-gtk3-dark
     mkdir -p /run/dbus 2>/dev/null || true
-    # `apk add --no-scripts` skips the post-install cache builders; compile them into tmpfs
-    # (`/var` is writable) and point GLib/GDK at the results. The icon/mime caches themselves
-    # are pre-built into `xfce-rootfs.ext4` by `build-alpine-xfce`.
-    mkdir -p /var/lib/hvos-gschemas /var/lib/hvos-pixbuf 2>/dev/null || true
-    if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ]; then
-      glib-compile-schemas --targetdir=/var/lib/hvos-gschemas /usr/share/glib-2.0/schemas >/var/log/gschemas.log 2>&1 || true
-      export GSETTINGS_SCHEMA_DIR=/var/lib/hvos-gschemas
+    # `apk add --no-scripts` skips the post-install cache builders. `build-alpine-xfce`
+    # pre-bakes `gschemas.compiled` and `loaders.cache` into the template's `/usr`; only rebuild
+    # them into tmpfs (`/var` is writable) when a rootfs predates those pre-baked files.
+    if [ ! -s /usr/share/glib-2.0/schemas/gschemas.compiled ]; then
+      mkdir -p /var/lib/hvos-gschemas 2>/dev/null || true
+      if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ]; then
+        glib-compile-schemas --targetdir=/var/lib/hvos-gschemas /usr/share/glib-2.0/schemas >/var/log/gschemas.log 2>&1 || true
+        export GSETTINGS_SCHEMA_DIR=/var/lib/hvos-gschemas
+      fi
     fi
-    if [ -x /usr/bin/gdk-pixbuf-query-loaders ] && [ -d /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders ]; then
-      if gdk-pixbuf-query-loaders /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so >/var/lib/hvos-pixbuf/loaders.cache 2>/dev/null; then
-        export GDK_PIXBUF_MODULE_FILE=/var/lib/hvos-pixbuf/loaders.cache
+    if [ ! -s /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache ]; then
+      mkdir -p /var/lib/hvos-pixbuf 2>/dev/null || true
+      if [ -x /usr/bin/gdk-pixbuf-query-loaders ] && [ -d /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders ]; then
+        if gdk-pixbuf-query-loaders /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so >/var/lib/hvos-pixbuf/loaders.cache 2>/dev/null; then
+          export GDK_PIXBUF_MODULE_FILE=/var/lib/hvos-pixbuf/loaders.cache
+        fi
       fi
     fi
     [ -s /var/lib/dbus/machine-id ] || dbus-uuidgen >/var/lib/dbus/machine-id 2>/dev/null

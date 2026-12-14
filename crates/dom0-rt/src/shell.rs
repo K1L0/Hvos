@@ -2078,12 +2078,12 @@ const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "vm-xfce-desktop",
         usage: "vm-xfce-desktop [--ticks N]",
-        help: "card 42.2 full XFCE4 + Firefox ESR desktop: launcher Tab 1 [GUI] alpine-xfce (512 MiB, 2 vCPUs, SND_ATTACH, xfce-rootfs.ext4, hvos_gui=xfce) plus Tab 2 [WORK], with Ctrl+Shift+Q detach (vm-attach resumes), Ctrl+Shift+E / vm-session-stop teardown, and --ticks N bounding a scripted run",
+        help: "card 42.2 full XFCE4 + Firefox ESR desktop: launcher Tab 1 [GUI] alpine-xfce (1024 MiB, 2 vCPUs, SND_ATTACH, xfce-rootfs.ext4, hvos_gui=xfce) plus Tab 2 [WORK], with Ctrl+Shift+Q detach (vm-attach resumes), Ctrl+Shift+E / vm-session-stop teardown, and --ticks N bounding a scripted run",
     },
     CmdSpec {
         name: "xfce-desktop-test",
         usage: "xfce-desktop-test",
-        help: "card 42.2 end-to-end: boot [GUI] (512 MiB, 2 vCPUs, xfce-rootfs.ext4 + SND_ATTACH) with hvos_gui=xfce -> guest verifies Xorg :0 + xfce4-session + xfce4-panel + xfwm4 + firefox-esr (HVOS_REAL_XFCE_SESSION_OK) and paints non-zero scanout frames -> teardown with mem: free= before == after (HVOS_XFCE_DESKTOP_OK)",
+        help: "card 42.2 end-to-end: boot [GUI] (1024 MiB, 2 vCPUs, xfce-rootfs.ext4 + SND_ATTACH) with hvos_gui=xfce -> guest verifies Xorg :0 + xfce4-session + xfce4-panel + xfwm4 + firefox-esr (HVOS_REAL_XFCE_SESSION_OK) and paints non-zero scanout frames -> teardown with mem: free= before == after (HVOS_XFCE_DESKTOP_OK)",
     },
     CmdSpec {
         name: "gpu-dirty-rect-test",
@@ -9037,7 +9037,7 @@ impl Dom0Backend {
 
     /// Shared launcher for the detachable desktop session (card 42.0 / 42.2). `xfce` boots Tab 1
     /// `[GUI]` with the full XFCE4 + Firefox ESR template (`hvos_gui=xfce`, `xfce-rootfs.ext4`,
-    /// `512 MiB`, 2 vCPUs, `SND_ATTACH`) plus a persistent networked Tab 2 `[WORK]`; otherwise the
+    /// `1024 MiB`, 2 vCPUs, `SND_ATTACH`) plus a persistent networked Tab 2 `[WORK]`; otherwise the
     /// fast `hvos_gui=openbox` `[GUI]` + air-gapped `[VAULT]` pair.
     fn desktop_session_launch_kind(
         lay: DeskLayout,
@@ -9049,7 +9049,7 @@ impl Dom0Backend {
         let _ = match (xfce, lay.font2) {
             (true, _) => writeln!(
                 out,
-                "{tag}: starting Tab 1 [GUI] XFCE4 (512 MiB, 2 vCPUs) + Tab 2 [WORK] (256 MiB)..."
+                "{tag}: starting Tab 1 [GUI] XFCE4 (1024 MiB, 2 vCPUs) + Tab 2 [WORK] (256 MiB)..."
             ),
             (false, true) => writeln!(
                 out,
@@ -9090,8 +9090,15 @@ impl Dom0Backend {
             (LINUX_CMDLINE_GUI_OPENBOX_LIVE, TrustZone::Vault)
         };
         let built = (|| -> Result<(i64, i64), CmdError> {
-            let (_i1, d1, _p1) =
-                sess.tab_open_custom(TrustZone::GuiWork, true, Some(tab1_cmd), tab_mode)?;
+            let gui_ram_mib = if xfce { Some(1024) } else { None };
+            let (_i1, d1, _p1) = sess.tab_open_custom_budget(
+                TrustZone::GuiWork,
+                true,
+                Some(tab1_cmd),
+                tab_mode,
+                gui_ram_mib,
+                None,
+            )?;
             let (_i2, d2, _p2) =
                 sess.tab_open_custom(tab2_zone, true, Some(cmd_vault), tab_mode)?;
             let _ = sess.tm.select_tab(1);
@@ -9380,7 +9387,7 @@ impl Dom0Backend {
 
     /// `dom0> vm-xfce-desktop [--ticks N]` (card 42.2): the full XFCE4 + Firefox ESR desktop.
     /// Boots Tab 1 `[GUI]` from the `alpine-xfce` template (`hvos_gui=xfce`, `xfce-rootfs.ext4`,
-    /// `512 MiB`, 2 vCPUs, `SND_ATTACH`) plus Tab 2 `[WORK]`, then enters the detachable
+    /// `1024 MiB`, 2 vCPUs, `SND_ATTACH`) plus Tab 2 `[WORK]`, then enters the detachable
     /// compositor: `Ctrl+Shift+Q` detaches (`dom0> vm-attach` resumes), `Ctrl+Shift+E` tears the
     /// session down, and `--ticks N` bounds a scripted run before detaching again.
     fn vm_xfce_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
@@ -9423,7 +9430,7 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `dom0> xfce-desktop-test` (card 42.2): boots Tab 1 `[GUI]` (`512 MiB`, 2 vCPUs,
+    /// `dom0> xfce-desktop-test` (card 42.2): boots Tab 1 `[GUI]` (`1024 MiB`, 2 vCPUs,
     /// `xfce-rootfs.ext4` read-only + `SND_ATTACH`) with `hvos_gui=xfce`, waits for the guest to
     /// verify Xorg `:0` + `xfce4-session` + `xfce4-panel` + `xfwm4` + `firefox-esr` and print
     /// `HVOS_REAL_XFCE_SESSION_OK`, asserts non-zero scanout frames reached `virtio-gpu`, tears
@@ -9446,11 +9453,13 @@ impl Dom0Backend {
         let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         let res = (|| -> Result<(u32, u32, u32, u64), CmdError> {
             let (_, _, tw, th) = sess.tm.tabbed_rect();
-            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+            let (_i1, d_gui, _p1) = sess.tab_open_custom_budget(
                 TrustZone::GuiWork,
                 false,
                 Some(LINUX_CMDLINE_XFCE_DESKTOP),
                 Some((tw, th)),
+                Some(1024),
+                None,
             )?;
             let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
             if sectors <= 0 {
@@ -9514,7 +9523,7 @@ impl Dom0Backend {
         }
         let _ = writeln!(
             out,
-            "HVOS_XFCE_DESKTOP_OK gui=d{d_gui} ram=512MiB vcpus=2 mode={tw}x{th} px={px} \
+            "HVOS_XFCE_DESKTOP_OK gui=d{d_gui} ram=1024MiB vcpus=2 mode={tw}x{th} px={px} \
              xfce=1 panel=1 firefox=1 free={free_before}"
         );
         Ok(())
