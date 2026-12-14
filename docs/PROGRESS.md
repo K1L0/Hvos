@@ -361,3 +361,39 @@ Upgrade `hvpkg` from small fixed-size test fixtures (`v3.0.0`) into an end-to-en
     - Single-session KVM integration gate (`scripts/gate-40.3.sh`) exercising `hvpkg-pack-test` -> `hvpkg-real-app-test` -> `hvpkg-catalog-test` with `mem: free=` before == after and zero `TRACE_FAULT`.
     - Full regression pass across `gate-40.0`..`40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, `cargo test` suites, `cargo fmt --all --check`, and `bash scripts/guard.sh --clean`.
     - Documentation synced, `handoff-baseline` refreshed, and annotated tag `v3.1.0` created on a clean working tree.
+
+## Batch 41 — TemplateVM Copy-on-Write Overlays & Persistent `/home` AppVMs (`v3.2.0`)
+
+### Goal & Architecture
+Separate immutable OS templates from mutable per-VM user state (Qubes OS `TemplateVM` / `AppVM` model) so multiple `[WORK]` and `[DISP]` desktops share one read-only rootfs while keeping persistent `/home` data isolated by trust zone:
+1. **Template & Zone Overlay ABI (`Hc::DomTemplateOp = 51`):** Tracks template lineage (`template_id`), overlay mode (`TEMPLATE_COW_PERSIST` for `[WORK]`/`[VAULT]`, `TEMPLATE_COW_VOLATILE` for `[DISP]`), and per-zone block slice bounds in the hypervisor (`TRACE_TEMPLATE = 12`).
+2. **Guest `overlayfs` + Per-Zone `/home` Mounting (`/sbin/init`):** Mounts the shared `gui-rootfs` as the read-only `lowerdir`, binds a zone-scoped CoW `upperdir`/`workdir` (backed by a dedicated `persist0` slice for `[WORK]` or `tmpfs` for `[DISP]`), and mounts an isolated `/home` partition per persistent zone.
+3. **`dom0> vm-template` Manager:** Lists templates and child AppVMs (`vm-template list`), spawns a fresh AppVM bound to a template (`vm-template clone`), and resets a domain's CoW root overlay without touching `/home` (`vm-template reset-cow`).
+4. **End-to-End Integration & Release (`v3.2.0`):** Single-session KVM integration gate (`gate-41.3.sh`), full regression suite, `docs/BOOK.md` Chapter 27, and annotated tag `v3.2.0`.
+
+### Cards
+- [ ] `41.0` — **Template & CoW Overlay Hypercall ABI (`Hc::DomTemplateOp = 51`, `TRACE_TEMPLATE = 12`) (`template-abi-test`)**
+  - **Scope:** `crates/hv-abi/src/lib.rs` (`Hc::DomTemplateOp = 51`, `TemplateOp` enum `Bind/Query/ResetCow/Stats`, `TemplateMode` `ReadOnlyBase/CowPersist/CowVolatile`, `TemplateInfo`, `TRACE_TEMPLATE = 12`), `crates/kernel/src/template.rs` (new per-domain template & CoW slice registry, cross-zone slice collision guard), `crates/kernel/src/hypercall.rs`, `crates/dom0-rt/src/shell.rs` (`template-abi-test`), `scripts/gate-41.0.sh`.
+  - **Deliverables:**
+    - Kernel enforces that no two active domains bind the same persistent CoW LBA slice (`-EBUSY`), `[DISP]` domains only bind `CowVolatile` (`-EPERM` on persistent slice), and `DomDestroy` cleanly releases template bindings.
+    - `dom0> template-abi-test` + `scripts/gate-41.0.sh` verifying `Bind`, `Query`, duplicate-slice rejection (`-EBUSY`), `[DISP]` persist rejection (`-EPERM`), `ResetCow`, and cleanup (`HVOS_TEMPLATE_ABI_OK`, `mem: free=` before == after, zero `TRACE_FAULT`).
+
+- [ ] `41.1` — **Guest `overlayfs` Root + Per-Zone Persistent `/home` Mounts (`vm-cow-overlay-test`)**
+  - **Scope:** `xtask/src/iso.rs` & `alpine_gui.rs` (add `overlayfs` mount stage in guest `/init` when `hvos_cow=persist|volatile` is passed, formatting/mounting dedicated `persist0` zone partitions for `[WORK]` `/home` + `upperdir` while `[DISP]` uses `tmpfs` `upperdir`), `crates/dom0-rt/src/shell.rs` (`vm-cow-overlay-test`), `scripts/gate-41.1.sh`.
+  - **Deliverables:**
+    - Files written to `/home` inside `[WORK]` persist across domain destroy + respawn, whereas rootfs modifications inside `[DISP]` vanish completely on `Ctrl+W` / destroy without altering the underlying `gui-rootfs`.
+    - `dom0> vm-cow-overlay-test` + `scripts/gate-41.1.sh` verifying `[WORK]` `/home` persistence across reboot, `[DISP]` volatile isolation, and `HVOS_COW_OVERLAY_OK` (`mem: free=` before == after, zero `TRACE_FAULT`).
+
+- [ ] `41.2` — **`dom0> vm-template` CLI (`list`, `clone`, `reset-cow`) & Template Upgrade Inheritance (`vm-template-test`)**
+  - **Scope:** `crates/dom0-rt/src/shell.rs` (`vm-template list`, `vm-template clone <template> <work|disp>`, `vm-template reset-cow <dom_id>`, `vm-template-test`), `scripts/gate-41.2.sh`.
+  - **Deliverables:**
+    - `vm-template list` displays registered templates, active child AppVMs, CoW mode, and dirty/used slice state.
+    - `vm-template reset-cow <dom_id>` wipes a `[WORK]` AppVM's CoW root delta while preserving `/home` intact.
+    - `dom0> vm-template-test` + `scripts/gate-41.2.sh` verifying clone, root delta reset with `/home` preserved, and `HVOS_VM_TEMPLATE_OK` (`mem: free=` before == after, zero `TRACE_FAULT`).
+
+- [ ] `41.3` — **Batch 41 End-to-End Integration (`gate-41.3.sh`), Full Regression & `v3.2.0` Release**
+  - **Scope:** `scripts/gate-41.3.sh`, `docs/BOOK.md` (Chapter 27), `docs/ABI.md`, `docs/USAGE.md`, `docs/DECISIONS.md`, `docs/RUN_LOG.md`, `docs/PROGRESS.md`, annotated tag `v3.2.0`.
+  - **Deliverables:**
+    - Single-session KVM integration gate (`scripts/gate-41.3.sh`) exercising `template-abi-test` -> `vm-cow-overlay-test` -> `vm-template-test` with `mem: free=` before == after and zero `TRACE_FAULT`.
+    - Full regression pass across `gate-41.0`..`41.3`, `gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, `cargo test` suites, `cargo fmt --all --check`, and `bash scripts/guard.sh --clean`.
+    - Documentation synced, `handoff-baseline` refreshed, and annotated tag `v3.2.0` created on a clean working tree.
