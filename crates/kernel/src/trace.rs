@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use hv_abi::{
     TRACE_FAULT, TRACE_GPU_BLIT, TRACE_HYPERCALL, TRACE_IRQ_INJECT, TRACE_PKG, TRACE_SNAPSHOT,
-    TRACE_SND_PUMP, TRACE_VIRTIO_SND_TX, TRACE_VMEXIT, TraceEvent,
+    TRACE_SND_PUMP, TRACE_TEMPLATE, TRACE_VIRTIO_SND_TX, TRACE_VMEXIT, TraceEvent,
 };
 
 /// Maximum number of CPUs supported by the flight recorder.
@@ -187,6 +187,13 @@ pub fn record_snapshot(dom_id: u16, vcpu_id: u8, op: u16, target_dom: u32, resul
 #[inline]
 pub fn record_pkg(dom_id: u16, vcpu_id: u8, op: u16, owner_dom: u32, result: u32) {
     record(dom_id, vcpu_id, TRACE_PKG, op, owner_dom, result);
+}
+
+/// Record a TemplateVM / CoW overlay operation (`TRACE_TEMPLATE`, card 41.0): `TemplateOp` in
+/// `flags`, target `dom_id` in `arg0`, encoded result in `arg1`.
+#[inline]
+pub fn record_template(dom_id: u16, vcpu_id: u8, op: u16, target_dom: u32, result: u32) {
+    record(dom_id, vcpu_id, TRACE_TEMPLATE, op, target_dom, result);
 }
 
 /// Dump the last `count` entries from all active CPU ring buffers to the serial console.

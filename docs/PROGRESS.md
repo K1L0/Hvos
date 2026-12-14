@@ -372,7 +372,8 @@ Separate immutable OS templates from mutable per-VM user state (Qubes OS `Templa
 4. **End-to-End Integration & Release (`v3.2.0`):** Single-session KVM integration gate (`gate-41.3.sh`), full regression suite, `docs/BOOK.md` Chapter 27, and annotated tag `v3.2.0`.
 
 ### Cards
-- [ ] `41.0` — **Template & CoW Overlay Hypercall ABI (`Hc::DomTemplateOp = 51`, `TRACE_TEMPLATE = 12`) (`template-abi-test`)**
+- [x] `41.0` — **Template & CoW Overlay Hypercall ABI (`Hc::DomTemplateOp = 51`, `TRACE_TEMPLATE = 12`) (`template-abi-test`)**
+  - **Status:** done — `bash scripts/gate-41.0.sh` PASS (KVM q35 -smp 4): `HVOS_TEMPLATE_ABI_OK work=d2 disp=d4 bind=ok query=ok dup=-EBUSY disp_persist=-EPERM volatile=ok volatile_lba=-EINVAL reset=2 unbind=ok teardown=0 free=106782->106782`, zero `TRACE_FAULT`.
   - **Scope:** `crates/hv-abi/src/lib.rs` (`Hc::DomTemplateOp = 51`, `TemplateOp` enum `Bind/Query/ResetCow/Stats`, `TemplateMode` `ReadOnlyBase/CowPersist/CowVolatile`, `TemplateInfo`, `TRACE_TEMPLATE = 12`), `crates/kernel/src/template.rs` (new per-domain template & CoW slice registry, cross-zone slice collision guard), `crates/kernel/src/hypercall.rs`, `crates/dom0-rt/src/shell.rs` (`template-abi-test`), `scripts/gate-41.0.sh`.
   - **Deliverables:**
     - Kernel enforces that no two active domains bind the same persistent CoW LBA slice (`-EBUSY`), `[DISP]` domains only bind `CowVolatile` (`-EPERM` on persistent slice), and `DomDestroy` cleanly releases template bindings.

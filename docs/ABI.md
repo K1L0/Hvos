@@ -46,6 +46,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 48 | DomFileDiodeOp |
 | 49 | DomSnapshotOp |
 | 50 | DomPkgOp |
+| 51 | DomTemplateOp |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -67,6 +68,7 @@ Offsets below are bytes; buffers in calls are guest-physical addresses, never ho
 | PkgHeader | 104 | magic 0:[u8;8], version 8:u32, flags 12:u32, allowed_zones_mask 16:u32, payload_len 20:u32, name 24:[u8;32], pkg_version 56:[u8;16], sha256 72:[u8;32] |
 | PkgInfo | 96 | name 0:[u8;32], pkg_version 32:[u8;16], allowed_zones_mask 48:u32, payload_len 52:u32, sha256 56:[u8;32], owner_dom 88:u32, verify_count 92:u32 |
 | PkgAudit | 32 | registered 0:u32, verified 4:u32, rejected 8:u32, removed 12:u32, total_bytes 16:u64, deny_count 24:u32, _pad 28:u32 |
+| TemplateInfo | 80 | template_id 0:u32, mode 4:u32, cow_start_lba 8:u64, cow_sectors 16:u64, home_start_lba 24:u64, home_sectors 32:u64, cow_generations 40:u64, name 48:[u8;32] |
 
 ImageKind (u32): Elf64=0, Flat=1. DomState (u32): Created=0, Running=1, Paused=2, Dying=3.
 Padding must be initialized before copying a structure to a guest.
@@ -300,6 +302,9 @@ arg1: u32          // second argument
 | 7 | `TRACE_FAULT` | `flags=vector`, `arg0=error_code`, `arg1=rip` |
 | 8 | `TRACE_CLIPBOARD` | Card 37.0: `op` in `flags`, `src_dom_id` in `arg0`, `dst_dom_id \| (result << 16)` in `arg1` |
 | 9 | `TRACE_DIODE` | Card 37.2: `op` in `flags`, `src_dom_id` in `arg0`, `dst_dom_id \| (result << 16)` in `arg1` (mirrors `TRACE_CLIPBOARD`) |
+| 10 | `TRACE_SNAPSHOT` | Card 38.0: `SnapshotOp` in `flags`, target `dom_id` in `arg0`, encoded result in `arg1` |
+| 11 | `TRACE_PKG` | Card 39.0: `PkgOp` in `flags`, owner `dom_id` in `arg0`, encoded result in `arg1` |
+| 12 | `TRACE_TEMPLATE` | Card 41.0: `TemplateOp` in `flags`, target `dom_id` in `arg0`, encoded result in `arg1` |
 
 **`Hc::DomSetFocus = 34` trace sub-ops (dom0-only, card 36.0):**
 - `FOCUS_TRACE_DUMP = 14`: `rdi = count` (entries per CPU to dump; `0` = stats headers only). Dumps last `count` entries per active CPU to host serial console. Returns number of CPUs dumped.
@@ -688,3 +693,43 @@ No new hypercall numbers or struct layouts (the `PKG_FMT_*`/`PKG_FLAG_RUN_HOOK` 
   small `40_000..40_008` cache. `hvpkg-catalog-test` (and `scripts/gate-40.2.sh`) deliver the cached
   `htop` bundle to a `[WORK]` Alpine guest via `hvpkg_real_deliver` and verify `/usr/local/bin/htop`
   runs (`HVOS_HVPKG_CATALOG_OK`, zero leaked frames, zero `TRACE_FAULT`).
+
+## Batch 41 (card 41.0): TemplateVM & copy-on-write overlay ABI
+
+`Hc::DomTemplateOp = 51` binds an immutable OS template plus writable CoW/`/home` `persist0` block
+slices to an AppVM. Register convention (mirrors `Hc::DomPkgOp`):
+
+| Register | Meaning |
+|---|---|
+| `rdi` | `TemplateOp`: `Bind=0`, `Query=1`, `ResetCow=2`, `Unbind=3`, `Stats=4` |
+| `rsi` | target domain id (`0` = the caller) |
+| `rdx` | GPA of a `TemplateInfo` (`Bind` input / `Query` output) |
+| `r9`  | trust zone of the target domain (low byte; a `TrustZone` *value* 0=WORK/1=VAULT/2=DISP/3=DEV, never a `PKG_ZONE_*` bit) |
+
+Results: `Bind`/`Unbind` -> `0`, `Query` -> `80` (bytes of `TemplateInfo`), `ResetCow` -> the new
+`cow_generations`, `Stats` -> the active binding count. Unknown op -> `Inval`.
+
+`TemplateMode` (`TemplateInfo.mode`): `ReadOnlyBase=0` (immutable template rootfs, all LBA fields
+must be zero), `CowPersist=1` (`[WORK]`/`[VAULT]` only; non-zero, disjoint CoW + `/home` slices),
+`CowVolatile=2` (`[DISP]` only; every LBA field must be zero).
+
+Kernel policy (`crates/kernel/src/template.rs`, enforced before any state change):
+- Caller must be `dom0` or hold `CAP_DOM_MANAGE` (`1 << 7`, outside `CAP_ALL`) -> else `Perm`
+  (audited via the existing deny ring).
+- `CowPersist` outside `WORK`/`VAULT` -> `Perm`; zero or overflowing slice lengths, self-overlapping
+  CoW/`/home` slices, or persistent LBAs on `CowVolatile`/`ReadOnlyBase` -> `Inval`.
+- A persistent slice overlapping a *different* live domain's CoW or `/home` slice -> `Busy`; a full
+  table (16 entries) -> `NoMem`; unknown target domain on `Bind` -> `NoEnt`.
+- `ResetCow` requires a CoW binding (`Inval` for `ReadOnlyBase`/unbound) and bumps `cow_generations`
+  by one; `/home` is never touched by this call (the delete of the upperdir delta is card 41.1/41.2).
+- `unbind`/`Query` -> `NoEnt` when nothing is bound. `DomDestroy` drops the target's binding
+  automatically (`template::cleanup_domain`), so slot and frame accounting return to baseline.
+
+Persistent CoW/`/home` slices live at `persist0` LBAs `>= 43000` — clear of the `HVOSNAPST01`
+snapshot store (`0..39999`), the small `PKGCACHE` (`40_000..40_008`) and the extended
+`PKGCACHE` (`40_100..42_148`). The card-41.0 test uses `43000..45048` (CoW) and `45048..49144`
+(`/home`).
+
+Every call emits `TRACE_TEMPLATE = 12` (`TemplateOp` in `flags`, target `dom_id` in `arg0`, encoded
+result in `arg1`). `dom0> template-abi-test` + `scripts/gate-41.0.sh` exercise the whole path
+(`HVOS_TEMPLATE_ABI_OK`, `mem: free=` before == after, zero `TRACE_FAULT`).

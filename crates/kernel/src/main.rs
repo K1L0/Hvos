@@ -72,6 +72,8 @@ mod smp;
 #[cfg(not(test))]
 mod snapshot;
 #[cfg(not(test))]
+mod template;
+#[cfg(not(test))]
 mod trace;
 #[cfg(not(test))]
 mod uart16550;

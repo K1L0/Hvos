@@ -53,6 +53,7 @@ pub enum Hc {
     DomFileDiodeOp = 48,
     DomSnapshotOp = 49,
     DomPkgOp = 50,
+    DomTemplateOp = 51,
 }
 
 impl Hc {
@@ -97,6 +98,7 @@ impl Hc {
             48 => Self::DomFileDiodeOp,
             49 => Self::DomSnapshotOp,
             50 => Self::DomPkgOp,
+            51 => Self::DomTemplateOp,
             _ => return None,
         })
     }
@@ -680,6 +682,102 @@ pub struct PkgAudit {
     pub _pad: u32,
 }
 
+/// Sub-operations for `Hc::DomTemplateOp` (card 41.0): TemplateVM & copy-on-write overlay slices.
+///
+/// `dom0` binds an immutable OS template + writable CoW/`/home` block slices to an AppVM, queries
+/// the binding, resets a domain's CoW root delta (without touching `/home`) and unbinds it. The
+/// kernel rejects overlapping persistent slices across live domains, so two AppVMs can never share
+/// the same writable `persist0` extent.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateOp {
+    /// Bind a template lineage + CoW/`/home` slice bounds to a domain (idempotent re-bind).
+    Bind = 0,
+    /// Read back the domain's `TemplateInfo` (`-ENOENT` when no template is bound).
+    Query = 1,
+    /// Discard the CoW root delta: bump `cow_generations` and keep `/home` intact.
+    ResetCow = 2,
+    /// Drop the domain's template binding.
+    Unbind = 3,
+    /// Active template binding count.
+    Stats = 4,
+}
+
+impl TemplateOp {
+    pub fn from_u64(v: u64) -> Option<Self> {
+        Some(match v {
+            0 => Self::Bind,
+            1 => Self::Query,
+            2 => Self::ResetCow,
+            3 => Self::Unbind,
+            4 => Self::Stats,
+            _ => return None,
+        })
+    }
+}
+
+/// `Hc::DomTemplateOp` `TemplateOp` opcode aliases.
+pub const TEMPLATE_BIND: u64 = TemplateOp::Bind as u64;
+pub const TEMPLATE_QUERY: u64 = TemplateOp::Query as u64;
+pub const TEMPLATE_RESET_COW: u64 = TemplateOp::ResetCow as u64;
+pub const TEMPLATE_UNBIND: u64 = TemplateOp::Unbind as u64;
+pub const TEMPLATE_STATS: u64 = TemplateOp::Stats as u64;
+
+/// Overlay mode of a template binding (`TemplateInfo.mode`, card 41.0).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateMode {
+    /// Immutable read-only template rootfs; no writable slice is attached.
+    ReadOnlyBase = 0,
+    /// Persistent CoW upperdir + `/home` slice (`[WORK]`/`[VAULT]`, `persist0` LBAs).
+    CowPersist = 1,
+    /// Volatile in-RAM CoW overlay (`[DISP]`); every LBA field must be zero.
+    CowVolatile = 2,
+}
+
+impl TemplateMode {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        Some(match v {
+            0 => Self::ReadOnlyBase,
+            1 => Self::CowPersist,
+            2 => Self::CowVolatile,
+            _ => return None,
+        })
+    }
+}
+
+/// Template binding snapshot (`80 bytes`, `#[repr(C)]`).
+///
+/// `Bind` reads one of these from guest memory; `Query` writes one back. `TemplateInfo` carries no
+/// trust zone — the caller passes `TrustZone` in `r9` (same convention as `Hc::DomPkgOp`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TemplateInfo {
+    /// Stable template lineage id (0 = no template).
+    pub template_id: u32,
+    /// Overlay mode (`TemplateMode` as `u32`).
+    pub mode: u32,
+    /// First `persist0` LBA of the CoW upperdir slice (`CowPersist` only).
+    pub cow_start_lba: u64,
+    /// Length of the CoW upperdir slice in 512-byte sectors (`CowPersist` only).
+    pub cow_sectors: u64,
+    /// First `persist0` LBA of the `/home` slice (`CowPersist` only).
+    pub home_start_lba: u64,
+    /// Length of the `/home` slice in 512-byte sectors (`CowPersist` only).
+    pub home_sectors: u64,
+    /// CoW root-delta generation (`ResetCow` increments it; `/home` is untouched).
+    pub cow_generations: u64,
+    /// Template name (NUL-padded).
+    pub name: [u8; 32],
+}
+
+impl TemplateInfo {
+    /// Decoded overlay mode; `None` for an unknown value.
+    pub fn mode(&self) -> Option<TemplateMode> {
+        TemplateMode::from_u32(self.mode)
+    }
+}
+
 #[repr(i64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Errno {
@@ -1094,6 +1192,8 @@ pub const TRACE_DIODE: u16 = 9;
 pub const TRACE_SNAPSHOT: u16 = 10;
 /// Trace event kind: `hvpkg` package registry operation (`TRACE_PKG = 11`, card 39.0).
 pub const TRACE_PKG: u16 = 11;
+/// Trace event kind: TemplateVM / CoW overlay operation (`TRACE_TEMPLATE = 12`, card 41.0).
+pub const TRACE_TEMPLATE: u16 = 12;
 
 /// Platform hardware discovery report returned by `FOCUS_HW_INFO` (64 bytes, `#[repr(C)]`, card 35.1).
 #[repr(C)]
@@ -1503,6 +1603,9 @@ pub const CAP_GRANT_OFFER: u64 = 1 << 5;
 /// Delegated host NIC driver capability (`Hc::HostNetIo`, card 29.0); excluded from `CAP_ALL`
 /// and granted explicitly by `dom0` to `sys-net`.
 pub const CAP_NET_DRV: u64 = 1 << 6;
+/// Template/CoW management capability (`Hc::DomTemplateOp`, card 41.0): a non-`dom0` domain
+/// holding it may bind/query/reset its own template slices. Excluded from `CAP_ALL`.
+pub const CAP_DOM_MANAGE: u64 = 1 << 7;
 pub const CAP_ALL: u64 = 0x3F;
 
 /// `Hc::DomSetCaps` (`rdi`) op: set domain `rsi`'s capability mask to `rdx & CAP_ALL`.
@@ -1706,7 +1809,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomFileDiodeOp as u64, 48);
         assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
         assert_eq!(Hc::DomSnapshotOp as u64, 49);
-        assert_eq!(Hc::from_u64(51), None);
+        assert_eq!(Hc::from_u64(52), None);
         assert_eq!(SND_ATTACH, 10);
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
@@ -1763,7 +1866,7 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(48), Some(Hc::DomFileDiodeOp));
         assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
         assert_eq!(Hc::DomSnapshotOp as u64, 49);
-        assert_eq!(Hc::from_u64(51), None);
+        assert_eq!(Hc::from_u64(52), None);
     }
 
     #[test]
@@ -2092,6 +2195,79 @@ mod linux_abi_tests {
         assert_eq!(hdr.pkg_format(), 0xB);
         assert!(!hdr.has_run_hook());
         assert_eq!(hdr.flags & PKG_FMT_MASK, 0xB);
+    }
+
+    #[test]
+    fn template_op_numbers() {
+        assert_eq!(TemplateOp::from_u64(0), Some(TemplateOp::Bind));
+        assert_eq!(TemplateOp::from_u64(1), Some(TemplateOp::Query));
+        assert_eq!(TemplateOp::from_u64(2), Some(TemplateOp::ResetCow));
+        assert_eq!(TemplateOp::from_u64(3), Some(TemplateOp::Unbind));
+        assert_eq!(TemplateOp::from_u64(4), Some(TemplateOp::Stats));
+        assert_eq!(TemplateOp::from_u64(5), None);
+        assert_eq!(TEMPLATE_BIND, 0);
+        assert_eq!(TEMPLATE_QUERY, 1);
+        assert_eq!(TEMPLATE_RESET_COW, 2);
+        assert_eq!(TEMPLATE_UNBIND, 3);
+        assert_eq!(TEMPLATE_STATS, 4);
+        assert_eq!(Hc::DomTemplateOp as u64, 51);
+        assert_eq!(Hc::from_u64(51), Some(Hc::DomTemplateOp));
+        assert_eq!(Hc::from_u64(52), None);
+        assert_eq!(TRACE_TEMPLATE, 12);
+        // A dedicated management capability that stays out of the default `CAP_ALL` mask.
+        assert_eq!(CAP_DOM_MANAGE, 1 << 7);
+        assert_eq!(CAP_ALL & CAP_DOM_MANAGE, 0);
+    }
+
+    #[test]
+    fn template_mode_numbers() {
+        assert_eq!(TemplateMode::ReadOnlyBase as u32, 0);
+        assert_eq!(TemplateMode::CowPersist as u32, 1);
+        assert_eq!(TemplateMode::CowVolatile as u32, 2);
+        assert_eq!(TemplateMode::from_u32(0), Some(TemplateMode::ReadOnlyBase));
+        assert_eq!(TemplateMode::from_u32(1), Some(TemplateMode::CowPersist));
+        assert_eq!(TemplateMode::from_u32(2), Some(TemplateMode::CowVolatile));
+        assert_eq!(TemplateMode::from_u32(3), None);
+    }
+
+    #[test]
+    fn template_info_layout_and_round_trip() {
+        // template_id(4) + mode(4) + 5 x u64 (40) + name(32) = 80 bytes, 8-aligned.
+        assert_eq!(core::mem::size_of::<TemplateInfo>(), 80);
+        assert_eq!(core::mem::align_of::<TemplateInfo>(), 8);
+
+        let mut name = [0u8; 32];
+        name[..10].copy_from_slice(b"gui-rootfs");
+        let info = TemplateInfo {
+            template_id: 7,
+            mode: TemplateMode::CowPersist as u32,
+            cow_start_lba: 43_000,
+            cow_sectors: 2_048,
+            home_start_lba: 45_048,
+            home_sectors: 4_096,
+            cow_generations: 3,
+            name,
+        };
+        assert_eq!(info.mode(), Some(TemplateMode::CowPersist));
+        // SAFETY: `TemplateInfo` is `#[repr(C)]` plain data with fully initialized fields.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&info as *const TemplateInfo).cast::<u8>(),
+                core::mem::size_of::<TemplateInfo>(),
+            )
+        };
+        // SAFETY: `bytes` is a valid, aligned, fully-initialized `TemplateInfo` image.
+        let round = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<TemplateInfo>()) };
+        assert_eq!(round, info);
+        assert_eq!(round.cow_start_lba, 43_000);
+        assert_eq!(round.cow_start_lba + round.cow_sectors, 45_048);
+        assert_eq!(round.home_start_lba + round.home_sectors, 49_144);
+        assert_eq!(&round.name[..10], b"gui-rootfs");
+
+        // An unknown mode value decodes to `None` rather than panicking.
+        let mut bad = info;
+        bad.mode = 9;
+        assert_eq!(bad.mode(), None);
     }
 }
 

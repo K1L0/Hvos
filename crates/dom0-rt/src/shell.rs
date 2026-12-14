@@ -174,6 +174,10 @@ const PKG_PAYLOAD_GPA: u64 = PKG_STAGING_GPA + 0x1000;
 /// Sits above the `PKG_STAGING_GPA` range and below the dom0 stack top, clear of `.bss`.
 const PKGCACHE_DIR_GPA: u64 = 0x01D0_0000;
 const PKGCACHE_BUF_GPA: u64 = 0x01D0_0800;
+/// Staging buffer for `Hc::DomTemplateOp` (card 41.0): one 80-byte `TemplateInfo` (`Bind` input,
+/// `Query` output). Sits above the `PKGCACHE_*` range (`0x01D0_0000..0x01D0_1000`) and below the
+/// `0x01FF_0000` stack top, clear of dom0's RW `.bss` (which ends ~`0x0188_5270`).
+const TEMPLATE_INFO_GPA: u64 = 0x01E0_0000;
 /// Snapshot-store superblock magic (`b"HVOSNAPST01"`, card 38.2).
 const SNAPSTORE_MAGIC: &[u8; 11] = b"HVOSNAPST01";
 /// Maximum number of persisted snapshots.
@@ -1908,6 +1912,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "pkg-abi-test",
         usage: "pkg-abi-test",
         help: "exercise the Hc::DomPkgOp ABI (HVPKG01 Register/Query/Verify/Audit/Remove on a flat domain, rejecting bad magic / tampered SHA-256 / disallowed trust zone) and verify zero leaked frames (HVOS_PKG_ABI_OK)",
+    },
+    CmdSpec {
+        name: "template-abi-test",
+        usage: "template-abi-test",
+        help: "exercise the Hc::DomTemplateOp ABI (Bind/Query/ResetCow/Unbind/Stats on [WORK] and [DISP] domains, rejecting a duplicate persistent CoW slice with -EBUSY and a persistent slice on [DISP] with -EPERM) and verify zero leaked frames (HVOS_TEMPLATE_ABI_OK)",
     },
     CmdSpec {
         name: "hvpkg",
@@ -13321,6 +13330,249 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `template-abi-test` (card 41.0): exercises the `Hc::DomTemplateOp` TemplateVM/CoW ABI.
+    ///
+    /// Spawns two `[WORK]` and one `[DISP]` flat domain, binds a persistent CoW overlay
+    /// (`persist0` LBAs `43000..45048` CoW + `45048..49144` `/home`) to the first `[WORK]` domain,
+    /// proves a duplicate persistent slice on the second `[WORK]` domain is `-EBUSY`, proves a
+    /// persistent slice on `[DISP]` is `-EPERM`, binds a volatile overlay on `[DISP]` (rejecting
+    /// persistent LBAs with `-EINVAL`), bumps the CoW generation with `ResetCow`, and proves
+    /// `DomDestroy` unbinds the template. Prints `HVOS_TEMPLATE_ABI_OK`.
+    fn template_abi_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+        let spawn = |name: &[u8; 16]| -> Result<u64, CmdError> {
+            let req = DomCreate {
+                abi: ABI_VERSION,
+                flags: 0,
+                mem_pages: CHILD_PAGES,
+                nr_vcpus: 1,
+                _pad: 0,
+                name: *name,
+            };
+            // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
+            unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+            let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+            if id < 0 {
+                Err(errmsg(id))
+            } else {
+                Ok(id as u64)
+            }
+        };
+        let mut name_work = [0u8; 16];
+        name_work[..8].copy_from_slice(b"tpl-work");
+        let mut name_work2 = [0u8; 16];
+        name_work2[..9].copy_from_slice(b"tpl-work2");
+        let mut name_disp = [0u8; 16];
+        name_disp[..8].copy_from_slice(b"tpl-disp");
+
+        let id_work = spawn(&name_work)?;
+        let id_work2 = match spawn(&name_work2) {
+            Ok(id) => id,
+            Err(e) => {
+                drop(hc(Hc::DomDestroy, id_work, 0));
+                return Err(e);
+            }
+        };
+        let id_disp = match spawn(&name_disp) {
+            Ok(id) => id,
+            Err(e) => {
+                drop(hc(Hc::DomDestroy, id_work, 0));
+                drop(hc(Hc::DomDestroy, id_work2, 0));
+                return Err(e);
+            }
+        };
+
+        let write_info = |info: &hv_abi::TemplateInfo| {
+            // SAFETY: TEMPLATE_INFO_GPA is identity-mapped dom0 RAM reserved for `TemplateInfo`.
+            unsafe {
+                core::ptr::write_volatile(TEMPLATE_INFO_GPA as *mut hv_abi::TemplateInfo, *info)
+            };
+        };
+        let read_info = || {
+            // SAFETY: TEMPLATE_INFO_GPA holds a `TemplateInfo` written by the Query hypercall.
+            unsafe { core::ptr::read_volatile(TEMPLATE_INFO_GPA as *const hv_abi::TemplateInfo) }
+        };
+        let tpl = |op: u64, target: u64, zone: u64| {
+            hc6(Hc::DomTemplateOp, op, target, TEMPLATE_INFO_GPA, 0, 0, zone)
+        };
+
+        let mut tname = [0u8; 32];
+        tname[..10].copy_from_slice(b"gui-rootfs");
+        let persist = hv_abi::TemplateInfo {
+            template_id: 1,
+            mode: hv_abi::TemplateMode::CowPersist as u32,
+            cow_start_lba: 43_000,
+            cow_sectors: 2_048,
+            home_start_lba: 45_048,
+            home_sectors: 4_096,
+            cow_generations: 0,
+            name: tname,
+        };
+        let volatile = hv_abi::TemplateInfo {
+            template_id: 1,
+            mode: hv_abi::TemplateMode::CowVolatile as u32,
+            ..Default::default()
+        };
+        // A volatile overlay must not carry persistent LBAs.
+        let mut bad_volatile = persist;
+        bad_volatile.mode = hv_abi::TemplateMode::CowVolatile as u32;
+
+        let zone_work = hv_abi::TrustZone::Work as u64;
+        let zone_disp = hv_abi::TrustZone::Disposable as u64;
+        let mut reset_gen = 0u64;
+
+        let res = (|| -> Result<(), CmdError> {
+            write_info(&persist);
+            let rc = tpl(hv_abi::TEMPLATE_BIND, id_work, zone_work);
+            if rc != 0 {
+                let _ = writeln!(out, "template-abi-test: Bind rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: Bind failed"));
+            }
+
+            let rc = tpl(hv_abi::TEMPLATE_QUERY, id_work, 0);
+            if rc as usize != core::mem::size_of::<hv_abi::TemplateInfo>() {
+                let _ = writeln!(out, "template-abi-test: Query rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: Query failed"));
+            }
+            let info = read_info();
+            if info.template_id != 1
+                || info.mode != hv_abi::TemplateMode::CowPersist as u32
+                || info.cow_start_lba != 43_000
+                || info.cow_sectors != 2_048
+                || info.home_start_lba != 45_048
+                || info.home_sectors != 4_096
+                || info.cow_generations != 0
+                || &info.name[..10] != b"gui-rootfs"
+            {
+                return Err(CmdError::Msg("template-abi-test: bad Query result"));
+            }
+
+            // A second [WORK] domain may not claim the same persistent slice.
+            write_info(&persist);
+            let rc = tpl(hv_abi::TEMPLATE_BIND, id_work2, zone_work);
+            if rc != hv_abi::Errno::Busy as i64 {
+                let _ = writeln!(out, "template-abi-test: duplicate slice rc={rc}");
+                return Err(CmdError::Msg(
+                    "template-abi-test: duplicate slice not -EBUSY",
+                ));
+            }
+
+            // A persistent CoW slice is meaningless for a [DISP] domain.
+            write_info(&persist);
+            let rc = tpl(hv_abi::TEMPLATE_BIND, id_disp, zone_disp);
+            if rc != hv_abi::Errno::Perm as i64 {
+                let _ = writeln!(out, "template-abi-test: disp persist rc={rc}");
+                return Err(CmdError::Msg(
+                    "template-abi-test: [DISP] persist not -EPERM",
+                ));
+            }
+
+            // Persistent LBAs on a volatile overlay are rejected.
+            write_info(&bad_volatile);
+            let rc = tpl(hv_abi::TEMPLATE_BIND, id_disp, zone_disp);
+            if rc != hv_abi::Errno::Inval as i64 {
+                let _ = writeln!(out, "template-abi-test: volatile+lba rc={rc}");
+                return Err(CmdError::Msg(
+                    "template-abi-test: volatile persistent LBAs not -EINVAL",
+                ));
+            }
+
+            // A zeroed volatile overlay is the [DISP] mode.
+            write_info(&volatile);
+            let rc = tpl(hv_abi::TEMPLATE_BIND, id_disp, zone_disp);
+            if rc != 0 {
+                let _ = writeln!(out, "template-abi-test: volatile rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: volatile Bind failed"));
+            }
+            let rc = tpl(hv_abi::TEMPLATE_QUERY, id_disp, 0);
+            if rc as usize != core::mem::size_of::<hv_abi::TemplateInfo>() {
+                let _ = writeln!(out, "template-abi-test: volatile Query rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: volatile Query failed"));
+            }
+            let info = read_info();
+            if info.mode != hv_abi::TemplateMode::CowVolatile as u32
+                || info.cow_start_lba != 0
+                || info.cow_sectors != 0
+                || info.home_sectors != 0
+                || info.cow_generations != 0
+            {
+                return Err(CmdError::Msg(
+                    "template-abi-test: bad volatile Query result",
+                ));
+            }
+
+            // ResetCow bumps the CoW root-delta generation (twice -> 2).
+            let rc = tpl(hv_abi::TEMPLATE_RESET_COW, id_work, 0);
+            if rc != 1 {
+                let _ = writeln!(out, "template-abi-test: ResetCow rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: ResetCow did not bump"));
+            }
+            let rc = tpl(hv_abi::TEMPLATE_RESET_COW, id_work, 0);
+            if rc != 2 {
+                let _ = writeln!(out, "template-abi-test: ResetCow#2 rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: ResetCow not monotonic"));
+            }
+            reset_gen = rc as u64;
+            let rc = tpl(hv_abi::TEMPLATE_QUERY, id_work, 0);
+            if rc as usize != core::mem::size_of::<hv_abi::TemplateInfo>()
+                || read_info().cow_generations != reset_gen
+            {
+                return Err(CmdError::Msg("template-abi-test: generation not persisted"));
+            }
+
+            // Two live bindings.
+            let rc = tpl(hv_abi::TEMPLATE_STATS, 0, 0);
+            if rc != 2 {
+                let _ = writeln!(out, "template-abi-test: Stats rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: Stats != 2"));
+            }
+
+            // Unbind drops only the [DISP] binding.
+            let rc = tpl(hv_abi::TEMPLATE_UNBIND, id_disp, 0);
+            if rc != 0 {
+                let _ = writeln!(out, "template-abi-test: Unbind rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: Unbind failed"));
+            }
+            let rc = tpl(hv_abi::TEMPLATE_QUERY, id_disp, 0);
+            if rc != hv_abi::Errno::NoEnt as i64 {
+                let _ = writeln!(out, "template-abi-test: query-after-unbind rc={rc}");
+                return Err(CmdError::Msg("template-abi-test: unbound still queryable"));
+            }
+            Ok(())
+        })();
+
+        // Tearing the domains down must drop their bindings automatically.
+        let destroy_work = hc(Hc::DomDestroy, id_work, 0);
+        let destroy_work2 = hc(Hc::DomDestroy, id_work2, 0);
+        let destroy_disp = hc(Hc::DomDestroy, id_disp, 0);
+        let teardown_ok = destroy_work == 0 && destroy_work2 == 0 && destroy_disp == 0;
+        let stats_after = tpl(hv_abi::TEMPLATE_STATS, 0, 0);
+        let free_after = sysinfo()?.pool_free_pages;
+        res?;
+        if !teardown_ok {
+            let _ = writeln!(
+                out,
+                "template-abi-test: destroy rc={destroy_work}/{destroy_work2}/{destroy_disp}"
+            );
+            return Err(CmdError::Msg("template-abi-test: DomDestroy failed"));
+        }
+        if stats_after != 0 {
+            return Err(CmdError::Msg(
+                "template-abi-test: bindings survived dom_destroy",
+            ));
+        }
+        if free_after != free_before {
+            return Err(CmdError::Msg("template-abi-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_TEMPLATE_ABI_OK work=d{id_work} disp=d{id_disp} bind=ok query=ok \
+             dup=-EBUSY disp_persist=-EPERM volatile=ok volatile_lba=-EINVAL reset={reset_gen} \
+             unbind=ok teardown={stats_after} free={free_before}->{free_after}",
+        );
+        Ok(())
+    }
+
     /// `vm-snapshot-test` (card 38.1): Kernel VM checkpoint capture & SHA-256 verified restore.
     /// Spawns a flat `snap` counter-loop domain, runs it briefly so its live counter/sentinel
     /// advance, quiesces it, captures a `HVSNAP01` snapshot, verifies the header + digest, destroys
@@ -19719,6 +19971,7 @@ impl Backend for Dom0Backend {
             "vm-audio-test" => self.vm_audio_test(out),
             "snapshot-abi-test" => self.snapshot_abi_test(out),
             "pkg-abi-test" => self.pkg_abi_test(out),
+            "template-abi-test" => self.template_abi_test(out),
             "hvpkg" => self.hvpkg_dispatch(args, out),
             "hvpkg-install-test" => self.hvpkg_install_test(out),
             "hvpkg-sandbox-test" => self.hvpkg_sandbox_test(out),

@@ -96,6 +96,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomFileDiodeOp) => dom_file_diode_op(hhdm, dom),
         Some(Hc::DomSnapshotOp) => dom_snapshot_op(hhdm, dom),
         Some(Hc::DomPkgOp) => dom_pkg_op(hhdm, dom),
+        Some(Hc::DomTemplateOp) => dom_template_op(hhdm, dom),
         Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
         Some(Hc::DomSetVcpus) => dom_set_vcpus(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
@@ -1720,7 +1721,7 @@ fn dom_set_caps(hhdm: u64, dom: &mut Domain) -> HvResult {
             if id == dom.id {
                 return Err(Errno::Inval);
             }
-            let mask = arg & (hv_abi::CAP_ALL | hv_abi::CAP_NET_DRV);
+            let mask = arg & (hv_abi::CAP_ALL | hv_abi::CAP_NET_DRV | hv_abi::CAP_DOM_MANAGE);
             let mut t = TABLE.lock();
             let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
             d.caps = mask;
@@ -1954,6 +1955,7 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
     crate::diode::cleanup_domain_diode(id);
     crate::snapshot::cleanup_dirty_domain(id);
     crate::pkg::cleanup_domain(id);
+    crate::template::cleanup_domain(id);
     let victim = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
@@ -2174,6 +2176,72 @@ fn dom_pkg_op(hhdm: u64, dom: &mut Domain) -> HvResult {
         dom.active_vcpu as u8,
         op as u16,
         owner,
+        hv_abi::encode(res) as u32,
+    );
+    res
+}
+
+/// `Hc::DomTemplateOp` (card 41.0): TemplateVM & copy-on-write overlay slice registry.
+///
+/// - `rdi` = `TemplateOp` (`Bind`/`Query`/`ResetCow`/`Unbind`/`Stats`)
+/// - `rsi` = target domain id (`0` = the caller)
+/// - `rdx` = GPA of a `TemplateInfo` (`Bind` input, `Query` output)
+/// - `r9`  = trust zone of the target domain (low byte; a `TrustZone` *value*, not a bit)
+///
+/// Allowed for `dom0` and for domains holding `CAP_DOM_MANAGE` (`-EPERM` otherwise, audited).
+/// Results: `Bind`/`Unbind` -> `0`, `Query` -> bytes written, `ResetCow` -> the new
+/// `cow_generations`, `Stats` -> the active binding count. Every call emits a `TRACE_TEMPLATE`
+/// event, and `DomDestroy` drops the target's binding via `template::cleanup_domain`.
+fn dom_template_op(hhdm: u64, dom: &mut Domain) -> HvResult {
+    if !dom.privileged && dom.caps & hv_abi::CAP_DOM_MANAGE == 0 {
+        audit_deny(dom.id, Hc::DomTemplateOp as u32, hv_abi::CAP_DOM_MANAGE);
+        return Err(Errno::Perm);
+    }
+    let op = dom.vcpu.regs.rdi;
+    let target = if dom.vcpu.regs.rsi == 0 {
+        dom.id
+    } else {
+        domid_arg(dom.vcpu.regs.rsi)?
+    };
+    let info_gpa = dom.vcpu.regs.rdx;
+    let zone = (dom.vcpu.regs.r9 & 0xff) as u8;
+
+    let res = (|| -> HvResult {
+        match hv_abi::TemplateOp::from_u64(op) {
+            Some(hv_abi::TemplateOp::Bind) => {
+                let info: hv_abi::TemplateInfo = read_struct(hhdm, dom, info_gpa)?;
+                if !TABLE.lock().doms.iter().any(|d| d.id == target) {
+                    return Err(Errno::NoEnt);
+                }
+                crate::template::bind(target, zone, &info)
+            }
+            Some(hv_abi::TemplateOp::Query) => {
+                let info = crate::template::query(target)?;
+                if info_gpa == 0 {
+                    return Err(Errno::Inval);
+                }
+                // SAFETY: `TemplateInfo` is `#[repr(C)]` plain data with no uninitialized padding.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&info as *const hv_abi::TemplateInfo).cast::<u8>(),
+                        core::mem::size_of::<hv_abi::TemplateInfo>(),
+                    )
+                };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, info_gpa, bytes)
+                    .map_err(|_| Errno::Fault)?;
+                Ok(core::mem::size_of::<hv_abi::TemplateInfo>() as u64)
+            }
+            Some(hv_abi::TemplateOp::ResetCow) => crate::template::reset_cow(target),
+            Some(hv_abi::TemplateOp::Unbind) => crate::template::unbind(target),
+            Some(hv_abi::TemplateOp::Stats) => Ok(crate::template::stats()),
+            None => Err(Errno::Inval),
+        }
+    })();
+    crate::trace::record_template(
+        dom.id as u16,
+        dom.active_vcpu as u8,
+        op as u16,
+        target,
         hv_abi::encode(res) as u32,
     );
     res
