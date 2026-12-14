@@ -112,6 +112,32 @@ const PERF_STATS_GPA: u64 = 0x0181_5000;
 /// Staging buffer for `Hc::DomSetFocus(FOCUS_DRAW_SPLASH)` (`SplashReq`, card 38.3). Free between
 /// `PERF_STATS_GPA` (0x0181_5000) and `HwInfo` (0x0181_6000).
 const SPLASH_GPA: u64 = 0x0181_5800;
+
+/// One visible tab's rendered `Booting [...]` splash: the exact request currently painted on the
+/// host framebuffer, so a compositor tick can tell "unchanged" from "needs a repaint".
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SplashKey {
+    dom: u32,
+    rect: (u32, u32, u32, u32),
+    label_len: u8,
+    halted: bool,
+}
+
+/// Per-tick boot-splash bookkeeping for the live compositor loops (card 38.3; live-desktop UX
+/// pass). A splash is painted once per `(pane, label, halted)` state, and the guest's first
+/// scanout clears it with exactly one full-surface blit — so idle ticks do no framebuffer work and
+/// the stale `Booting [DISP] desktop...` overlay can never survive the first flushed frame.
+struct SplashTracker {
+    drawn: [Option<SplashKey>; super::tabs::MAX_TABS],
+}
+
+impl SplashTracker {
+    const fn new() -> Self {
+        Self {
+            drawn: [None; super::tabs::MAX_TABS],
+        }
+    }
+}
 /// Staging buffers for the inter-VM file diode (`Hc::DomFileDiodeOp`, card 37.2): a 168-byte
 /// `DiodeStageReq` and a payload receive buffer (up to `DIODE_STAGING_MAX` = 256 KiB). Both sit
 /// above the documented `0x0181_6000` `HwInfo` staging page and far below the dom0 stack top
@@ -1912,6 +1938,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "hvpkg-catalog-test",
         usage: "hvpkg-catalog-test",
         help: "card 40.2 end-to-end daily-driver catalog + offline cache: hvpkg search discovers htop/curl/nano/tmux, cache --all persists them to the extended persist0 cache (LBAs 40100..42148), hvpkg install --offline installs htop into a [WORK] Alpine guest and verifies the binary runs, then tears down with zero leaked frames (HVOS_HVPKG_CATALOG_OK)",
+    },
+    CmdSpec {
+        name: "hvpkg-demo",
+        usage: "hvpkg-demo",
+        help: "one-command offline hvpkg walkthrough on the live desktop: cache htop in persist0, spawn [DISP]+[WORK] domains, hvpkg install --offline htop into the [DISP] sandbox, hvpkg promote htop [DISP]->[WORK], hvpkg list both, destroy the demo domains and verify mem: free= before == after (HVOS_HVPKG_DEMO_OK)",
     },
     CmdSpec {
         name: "vm-snapshot-test",
@@ -5629,21 +5660,55 @@ impl Dom0Backend {
     /// while Xorg/Openbox (or fbDOOM) initializes (card 38.3). When a tab's guest has already
     /// halted or exited without flushing anything, it renders `[<label>] domain halted (check
     /// serial log)` instead of leaving a stale "Booting ..." (card 38.4).
-    fn draw_boot_splashes(tm: &super::tabs::TabManager) -> Result<(), CmdError> {
+    ///
+    /// Live-desktop UX pass: this is the per-slice compositor tick, so it must be cheap and
+    /// idempotent. A splash is only repainted when its own key changes, and the first guest
+    /// scanout (`RESOURCE_FLUSH` count > 0) tears the overlay down with one full-surface blit —
+    /// previously the splash was re-issued every slice, repeatedly repainting the pane over the
+    /// guest's freshly transferred scanout.
+    fn tick_boot_splashes(
+        tm: &super::tabs::TabManager,
+        tracker: &mut SplashTracker,
+    ) -> Result<(), CmdError> {
         for slot in 0..super::tabs::MAX_TABS {
-            let Some(tab) = tm.tab(slot) else { continue };
+            let Some(tab) = tm.tab(slot) else {
+                tracker.drawn[slot] = None;
+                continue;
+            };
             let Some((rect, _border, visible)) = tm.compute_viewport(slot) else {
                 continue;
             };
             if !visible {
+                // Hidden panes are repainted by the compositor; force one splash repaint when the
+                // pane becomes visible again.
+                tracker.drawn[slot] = None;
                 continue;
             }
-            if Self::flushed_px(tab.dom_id as i64)? != 0 {
+            // `PerfStats.flushes` counts the guest's `RESOURCE_FLUSH` submissions: the first one
+            // is the scanout that must replace the splash.
+            let flushes = match super::compositor::query_perf_stats(tab.dom_id, PERF_STATS_GPA) {
+                Ok(stats) => stats.flushes,
+                Err(_) => 0,
+            };
+            if flushes != 0 {
+                if tracker.drawn[slot].take().is_some() {
+                    // Repaint the pane from the guest's pixels exactly once, removing the overlay.
+                    let _ = super::compositor::blit_surface(tab.dom_id, true);
+                }
                 continue;
             }
             let label = tab.label;
             let label_len = (tab.label_len as usize).min(label.len());
             let halted = Self::is_dying(tab.dom_id as i64)?;
+            let key = SplashKey {
+                dom: tab.dom_id,
+                rect,
+                label_len: label_len as u8,
+                halted,
+            };
+            if tracker.drawn[slot] == Some(key) {
+                continue; // unchanged: nothing to transfer, nothing to flush
+            }
             let mut splash = SplashReq {
                 x: rect.0,
                 y: rect.1,
@@ -5658,6 +5723,7 @@ impl Dom0Backend {
             // SAFETY: `SPLASH_GPA` is identity-mapped dom0 RAM reserved for `SplashReq`.
             unsafe { core::ptr::write_volatile(SPLASH_GPA as *mut SplashReq, splash) };
             let _ = hc(Hc::DomSetFocus, SPLASH_GPA, FOCUS_DRAW_SPLASH);
+            tracker.drawn[slot] = Some(key);
         }
         Ok(())
     }
@@ -8640,6 +8706,7 @@ impl Dom0Backend {
             // Start focused on Tab 1 [WORK] in full-tab 1:1 mode (1264x752 on 1280x800).
             let _ = sess.tm.select_tab(1);
             let _ = Self::apply_tab_layout(&sess.tm)?;
+            let mut splash = SplashTracker::new();
             let mut br = HidBridge::new_tabbed(sess.tm);
             let _ = br.sync_tab_focus_and_layout()?;
             while !br.exit && sess.tm.count() > 0 {
@@ -8651,7 +8718,10 @@ impl Dom0Backend {
                     break;
                 }
                 let _ = br.drain_tab_actions(&mut sess)?;
-                Self::draw_boot_splashes(&sess.tm)?;
+                if !br.launcher_open {
+                    // Idle compositor tick: only repaints splashes whose state actually changed.
+                    Self::tick_boot_splashes(&sess.tm, &mut splash)?;
+                }
                 for slot in 0..super::tabs::MAX_TABS {
                     if let Some(tab) = sess.tm.tab(slot) {
                         let id = tab.dom_id as i64;
@@ -8734,6 +8804,7 @@ impl Dom0Backend {
                 sess.tab_open_custom(TrustZone::Vault, true, Some(cmd_vault), tab_mode)?;
             let _ = sess.tm.select_tab(1);
             let _ = Self::apply_tab_layout(&sess.tm)?;
+            let mut splash = SplashTracker::new();
             let mut br = HidBridge::new_tabbed(sess.tm);
             let _ = br.sync_tab_focus_and_layout()?;
             while !br.exit && sess.tm.count() > 0 {
@@ -8745,7 +8816,10 @@ impl Dom0Backend {
                     break;
                 }
                 let _ = br.drain_tab_actions(&mut sess)?;
-                Self::draw_boot_splashes(&sess.tm)?;
+                if !br.launcher_open {
+                    // Idle compositor tick: only repaints splashes whose state actually changed.
+                    Self::tick_boot_splashes(&sess.tm, &mut splash)?;
+                }
                 for slot in 0..super::tabs::MAX_TABS {
                     if let Some(tab) = sess.tm.tab(slot) {
                         let id = tab.dom_id as i64;
@@ -10860,14 +10934,15 @@ impl Dom0Backend {
                 if r < 0 {
                     return Err(errmsg(r));
                 }
-                // Poll live host input on every slice, and move the network frames.
-                br.pump_host()?;
-                if let Some(f) = fabric.as_deref_mut() {
-                    f.pump()?;
-                }
-                if br.exit {
-                    break;
-                }
+            }
+            // Poll live host input once per slice (the i8042 drains everything pending, so a
+            // per-pane poll would only cost an extra hypercall), and move the network frames.
+            br.pump_host()?;
+            if br.exit {
+                break;
+            }
+            if let Some(f) = fabric.as_deref_mut() {
+                f.pump()?;
             }
             if drawn != br.focus {
                 Self::desk_paint(ids[0], ids[1], br.focus)?;
@@ -11088,6 +11163,18 @@ impl Dom0Backend {
             .iter()
             .flatten()
             .any(|d| d.id as i64 == id && d.state == DomState::Dying as u32))
+    }
+
+    /// True when domain `id` exists and has not reached `Dying` — i.e. it is still an active
+    /// domain that can be quiesced/snapshotted (live-desktop UX pass). Unlike `is_dying` a
+    /// stale or never-created id is reported as *not alive* rather than silently "not dying".
+    fn domain_alive(id: i64) -> Result<bool, CmdError> {
+        let mut list = [None; MAX_DOMS];
+        let n = dom_list(&mut list)?;
+        Ok(list[..n]
+            .iter()
+            .flatten()
+            .any(|d| d.id as i64 == id && d.state != DomState::Dying as u32))
     }
 
     /// Boots two graphical guests (`domA` left, `domB` right) and interleaves their time slices
@@ -14224,6 +14311,12 @@ impl Dom0Backend {
         }
         let dom_id: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
         let pkg = args[1];
+        // Report a stale/unknown target precisely (live-desktop UX pass): without this, the
+        // pre-install `SnapQuiesce` below fails with an opaque `hvpkg: SnapQuiesce failed`.
+        if !Self::domain_alive(dom_id as i64)? {
+            let _ = writeln!(out, "error: hvpkg: domain d{dom_id} is not running");
+            return Ok(());
+        }
         // Resolve the target domain's trust zone (the hypervisor re-checks the ACL on Register).
         let zone = Self::domain_zone(dom_id);
 
@@ -14353,6 +14446,12 @@ impl Dom0Backend {
         }
         let dom_id: u32 = args[0].parse().map_err(|_| CmdError::Usage)?;
         let pkg = args[1];
+        // Same alive check as `hvpkg install`: a rollback of a domain that is gone (destroyed or
+        // powered off) must say so instead of failing deep inside the snapshot restore.
+        if !Self::domain_alive(dom_id as i64)? {
+            let _ = writeln!(out, "error: hvpkg: domain d{dom_id} is not running");
+            return Ok(());
+        }
         let bundle = crate::pkg_repo::find(pkg).ok_or(CmdError::Msg("hvpkg: unknown package"))?;
 
         // Remove the registry entry (owned by `dom_id`, keyed by name). `-ENOENT` is acceptable
@@ -15266,6 +15365,89 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_HVPKG_SANDBOX_OK disp=d{disp} work=d{work} vault=d{vault} cache=ok offline=ok promote=ok vault=-EPERM free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
+    /// `hvpkg-demo` (live-desktop UX pass): a single command that walks the whole offline `hvpkg`
+    /// workflow on the running desktop, so a user can watch it work without juggling test commands.
+    /// Caches the `htop` daily-driver bundle into the extended `persist0` cache, spawns a `[DISP]`
+    /// sandbox and a `[WORK]` AppVM, installs `htop` into the `[DISP]` domain from that cache
+    /// (`install --offline`), promotes it `[DISP] -> [WORK]`, prints `hvpkg list` for both domains,
+    /// then destroys the test domains and asserts `mem: free=` before == after.
+    /// Prints `HVOS_HVPKG_DEMO_OK`.
+    fn hvpkg_demo(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+
+        let disp = Self::spawn_flat_domain("demo-disp", "hello")?;
+        let work = match Self::spawn_flat_domain("demo-work", "hello") {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, disp as u64, 0);
+                return Err(e);
+            }
+        };
+        let kill = || {
+            let _ = hc(Hc::DomDestroy, disp as u64, 0);
+            let _ = hc(Hc::DomDestroy, work as u64, 0);
+        };
+        // Canonical trust-zone caps so `domain_zone()` resolves the pair as [DISP] / [WORK].
+        if hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            disp as u64,
+            super::tabs::TrustZone::Disposable.default_caps(),
+        ) < 0
+            || hc3(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_SET,
+                work as u64,
+                super::tabs::TrustZone::Work.default_caps(),
+            ) < 0
+        {
+            kill();
+            return Err(CmdError::Msg("hvpkg-demo: failed to bind trust-zone caps"));
+        }
+
+        let res = (|| -> Result<(), CmdError> {
+            let mut dbuf = [0u8; 12];
+            let disp_s = itoa(disp, &mut dbuf);
+            let mut wbuf = [0u8; 12];
+            let work_s = itoa(work, &mut wbuf);
+
+            let _ = writeln!(
+                out,
+                "hvpkg-demo: 1/5 caching htop into the persist0 bundle cache"
+            );
+            self.hvpkg_cache(&["htop"], out)?;
+            let _ = writeln!(
+                out,
+                "hvpkg-demo: 2/5 offline install htop -> [DISP] d{disp} (spawned demo-disp)"
+            );
+            self.hvpkg_install(&[disp_s, "htop"], true, out)?;
+            let _ = writeln!(
+                out,
+                "hvpkg-demo: 3/5 promote htop [DISP] d{disp} -> [WORK] d{work} (spawned demo-work)"
+            );
+            self.hvpkg_promote(&[disp_s, work_s, "htop"], out)?;
+            let _ = writeln!(out, "hvpkg-demo: 4/5 hvpkg list d{disp} [DISP]");
+            self.hvpkg_list(&[disp_s], out)?;
+            let _ = writeln!(out, "hvpkg-demo: 4/5 hvpkg list d{work} [WORK]");
+            self.hvpkg_list(&[work_s], out)?;
+            let _ = writeln!(out, "hvpkg-demo: 5/5 destroying demo domains");
+            Ok(())
+        })();
+
+        kill();
+        res?;
+
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_after != free_before {
+            return Err(CmdError::Msg("hvpkg-demo: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_HVPKG_DEMO_OK disp=d{disp} work=d{work} pkg=htop cache=ext offline=ok promote=ok free={free_before}->{free_after}"
         );
         Ok(())
     }
@@ -18345,6 +18527,9 @@ struct HidBridge {
     launcher_open: bool,
     /// Selected launcher profile (`1..=4`) pending execution in `drain_tab_actions` (card 34.2).
     launcher_choice: Option<u8>,
+    /// Highlighted launcher row (`0..=3`) while the modal is open, moved by `Up`/`Down` and
+    /// activated by `Enter` (live-desktop UX pass; mirrors the `1`-`4` number hotkeys).
+    launcher_sel: u8,
     /// Pixels painted on the last `[+ TAB]` launcher overlay render.
     launcher_px: u64,
     /// Counters for `Ctrl+Shift+V` clipboard paste policy checks & typed chars (card 34.2).
@@ -18380,6 +18565,7 @@ impl HidBridge {
             held_mods: 0,
             launcher_open: false,
             launcher_choice: None,
+            launcher_sel: 0,
             launcher_px: 0,
             paste_allowed: 0,
             paste_denied: 0,
@@ -18411,6 +18597,7 @@ impl HidBridge {
             held_mods: 0,
             launcher_open: false,
             launcher_choice: None,
+            launcher_sel: 0,
             launcher_px: 0,
             paste_allowed: 0,
             paste_denied: 0,
@@ -18485,6 +18672,31 @@ impl HidBridge {
         if let Some(ref tm) = self.tabs {
             let _ = Dom0Backend::draw_tab_bar(tm);
         }
+    }
+
+    /// Redraw the `[+ TAB]` launcher with `sel` highlighted and remember it for `Enter`.
+    fn launcher_repaint(&mut self, sel: u8) {
+        self.launcher_sel = sel.min(3);
+        self.launcher_px =
+            super::compositor::draw_tab_launcher(Some(self.launcher_sel as usize)).unwrap_or(0);
+    }
+
+    /// Move the launcher highlight by `delta` rows (clamped to `0..=3`) and repaint it.
+    fn launcher_move(&mut self, delta: i8) {
+        let next = (i16::from(self.launcher_sel) + i16::from(delta)).clamp(0, 3) as u8;
+        if next != self.launcher_sel {
+            self.launcher_repaint(next);
+        }
+    }
+
+    /// Commit a launcher choice (`1..=4`). The popup is torn down *before* the tab is spawned so
+    /// the modal can never overlap the new tab's `Booting [...]` splash.
+    fn choose_launcher(&mut self, choice: u8) {
+        if !(1..=4).contains(&choice) {
+            return;
+        }
+        self.close_launcher_restore();
+        self.launcher_choice = Some(choice);
     }
 
     /// Emit `KEY_RELEASE` (`value = 0`) for any currently held `Shift`/`Ctrl`/`Alt` modifier
@@ -18643,15 +18855,17 @@ impl HidBridge {
             return Ok(());
         };
         if self.launcher_open {
-            // Update Hotkeys modifier tracking, then handle modal 1-4 / Esc without leaking to guests.
+            // Update Hotkeys modifier tracking, then handle the modal without leaking to guests:
+            // `Up`/`Down` move the highlight, `Enter` activates it, `1`-`4` pick a row directly,
+            // `Esc` cancels (live-desktop UX pass).
             let _ = self.hot.on_key(ev);
             if ev.down {
                 match ev.code {
                     1 => self.close_launcher_restore(), // KEY_ESC
-                    2..=5 => {
-                        self.launcher_open = false;
-                        self.launcher_choice = Some((ev.code - 1) as u8);
-                    }
+                    2..=5 => self.choose_launcher((ev.code - 1) as u8),
+                    103 => self.launcher_move(-1), // KEY_UP
+                    108 => self.launcher_move(1),  // KEY_DOWN
+                    28 | 96 => self.choose_launcher(self.launcher_sel + 1), // KEY_ENTER / KP_ENTER
                     _ => {}
                 }
             }
@@ -18742,7 +18956,7 @@ impl HidBridge {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.launcher_open = true;
-                self.launcher_px = super::compositor::draw_tab_launcher(Some(0)).unwrap_or(0);
+                self.launcher_repaint(0);
             }
             KeyAction::TabClose => {
                 self.release_held_modifiers();
@@ -18850,8 +19064,8 @@ impl HidBridge {
                 if cx >= mx + 16 && cx < mx + 404 && cy >= my + 52 {
                     let idx = (cy - (my + 52)) / 36;
                     if idx < 4 && (cy - (my + 52)) % 36 < 30 {
-                        self.launcher_open = false;
-                        self.launcher_choice = Some((idx + 1) as u8);
+                        self.launcher_sel = idx as u8;
+                        self.choose_launcher(idx as u8 + 1);
                         return Ok(());
                     }
                 }
@@ -18872,8 +19086,7 @@ impl HidBridge {
                         self.release_held_modifiers();
                         self.hotkeys += 1;
                         self.launcher_open = true;
-                        self.launcher_px =
-                            super::compositor::draw_tab_launcher(Some(0)).unwrap_or(0);
+                        self.launcher_repaint(0);
                         return Ok(());
                     }
                 }
@@ -19512,6 +19725,7 @@ impl Backend for Dom0Backend {
             "hvpkg-pack-test" => self.hvpkg_pack_test(out),
             "hvpkg-real-app-test" => self.hvpkg_real_app_test(out),
             "hvpkg-catalog-test" => self.hvpkg_catalog_test(out),
+            "hvpkg-demo" => self.hvpkg_demo(out),
             "vm-snapshot-test" => self.vm_snapshot_test(out),
             "vm-save" => self.vm_save(args, out),
             "vm-restore" => self.vm_restore(args, out),
