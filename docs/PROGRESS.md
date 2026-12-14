@@ -438,3 +438,38 @@ Upgrade `hvOS` from a bare Openbox + `xterm` terminal environment into a respons
     - Single-session KVM integration gate (`scripts/gate-42.3.sh`) exercising `desktop-detach-test` -> `gpu-dirty-rect-test` -> `xfce-desktop-test` with `mem: free=` before == after and zero `TRACE_FAULT`.
     - Full regression pass across `gate-42.0`..`42.3`, `gate-41.3`, `gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, `cargo test` suites, `cargo fmt --all --check`, and `bash scripts/guard.sh --clean`.
     - Documentation synced, `handoff-baseline` refreshed, and annotated tag `v3.3.0` created on a clean working tree.
+
+## Batch 42 — Full XFCE4 Desktop, Firefox ESR, Detachable Sessions & Dirty-Rect GPU Fast Path (`v3.3.0`)
+
+### Goal & Architecture
+Upgrade `hvOS` from a bare Openbox + `xterm` terminal environment into a responsive daily-driver workstation while preserving `dom0` isolation and existing `v3.2.0` gates:
+1. **Detachable Compositor Sessions (`Ctrl+Shift+Q` Detach vs. `Ctrl+Shift+E` Shutdown + `dom0> vm-attach`):** Pressing `Ctrl+Shift+Q` inside `vm-alpine-desktop` detaches the display back to `dom0>` while keeping `[GUI]`, `[VAULT]`, and `[DISP]` alive in the background so operators can run `hvpkg` or `vm-template` commands against live domains and re-enter via `dom0> vm-attach` (`Ctrl+Shift+E` performs full session teardown).
+2. **Dirty-Rect `virtio-gpu` Scanout Fast Path (`FOCUS_BLIT_RECT`):** Replaces full-screen `1280×800` framebuffer copies on every guest damage event with bounded dirty-rectangle `(x, y, w, h)` transfers/flushes from `virtio-gpu` `RESOURCE_FLUSH` into the `dom0` viewport, dramatically cutting compositor frame latency.
+3. **Full XFCE4 + Firefox ESR Desktop Template (`alpine-xfce`):** Extends `xtask/src/alpine_gui.rs` with a full desktop template (`xfce4`, `xfce4-terminal`, `thunar`, `xfce4-panel`, `dbus`, `eudev`, `gcompat`, `firefox-esr`, `adw-gtk3` dark theme, compositor disabled for low latency) plus live QEMU host audio (`-audiodev pa/sdl/alsa` fallback) for `virtio-snd`.
+4. **End-to-End Integration & Release (`v3.3.0`):** Single-session KVM integration gate (`gate-42.3.sh`), full regression suite, `docs/BOOK.md` Chapter 28, and annotated tag `v3.3.0`.
+
+### Cards
+- [ ] `42.0` — **Detachable Compositor Sessions (`Ctrl+Shift+Q` Detach / `Ctrl+Shift+E` Shutdown / `dom0> vm-attach`) (`desktop-detach-test`)**
+  - **Scope:** `crates/dom0-rt/src/shell.rs` (persistent `DesktopSession` state holding active `[GUI]`/`[VAULT]`/`[DISP]` domain IDs and slice bindings across compositor detach; `Ctrl+Shift+Q` detaches without destroying domains; `Ctrl+Shift+E` destroys and cleans up; `dom0> vm-attach` resumes compositor loop; `desktop-detach-test`), `scripts/gate-42.0.sh`.
+  - **Deliverables:**
+    - Operators can drop from `[GUI]` to `dom0>` via `Ctrl+Shift+Q`, run `hvpkg list` or `vm-template list` against live `[GUI]`/`[DISP]` domains, and jump back into the running desktop via `vm-attach`.
+    - `dom0> desktop-detach-test` + `scripts/gate-42.0.sh` verifying spawn -> detach (`domains alive`) -> `vm-template list` inspection -> re-attach -> shutdown (`Ctrl+Shift+E` / cleanup) with `HVOS_DESKTOP_DETACH_OK`, `mem: free=` before == after, and zero `TRACE_FAULT`.
+
+- [ ] `42.1` — **Dirty-Rect `virtio-gpu` Scanout Fast Path (`FOCUS_BLIT_RECT`) (`gpu-dirty-rect-test`)**
+  - **Scope:** `crates/hv-abi/src/lib.rs` (`FOCUS_BLIT_RECT` op + `FocusBlitRect` `{ dom_id, src_x, src_y, dst_x, dst_y, width, height }`), `crates/kernel/src/hypercall.rs` & `virtio_gpu.rs` (track bounding damage rect from guest `RESOURCE_FLUSH` and implement sub-rect clipped blit into `dom0` scanout), `crates/dom0-rt/src/shell.rs` (use dirty-rect blits in compositor tick + `gpu-dirty-rect-test`), `scripts/gate-42.1.sh`.
+  - **Deliverables:**
+    - Partial screen updates (cursor blink, typing in terminal, window movement) blit only the dirty rectangle instead of the full `1280×800` frame, with full-surface fallback on tab switch or splash teardown.
+    - `dom0> gpu-dirty-rect-test` + `scripts/gate-42.1.sh` verifying sub-rect blit accuracy, clipping at viewport edges, and `HVOS_GPU_DIRTY_RECT_OK` (`mem: free=` before == after, zero `TRACE_FAULT`).
+
+- [ ] `42.2` — **Full XFCE4 + Firefox ESR Desktop Template (`alpine-xfce`) & Live `virtio-snd` Host Audio (`xfce-desktop-test`)**
+  - **Scope:** `xtask/src/alpine_gui.rs` & `iso.rs` (build `alpine-xfce` rootfs with `xfce4`, `xfce4-terminal`, `thunar`, `xfce4-panel`, `dbus`, `gcompat`, `firefox-esr`, dark theme, and `hvos_gui=xfce` init arm; preserve `hvos_gui=openbox` for existing fast gates), `xtask/src/qemu.rs` (enable host audio backend `-audiodev pa/sdl/alsa` when available instead of hardcoding `-audiodev none` in interactive runs), `crates/dom0-rt/src/shell.rs` (`vm-xfce-desktop` / `vm-template clone alpine-xfce work` + `xfce-desktop-test`), `scripts/gate-42.2.sh`.
+  - **Deliverables:**
+    - Booting `vm-xfce-desktop` launches a full graphical XFCE4 session (`xfce4-session`, `xfwm4`, `xfce4-panel`, `thunar`, `firefox-esr` installed and verified) inside `[GUI]`/`[WORK]` with persistent `/home`.
+    - `dom0> xfce-desktop-test` + `scripts/gate-42.2.sh` verifying Xorg + `xfce4-session` + `xfce4-panel` + `firefox-esr` binary readiness and `HVOS_XFCE_DESKTOP_OK` (`mem: free=` before == after, zero `TRACE_FAULT`).
+
+- [ ] `42.3` — **Batch 42 End-to-End Integration (`gate-42.3.sh`), Full Regression & `v3.3.0` Release**
+  - **Scope:** `scripts/gate-42.3.sh`, `docs/BOOK.md` (Chapter 28), `docs/ABI.md`, `docs/USAGE.md`, `docs/DECISIONS.md`, `docs/RUN_LOG.md`, `docs/PROGRESS.md`, annotated tag `v3.3.0`.
+  - **Deliverables:**
+    - Single-session KVM integration gate (`scripts/gate-42.3.sh`) exercising `desktop-detach-test` -> `gpu-dirty-rect-test` -> `xfce-desktop-test` with `mem: free=` before == after and zero `TRACE_FAULT`.
+    - Full regression pass across `gate-42.0`..`42.3`, `gate-41.3`, `gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, `cargo test` suites, `cargo fmt --all --check`, and `bash scripts/guard.sh --clean`.
+    - Documentation synced, `handoff-baseline` refreshed, and annotated tag `v3.3.0` created on a clean working tree.
