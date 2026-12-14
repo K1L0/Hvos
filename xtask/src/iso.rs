@@ -1695,12 +1695,13 @@ static inline uint64_t hv_rdtsc(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 void openbox_main(long *sp) {
-    int live = 0, perf_bench = 0;
+    int live = 0, perf_bench = 0, dirty_rect = 0;
     long argc = sp[0];
     if (argc > 1) {
         const char *a1 = (const char *)sp[2];
         if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'l') live = 1;
         if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'p') perf_bench = 1;
+        if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'd') dirty_rect = 1;
     }
     int drm_fd = -1, tries, nmodes = 0;
     struct drm_mode_card_res res;
@@ -1763,6 +1764,21 @@ void openbox_main(long *sp) {
     int cx = (int)(w / 2), cy = (int)(h / 2);
     render_desktop(fb, w, h, stride, cx, cy);
     sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_DIRTYFB, (long)&df);
+    if (dirty_rect) {
+        /* Card 42.1: one full frame, a settle gap, then a single 64x48 sub-rect update at
+         * (120, 96) so dom0 sees an isolated bounded damage box it can blit with FOCUS_BLIT_RECT. */
+        say("HVOS_GPU_DIRTY_FULL\n");
+        sleep_ms(400);
+        fill_rect(fb, w, h, stride, 120, 96, 64, 48, 0xFF00E5FFu);
+        struct hv_clip sub = { 120, 96, 120 + 64, 96 + 48 };
+        df.flags = 0; df.color = 0; df.num_clips = 1; df.clips_ptr = (uint64_t)(uintptr_t)&sub;
+        sc(SYS_ioctl, drm_fd, DRM_IOCTL_MODE_DIRTYFB, (long)&df);
+        say("HVOS_GPU_DIRTY_SUB\n");
+        sleep_ms(400);
+        say("HVOS_GPU_DIRTY_READY\n");
+        sleep_ms(1500);
+        sc(SYS_exit_group, 0, 0, 0);
+    }
     if (perf_bench) {
         /* Card 34.1: 10 small 64x32 dirty-rect flushes + invariant RDTSC loop + Shift release check. */
         int i;
@@ -2123,6 +2139,13 @@ case " $(cat /proc/cmdline) " in
   *" hvos_perf_bench=1 "*)
     # Card 34.1: dirty-rect virtio-gpu + RDTSC + Shift-release compositor microbenchmark.
     /bin/hvos-openbox-fb --perf-bench || echo HVOS_PERF_BENCH_FAIL
+    exec poweroff -f
+    ;;
+  *" hvos_gpu_dirty_rect=1 "*)
+    # Card 42.1: full frame, settle, then one 64x48 sub-rect damage report for FOCUS_BLIT_RECT.
+    # stdout/stderr go to a file, not /dev/console: console echo drives a full-screen fbcon
+    # repaint that would union over the isolated dirty rectangle.
+    /bin/hvos-openbox-fb --dirty-rect >/tmp/dirty.log 2>&1 || echo HVOS_GPU_DIRTY_RECT_FAIL
     exec poweroff -f
     ;;
   *" hvos_qol_home=write "*)

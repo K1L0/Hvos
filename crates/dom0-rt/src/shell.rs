@@ -112,6 +112,10 @@ const PERF_STATS_GPA: u64 = 0x0181_5000;
 /// Staging buffer for `Hc::DomSetFocus(FOCUS_DRAW_SPLASH)` (`SplashReq`, card 38.3). Free between
 /// `PERF_STATS_GPA` (0x0181_5000) and `HwInfo` (0x0181_6000).
 const SPLASH_GPA: u64 = 0x0181_5800;
+/// Staging for `Hc::DomSetFocus(FOCUS_BLIT_RECT)` (`FocusBlitRect`, card 42.1).
+const DIRTY_RECT_GPA: u64 = 0x0181_5900;
+/// Staging for `Hc::DomSetFocus(FOCUS_TAKE_DIRTY_RECT)` (`DirtyBounds`, card 42.1).
+const DIRTY_BOUNDS_GPA: u64 = 0x0181_5A00;
 
 /// One visible tab's rendered `Booting [...]` splash: the exact request currently painted on the
 /// host framebuffer, so a compositor tick can tell "unchanged" from "needs a repaint".
@@ -606,6 +610,7 @@ static LINUX_CMDLINE_SND_PCM_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 static LINUX_CMDLINE_SND_ALSA_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_alsa_test=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
 static LINUX_CMDLINE_PERF_BENCH: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_perf_bench=1";
+static LINUX_CMDLINE_DIRTY_RECT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gpu_dirty_rect=1";
 static LINUX_CMDLINE_QOL_HOME_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qol_home=write";
 static LINUX_CMDLINE_QOL_HOME_VERIFY: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qol_home=verify";
 static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1 hvos_apps_persist=1";
@@ -2063,6 +2068,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "desktop-detach-test",
         usage: "desktop-detach-test",
         help: "card 42.0 end-to-end: launch [GUI]+[VAULT] -> Ctrl+Shift+Q detach (domains verified alive + vm-template list) -> vm-attach --ticks 10 -> vm-session-stop -> vm-attach reports no session -> mem: free= before == after with zero TRACE_FAULT (HVOS_DESKTOP_DETACH_OK)",
+    },
+    CmdSpec {
+        name: "gpu-dirty-rect-test",
+        usage: "gpu-dirty-rect-test",
+        help: "card 42.1 dirty-rect virtio-gpu fast path: [WORK] full frame -> isolated 64x48 damage at (120,96) -> FOCUS_TAKE_DIRTY_RECT bounds match PerfStats -> FOCUS_BLIT_RECT restores exactly the target viewport rect (whole-fb checksum baseline) -> edge clipping + invalid-domain/-EINVAL rejection -> mem: free= before == after with zero TRACE_FAULT (HVOS_GPU_DIRTY_RECT_OK)",
     },
     CmdSpec {
         name: "vm-template",
@@ -5820,7 +5830,61 @@ impl Dom0Backend {
         gui > 0 && persist > 0
     }
 
-    /// Render a `dom0` boot-splash inside every *visible* tab whose guest has not flushed a single
+    /// Dirty-rect compositor fast path (card 42.1). Each tick, consume the focused guest's
+    /// pending damage box: a small bounded rectangle is copied 1:1 with `FOCUS_BLIT_RECT`, while
+    /// a near-full or explicitly full repaint (tab switch via `FOCUS_SET`, viewport change, splash
+    /// teardown) falls back to `FOCUS_BLIT_SURFACE`. Only 1:1 native viewports (`Tabbed`) and
+    /// tabs whose splash is gone participate; Split mode is scaled and keeps the kernel flush path.
+    fn tick_dirty_rects(
+        tm: &super::tabs::TabManager,
+        splash: &mut SplashTracker,
+    ) -> Result<(), CmdError> {
+        if tm.view_mode() != super::tabs::ViewMode::Tabbed {
+            return Ok(());
+        }
+        let Some(slot) = tm.active_slot() else {
+            return Ok(());
+        };
+        let Some(tab) = tm.tab(slot) else {
+            return Ok(());
+        };
+        let Some((rect, _border, true)) = tm.compute_viewport(slot) else {
+            return Ok(());
+        };
+        if splash.drawn[slot].is_some() {
+            return Ok(()); // splash teardown already does one full-surface blit
+        }
+        let bounds = match super::compositor::take_dirty_rect(tab.dom_id, DIRTY_BOUNDS_GPA) {
+            Ok(b) => b,
+            Err(_) => return Ok(()),
+        };
+        let (w, h) = (u64::from(bounds.w), u64::from(bounds.h));
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let view_area = u64::from(rect.2) * u64::from(rect.3);
+        if w * h * 4 >= view_area * 3 {
+            // Bounded damage covers >= 75% of the viewport: one full-surface blit is cheaper.
+            let _ = super::compositor::blit_surface(tab.dom_id, false);
+            return Ok(());
+        }
+        let req = hv_abi::FocusBlitRect {
+            dom_id: tab.dom_id,
+            src_x: bounds.x,
+            src_y: bounds.y,
+            dst_x: rect.0.saturating_add(bounds.x),
+            dst_y: rect.1.saturating_add(bounds.y),
+            width: bounds.w,
+            height: bounds.h,
+        };
+        if super::compositor::blit_rect(&req, DIRTY_RECT_GPA).is_err() {
+            // Clipped away or the guest has no scanout yet: fall back to a surface blit.
+            let _ = super::compositor::blit_surface(tab.dom_id, false);
+        }
+        Ok(())
+    }
+
+    /// Renders a `dom0` boot-splash inside every *visible* tab whose guest has not flushed a single
     /// GPU scanout yet (`Booting [<label>] desktop...`), so the user never stares at a blank pane
     /// while Xorg/Openbox (or fbDOOM) initializes (card 38.3). When a tab's guest has already
     /// halted or exited without flushing anything, it renders `[<label>] domain halted (check
@@ -9049,6 +9113,8 @@ impl Dom0Backend {
                 if !br.launcher_open {
                     // Idle compositor tick: only repaints splashes whose state actually changed.
                     Self::tick_boot_splashes(&ds.sess.tm, &mut splash)?;
+                    // Card 42.1: blit only the focused guest's pending damage rectangle.
+                    Self::tick_dirty_rects(&ds.sess.tm, &mut splash)?;
                 }
                 for slot in 0..super::tabs::MAX_TABS {
                     if let Some(tab) = ds.sess.tm.tab(slot) {
@@ -9268,6 +9334,249 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_DESKTOP_DETACH_OK gui=d{gui_dom} vault=d{vault_dom} free={free_before}"
+        );
+        Ok(())
+    }
+
+    /// `dom0> gpu-dirty-rect-test` (card 42.1): boots a graphical `[WORK]` guest that paints one
+    /// full frame, settles, then reports a single `64x48` damage update at `(120, 96)`. Consumes
+    /// the pending damage exactly like the compositor (`FOCUS_TAKE_DIRTY_RECT`), asserts the
+    /// bounded rect matches `PerfStats`, proves `FOCUS_BLIT_RECT` restores only the requested
+    /// viewport pixels (whole-framebuffer checksum returns to baseline, rows below untouched),
+    /// checks edge clipping and invalid-domain/invalid-size rejection, tears down with zero leaked
+    /// frames, and prints `HVOS_GPU_DIRTY_RECT_OK`.
+    fn gpu_dirty_rect_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let free_before = sysinfo()?.pool_free_pages;
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
+        type Out = (u32, hv_abi::DirtyBounds, u64, u64, u64, i64, i64);
+        let res = (|| -> Result<Out, CmdError> {
+            let (vx, vy, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_DIRTY_RECT),
+                Some((tw, th)),
+            )?;
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+
+            // 1. Run the guest, consuming pending damage on every slice (like the compositor)
+            //    until the isolated 64x48 sub-rect update lands.
+            let sum = |row: u64| hc(Hc::DomSetFocus, row, FOCUS_FB_SUM);
+            let mut slices = 0u32;
+            let mut found: Option<(hv_abi::DirtyBounds, hv_abi::PerfStats)> = None;
+            while found.is_none() && slices < REAL_MAX_SLICES {
+                if Self::is_dying(d_gui as i64)? {
+                    break;
+                }
+                let sub = hc(
+                    Hc::DomSmpRun,
+                    hv_abi::SMP_RUN_SUBMIT_SLICE,
+                    u64::from(d_gui),
+                );
+                if sub >= 0 {
+                    loop {
+                        let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui));
+                        if p >= 0 {
+                            break;
+                        }
+                        if p != hv_abi::Errno::Busy as i64 {
+                            return Err(errmsg(p));
+                        }
+                        let _ = hc(Hc::SchedYield, 0, 0);
+                    }
+                } else {
+                    let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                }
+                slices += 1;
+                let stats =
+                    super::compositor::query_perf_stats(d_gui, PERF_STATS_GPA).map_err(errmsg)?;
+                let db =
+                    super::compositor::take_dirty_rect(d_gui, DIRTY_BOUNDS_GPA).map_err(errmsg)?;
+                if db.w == 64 && db.h == 48 {
+                    found = Some((db, stats));
+                }
+            }
+            let Some((db, stats)) = found else {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: guest never reported the 64x48 damage rectangle",
+                ));
+            };
+            if db.x != 120
+                || db.y != 96
+                || stats.dirty_x != db.x
+                || stats.dirty_y != db.y
+                || stats.dirty_w != db.w
+                || stats.dirty_h != db.h
+                || stats.dirty_seq == 0
+            {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: kernel damage bounds disagree with the guest update",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "gpu-dirty-rect-test: pending damage {}x{}+{}+{} seq={} after {slices} slices",
+                db.w, db.h, db.x, db.y, db.seq
+            );
+
+            // 2. Baseline the framebuffer from the guest's own pixels.
+            super::compositor::blit_surface(d_gui, true).map_err(errmsg)?;
+
+            // 3. Prove FOCUS_BLIT_RECT updates only the target rectangle: paint a boot-splash
+            //    inside a 256x48 rect far from the damage box, then blit that exact rect back.
+            let (rx, ry, rw, rh) = (300u32, 300u32, 256u32, 48u32);
+            if rx + rw > tw || ry + rh > th {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: test rectangle outside the guest scanout",
+                ));
+            }
+            let (dx, dy) = (vx + rx, vy + ry);
+            let all0 = sum(0);
+            let at0 = sum(u64::from(dy));
+            let below0 = sum(u64::from(dy + rh));
+            if all0 < 0 || at0 < 0 || below0 < 0 {
+                return Err(errmsg(all0.min(at0).min(below0)));
+            }
+            let mut splash = hv_abi::SplashReq {
+                x: dx,
+                y: dy,
+                w: rw,
+                h: rh,
+                label: [0u8; 12],
+                label_len: 3,
+                halted: 0,
+                _pad: [0; 2],
+            };
+            splash.label[..3].copy_from_slice(b"GPU");
+            // SAFETY: `SPLASH_GPA` is identity-mapped dom0 RAM reserved for `SplashReq`.
+            unsafe { core::ptr::write_volatile(SPLASH_GPA as *mut hv_abi::SplashReq, splash) };
+            let painted = hc(Hc::DomSetFocus, SPLASH_GPA, FOCUS_DRAW_SPLASH);
+            if painted <= 0 {
+                return Err(errmsg(painted));
+            }
+            let at1 = sum(u64::from(dy));
+            let below1 = sum(u64::from(dy + rh));
+            if at1 == at0 {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: splash did not change the target rows",
+                ));
+            }
+            if below1 != below0 {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: splash escaped the target rectangle",
+                ));
+            }
+            let req = hv_abi::FocusBlitRect {
+                dom_id: d_gui,
+                src_x: rx,
+                src_y: ry,
+                dst_x: dx,
+                dst_y: dy,
+                width: rw,
+                height: rh,
+            };
+            let blit_px = super::compositor::blit_rect(&req, DIRTY_RECT_GPA).map_err(errmsg)?;
+            if blit_px != u64::from(rw) * u64::from(rh) {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: FOCUS_BLIT_RECT did not copy the exact rectangle",
+                ));
+            }
+            let all2 = sum(0);
+            let at2 = sum(u64::from(dy));
+            let below2 = sum(u64::from(dy + rh));
+            if at2 != at0 || below2 != below0 || all2 != all0 {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: rect blit did not restore exactly the target pixels",
+                ));
+            }
+
+            // 4. Clipping at the guest scanout and viewport edges: 64x48 from the bottom-right
+            //    corner only exposes 20x10 pixels and must not fault.
+            let creq = hv_abi::FocusBlitRect {
+                dom_id: d_gui,
+                src_x: tw - 20,
+                src_y: th - 10,
+                dst_x: vx + tw - 20,
+                dst_y: vy + th - 10,
+                width: 64,
+                height: 48,
+            };
+            let clipped_px = super::compositor::blit_rect(&creq, DIRTY_RECT_GPA).map_err(errmsg)?;
+            if clipped_px != 20 * 10 {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: edge clipping copied the wrong pixel count",
+                ));
+            }
+            // 5. Invalid rectangles and domains are rejected without touching the framebuffer.
+            let zero = hv_abi::FocusBlitRect {
+                dom_id: d_gui,
+                src_x: 0,
+                src_y: 0,
+                dst_x: vx,
+                dst_y: vy,
+                width: 0,
+                height: 8,
+            };
+            match super::compositor::blit_rect(&zero, DIRTY_RECT_GPA) {
+                Err(e) if e == hv_abi::Errno::Inval as i64 => {}
+                _ => {
+                    return Err(CmdError::Msg(
+                        "gpu-dirty-rect-test: zero-size rect was not rejected with -EINVAL",
+                    ));
+                }
+            }
+            let ghost = hv_abi::FocusBlitRect {
+                dom_id: 0x7FFF_FFFF,
+                src_x: 0,
+                src_y: 0,
+                dst_x: vx,
+                dst_y: vy,
+                width: 8,
+                height: 8,
+            };
+            match super::compositor::blit_rect(&ghost, DIRTY_RECT_GPA) {
+                Err(e) if e < 0 => {}
+                _ => {
+                    return Err(CmdError::Msg(
+                        "gpu-dirty-rect-test: unknown domain was not rejected",
+                    ));
+                }
+            }
+            // 6. The damage box was consumed: nothing pending for the next compositor tick.
+            let none =
+                super::compositor::take_dirty_rect(d_gui, DIRTY_BOUNDS_GPA).map_err(errmsg)?;
+            if none.w != 0 || none.h != 0 {
+                return Err(CmdError::Msg(
+                    "gpu-dirty-rect-test: pending damage not consumed by the take query",
+                ));
+            }
+            Ok((d_gui, db, blit_px, clipped_px, painted as u64, at1, at0))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, db, blit_px, clipped_px, painted, at1, at0) = res?;
+        close_res?;
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(
+                "gpu-dirty-rect-test: frames leaked (mem: free= before != after)",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_GPU_DIRTY_RECT_OK dom=d{d_gui} rect={}x{}+{}+{} blit_px={blit_px} clipped_px={clipped_px} splash_px={painted} sum_at={at1:#x}/{at0:#x} free={free_before}",
+            db.w, db.h, db.x, db.y
         );
         Ok(())
     }
@@ -19649,6 +19958,7 @@ impl TabSession {
                 || c == LINUX_CMDLINE_REAL_XORG_TEST
                 || c == LINUX_CMDLINE_GUI_OPENBOX
                 || c == LINUX_CMDLINE_APPS_GUI
+                || c == LINUX_CMDLINE_DIRTY_RECT
         });
         let use_alpine = (!self.lightweight_disk || is_gui_profile)
             && (cmdline_override.is_none() || is_gui_profile)
@@ -21093,6 +21403,7 @@ impl Backend for Dom0Backend {
             "vm-attach" => self.vm_attach(args, out),
             "vm-session-stop" => self.vm_session_stop(out),
             "desktop-detach-test" => self.desktop_detach_test(out),
+            "gpu-dirty-rect-test" => self.gpu_dirty_rect_test(out),
             "vm-template" => self.vm_template_dispatch(args, out),
             "vm-template-test" => self.vm_template_test(out),
             "hvpkg" => self.hvpkg_dispatch(args, out),

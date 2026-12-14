@@ -335,3 +335,32 @@
 - 41.3 (integration gate ordering & markers): `scripts/gate-41.3.sh` drives the three Batch 41 tests in one KVM q35 `-smp 4` session — `template-abi-test` (flat domains, no slice attach) → `vm-cow-overlay-test` (needs the pre-spliced CoW/`/home` ext4 slices in `persist0`) → `vm-template-test` (needs the pristine CoW backup captured by the first `clone`). The gate asserts the three dom0 markers `HVOS_TEMPLATE_ABI_OK`/`HVOS_COW_OVERLAY_OK`/`HVOS_VM_TEMPLATE_OK` plus the guest-side `HVOS_COW_MOUNT_OK`/`HVOS_COW_WRITE_OK`/`HVOS_COW_VOLATILE_OK`/`HVOS_COW_PERSIST_OK`/`HVOS_COW_TPL_WRITE_OK`/`HVOS_COW_TPL_RESET_OK` on ttyS0, `mem: free=` before == after, and zero `TRACE_FAULT`. The CoW/`/home` slice images (`target/linux-guest/cow-slice.img`/`home-slice.img`, built by `build-linux-guest`/`build-alpine-guest` via `build_cow_slice_images`) are spliced into `persist0` by `xtask::qemu::create_persist_image` "if built" — the same prerequisite the already-green `gate-41.1`/`gate-41.2` rely on, so `gate-41.3` follows suite and does not add a redundant `build-alpine-guest` step.
 - 42.0 (cross-crate scope): the card's Files line names only `shell.rs` + `gate-42.0.sh`, but the clean `help`/`help --tests` split and the `Ctrl+Shift+E` chord live in shared crates. `crates/hvsh/src/lib.rs` gains `HelpGroup` + a defaulted `Backend::help_groups()` (backends returning `None` keep the flat pre-42.0 dump, so the kernel shell and hvsh tests are unaffected) and renders `help --tests`/`help all` from `is_test_command()` (`*-test`/`*-probe`/`*-bench`). `crates/virtio-modern/src/input.rs` gains `KeyAction::ShutdownDesktop` + `KEY_E = 18` for `Ctrl+Shift+E` (`Ctrl+Shift+Q` stays `QuitDesktop`; `Ctrl+Alt+Q` stays `Exit`). `crates/hvsh/tests/hvsh.rs` adds the grouped-help tests; `docs/USAGE.md` documents every new command because `xtask`'s `every_dom0_command_is_documented_in_usage_md` fails the build otherwise.
 - 42.0 (detachable desktop session semantics): `DesktopSession` is a static `Option` holding the live `TabSession` plus `gui_dom`/`vault_dom`/`disp_dom`; it is not destroyed on detach, so the `[GUI]`/`[VAULT]` domains, their `PersistDisk`/NVMe slots, and the tab layout survive. `HidBridge` now records `detach_req` (`Ctrl+Shift+Q`) vs `shutdown_req` (`Ctrl+Shift+E`/`Ctrl+Alt+Q`) next to `exit`; the legacy `run_desktop_live` ignores both flags, preserving its old teardown behavior. `desktop_session_run` writes `br.tabs` back into the stored session on every exit and only `Ctrl+Shift+E`, `Ctrl+Alt+Q`, a tick-limited run with `TickEnd::Shutdown`, or `vm-session-stop` calls `close_all` (which flushes dirty NVMe sectors, destroys tabs, and releases persist slots). `vm-attach --ticks N` deliberately uses `TickEnd::Detach` so a scripted attach returns to `dom0>` with the session still live for `vm-session-stop`. The desktop loop redraws with `apply_tab_layout` immediately on (re-)attach, and any loop error path closes the stored session before returning so failures never leak domains or frames.
+- 42.1 (dirty-rect scanout fast path): two damage boxes in `Gpu2d` — `dirty` keeps card 34.1's
+  eager `RESOURCE_FLUSH` semantics (blit + clear), while the new sticky `pending` box is only
+  cleared by `FOCUS_TAKE_DIRTY_RECT`, so the compositor can drive its own blits after the flush
+  already painted the frame. The Linux virtio-gpu driver always issues a full-resource
+  `RESOURCE_FLUSH` (verified: every flush rect is 1264x752 even for a 64x48 DRM dirtyfb clip), so
+  the pending box is the exact pixel diff accumulated while blitting the 1:1 native viewport: each
+  differing row contributes only its first..last changed column, and rows that are byte-identical
+  are skipped as before. A scaled (Split) viewport reports the flush rect instead (conservative),
+  and a partial flush with no pixel diff falls back to the flush rect.
+  `mark_full_dirty` (attach, `FOCUS_SET` tab switch, viewport change) marks both boxes, which makes
+  the compositor fall back to `FOCUS_BLIT_SURFACE` (>=75% of the viewport is also treated as full).
+  `FOCUS_BLIT_RECT` is a 1:1 copy only: `src_*` are scanout-resource coordinates, `dst_*` host
+  framebuffer coordinates, and both are clipped to the intersection of the scanout rectangle and
+  the host framebuffer before any row is read, so an oversized request cannot fault or panic.
+  Empty (`width`/`height` 0) or wholly out-of-scanout requests are `-EINVAL`; an unknown domain or
+  a missing host framebuffer is `-ENOENT`. `PerfStats` grows 48 B -> 72 B (dirty box + seq), so the
+  `dom0` staging page and `cargo test -p hv-abi` size assertion moved with it. Extra file beyond the
+  card scope: `xtask/src/iso.rs` (guest `hvos_gpu_dirty_rect=1` arm + `--dirty-rect` in
+  `hvos-openbox-fb`) because the gate needs a deterministic isolated damage event — full frame,
+  400 ms settle, one 64x48 fill at (120, 96) with a matching DRM clip, 400 ms settle. The guest runs
+  on the Alpine rootfs (`LINUX_CMDLINE_DIRTY_RECT` is in `is_gui_profile`) whose `/sbin/init`
+  derives from `TERM_INIT`, so the gate uses `build-alpine-gui --force`; the arm redirects
+  stdout/stderr to `/tmp/dirty.log` because console echo drives a full-screen fbcon repaint that
+  would otherwise pollute the damage box. The gate proves rect accuracy without writing guest RAM:
+  it paints a boot splash inside a 256x48 test rectangle, then `FOCUS_BLIT_RECT` restores the guest
+  pixels and the whole-framebuffer checksum returns to the pre-splash baseline; edge clipping is
+  checked from the bottom-right corner (20x10 of a 64x48 request) and invalid inputs are rejected
+  without framebuffer writes. `dom0` staging: `DIRTY_RECT_GPA = 0x0181_5900`,
+  `DIRTY_BOUNDS_GPA = 0x0181_5A00` (between `SPLASH_GPA = ...5800` and `HwInfo` at `...6000`).

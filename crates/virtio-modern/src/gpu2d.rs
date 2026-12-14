@@ -266,6 +266,13 @@ impl DirtyRect {
     }
 }
 
+/// Failure of an explicit sub-rectangle blit (card 42.1): empty/out-of-scanout source, no
+/// scanout resource, or no usable destination pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlitRectError {
+    Invalid,
+}
+
 /// Counters of what the scanout has displayed.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Stats {
@@ -309,6 +316,12 @@ pub struct Gpu2d {
     scanout: Rect,
     pub viewport: ScanoutViewport,
     pub dirty: DirtyRect,
+    /// Guest damage accumulated since the last `take_dirty` (card 42.1). Unlike `dirty`, this
+    /// is not cleared by an eager `RESOURCE_FLUSH` blit: it survives until dom0 consumes it via
+    /// `FOCUS_TAKE_DIRTY_RECT`, so the compositor can drive its own clipped blits.
+    pub pending: DirtyRect,
+    /// Monotonic count of damage events observed on this scanout (card 42.1).
+    pub pending_seq: u64,
     pub force_full_blit: bool,
     pub stats: Stats,
 }
@@ -332,6 +345,8 @@ impl Gpu2d {
             },
             viewport: ScanoutViewport::FULL,
             dirty: DirtyRect::EMPTY,
+            pending: DirtyRect::EMPTY,
+            pending_seq: 0,
             force_full_blit: true,
             stats: Stats {
                 flushes: 0,
@@ -353,6 +368,7 @@ impl Gpu2d {
         self.scanout_res = 0;
         self.scanout = Rect::default();
         self.dirty = DirtyRect::EMPTY;
+        self.pending = DirtyRect::EMPTY;
         self.force_full_blit = true;
     }
 
@@ -361,8 +377,126 @@ impl Gpu2d {
     pub fn mark_full_dirty(&mut self) {
         self.force_full_blit = true;
         if self.scanout.w > 0 && self.scanout.h > 0 {
-            self.dirty = DirtyRect::from_rect(&self.scanout);
+            let full = DirtyRect::from_rect(&self.scanout);
+            self.dirty = full;
+            self.note_pending(full);
         }
+    }
+
+    /// Union `r` into the pending damage box and bump the damage sequence (card 42.1).
+    fn note_pending(&mut self, r: DirtyRect) {
+        if r.is_empty() {
+            return;
+        }
+        self.pending = self.pending.union(r);
+        self.pending_seq = self.pending_seq.wrapping_add(1);
+    }
+
+    /// Record a `RESOURCE_FLUSH` rectangle. The Linux virtio-gpu driver flushes the whole
+    /// resource, so a full-resource flush only contributes damage when nothing more precise is
+    /// pending; a partial flush always does (card 42.1).
+    fn note_flush(&mut self, vis: DirtyRect) {
+        let full = DirtyRect::from_rect(&self.scanout);
+        if vis.w < full.w || vis.h < full.h {
+            self.note_pending(vis);
+        } else if self.pending.is_empty() {
+            self.note_pending(full);
+        }
+    }
+
+    /// Consume the pending guest damage rectangle and return it with the damage sequence
+    /// (card 42.1). Returns `(empty, seq)` when nothing changed since the last take.
+    pub fn take_dirty(&mut self) -> (DirtyRect, u64) {
+        let r = core::mem::replace(&mut self.pending, DirtyRect::EMPTY);
+        (r, self.pending_seq)
+    }
+
+    /// Peek at the pending guest damage rectangle without consuming it (card 42.1).
+    pub fn pending_dirty(&self) -> (DirtyRect, u64) {
+        (self.pending, self.pending_seq)
+    }
+
+    /// Explicit 1:1 sub-rectangle blit of the scanout into `fb` (card 42.1). `src_*` address the
+    /// scanout resource, `dst_*` the host framebuffer; both edges are clipped, so an oversized
+    /// request copies only the visible pixels instead of faulting. Returns the pixel count.
+    pub fn blit_rect(
+        &mut self,
+        mem: &dyn GuestMem,
+        fb: &mut HostFb,
+        src_x: u32,
+        src_y: u32,
+        dst_x: u32,
+        dst_y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<u64, BlitRectError> {
+        if width == 0 || height == 0 {
+            return Err(BlitRectError::Invalid);
+        }
+        if self.scanout.w == 0 || self.scanout.h == 0 {
+            return Err(BlitRectError::Invalid);
+        }
+        let Some(r) = self.find(self.scanout_res) else {
+            return Err(BlitRectError::Invalid);
+        };
+        if r.backing.is_empty() {
+            return Err(BlitRectError::Invalid);
+        }
+        let req = Rect {
+            x: src_x,
+            y: src_y,
+            w: width,
+            h: height,
+        };
+        let Some(vis) = req.intersect(&self.scanout) else {
+            return Err(BlitRectError::Invalid);
+        };
+        let dx = dst_x as u64 + (vis.x - src_x) as u64;
+        let dy = dst_y as u64 + (vis.y - src_y) as u64;
+        if dx >= fb.width as u64 || dy >= fb.height as u64 {
+            return Err(BlitRectError::Invalid);
+        }
+        let cols = (vis.w as u64).min(fb.width as u64 - dx) as usize;
+        let rows = vis.h as u64;
+        if cols == 0 {
+            return Err(BlitRectError::Invalid);
+        }
+        let pitch = fb.pitch as usize;
+        let mut stats = self.stats;
+        let mut done = 0u64;
+        let mut row = [0u8; ROW_PX * 4];
+        for ry in 0..rows {
+            let hy = dy + ry;
+            if hy >= fb.height as u64 {
+                break;
+            }
+            let mut col = 0usize;
+            while col < cols {
+                let n = (cols - col).min(ROW_PX);
+                let off = (vis.y as u64 + ry) * r.stride() + (vis.x as u64 + col as u64) * 4;
+                if r.read(mem, off, &mut row[..n * 4]).is_none() {
+                    break; // unreadable guest page: skip the rest of this row
+                }
+                let dst = hy as usize * pitch + (dx as usize + col) * 4;
+                let Some(d) = fb.pixels.get_mut(dst..dst + n * 4) else {
+                    break;
+                };
+                for px in row[..n * 4].chunks_exact(4) {
+                    let rgb = u32_at(px, 0) & 0x00FF_FFFF;
+                    stats.blit_px += 1;
+                    stats.actual_blitted_px += 1;
+                    if rgb != 0 {
+                        stats.nonzero_px += 1;
+                    }
+                    stats.checksum = (stats.checksum ^ rgb).wrapping_mul(0x0100_0193);
+                }
+                d.copy_from_slice(&row[..n * 4]);
+                done += n as u64;
+                col += n;
+            }
+        }
+        self.stats = stats;
+        Ok(done)
     }
 
     /// Explicitly blit either the accumulated `dirty` bounding box or the full scanout
@@ -395,7 +529,18 @@ impl Gpu2d {
         let before = stats.actual_blitted_px;
         if !vp.visible || !vp.is_fullscreen() {
             if vp.visible {
-                blit_tiled(r, &vis, &self.scanout, &vp, do_full, mem, fb, &mut stats);
+                let mut damage = None;
+                blit_tiled(
+                    r,
+                    &vis,
+                    &self.scanout,
+                    &vp,
+                    do_full,
+                    mem,
+                    fb,
+                    &mut stats,
+                    &mut damage,
+                );
             }
         } else {
             blit(r, &vis, &self.scanout, mem, fb, &mut stats);
@@ -626,6 +771,7 @@ impl Gpu2d {
                 };
                 let do_full = self.force_full_blit;
                 let before_actual = stats.actual_blitted_px;
+                let mut damage = None;
                 blit_tiled(
                     r,
                     &blit_vis,
@@ -635,10 +781,15 @@ impl Gpu2d {
                     mem,
                     fb,
                     &mut stats,
+                    &mut damage,
                 );
                 let delta_actual = stats.actual_blitted_px.saturating_sub(before_actual);
                 if !do_full && delta_actual < full_equiv {
                     stats.dirty_flushes += 1;
+                }
+                match damage {
+                    Some(d) => self.note_pending(DirtyRect::from_rect(&d)),
+                    None => self.note_flush(DirtyRect::from_rect(&vis)),
                 }
                 self.dirty = DirtyRect::EMPTY;
                 self.force_full_blit = false;
@@ -654,6 +805,7 @@ impl Gpu2d {
                 stats.dirty_flushes += 1;
             }
             blit(r, &vis, &self.scanout, mem, fb, &mut stats);
+            self.note_flush(DirtyRect::from_rect(&vis));
             self.dirty = DirtyRect::EMPTY;
             self.force_full_blit = false;
         }
@@ -675,6 +827,7 @@ fn blit_tiled(
     mem: &dyn GuestMem,
     mut fb: Option<&mut HostFb>,
     stats: &mut Stats,
+    damage: &mut Option<Rect>,
 ) {
     let (sw, sh) = (scanout.w as u64, scanout.h as u64);
     let (vw, vh) = (vp.w as u64, vp.h as u64);
@@ -709,6 +862,10 @@ fn blit_tiled(
         let rows = (vis.h as u64).min(max_h - hy0);
         let mut row = [0u8; ROW_PX * 4];
         let buf = &mut row[..cols * 4];
+        if draw_chrome {
+            // Explicit full repaint (attach / tab switch): the whole span is damage.
+            *damage = Some(union_rect(*damage, *vis));
+        }
         for ry in 0..rows {
             let src = (vis.y as u64 + ry) * r.stride() + vis.x as u64 * 4;
             if r.read(mem, src, buf).is_none() {
@@ -718,9 +875,29 @@ fn blit_tiled(
                 + hx0 as usize * 4;
             if !draw_chrome
                 && let Some(f) = fb.as_deref()
-                && f.pixels.get(dst..dst + cols * 4) == Some(buf)
+                && let Some(cur) = f.pixels.get(dst..dst + cols * 4)
             {
-                continue;
+                if cur == buf {
+                    continue;
+                }
+                // Record the exact changed span: the guest's damage is the pixel diff, not the
+                // driver's full-resource flush rectangle (card 42.1).
+                let mut first = 0usize;
+                while first < cols && cur[first * 4..first * 4 + 4] == buf[first * 4..first * 4 + 4]
+                {
+                    first += 1;
+                }
+                let mut last = cols - 1;
+                while last > first && cur[last * 4..last * 4 + 4] == buf[last * 4..last * 4 + 4] {
+                    last -= 1;
+                }
+                let d = Rect {
+                    x: vis.x + first as u32,
+                    y: vis.y + ry as u32,
+                    w: (last - first + 1) as u32,
+                    h: 1,
+                };
+                *damage = Some(union_rect(*damage, d));
             }
             for px in buf.chunks_exact(4) {
                 let rgb = u32_at(px, 0) & 0x00FF_FFFF;
@@ -823,9 +1000,29 @@ fn blit_tiled(
             }
         }
     }
+    // Scaled viewport: the mapping is nearest-neighbour, so report the flush rect as damage
+    // (the compositor does not use FOCUS_BLIT_RECT in Split mode).
+    *damage = Some(union_rect(*damage, *vis));
 }
 
-/// Fill the `BORDER_PX` frame around the viewport rectangle (clipped to the host fb).
+/// Union `b` into `a` (bounding box) in scanout coordinates.
+fn union_rect(a: Option<Rect>, b: Rect) -> Rect {
+    match a {
+        None => b,
+        Some(a) => {
+            let x0 = a.x.min(b.x);
+            let y0 = a.y.min(b.y);
+            let x1 = (a.x as u64 + a.w as u64).max(b.x as u64 + b.w as u64);
+            let y1 = (a.y as u64 + a.h as u64).max(b.y as u64 + b.h as u64);
+            Rect {
+                x: x0,
+                y: y0,
+                w: (x1 - x0 as u64) as u32,
+                h: (y1 - y0 as u64) as u32,
+            }
+        }
+    }
+}
 fn draw_border(f: &mut HostFb, vp: &ScanoutViewport) {
     let color = (vp.border_argb & 0x00FF_FFFF).to_le_bytes();
     let b = BORDER_PX as i64;
@@ -1862,6 +2059,92 @@ mod tests {
         );
         assert_eq!(g.resource_count(), 0);
         assert_eq!(g.scanout_resource(), 0);
+    }
+
+    #[test]
+    fn explicit_rect_blit_clips_and_takes_pending_damage() {
+        // 8x4 resource: pixel (x, y) holds the value y*8 + x + 1.
+        let mut ram = Ram(vec![0u8; 4096]);
+        for y in 0..4u32 {
+            for x in 0..8u32 {
+                let i = (y * 32 + x * 4) as usize;
+                ram.0[i..i + 4].copy_from_slice(&(y * 8 + x + 1).to_le_bytes());
+            }
+        }
+        let mut g = Gpu2d::new();
+        assert_eq!(
+            run(
+                &mut g,
+                &cmd(CMD_RESOURCE_CREATE_2D, &[8, 2, 8, 4]),
+                &ram,
+                None
+            ),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            run(&mut g, &attach(8, &[(0, 128)]), &ram, None),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            run(
+                &mut g,
+                &cmd(CMD_SET_SCANOUT, &[0, 0, 8, 4, 0, 8]),
+                &ram,
+                None
+            ),
+            RESP_OK_NODATA
+        );
+        let mut px = vec![0u8; 8 * 4 * 4];
+        {
+            let mut fb = HostFb {
+                pixels: &mut px,
+                width: 8,
+                height: 4,
+                pitch: 32,
+            };
+            // Copy the 4x2 sub-rect at (2, 1) to host (1, 2).
+            let n = g.blit_rect(&ram, &mut fb, 2, 1, 1, 2, 4, 2).unwrap();
+            assert_eq!(n, 8);
+            // Oversized request: source clips at the scanout edge; the host fb clamps the rest.
+            let n = g.blit_rect(&ram, &mut fb, 6, 3, 6, 2, 8, 8).unwrap();
+            assert_eq!(n, 2); // 2 columns x 1 row visible in both directions
+            assert_eq!(
+                g.blit_rect(&ram, &mut fb, 0, 0, 0, 0, 0, 4),
+                Err(BlitRectError::Invalid)
+            );
+            assert_eq!(
+                g.blit_rect(&ram, &mut fb, 8, 0, 0, 0, 4, 4),
+                Err(BlitRectError::Invalid)
+            );
+        }
+        for row in 0..2usize {
+            for col in 0..4usize {
+                let want = (11 + row * 8 + col) as u32;
+                let off = (2 + row) * 32 + (1 + col) * 4;
+                assert_eq!(&px[off..off + 4], &want.to_le_bytes());
+            }
+        }
+        // Surrounding pixels untouched: row 0, the left column and the right column stay zero.
+        assert!(px[0..32].iter().all(|&b| b == 0));
+        assert!(px[32..36].iter().all(|&b| b == 0));
+        assert!(px[84..88].iter().all(|&b| b == 0));
+        // Explicit blits never invent damage.
+        assert!(g.take_dirty().0.is_empty());
+
+        // A guest flush of 3x2 at (1, 1) becomes the pending damage box until it is taken.
+        let mut fb = HostFb {
+            pixels: &mut px,
+            width: 8,
+            height: 4,
+            pitch: 32,
+        };
+        let f = cmd(CMD_RESOURCE_FLUSH, &[1, 1, 3, 2, 8, 0]);
+        assert_eq!(run(&mut g, &f, &ram, Some(&mut fb)), RESP_OK_NODATA);
+        drop(fb);
+        let (d, seq) = g.take_dirty();
+        assert_eq!((d.x, d.y, d.w, d.h), (1, 1, 3, 2));
+        assert!(seq >= 1);
+        assert!(g.take_dirty().0.is_empty());
     }
 
     #[test]

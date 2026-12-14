@@ -261,7 +261,7 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 ## Batch 34 (cards 34.0–34.2): Cyber-Druid HUD, Dirty-Rect Blits, Fast-Path VMEXITs & Launcher
 - `TabBarReq.hud_telemetry` (`u32`, previously `_pad`, keeping `TabBarReq` at 112 B, card 34.0): packed/unpacked via `pack_tab_hud(active_vcpus, free_ram_mib, audio_on)` / `unpack_tab_hud` (`bit 31 = TAB_HUD_VALID`, `bit 24 = TAB_HUD_AUDIO_ON`, `bits 23:16 = active_vcpus`, `bits 15:0 = free_ram_mib`). `FOCUS_DRAW_TABS = 8` renders the `32px` Cyber-Druid top bar (`#0B0F17`, `[+ TAB]`, right-aligned telemetry strip).
 - `Hc::DomSetFocus = 34` op `FOCUS_BLIT_SURFACE = 9` (dom0-only, card 34.1): `rdi = dom_id`, `rdx = force_full` (`0` = dirty bounding box, `1` = full viewport) -> blits `dom_id`'s `Gpu2d` dirty rect (or full scanout after tab switch / `mark_full_dirty`) into the host framebuffer and returns blitted pixel count.
-- `Hc::DomSetFocus = 34` op `FOCUS_PERF_STATS = 10` (dom0-only, card 34.1): `rdi = dom_id`, `rdx = dom0 GPA` -> writes 48-byte `PerfStats` (`flushes`, `dirty_flushes`, `full_equiv_px`, `actual_blitted_px`, `fast_apic_exits`, `rdtsc_passthrough`) and returns `0`. `dom0` staging page `0x0181_5000` holds `PerfStats`.
+- `Hc::DomSetFocus = 34` op `FOCUS_PERF_STATS = 10` (dom0-only, card 34.1): `rdi = dom_id`, `rdx = dom0 GPA` -> writes `PerfStats` (48 bytes in card 34.1, 72 bytes since card 42.1 adds the pending damage box; see Batch 42) (`flushes`, `dirty_flushes`, `full_equiv_px`, `actual_blitted_px`, `fast_apic_exits`, `rdtsc_passthrough`) and returns `0`. `dom0` staging page `0x0181_5000` holds `PerfStats`.
 - `FOCUS_SET` releases any held `Shift`/`Ctrl`/`Alt` modifiers on the previous and newly focused domains (`VirtioInput::release_modifiers`) and marks the newly focused domain for a full-viewport repaint.
 - `Hc::DomSetFocus = 34` op `FOCUS_DRAW_LAUNCHER = 11` (dom0-only, card 34.2): `rdi = selected_row` (`0..=3` or `u64::MAX`) -> renders the centered Cyber-Druid `[+ TAB]` launcher modal overlay (`[1] Work`, `[2] Vault`, `[3] Gui`, `[4] Disp`, `[Esc] Cancel`) on the host framebuffer and returns non-zero pixels written.
 
@@ -809,3 +809,32 @@ express "`/home` survived, `/etc` root-delta is gone".
 `TRACE_FAULT`. No further ABI surface is added; the full regression suite (`gate-41.0`..`41.3`,
 `gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, plus the `hv-abi`/`virtio-modern`/
 `xtask` unit tests and `cargo fmt --all --check`) passes with zero leaked frames.
+
+## Batch 42 (card 42.1): dirty-rect `virtio-gpu` scanout fast path
+
+- `Hc::DomSetFocus = 34` op `FOCUS_BLIT_RECT = 17` (dom0-only, card 42.1): `rdi` = `dom0` GPA of a
+  28-byte `FocusBlitRect` `{ dom_id, src_x, src_y, dst_x, dst_y, width, height }`. The kernel copies
+  the `width x height` rectangle 1:1 from `dom_id`'s scanout resource at `(src_x, src_y)` into the
+  host framebuffer at `(dst_x, dst_y)`, clipping against both the guest scanout rectangle and the
+  host framebuffer. Returns the number of pixels copied; a zero-sized rectangle or one that misses
+  the scanout wholly is `-EINVAL`, an unknown domain or a missing host framebuffer is `-ENOENT`.
+  `dom0` stages the request at `DIRTY_RECT_GPA = 0x0181_5900`.
+- `Hc::DomSetFocus = 34` op `FOCUS_TAKE_DIRTY_RECT = 18` (dom0-only, card 42.1): `rdi = dom_id`,
+  `rdx = dom0 GPA` for a 24-byte `DirtyBounds { x, y, w, h, seq }`. Consumes (and clears) the
+  bounding box of guest `RESOURCE_FLUSH` damage accumulated since the previous take and returns the
+  dirty area in pixels (`0` when nothing is pending). `seq` is a monotonic count of scanout damage
+  events. `dom0` stages the result at `DIRTY_BOUNDS_GPA = 0x0181_5A00`.
+- `PerfStats` grows from 48 to 72 bytes: the six card-34.1 counters plus the pending damage box
+  `dirty_x`, `dirty_y`, `dirty_w`, `dirty_h` and `dirty_seq` (`w`/`h` are `0` when nothing is
+  pending). `FOCUS_PERF_STATS` still writes the struct to `rdx` and returns `0`.
+- `Gpu2d` tracks two damage boxes: `dirty` (consumed by the eager `RESOURCE_FLUSH` blit, card 34.1)
+  and `pending` (survives until dom0 consumes it with `FOCUS_TAKE_DIRTY_RECT`). Because the Linux
+  virtio-gpu driver always flushes the whole resource, `pending` is fed by the exact pixel diff of
+  the 1:1 native-viewport blit (first/last differing column per changed row); a scaled viewport or
+  a partial flush with no pixel diff reports the flush rectangle. `mark_full_dirty` (tab switch via
+  `FOCUS_SET`, viewport change, attach) marks both, so a full-repaint event always degrades the
+  compositor fast path back to `FOCUS_BLIT_SURFACE`.
+- The tabbed compositor tick consumes the focused guest's pending box: a bounded rectangle smaller
+  than 75% of the viewport is blitted 1:1 with `FOCUS_BLIT_RECT`; anything larger (or a failed
+  clipped blit) falls back to `FOCUS_BLIT_SURFACE`. Split mode is scaled and keeps the kernel flush
+  path, and a pane still showing its boot splash keeps the full-surface splash-teardown blit.

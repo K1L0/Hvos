@@ -6,8 +6,8 @@
 #![allow(dead_code)]
 
 use hv_abi::{
-    FOCUS_BLIT_SURFACE, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_TABS, FOCUS_PERF_STATS, Hc, PerfStats,
-    SysInfo, TabBarReq,
+    DirtyBounds, FOCUS_BLIT_RECT, FOCUS_BLIT_SURFACE, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_TABS,
+    FOCUS_PERF_STATS, FOCUS_TAKE_DIRTY_RECT, FocusBlitRect, Hc, PerfStats, SysInfo, TabBarReq,
 };
 
 use crate::hc;
@@ -101,6 +101,34 @@ pub fn blit_surface(dom_id: u32, force_full: bool) -> Result<u64, i64> {
         FOCUS_BLIT_SURFACE,
         u64::from(force_full),
     );
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(r as u64)
+}
+
+/// Consume `dom_id`'s pending guest damage rectangle via `FOCUS_TAKE_DIRTY_RECT` (card 42.1).
+/// `bounds_gpa` is dom0 staging for the 24-byte `DirtyBounds`; `w == 0` means nothing pending.
+pub fn take_dirty_rect(dom_id: u32, bounds_gpa: u64) -> Result<DirtyBounds, i64> {
+    let r = hc3(
+        Hc::DomSetFocus,
+        u64::from(dom_id),
+        FOCUS_TAKE_DIRTY_RECT,
+        bounds_gpa,
+    );
+    if r < 0 {
+        return Err(r);
+    }
+    // SAFETY: `bounds_gpa` is identity-mapped dom0 RAM populated by `FOCUS_TAKE_DIRTY_RECT`.
+    Ok(unsafe { core::ptr::read_volatile(bounds_gpa as *const DirtyBounds) })
+}
+
+/// Blit exactly `req`'s 1:1 sub-rectangle via `FOCUS_BLIT_RECT` (card 42.1). `req_gpa` is dom0
+/// staging the kernel may read; the kernel clips to the guest scanout and framebuffer.
+pub fn blit_rect(req: &FocusBlitRect, req_gpa: u64) -> Result<u64, i64> {
+    // SAFETY: `req_gpa` is identity-mapped dom0 RAM reserved for `FocusBlitRect`.
+    unsafe { core::ptr::write_volatile(req_gpa as *mut FocusBlitRect, *req) };
+    let r = hc3(Hc::DomSetFocus, req_gpa, FOCUS_BLIT_RECT, 0);
     if r < 0 {
         return Err(r);
     }

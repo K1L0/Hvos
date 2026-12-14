@@ -1058,6 +1058,14 @@ pub struct PerfStats {
     pub fast_apic_exits: u64,
     /// Non-zero when invariant `RDTSC` passthrough (`INTERCEPT_RDTSC = 0`) is active.
     pub rdtsc_passthrough: u64,
+    /// Pending guest damage bounding box `(x, y, w, h)` since the last
+    /// `FOCUS_TAKE_DIRTY_RECT` (card 42.1). `w`/`h` are `0` when nothing is pending.
+    pub dirty_x: u32,
+    pub dirty_y: u32,
+    pub dirty_w: u32,
+    pub dirty_h: u32,
+    /// Monotonic count of guest damage events observed on this scanout (card 42.1).
+    pub dirty_seq: u32,
 }
 /// Maximum number of active browser-style tabs rendered in the top bar (card 28.0).
 pub const TAB_BAR_MAX: usize = 4;
@@ -1079,6 +1087,46 @@ pub const FOCUS_TRACE_CLEAR: u64 = 15;
 /// workstation to show `Booting [<label>] desktop...` inside any tab whose guest has not flushed
 /// a single GPU scanout yet, so the user never stares at a blank pane while Xorg initializes.
 pub const FOCUS_DRAW_SPLASH: u64 = 16;
+/// `Hc::DomSetFocus` op (card 42.1, dom0-only): 1:1 clipped sub-rectangle blit of `dom_id`'s
+/// scanout into the host framebuffer (`rdi` = GPA of a 28-byte `FocusBlitRect`). Unlike
+/// `FOCUS_BLIT_SURFACE` (which copies the whole dirty bounding box), this copies exactly the
+/// requested rectangle, clipped to both the guest scanout and the host framebuffer. Returns the
+/// number of pixels copied; `-EINVAL` for empty/invalid rectangles, `-ENOENT` for unknown
+/// domains or when there is no host framebuffer.
+pub const FOCUS_BLIT_RECT: u64 = 17;
+/// `Hc::DomSetFocus` op (card 42.1, dom0-only): consume `dom_id`'s pending guest damage
+/// rectangle. `rdi` = dom_id, `rdx` = `dom0` GPA for a 24-byte `DirtyBounds`; returns the dirty
+/// area in pixels (`0` when nothing is pending). Does not blit anything.
+pub const FOCUS_TAKE_DIRTY_RECT: u64 = 18;
+
+/// Request for `Hc::DomSetFocus` op `FOCUS_BLIT_RECT = 17` (28 bytes, `#[repr(C)]`).
+///
+/// `src_x`/`src_y` address the guest scanout resource; `dst_x`/`dst_y` address the host
+/// framebuffer. The copy is 1:1 (no scaling); `width`/`height` are shared by both sides and are
+/// clipped against the guest scanout and the framebuffer edges.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FocusBlitRect {
+    pub dom_id: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Pending guest damage bounding box returned by `FOCUS_TAKE_DIRTY_RECT = 18` (24 bytes,
+/// `#[repr(C)]`). `seq` is a monotonic counter of damage events observed on the scanout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyBounds {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub seq: u64,
+}
 
 /// Boot-splash request for `Hc::DomSetFocus` op `FOCUS_DRAW_SPLASH = 16` (24 bytes, `#[repr(C)]`).
 #[repr(C)]
@@ -1839,7 +1887,12 @@ mod linux_abi_tests {
         assert_eq!(FOCUS_HW_REPORT, 13);
         assert_eq!(FOCUS_TRACE_DUMP, 14);
         assert_eq!(FOCUS_TRACE_CLEAR, 15);
-        assert_eq!(core::mem::size_of::<PerfStats>(), 48);
+        assert_eq!(FOCUS_DRAW_SPLASH, 16);
+        assert_eq!(FOCUS_BLIT_RECT, 17);
+        assert_eq!(FOCUS_TAKE_DIRTY_RECT, 18);
+        assert_eq!(core::mem::size_of::<FocusBlitRect>(), 28);
+        assert_eq!(core::mem::size_of::<DirtyBounds>(), 24);
+        assert_eq!(core::mem::size_of::<PerfStats>(), 72);
         assert_eq!(core::mem::size_of::<HwInfo>(), 64);
         assert_eq!(core::mem::size_of::<HwReport>(), 128);
         // TraceEvent tests (card 36.0)

@@ -854,15 +854,83 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             );
             Ok(blitted)
         }
+        hv_abi::FOCUS_BLIT_RECT => {
+            let req = read_struct::<hv_abi::FocusBlitRect>(hhdm, dom, dom.vcpu.regs.rdi)?;
+            if req.width == 0 || req.height == 0 {
+                return Err(Errno::Inval);
+            }
+            let id = req.dom_id;
+            let blit = |d: &mut Domain| -> Result<Option<Result<u64, Errno>>, Errno> {
+                let g2d = &mut d.virtio.gpu.g2d;
+                let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+                Ok(crate::fb::with_host_fb(|fb| {
+                    let fb = fb?;
+                    Some(
+                        g2d.blit_rect(
+                            &ram, fb, req.src_x, req.src_y, req.dst_x, req.dst_y, req.width,
+                            req.height,
+                        )
+                        .map_err(|_| Errno::Inval),
+                    )
+                }))
+            };
+            let blitted = if id == dom.id {
+                blit(dom)?.ok_or(Errno::NoEnt)??
+            } else {
+                let mut t = crate::domain::TABLE.lock();
+                let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+                blit(d)?.ok_or(Errno::NoEnt)??
+            };
+            crate::trace::record_gpu_blit(id as u16, dom.active_vcpu as u8, blitted as u32, 0);
+            Ok(blitted)
+        }
+        hv_abi::FOCUS_TAKE_DIRTY_RECT => {
+            let id = domid_arg(arg)?;
+            let gpa = dom.vcpu.regs.rdx;
+            let (rect, seq) = if id == dom.id {
+                dom.virtio.gpu.g2d.take_dirty()
+            } else {
+                let mut t = crate::domain::TABLE.lock();
+                let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+                d.virtio.gpu.g2d.take_dirty()
+            };
+            let out = hv_abi::DirtyBounds {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                seq,
+            };
+            // SAFETY: `DirtyBounds` is `#[repr(C)]` with no padding holes; its byte view is valid.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&out as *const hv_abi::DirtyBounds) as *const u8,
+                    core::mem::size_of::<hv_abi::DirtyBounds>(),
+                )
+            };
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, gpa, bytes)
+                .map_err(|_| Errno::Fault)?;
+            Ok(rect.area())
+        }
         hv_abi::FOCUS_PERF_STATS => {
             let id = domid_arg(arg)?;
             let gpa = dom.vcpu.regs.rdx;
-            let stats = if id == dom.id {
-                dom.virtio.gpu.g2d.stats
+            let (stats, dirty, dirty_seq) = if id == dom.id {
+                let g = &dom.virtio.gpu.g2d;
+                let (d, s) = g.pending_dirty();
+                (g.stats, d, s)
             } else {
                 let t = crate::domain::TABLE.lock();
-                let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
-                d.virtio.gpu.g2d.stats
+                let g = &t
+                    .doms
+                    .iter()
+                    .find(|d| d.id == id)
+                    .ok_or(Errno::NoEnt)?
+                    .virtio
+                    .gpu
+                    .g2d;
+                let (d, s) = g.pending_dirty();
+                (g.stats, d, s)
             };
             let out = hv_abi::PerfStats {
                 flushes: stats.flushes,
@@ -873,6 +941,11 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 rdtsc_passthrough: u64::from(
                     crate::cpuid::has_invariant_tsc() || crate::cpuid::tsc_khz() > 0,
                 ),
+                dirty_x: dirty.x,
+                dirty_y: dirty.y,
+                dirty_w: dirty.w,
+                dirty_h: dirty.h,
+                dirty_seq: dirty_seq.min(u64::from(u32::MAX)) as u32,
             };
             // SAFETY: `PerfStats` is `#[repr(C)]` with no padding holes; its byte view is valid.
             let bytes = unsafe {
