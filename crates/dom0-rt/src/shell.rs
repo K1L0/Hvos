@@ -392,6 +392,38 @@ const HOME_SLICE_SECTORS: u64 = 8192;
 /// `/home` = 47096..55288 (clear of `HVOSNAPST01` `0..39999` and `PKGCACHE` `40000..42148`).
 const COW_START_LBA: u64 = 43_000;
 const HOME_START_LBA: u64 = 47_096;
+/// Built-in OS template catalog (card 41.2): `(name, TemplateInfo.template_id)`. `vm-template list`
+/// prints these and `vm-template clone` resolves a name to the id stamped into the AppVM binding.
+const TEMPLATE_CATALOG: [(&str, u32); 2] = [("alpine-gui", 1), ("alpine-base", 2)];
+/// One persistent AppVM "slot" on `persist0` (card 41.2): the CoW upperdir/`workdir` slice, the
+/// `/home` slice, and a pristine backup of the CoW slice that `reset-cow` restores. Slot 0 is the
+/// card-41.1 pair (`43000..47096` CoW, `47096..55288` `/home`); its backup is one magic sector at
+/// `55288` followed by `55289..59385` (the pristine ext4 image). Slot 1 only fits the large live-GUI
+/// `persist0` (2 GiB), not the 32 MiB test disk.
+#[derive(Clone, Copy)]
+struct TplSlot {
+    cow_lba: u64,
+    home_lba: u64,
+    backup_lba: u64,
+}
+const TPL_SLOTS: [TplSlot; 2] = [
+    TplSlot {
+        cow_lba: COW_START_LBA,
+        home_lba: HOME_START_LBA,
+        backup_lba: 55_288,
+    },
+    TplSlot {
+        cow_lba: 59_386,
+        home_lba: 63_482,
+        backup_lba: 71_674,
+    },
+];
+/// Magic stamped in the one-sector header in front of the pristine CoW backup (card 41.2).
+const COW_BACKUP_MAGIC: &[u8; 11] = b"HVOSCOWBK01";
+/// Staging buffer for streaming the pristine CoW slice copy (card 41.2). 64 KiB
+/// (`COW_COPY_SECTORS` sectors), above the package staging/payload range and clear of `.bss`.
+const COW_COPY_GPA: u64 = 0x01D8_0000;
+const COW_COPY_SECTORS: u64 = 128;
 /// RAM of each pane in `vm-alpine-desktop` (card 24.3 / 25.0): 64 MiB per pane so two concurrent
 /// Alpine domains (128 MiB) plus two persistent 128 MiB ext4 disks (256 MiB) = 384 MiB fit
 /// comfortably inside the ~438 MiB (`112k` frames) free budget under `-m 512M`.
@@ -508,6 +540,16 @@ static LINUX_CMDLINE_COW_PERSIST_CHECK: &[u8] = b"console=ttyS0,115200 earlyprin
 /// tmpfs `/home`; stamps `/home/disp-ephemeral.txt` + `/etc/disp-marker` and prints
 /// `HVOS_COW_VOLATILE_OK`. Nothing is written back to `persist0`.
 static LINUX_CMDLINE_COW_VOLATILE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile";
+/// `hvos_cow=persist hvos_cow_phase=boot` (card 41.2): the `vm-template clone` default for a
+/// `[WORK]`/`[VAULT]` AppVM — mounts the CoW overlay root + persistent `/home`, prints
+/// `HVOS_COW_BOOT_OK`, and powers off (demonstrable boot; the interactive desktop is card 41.3).
+static LINUX_CMDLINE_COW_TPL_BOOT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=boot";
+/// `hvos_cow=persist hvos_cow_phase=twrite` (card 41.2 `vm-template-test`): stamps
+/// `/home/keep-me.txt` (persistent) + `/etc/wipe-me.txt` (root-delta) and powers off.
+static LINUX_CMDLINE_COW_TPL_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=twrite";
+/// `hvos_cow=persist hvos_cow_phase=tcheck` (card 41.2 `vm-template-test`): after `reset-cow`,
+/// asserts `/home/keep-me.txt` survived and `/etc/wipe-me.txt` is gone (`HVOS_COW_TPL_RESET_OK`).
+static LINUX_CMDLINE_COW_TPL_CHECK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=tcheck";
 /// `hvos_alpine_dns=1` (card 24.1): `/sbin/init` brings up `eth0`, leases from the NetSwitch
 /// gateway (udhcpc's default.script writes `nameserver 10.0.2.3` to `/etc/resolv.conf`), runs
 /// an active DNS query against SLIRP's DNS and powers off only if lease + resolv.conf held.
@@ -1943,6 +1985,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-cow-overlay-test",
         usage: "vm-cow-overlay-test",
         help: "card 41.1 TemplateVM copy-on-write overlay: boot [WORK] (d2, CowPersist) -> write /home/work-secret.txt + /etc/cow-marker -> boot [DISP] (d3, CowVolatile tmpfs) -> write ephemeral markers (persist0 untouched) -> respawn [WORK] (d4, same slices) -> verify both markers survived, and tear down with mem: free= before == after (HVOS_COW_OVERLAY_OK)",
+    },
+    CmdSpec {
+        name: "vm-template",
+        usage: "vm-template list | clone <alpine-gui|alpine-base> <work|disp> [--slot <0|1>] | reset-cow <dom_id>",
+        help: "card 41.2 TemplateVM manager: list built-in OS templates + bound child AppVMs (dom_id, zone, template, mode, CoW/home LBA, cow_gen); clone a [WORK] (CowPersist: binds persist0 CoW+/home slices, attaches DISK_ATTACH_COW_SLICE/HOME_SLICE) or [DISP] (CowVolatile) AppVM from a template; or reset a [WORK] AppVM's CoW root delta (ResetCow + restore pristine CoW slice) while leaving its /home untouched",
+    },
+    CmdSpec {
+        name: "vm-template-test",
+        usage: "vm-template-test",
+        help: "card 41.2 end-to-end: vm-template list -> clone [WORK] alpine-gui (writes /home/keep-me.txt + /etc/wipe-me.txt) -> vm-template reset-cow (cow_gen 0->1, restores pristine CoW) -> respawn same slot (keep-me survives, wipe-me gone) -> tear down with mem: free= before == after (HVOS_VM_TEMPLATE_OK)",
     },
     CmdSpec {
         name: "hvpkg",
@@ -13777,6 +13829,486 @@ impl Dom0Backend {
         Ok(())
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // TemplateVM manager (card 41.2) — `vm-template list|clone|reset-cow`.
+    //
+    // The CoW slice is a pre-formatted ext4 image spliced into `persist0` by xtask. `reset-cow`
+    // cannot zero it (the guest's overlay mount would then fail), so on the first clone of a slot
+    // dom0 copies the pristine CoW slice into a reserved `persist0` backup region
+    // (`TplSlot.backup_lba` = one magic sector + `COW_SLICE_SECTORS`). `reset-cow` streams that
+    // backup back over the CoW slice and leaves the separate `/home` slice untouched. Copies use
+    // `Hc::HostBlkIo` in `HOST_BLK_MAX_SECTORS` (8-sector) hypercall chunks through the 64 KiB
+    // `COW_COPY_GPA` staging buffer.
+    // ---------------------------------------------------------------------------------------------
+
+    /// Read `dom_id`'s template binding (`Err(rc)` carries the raw negative errno).
+    fn tpl_query(dom_id: u64) -> Result<hv_abi::TemplateInfo, i64> {
+        let rc = hc6(
+            Hc::DomTemplateOp,
+            hv_abi::TEMPLATE_QUERY,
+            dom_id,
+            TEMPLATE_INFO_GPA,
+            0,
+            0,
+            0,
+        );
+        if rc as usize != core::mem::size_of::<hv_abi::TemplateInfo>() {
+            return Err(rc);
+        }
+        // SAFETY: TEMPLATE_INFO_GPA holds a `TemplateInfo` just written by the Query hypercall.
+        Ok(unsafe { core::ptr::read_volatile(TEMPLATE_INFO_GPA as *const hv_abi::TemplateInfo) })
+    }
+
+    /// Bind `dom_id` to `info` in trust zone `zone` (a `TrustZone` value).
+    fn tpl_bind(dom_id: u64, zone: u8, info: &hv_abi::TemplateInfo) -> i64 {
+        // SAFETY: TEMPLATE_INFO_GPA is identity-mapped dom0 RAM reserved for `TemplateInfo`.
+        unsafe { core::ptr::write_volatile(TEMPLATE_INFO_GPA as *mut hv_abi::TemplateInfo, *info) };
+        hc6(
+            Hc::DomTemplateOp,
+            hv_abi::TEMPLATE_BIND,
+            dom_id,
+            TEMPLATE_INFO_GPA,
+            0,
+            0,
+            u64::from(zone),
+        )
+    }
+
+    /// Bump `dom_id`'s CoW root-delta generation; returns the new generation (or a negative errno).
+    fn tpl_reset_cow(dom_id: u64) -> i64 {
+        hc6(
+            Hc::DomTemplateOp,
+            hv_abi::TEMPLATE_RESET_COW,
+            dom_id,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+
+    /// Active binding count (`TemplateOp::Stats`).
+    fn tpl_stats() -> i64 {
+        hc6(Hc::DomTemplateOp, hv_abi::TEMPLATE_STATS, 0, 0, 0, 0, 0)
+    }
+
+    /// Copy `sectors` host sectors `src_lba -> dst_lba` through `COW_COPY_GPA`.
+    fn host_sector_copy(&self, src_lba: u64, dst_lba: u64, sectors: u64) -> Result<(), CmdError> {
+        let mut done = 0u64;
+        while done < sectors {
+            let n = (sectors - done).min(COW_COPY_SECTORS);
+            self.host_disk_io(false, src_lba + done, n, COW_COPY_GPA)?;
+            self.host_disk_io(true, dst_lba + done, n, COW_COPY_GPA)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// True when `slot`'s pristine CoW backup has been captured (magic header present).
+    fn cow_backup_ready(&self, slot: TplSlot) -> Result<bool, CmdError> {
+        // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+        unsafe { core::slice::from_raw_parts_mut(SECTOR_A_GPA as *mut u8, 512).fill(0) };
+        self.host_disk_io(false, slot.backup_lba, 1, SECTOR_A_GPA)?;
+        // SAFETY: SECTOR_A_GPA holds the 512-byte sector just read from `persist0`.
+        let sec = unsafe { core::slice::from_raw_parts(SECTOR_A_GPA as *const u8, 512) };
+        Ok(&sec[..COW_BACKUP_MAGIC.len()] == &COW_BACKUP_MAGIC[..])
+    }
+
+    /// Capture `slot`'s pristine CoW slice into the backup region (idempotent).
+    fn ensure_cow_backup(&self, slot: TplSlot) -> Result<(), CmdError> {
+        if self.cow_backup_ready(slot)? {
+            return Ok(());
+        }
+        self.host_sector_copy(slot.cow_lba, slot.backup_lba + 1, COW_SLICE_SECTORS)?;
+        // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+        unsafe {
+            let buf = core::slice::from_raw_parts_mut(SECTOR_A_GPA as *mut u8, 512);
+            buf.fill(0);
+            buf[..COW_BACKUP_MAGIC.len()].copy_from_slice(&COW_BACKUP_MAGIC[..]);
+        }
+        self.host_disk_io(true, slot.backup_lba, 1, SECTOR_A_GPA)?;
+        Ok(())
+    }
+
+    /// Stream `slot`'s pristine CoW backup back over the CoW slice (`/home` stays untouched).
+    fn restore_cow_backup(&self, slot: TplSlot) -> Result<(), CmdError> {
+        if !self.cow_backup_ready(slot)? {
+            return Err(CmdError::Msg(
+                "vm-template: no pristine CoW backup (clone the AppVM with `vm-template clone` first)",
+            ));
+        }
+        self.host_sector_copy(slot.backup_lba + 1, slot.cow_lba, COW_SLICE_SECTORS)
+    }
+
+    /// Resolve an operator `--slot` index to a provisioned slot that fits `persist0` (`cap` sectors).
+    fn tpl_slot(&self, slot: usize, cap: u64) -> Result<TplSlot, CmdError> {
+        let s = *TPL_SLOTS.get(slot).ok_or(CmdError::Usage)?;
+        let backup_end = s.backup_lba + 1 + COW_SLICE_SECTORS;
+        let home_end = s.home_lba + HOME_SLICE_SECTORS;
+        if backup_end > cap || home_end > cap {
+            return Err(CmdError::Msg(
+                "vm-template: requested slot does not fit on this persist0 disk",
+            ));
+        }
+        Ok(s)
+    }
+
+    /// Build the `TemplateInfo` for `template_id` in `mode` on `slot` (`None` = volatile/read-only).
+    fn tpl_info(
+        template_id: u32,
+        name: &str,
+        mode: hv_abi::TemplateMode,
+        slot: Option<TplSlot>,
+    ) -> hv_abi::TemplateInfo {
+        let mut nm = [0u8; 32];
+        let n = name.len().min(nm.len() - 1);
+        nm[..n].copy_from_slice(&name.as_bytes()[..n]);
+        match (mode, slot) {
+            (hv_abi::TemplateMode::CowPersist, Some(s)) => hv_abi::TemplateInfo {
+                template_id,
+                mode: mode as u32,
+                cow_start_lba: s.cow_lba,
+                cow_sectors: COW_SLICE_SECTORS,
+                home_start_lba: s.home_lba,
+                home_sectors: HOME_SLICE_SECTORS,
+                cow_generations: 0,
+                name: nm,
+            },
+            _ => hv_abi::TemplateInfo {
+                template_id,
+                mode: mode as u32,
+                cow_generations: 0,
+                name: nm,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Spawn + bind + attach one template AppVM (left Ready). Returns the new `dom_id`.
+    fn tpl_clone(
+        &self,
+        template_id: u32,
+        template_name: &str,
+        zone: hv_abi::TrustZone,
+        slot_idx: usize,
+        cmdline: &'static [u8],
+    ) -> Result<u64, CmdError> {
+        let mode = if zone == hv_abi::TrustZone::Disposable {
+            hv_abi::TemplateMode::CowVolatile
+        } else {
+            hv_abi::TemplateMode::CowPersist
+        };
+        let persist_slot = if mode == hv_abi::TemplateMode::CowPersist {
+            let cap = self.host_disk_sectors()?;
+            Some(self.tpl_slot(slot_idx, cap)?)
+        } else {
+            None
+        };
+        // Capture the pristine CoW slice before the guest can write to it.
+        if let Some(s) = persist_slot {
+            self.ensure_cow_backup(s)?;
+        }
+
+        let mut name = [0u8; 16];
+        let n = template_name.len().min(name.len() - 1);
+        name[..n].copy_from_slice(&template_name.as_bytes()[..n]);
+        let id = Self::spawn_linux_guest_sized(
+            &name,
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            cmdline,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+
+        let caps = match zone {
+            hv_abi::TrustZone::Work => super::tabs::TrustZone::Work.default_caps(),
+            hv_abi::TrustZone::Vault => super::tabs::TrustZone::Vault.default_caps(),
+            hv_abi::TrustZone::Disposable => super::tabs::TrustZone::Disposable.default_caps(),
+            hv_abi::TrustZone::Dev => super::tabs::TrustZone::Dev.default_caps(),
+        };
+        if hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id as u64, caps) < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("vm-template: set AppVM caps failed"));
+        }
+
+        let info = Self::tpl_info(template_id, template_name, mode, persist_slot);
+        let bind = Self::tpl_bind(id as u64, zone as u8, &info);
+        if bind != 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(bind));
+        }
+        if persist_slot.is_some() {
+            let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_COW_SLICE, 0, 0);
+            if r < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+            let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_HOME_SLICE, 0, 0);
+            if r < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+        }
+        Ok(id as u64)
+    }
+
+    /// `vm-template <list|clone|reset-cow>` dispatcher (card 41.2).
+    fn vm_template_dispatch(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        match args {
+            ["list"] => self.vm_template_list(out),
+            ["clone", tpl, mode] => self.vm_template_clone(tpl, mode, 0, out),
+            ["clone", tpl, mode, "--slot", slot] => {
+                let slot: usize = slot.parse().map_err(|_| CmdError::Usage)?;
+                self.vm_template_clone(tpl, mode, slot, out)
+            }
+            ["reset-cow", dom] => self.vm_template_reset_cow(dom, out),
+            _ => Err(CmdError::Usage),
+        }
+    }
+
+    /// `vm-template list`: built-in templates plus every live domain's template binding.
+    fn vm_template_list(&self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let _ = write!(out, "vm-template: templates");
+        for (name, id) in TEMPLATE_CATALOG.iter() {
+            let _ = write!(out, " {name}(id={id})");
+        }
+        let _ = writeln!(out);
+        let stats = Self::tpl_stats();
+        if stats < 0 {
+            return Err(errmsg(stats));
+        }
+        let mut list = [None; MAX_DOMS];
+        let n = dom_list(&mut list)?;
+        let mut count = 0u32;
+        for d in list[..n].iter().flatten() {
+            let Ok(info) = Self::tpl_query(u64::from(d.id)) else {
+                continue;
+            };
+            count += 1;
+            let zone = Self::domain_zone(d.id);
+            let zname = match zone {
+                z if z == hv_abi::TrustZone::Work as u8 => "work",
+                z if z == hv_abi::TrustZone::Vault as u8 => "vault",
+                z if z == hv_abi::TrustZone::Disposable as u8 => "disp",
+                _ => "dev",
+            };
+            let mode = match info.mode() {
+                Some(hv_abi::TemplateMode::CowPersist) => "cow-persist",
+                Some(hv_abi::TemplateMode::CowVolatile) => "cow-volatile",
+                Some(hv_abi::TemplateMode::ReadOnlyBase) => "read-only",
+                None => "unknown",
+            };
+            let nlen = info
+                .name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(info.name.len());
+            let tname = core::str::from_utf8(&info.name[..nlen]).unwrap_or("?");
+            let _ = writeln!(
+                out,
+                "vm-template: appvm dom=d{} zone={} template={} mode={} cow_lba={} home_lba={} cow_gen={}",
+                d.id,
+                zname,
+                tname,
+                mode,
+                info.cow_start_lba,
+                info.home_start_lba,
+                info.cow_generations,
+            );
+        }
+        let _ = writeln!(out, "vm-template: appvms={count} bindings={stats}");
+        Ok(())
+    }
+
+    /// `vm-template clone <alpine-gui|alpine-base> <work|disp> [--slot N]`.
+    fn vm_template_clone(
+        &self,
+        tpl: &str,
+        mode: &str,
+        slot_idx: usize,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        let template_id = TEMPLATE_CATALOG
+            .iter()
+            .find(|(name, _)| *name == tpl)
+            .map(|(_, id)| *id)
+            .ok_or(CmdError::Msg(
+                "vm-template: unknown template (try alpine-gui or alpine-base)",
+            ))?;
+        let (zone, cmdline, zname) = match mode {
+            "work" => (hv_abi::TrustZone::Work, LINUX_CMDLINE_COW_TPL_BOOT, "work"),
+            "disp" => (
+                hv_abi::TrustZone::Disposable,
+                LINUX_CMDLINE_COW_VOLATILE,
+                "disp",
+            ),
+            _ => return Err(CmdError::Msg("vm-template: mode must be work or disp")),
+        };
+        let id = self.tpl_clone(template_id, tpl, zone, slot_idx, cmdline)?;
+        let (cow_lba, home_lba) = if zone == hv_abi::TrustZone::Disposable {
+            (0u64, 0u64)
+        } else {
+            let cap = self.host_disk_sectors()?;
+            let s = self.tpl_slot(slot_idx, cap)?;
+            (s.cow_lba, s.home_lba)
+        };
+        let _ = writeln!(
+            out,
+            "vm-template: cloned dom=d{id} template={tpl} zone={zname} slot={slot_idx} cow_lba={cow_lba} home_lba={home_lba} (run `vm-run {id}` to boot)",
+        );
+        Ok(())
+    }
+
+    /// `vm-template reset-cow <dom_id>`: restore the pristine CoW slice and bump `cow_generations`.
+    fn vm_template_reset_cow(&self, dom: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        let dom_id: u64 = dom.parse().map_err(|_| CmdError::Usage)?;
+        let info = match Self::tpl_query(dom_id) {
+            Ok(info) => info,
+            Err(rc) if rc == hv_abi::Errno::NoEnt as i64 => {
+                return Err(CmdError::Msg("vm-template: domain is not template-bound"));
+            }
+            Err(rc) => return Err(errmsg(rc)),
+        };
+        if info.mode() != Some(hv_abi::TemplateMode::CowPersist) {
+            return Err(CmdError::Msg(
+                "vm-template: reset-cow only applies to [WORK]/[VAULT] AppVMs (CowPersist)",
+            ));
+        }
+        let cap = self.host_disk_sectors()?;
+        let slot = *TPL_SLOTS
+            .iter()
+            .find(|s| s.cow_lba == info.cow_start_lba && s.home_lba == info.home_start_lba)
+            .ok_or(CmdError::Msg(
+                "vm-template: binding does not match a provisioned slot",
+            ))?;
+        if slot.backup_lba + 1 + COW_SLICE_SECTORS > cap {
+            return Err(CmdError::Msg(
+                "vm-template: CoW backup region does not fit on this persist0 disk",
+            ));
+        }
+        self.restore_cow_backup(slot)?;
+        let new_gen = Self::tpl_reset_cow(dom_id);
+        if new_gen < 0 {
+            return Err(errmsg(new_gen));
+        }
+        let _ = writeln!(
+            out,
+            "vm-template: reset-cow dom=d{dom_id} cow_gen={new_gen} cow_lba={} (home_lba={} untouched)",
+            info.cow_start_lba, info.home_start_lba,
+        );
+        Ok(())
+    }
+
+    /// `vm-template-test` (card 41.2): end-to-end list -> clone -> reset-cow -> respawn.
+    ///
+    /// Clone `alpine-gui` as a `[WORK]` AppVM (CowPersist) on slot 0 and boot it (`twrite` stamps
+    /// `/home/keep-me.txt` + `/etc/wipe-me.txt`); `vm-template list` must show the child at
+    /// `cow_gen=0`. `reset-cow` restores the pristine CoW slice (bumping `cow_gen` to 1) without
+    /// touching `/home`; a respawn on the same slot (`tcheck`) proves `keep-me.txt` survived and
+    /// `wipe-me.txt` is gone. Teardown returns `mem: free=` to baseline and prints
+    /// `HVOS_VM_TEMPLATE_OK`.
+    fn vm_template_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+        // The CoW/home slices are pre-spliced into persist0 by xtask; slot 0 must fit.
+        let cap = self.host_disk_sectors()?;
+        let slot = self.tpl_slot(0, cap)?;
+
+        let mut id1 = 0u64;
+        let mut id2 = 0u64;
+        let res = (|| -> Result<(), CmdError> {
+            // 1. The catalog is listable before any clone.
+            self.vm_template_list(out)?;
+
+            // 2. Clone [WORK] alpine-gui on slot 0 and boot it (stamps the /home + /etc markers).
+            id1 = self.tpl_clone(
+                1,
+                "alpine-gui",
+                hv_abi::TrustZone::Work,
+                0,
+                LINUX_CMDLINE_COW_TPL_WRITE,
+            )?;
+            let ended = Self::run_to_dying(id1 as i64);
+            if ended < 0 {
+                return Err(errmsg(ended));
+            }
+            // `vm-template list` must show the active child with cow_gen=0.
+            self.vm_template_list(out)?;
+            let info = Self::tpl_query(id1).map_err(errmsg)?;
+            if info.mode() != Some(hv_abi::TemplateMode::CowPersist)
+                || info.cow_generations != 0
+                || info.cow_start_lba != slot.cow_lba
+                || info.home_start_lba != slot.home_lba
+            {
+                return Err(CmdError::Msg(
+                    "vm-template-test: child not bound CowPersist gen=0",
+                ));
+            }
+            let _ = writeln!(out, "vm-template-test: clone dom=d{id1} cow_gen=0 list=ok");
+
+            // 3. `vm-template reset-cow`: restore the pristine CoW slice + bump the generation to 1
+            //    (drives the public CLI handler, not an inline copy).
+            let mut dbuf = [0u8; 12];
+            let dom_s = itoa(id1 as u32, &mut dbuf);
+            self.vm_template_reset_cow(dom_s, out)?;
+            let info = Self::tpl_query(id1).map_err(errmsg)?;
+            if info.cow_generations != 1 {
+                return Err(CmdError::Msg(
+                    "vm-template-test: reset-cow generation not persisted",
+                ));
+            }
+
+            // 4. Destroy the old child, respawn on the same slot, and verify the reset semantics.
+            let d1 = hc(Hc::DomDestroy, id1, 0);
+            if d1 < 0 {
+                return Err(errmsg(d1));
+            }
+            id1 = 0;
+            id2 = self.tpl_clone(
+                1,
+                "alpine-gui",
+                hv_abi::TrustZone::Work,
+                0,
+                LINUX_CMDLINE_COW_TPL_CHECK,
+            )?;
+            let ended = Self::run_to_dying(id2 as i64);
+            if ended < 0 {
+                return Err(errmsg(ended));
+            }
+            self.vm_template_list(out)?;
+            let _ = writeln!(
+                out,
+                "vm-template-test: respawn dom=d{id2} keep-me=present wipe-me=gone",
+            );
+            Ok(())
+        })();
+
+        // Teardown: destroy whatever is left, then require no leaked frames / bindings.
+        if id1 != 0 {
+            drop(hc(Hc::DomDestroy, id1, 0));
+        }
+        if id2 != 0 {
+            drop(hc(Hc::DomDestroy, id2, 0));
+        }
+        let stats_after = Self::tpl_stats();
+        let free_after = sysinfo()?.pool_free_pages;
+        res?;
+        if stats_after != 0 {
+            return Err(CmdError::Msg(
+                "vm-template-test: bindings survived dom_destroy",
+            ));
+        }
+        if free_after != free_before {
+            return Err(CmdError::Msg("vm-template-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_VM_TEMPLATE_OK template=alpine-gui slot=0 keep_me=ok wipe_me=ok reset_cow=1 free={free_before}->{free_after}",
+        );
+        Ok(())
+    }
+
     /// Spawns a flat `snap` counter-loop domain, runs it briefly so its live counter/sentinel
     /// advance, quiesces it, captures a `HVSNAP01` snapshot, verifies the header + digest, destroys
     /// the original (frames return), rejects a byte-flipped tampered copy, restores a fresh domain
@@ -20176,6 +20708,8 @@ impl Backend for Dom0Backend {
             "pkg-abi-test" => self.pkg_abi_test(out),
             "template-abi-test" => self.template_abi_test(out),
             "vm-cow-overlay-test" => self.vm_cow_overlay_test(out),
+            "vm-template" => self.vm_template_dispatch(args, out),
+            "vm-template-test" => self.vm_template_test(out),
             "hvpkg" => self.hvpkg_dispatch(args, out),
             "hvpkg-install-test" => self.hvpkg_install_test(out),
             "hvpkg-sandbox-test" => self.hvpkg_sandbox_test(out),

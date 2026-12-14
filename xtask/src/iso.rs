@@ -4447,8 +4447,35 @@ case " $(cat /proc/cmdline) " in
     # Card 41.1 [WORK]/[VAULT]: / is the overlay root (upperdir on the persistent /dev/vdc CoW
     # slice), /home is the persistent /dev/vdd slice. `hvos_cow_phase=write` stamps both markers and
     # powers off; `hvos_cow_phase=check` (respawn) verifies both survived and powers off.
+    # Card 41.2 adds `boot` (overlay mounted -> clean power-off), `twrite` (stamp the template-test
+    # /home + /etc delta markers) and `tcheck` (respawn after `vm-template reset-cow`: /home marker
+    # must survive, /etc delta must be gone).
     phase=
     for a in $(cat /proc/cmdline); do case $a in hvos_cow_phase=*) phase=${a#hvos_cow_phase=} ;; esac; done
+    if [ "$phase" = boot ]; then
+      echo HVOS_COW_BOOT_OK mode=persist
+      sync
+      exec poweroff -f
+    fi
+    if [ "$phase" = twrite ]; then
+      echo HVOS_TPL_KEEP > /home/keep-me.txt
+      echo HVOS_TPL_WIPE > /etc/wipe-me.txt
+      sync
+      echo HVOS_COW_TPL_WRITE_OK
+      exec poweroff -f
+    fi
+    if [ "$phase" = tcheck ]; then
+      tpl_ok=0
+      [ "$(cat /home/keep-me.txt 2>/dev/null)" = HVOS_TPL_KEEP ] && tpl_ok=1
+      [ -f /etc/wipe-me.txt ] && tpl_ok=0
+      if [ "$tpl_ok" = 1 ]; then
+        echo HVOS_COW_TPL_RESET_OK
+        sync
+        exec poweroff -f
+      fi
+      echo HVOS_COW_TPL_RESET_FAIL
+      exec sleep 3600
+    fi
     if [ "$phase" = write ]; then
       echo HVOS_COW_WORK_SECRET > /home/work-secret.txt
       echo HVOS_COW_ETC_MARKER > /etc/cow-marker

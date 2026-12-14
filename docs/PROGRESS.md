@@ -387,12 +387,14 @@ Separate immutable OS templates from mutable per-VM user state (Qubes OS `Templa
     - `[DISP]` (`CowVolatile`) mounts a `tmpfs` upperdir/`workdir` and `tmpfs` `/home`, stamping ephemeral markers (`HVOS_COW_VOLATILE_OK`) with zero `persist0` writeback (the `gui-rootfs`/base is untouched).
     - `dom0> vm-cow-overlay-test` + `scripts/gate-41.1.sh` verify `[WORK]` `/home` persistence across reboot and `[DISP]` volatile isolation (`HVOS_COW_OVERLAY_OK`, `mem: free=` before == after, zero `TRACE_FAULT`).
 
-- [ ] `41.2` — **`dom0> vm-template` CLI (`list`, `clone`, `reset-cow`) & Template Upgrade Inheritance (`vm-template-test`)**
-  - **Scope:** `crates/dom0-rt/src/shell.rs` (`vm-template list`, `vm-template clone <template> <work|disp>`, `vm-template reset-cow <dom_id>`, `vm-template-test`), `scripts/gate-41.2.sh`.
+- [x] `41.2` — **`dom0> vm-template` CLI (`list`, `clone`, `reset-cow`) & Template Upgrade Inheritance (`vm-template-test`)**
+  - **Status:** done — `bash scripts/gate-41.2.sh` PASS (KVM q35 -smp 4): `vm-template: templates alpine-gui(id=1) alpine-base(id=2)`, `vm-template: appvm dom=d2 zone=work template=alpine-gui mode=cow-persist cow_lba=43000 home_lba=47096 cow_gen=0`, `vm-template: reset-cow dom=d2 cow_gen=1`, `HVOS_COW_TPL_WRITE_OK` (d2) + `HVOS_COW_TPL_RESET_OK` (d3), `HVOS_VM_TEMPLATE_OK ... keep_me=ok wipe_me=ok reset_cow=1 free=106734->106734`, `mem: free=` before==after, zero `TRACE_FAULT`.
+  - **Scope:** `crates/dom0-rt/src/shell.rs` (`vm-template list`, `vm-template clone <template> <work|disp>`, `vm-template reset-cow <dom_id>`, `vm-template-test`), `xtask/src/iso.rs` (`hvos_cow=persist` guest phases `boot`/`twrite`/`tcheck`), `scripts/gate-41.2.sh`.
   - **Deliverables:**
-    - `vm-template list` displays registered templates, active child AppVMs, CoW mode, and dirty/used slice state.
-    - `vm-template reset-cow <dom_id>` wipes a `[WORK]` AppVM's CoW root delta while preserving `/home` intact.
-    - `dom0> vm-template-test` + `scripts/gate-41.2.sh` verifying clone, root delta reset with `/home` preserved, and `HVOS_VM_TEMPLATE_OK` (`mem: free=` before == after, zero `TRACE_FAULT`).
+    - `vm-template list` displays registered templates (`alpine-gui`, `alpine-base`) and, via `DomTemplateOp(Query)`/`Stats`, every bound child AppVM (`dom_id`, zone, template, mode, CoW/home LBA, `cow_gen`).
+    - `vm-template clone <template> <work|disp> [--slot N]` spawns a `[WORK]` (`CowPersist`: `Bind` + `DISK_ATTACH_COW_SLICE`/`DISK_ATTACH_HOME_SLICE`) or `[DISP]` (`CowVolatile`) AppVM from the template and prints its `dom_id`; the first clone captures a pristine copy of the CoW slice into a reserved `persist0` backup region.
+    - `vm-template reset-cow <dom_id>` restores that pristine CoW slice (so the overlay root delta is wiped) and bumps `cow_generations`, leaving the AppVM's `/home` slice untouched.
+    - `dom0> vm-template-test` + `scripts/gate-41.2.sh` verifying clone, root delta reset with `/home` preserved (`/home/keep-me.txt` survives, `/etc/wipe-me.txt` gone), and `HVOS_VM_TEMPLATE_OK` (`mem: free=` before == after, zero `TRACE_FAULT`).
 
 - [ ] `41.3` — **Batch 41 End-to-End Integration (`gate-41.3.sh`), Full Regression & `v3.2.0` Release**
   - **Scope:** `scripts/gate-41.3.sh`, `docs/BOOK.md` (Chapter 27), `docs/ABI.md`, `docs/USAGE.md`, `docs/DECISIONS.md`, `docs/RUN_LOG.md`, `docs/PROGRESS.md`, annotated tag `v3.2.0`.
