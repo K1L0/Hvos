@@ -1864,11 +1864,17 @@ mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 # so attaching `persist0`/`nvme0` alongside `gui0` or shifting the guest `virtio-blk` slot order
 # never breaks the `/mnt/gui` mount.
 gui_dev=""
+# Card 42.2: the `alpine-xfce` template image also carries `/usr/bin/Xorg`, so the volume probe
+# keys on the desktop the cmdline asked for (`xfce4-session` vs `openbox`) to pick the right one.
+gui_marker=/usr/bin/openbox
+case " $(cat /proc/cmdline) " in
+  *" hvos_gui=xfce "*) gui_marker=/usr/bin/xfce4-session ;;
+esac
 mkdir -p /mnt/gui 2>/dev/null || true
 for dev in /dev/vd*; do
   [ -b "$dev" ] || continue
   if mount -t ext4 -o ro "$dev" /mnt/gui 2>/dev/null; then
-    if [ -x /mnt/gui/usr/bin/Xorg ] && [ -d /mnt/gui/usr/lib/xorg/modules ]; then
+    if [ -x /mnt/gui/usr/bin/Xorg ] && [ -x "/mnt/gui$gui_marker" ] && [ -d /mnt/gui/usr/lib/xorg/modules ]; then
       gui_dev="$dev"
       break
     fi
@@ -1884,7 +1890,7 @@ if [ -n "$gui_dev" ]; then
   # unmounting); re-mount defensively in case nothing is mounted yet, then gate everything on the
   # volume actually being reachable (`/usr/bin/Xorg` + the module tree), not on `/proc/mounts` text.
   mount -t ext4 -o ro "$gui_dev" /mnt/gui 2>/dev/null || true
-  if [ -x /mnt/gui/usr/bin/Xorg ] && [ -d /mnt/gui/usr/lib/xorg/modules ]; then
+  if [ -x /mnt/gui/usr/bin/Xorg ] && [ -x "/mnt/gui$gui_marker" ] && [ -d /mnt/gui/usr/lib/xorg/modules ]; then
     export PATH="$PATH:/mnt/gui/usr/bin:/mnt/gui/bin"
     export LD_LIBRARY_PATH="/mnt/gui/usr/lib:/mnt/gui/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export HOME=/root
@@ -2172,6 +2178,119 @@ case " $(cat /proc/cmdline) " in
     else
       echo "HVOS_QOL_HOME_PERSIST_FAIL val=$val"
     fi
+    exec poweroff -f
+    ;;
+  *" hvos_gui=xfce "*)
+    # Card 42.2: full XFCE4 + Firefox ESR desktop out of `xfce-rootfs.ext4` (`alpine-xfce`).
+    # The image is a complete Alpine root, so the session runs inside `chroot /mnt/gui` with
+    # devtmpfs/proc/sys bound and tmpfs over the writable bits: everything (dbus, xfwm4,
+    # xfce4-panel, xfdesktop, thunar) then sees one coherent `/usr`, `/etc` and `/usr/share`.
+    ip link set lo up 2>/dev/null || true
+    ( ip link set eth0 up 2>/dev/null && udhcpc -i eth0 -b -q 2>/dev/null ) &
+    xfce_live=0
+    case " $(cat /proc/cmdline) " in
+      *" hvos_gui_live=1 "*) xfce_live=1 ;;
+    esac
+    if [ -z "$gui_dev" ]; then
+      echo "HVOS_REAL_XFCE_FAIL missing=xfce-rootfs"
+      [ $xfce_live -eq 1 ] && exec sleep 3600
+      exec poweroff -f
+    fi
+    for b in Xorg dbus-daemon dbus-launch startxfce4 xfce4-session xfce4-panel xfwm4 xfdesktop xfce4-terminal thunar firefox-esr; do
+      if [ ! -x "/mnt/gui/usr/bin/$b" ]; then
+        echo "HVOS_REAL_XFCE_FAIL missing=$b"
+        [ $xfce_live -eq 1 ] && exec sleep 3600
+        exec poweroff -f
+      fi
+    done
+    # The image is read-only: `/var`, `/run` and `/tmp` are already tmpfs (mounted above), `/root`
+    # is the writable Alpine guest root, and the image's `/usr` + `/etc` are bind-merged over the
+    # guest's so the whole XFCE stack resolves through one coherent tree (no chroot binary needed).
+    mkdir -p /root/.config /tmp/.X11-unix /run/dbus /var/log /var/lib/dbus /var/cache 2>/dev/null || true
+    chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
+    cp -a /mnt/gui/etc/hvos/hvos-xfce-skel/. /root/ 2>/dev/null || true
+    chmod +x /root/Desktop/*.desktop 2>/dev/null || true
+    mount --bind /mnt/gui/usr /usr 2>/dev/null || {
+      echo "HVOS_REAL_XFCE_FAIL bind=usr"
+      [ $xfce_live -eq 1 ] && exec sleep 3600
+      exec poweroff -f
+    }
+    mount --bind /mnt/gui/etc /etc 2>/dev/null || {
+      echo "HVOS_REAL_XFCE_FAIL bind=etc"
+      [ $xfce_live -eq 1 ] && exec sleep 3600
+      exec poweroff -f
+    }
+    export HOME=/root
+    export DISPLAY=:0
+    export XDG_CONFIG_HOME=/root/.config
+    export XDG_CACHE_HOME=/root/.cache
+    export XDG_RUNTIME_DIR=/run
+    export XDG_CURRENT_DESKTOP=XFCE
+    export XDG_SESSION_TYPE=x11
+    export GTK_THEME=adw-gtk3-dark
+    mkdir -p /root/.cache /run/dbus 2>/dev/null || true
+    # `apk add --no-scripts` skips the post-install cache builders; compile them into tmpfs
+    # (`/var` is writable) and point GLib/GDK at the results.
+    mkdir -p /var/lib/hvos-gschemas /var/lib/hvos-pixbuf 2>/dev/null || true
+    if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ]; then
+      glib-compile-schemas --targetdir=/var/lib/hvos-gschemas /usr/share/glib-2.0/schemas >/var/log/gschemas.log 2>&1 || true
+      export GSETTINGS_SCHEMA_DIR=/var/lib/hvos-gschemas
+    fi
+    if [ -x /usr/bin/gdk-pixbuf-query-loaders ] && [ -d /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders ]; then
+      if gdk-pixbuf-query-loaders /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so >/var/lib/hvos-pixbuf/loaders.cache 2>/dev/null; then
+        export GDK_PIXBUF_MODULE_FILE=/var/lib/hvos-pixbuf/loaders.cache
+      fi
+    fi
+    [ -s /var/lib/dbus/machine-id ] || dbus-uuidgen >/var/lib/dbus/machine-id 2>/dev/null
+    [ -s /etc/machine-id ] || cp /var/lib/dbus/machine-id /etc/machine-id 2>/dev/null
+    dbus-daemon --system --fork --nopidfile >/var/log/dbus-system.log 2>&1
+    Xorg :0 -config /etc/xorg-hvos.conf -noreset -novtswitch -sharevts vt1 >/var/log/xorg.log 2>&1 &
+    xorg_pid=$!
+    i=0
+    while [ $i -lt 15 ]; do
+      [ -S /tmp/.X11-unix/X0 ] && break
+      if ! kill -0 "$xorg_pid" 2>/dev/null; then break; fi
+      i=$((i+1)); sleep 1
+    done
+    if [ ! -S /tmp/.X11-unix/X0 ]; then
+      echo "HVOS_REAL_XFCE_FAIL display=:0 xorg=0"
+      tail -20 /var/log/xorg.log 2>/dev/null
+      [ $xfce_live -eq 1 ] && exec sleep 3600
+      exec poweroff -f
+    fi
+    # Paint the Cyber-Druid midnight root before the session starts so the whole framebuffer is
+    # flushed (xfdesktop repaints it afterwards with `~/Desktop` icons).
+    xsetroot -display :0 -solid '#0B0F17' 2>/dev/null || true
+    dbus-launch --exit-with-session startxfce4 >/var/log/xfce-session.log 2>&1 &
+    i=0; xfce=0; panel=0; wm=0
+    while [ $i -lt 40 ]; do
+      xfce=0; panel=0; wm=0
+      for p in /proc/[0-9]*/comm; do
+        c=$(cat "$p" 2>/dev/null || true)
+        case "$c" in
+          xfce4-session) xfce=1 ;;
+          xfce4-panel) panel=1 ;;
+          xfwm4) wm=1 ;;
+        esac
+      done
+      if [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ]; then break; fi
+      i=$((i+1)); sleep 1
+    done
+    ff=0
+    [ -x /usr/bin/firefox-esr ] && ff=1
+    if [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ] && [ $ff -eq 1 ]; then
+      echo "HVOS_REAL_XFCE_SESSION_OK display=:0 xfce=1 panel=1 firefox=1"
+    else
+      echo "HVOS_REAL_XFCE_FAIL xfce=$xfce panel=$panel wm=$wm firefox=$ff"
+      tail -20 /var/log/xfce-session.log /var/log/xorg.log 2>/dev/null
+    fi
+    sleep 2
+    if [ $xfce_live -eq 1 ]; then
+      wait "$xorg_pid" 2>/dev/null
+      exec sleep 3600
+    fi
+    kill "$xorg_pid" 2>/dev/null || true
+    sync
     exec poweroff -f
     ;;
   *" hvos_gui=openbox "*)

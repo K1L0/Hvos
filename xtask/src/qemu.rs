@@ -797,6 +797,96 @@ fn region_has_ext4(f: &mut fs::File, lba: u64) -> std::io::Result<bool> {
     Ok(magic == EXT4_MAGIC)
 }
 
+/// True when the run asks for the full `alpine-xfce` template (`HVOS_GUI_TEMPLATE=xfce`), which
+/// replaces the fast `hvos_gui=openbox` `gui-rootfs.ext4` with `xfce-rootfs.ext4` in the read-only
+/// `gui0` slot (card 42.2).
+pub fn gui_template_is_xfce() -> bool {
+    std::env::var("HVOS_GUI_TEMPLATE")
+        .map(|v| v.eq_ignore_ascii_case("xfce"))
+        .unwrap_or(false)
+}
+
+/// Path of the GUI template rootfs attached as the read-only `gui0` drive, when it exists on disk.
+fn gui_rootfs_image() -> Option<&'static str> {
+    let p = if gui_template_is_xfce() {
+        crate::alpine_gui::XFCE_ROOTFS_OUT
+    } else {
+        crate::alpine_gui::GUI_ROOTFS_OUT
+    };
+    std::path::Path::new(p).exists().then_some(p)
+}
+
+/// True when `extra` re-selects a real QEMU display (`--qemu-arg -display --qemu-arg gtk`), i.e.
+/// the operator is driving the machine interactively instead of a scripted headless gate.
+fn display_is_interactive(extra: &[String]) -> bool {
+    extra
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.as_str() == "-display")
+        .any(|(i, _)| extra.get(i + 1).map(String::as_str).unwrap_or("") != "none")
+}
+
+/// Host audio driver for the AC97 controller (card 42.2): probe `pa`, `pipewire`, `sdl`, `alsa` in
+/// that order and fall back to `none` when no audio daemon is reachable. `HVOS_AUDIO_BACKEND`
+/// overrides the probe (`none`, `pa`, `pipewire`, `sdl`, `alsa`).
+pub fn detect_audio_backend() -> &'static str {
+    if let Ok(v) = std::env::var("HVOS_AUDIO_BACKEND") {
+        return match v.to_ascii_lowercase().as_str() {
+            "pa" | "pulse" | "pulseaudio" => "pa",
+            "pipewire" | "pw" => "pipewire",
+            "sdl" => "sdl",
+            "alsa" => "alsa",
+            _ => "none",
+        };
+    }
+    let rt = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    let has = |name: &str| rt.as_ref().is_some_and(|d| d.join(name).exists());
+    // PulseAudio (also served by PipeWire's pulse shim) — the lowest-latency default.
+    if std::env::var_os("PULSE_SERVER").is_some() || has("pulse/native") {
+        return "pa";
+    }
+    // Native PipeWire socket; only usable when QEMU itself was built with the backend.
+    if (std::env::var_os("PIPEWIRE_REMOTE").is_some() || has("pipewire-0"))
+        && qemu_audio_driver_supported("pipewire")
+    {
+        return "pipewire";
+    }
+    // SDL audio needs an SDL video session to initialise at all.
+    if (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+        && qemu_audio_driver_supported("sdl")
+    {
+        return "sdl";
+    }
+    if std::path::Path::new("/dev/snd").exists() && qemu_audio_driver_supported("alsa") {
+        return "alsa";
+    }
+    "none"
+}
+
+/// Whether this `qemu-system-x86_64` binary reports `driver` in `-audiodev help` (so selecting it
+/// cannot abort at startup on a QEMU built without that backend).
+fn qemu_audio_driver_supported(driver: &str) -> bool {
+    Command::new("qemu-system-x86_64")
+        .args(["-audiodev", "help"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == driver)
+        })
+        .unwrap_or(false)
+}
+
+/// `-audiodev` argument string for `driver` (PulseAudio's buffer is raised to 40 ms so short
+/// guest PCM periods do not underrun the host sink).
+fn audio_device_arg(driver: &str) -> String {
+    if driver == "pa" {
+        "pa,id=snd0,out.buffer-length=40000".to_string()
+    } else {
+        format!("{driver},id=snd0")
+    }
+}
+
 fn build_args(
     opts: &Opts,
     log_path: &str,
@@ -869,22 +959,29 @@ fn build_args(
     args.push("virtio-blk-pci,drive=persist0,disable-modern=on".into());
 
     // Secondary read-only GUI rootfs disk (card 32.0): exposed as `/dev/vdb` on `[GUI]` / `[DISP]`
-    // domains via `DISK_ATTACH_GUI_RO` without consuming guest or boot RAM.
-    if std::path::Path::new(crate::alpine_gui::GUI_ROOTFS_OUT).exists() {
+    // domains via `DISK_ATTACH_GUI_RO` without consuming guest or boot RAM. Card 42.2: an
+    // `HVOS_GUI_TEMPLATE=xfce` run attaches the full `xfce-rootfs.ext4` (`alpine-xfce`) instead.
+    if let Some(rootfs) = gui_rootfs_image() {
         args.push("-drive".into());
         args.push(format!(
-            "file={},if=none,id=gui0,format=raw,readonly=on",
-            crate::alpine_gui::GUI_ROOTFS_OUT
+            "file={rootfs},if=none,id=gui0,format=raw,readonly=on"
         ));
         args.push("-device".into());
         args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
     }
 
-    // Host audio controller (card 33.2): Intel 82801AA AC97 (`8086:2415`) backed by `-audiodev none`
-    // in headless CI gates so `host_audio::init` exercises real PCI/BDL DMA without host sound deps.
+    // Host audio controller (card 33.2 / 42.2): Intel 82801AA AC97 (`8086:2415`). Headless CI gates
+    // (scripted `-display none` runs) keep `-audiodev none` so they stay deterministic and free of
+    // host sound daemons; an interactive run (`--qemu-arg -display --qemu-arg gtk`) probes for a
+    // real backend (`pa`/`pipewire`/`sdl`/`alsa`) so `virtio-snd` output reaches the host speakers.
     if !opts.extra.iter().any(|a| a == "-audiodev") {
+        let driver = if display_is_interactive(&opts.extra) {
+            detect_audio_backend()
+        } else {
+            "none"
+        };
         args.push("-audiodev".into());
-        args.push("none,id=snd0".into());
+        args.push(audio_device_arg(driver));
         args.push("-device".into());
         args.push("AC97,audiodev=snd0".into());
     }
@@ -1091,37 +1188,19 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
         "-device".into(),
         "nvme,serial=hvos0,drive=nvme0".into(),
     ];
-    if std::path::Path::new(crate::alpine_gui::GUI_ROOTFS_OUT).exists() {
+    if let Some(rootfs) = gui_rootfs_image() {
         args.push("-drive".into());
         args.push(format!(
-            "file={},if=none,id=gui0,format=raw,readonly=on",
-            crate::alpine_gui::GUI_ROOTFS_OUT
+            "file={rootfs},if=none,id=gui0,format=raw,readonly=on"
         ));
         args.push("-device".into());
         args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
     }
-    // Host audio output for `live-gui` (card 33.2): prefer PulseAudio (`pa`) when active, then
-    // `alsa` when `/dev/snd` exists, then `sdl` on GTK desktop, falling back safely to `none`.
-    let audio_driver = if std::env::var_os("PULSE_SERVER").is_some()
-        || std::env::var_os("XDG_RUNTIME_DIR")
-            .map(|d| std::path::Path::new(&d).join("pulse").exists())
-            .unwrap_or(false)
-    {
-        "pa"
-    } else if std::path::Path::new("/dev/snd").exists() {
-        "alsa"
-    } else if !opts.vnc {
-        "sdl"
-    } else {
-        "none"
-    };
-    let audiodev = if audio_driver == "pa" {
-        "pa,id=snd0,out.buffer-length=40000".to_string()
-    } else {
-        format!("{audio_driver},id=snd0")
-    };
+    // Host audio output for interactive runs (cards 33.2 / 42.2): probe `pa`, `pipewire`, `sdl`,
+    // `alsa` and fall back to `none` only when no audio daemon is reachable.
+    let audio_driver = detect_audio_backend();
     args.push("-audiodev".into());
-    args.push(audiodev);
+    args.push(audio_device_arg(audio_driver));
     args.push("-device".into());
     args.push("AC97,audiodev=snd0".into());
     if opts.vnc {
@@ -1431,19 +1510,22 @@ pub fn run_uefi_q35(
     args.push("virtio-blk-pci,drive=persist0,disable-modern=on".into());
 
     // GUI rootfs disk (read-only virtio-blk)
-    if std::path::Path::new(crate::alpine_gui::GUI_ROOTFS_OUT).exists() {
+    if let Some(rootfs) = gui_rootfs_image() {
         args.push("-drive".into());
         args.push(format!(
-            "file={},if=none,id=gui0,format=raw,readonly=on",
-            crate::alpine_gui::GUI_ROOTFS_OUT
+            "file={rootfs},if=none,id=gui0,format=raw,readonly=on"
         ));
         args.push("-device".into());
         args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
     }
 
-    // Audio (AC97 with none backend for headless CI)
+    // Audio (interactive runs probe a host backend, headless UEFI gates stay on `none`)
     args.push("-audiodev".into());
-    args.push("none,id=snd0".into());
+    args.push(if extra_args.iter().any(|a| a == "-display") {
+        audio_device_arg(detect_audio_backend())
+    } else {
+        "none,id=snd0".to_string()
+    });
     args.push("-device".into());
     args.push("AC97,audiodev=snd0".into());
 

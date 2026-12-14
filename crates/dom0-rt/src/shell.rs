@@ -398,7 +398,8 @@ const COW_START_LBA: u64 = 43_000;
 const HOME_START_LBA: u64 = 47_096;
 /// Built-in OS template catalog (card 41.2): `(name, TemplateInfo.template_id)`. `vm-template list`
 /// prints these and `vm-template clone` resolves a name to the id stamped into the AppVM binding.
-const TEMPLATE_CATALOG: [(&str, u32); 2] = [("alpine-gui", 1), ("alpine-base", 2)];
+const TEMPLATE_CATALOG: [(&str, u32); 3] =
+    [("alpine-gui", 1), ("alpine-base", 2), ("alpine-xfce", 3)];
 /// One persistent AppVM "slot" on `persist0` (card 41.2): the CoW upperdir/`workdir` slice, the
 /// `/home` slice, and a pristine backup of the CoW slice that `reset-cow` restores. Slot 0 is the
 /// card-41.1 pair (`43000..47096` CoW, `47096..55288` `/home`); its backup is one magic sector at
@@ -614,6 +615,11 @@ static LINUX_CMDLINE_DIRTY_RECT: &[u8] = b"console=ttyS0,115200 earlyprintk=seri
 static LINUX_CMDLINE_QOL_HOME_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qol_home=write";
 static LINUX_CMDLINE_QOL_HOME_VERIFY: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qol_home=verify";
 static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1 hvos_apps_persist=1";
+/// `hvos_gui=xfce` (card 42.2): full XFCE4 + Firefox ESR desktop chrooted into the read-only
+/// `xfce-rootfs.ext4` (`alpine-xfce` template) attached via `DISK_ATTACH_GUI_RO`.
+static LINUX_CMDLINE_XFCE_DESKTOP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=xfce";
+/// Interactive variant: the XFCE session stays up until `dom0` destroys the domain.
+static LINUX_CMDLINE_XFCE_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=xfce hvos_gui_live=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_DOOM_HARNESS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom hvos_doom_harness=1";
 static LINUX_CMDLINE_GUI_WS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=gui";
@@ -2068,6 +2074,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "desktop-detach-test",
         usage: "desktop-detach-test",
         help: "card 42.0 end-to-end: launch [GUI]+[VAULT] -> Ctrl+Shift+Q detach (domains verified alive + vm-template list) -> vm-attach --ticks 10 -> vm-session-stop -> vm-attach reports no session -> mem: free= before == after with zero TRACE_FAULT (HVOS_DESKTOP_DETACH_OK)",
+    },
+    CmdSpec {
+        name: "vm-xfce-desktop",
+        usage: "vm-xfce-desktop [--ticks N]",
+        help: "card 42.2 full XFCE4 + Firefox ESR desktop: launcher Tab 1 [GUI] alpine-xfce (512 MiB, 2 vCPUs, SND_ATTACH, xfce-rootfs.ext4, hvos_gui=xfce) plus Tab 2 [WORK], with Ctrl+Shift+Q detach (vm-attach resumes), Ctrl+Shift+E / vm-session-stop teardown, and --ticks N bounding a scripted run",
+    },
+    CmdSpec {
+        name: "xfce-desktop-test",
+        usage: "xfce-desktop-test",
+        help: "card 42.2 end-to-end: boot [GUI] (512 MiB, 2 vCPUs, xfce-rootfs.ext4 + SND_ATTACH) with hvos_gui=xfce -> guest verifies Xorg :0 + xfce4-session + xfce4-panel + xfwm4 + firefox-esr (HVOS_REAL_XFCE_SESSION_OK) and paints non-zero scanout frames -> teardown with mem: free= before == after (HVOS_XFCE_DESKTOP_OK)",
     },
     CmdSpec {
         name: "gpu-dirty-rect-test",
@@ -9016,11 +9032,34 @@ impl Dom0Backend {
     /// survives a `Ctrl+Shift+Q` detach (card 42.0). On any spawn error every tab is closed and
     /// the NVMe persist slots are released before the error is returned.
     fn desktop_session_launch(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        Self::desktop_session_launch_kind(lay, out, false)
+    }
+
+    /// Shared launcher for the detachable desktop session (card 42.0 / 42.2). `xfce` boots Tab 1
+    /// `[GUI]` with the full XFCE4 + Firefox ESR template (`hvos_gui=xfce`, `xfce-rootfs.ext4`,
+    /// `512 MiB`, 2 vCPUs, `SND_ATTACH`) plus a persistent networked Tab 2 `[WORK]`; otherwise the
+    /// fast `hvos_gui=openbox` `[GUI]` + air-gapped `[VAULT]` pair.
+    fn desktop_session_launch_kind(
+        lay: DeskLayout,
+        out: &mut dyn Write,
+        xfce: bool,
+    ) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
-        let _ = writeln!(
-            out,
-            "alpine-gui: starting Tab 1 [GUI] (256 MiB) + Tab 2 [VAULT] (64 MiB)..."
-        );
+        let tag = if xfce { "alpine-xfce" } else { "alpine-gui" };
+        let _ = match (xfce, lay.font2) {
+            (true, _) => writeln!(
+                out,
+                "{tag}: starting Tab 1 [GUI] XFCE4 (512 MiB, 2 vCPUs) + Tab 2 [WORK] (256 MiB)..."
+            ),
+            (false, true) => writeln!(
+                out,
+                "{tag}: starting Tab 1 [GUI] (512 MiB) + Tab 2 [VAULT] (128 MiB, font-scale 2)..."
+            ),
+            (false, false) => writeln!(
+                out,
+                "{tag}: starting Tab 1 [GUI] (256 MiB) + Tab 2 [VAULT] (64 MiB)..."
+            ),
+        };
         let _ = Self::close_shell_tabs_if_any();
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
         let (fw, fh) = if info == ERR_NOENT || info < 0 {
@@ -9031,10 +9070,10 @@ impl Dom0Backend {
         let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         match sess.net.enable_uplink() {
             Ok(()) => {
-                let _ = writeln!(out, "alpine-gui: host uplink enabled");
+                let _ = writeln!(out, "{tag}: host uplink enabled");
             }
             Err(CmdError::Msg(m)) => {
-                let _ = writeln!(out, "alpine-gui: no host uplink ({m})");
+                let _ = writeln!(out, "{tag}: no host uplink ({m})");
             }
             Err(e) => return Err(e),
         }
@@ -9045,15 +9084,16 @@ impl Dom0Backend {
         };
         let (_, _, tab_w, tab_h) = sess.tm.tabbed_rect();
         let tab_mode = Some((tab_w, tab_h));
+        let (tab1_cmd, tab2_zone) = if xfce {
+            (LINUX_CMDLINE_XFCE_LIVE, TrustZone::Work)
+        } else {
+            (LINUX_CMDLINE_GUI_OPENBOX_LIVE, TrustZone::Vault)
+        };
         let built = (|| -> Result<(i64, i64), CmdError> {
-            let (_i1, d1, _p1) = sess.tab_open_custom(
-                TrustZone::GuiWork,
-                true,
-                Some(LINUX_CMDLINE_GUI_OPENBOX_LIVE),
-                tab_mode,
-            )?;
+            let (_i1, d1, _p1) =
+                sess.tab_open_custom(TrustZone::GuiWork, true, Some(tab1_cmd), tab_mode)?;
             let (_i2, d2, _p2) =
-                sess.tab_open_custom(TrustZone::Vault, true, Some(cmd_vault), tab_mode)?;
+                sess.tab_open_custom(tab2_zone, true, Some(cmd_vault), tab_mode)?;
             let _ = sess.tm.select_tab(1);
             let _ = Self::apply_tab_layout(&sess.tm)?;
             Ok((d1 as i64, d2 as i64))
@@ -9334,6 +9374,148 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_DESKTOP_DETACH_OK gui=d{gui_dom} vault=d{vault_dom} free={free_before}"
+        );
+        Ok(())
+    }
+
+    /// `dom0> vm-xfce-desktop [--ticks N]` (card 42.2): the full XFCE4 + Firefox ESR desktop.
+    /// Boots Tab 1 `[GUI]` from the `alpine-xfce` template (`hvos_gui=xfce`, `xfce-rootfs.ext4`,
+    /// `512 MiB`, 2 vCPUs, `SND_ATTACH`) plus Tab 2 `[WORK]`, then enters the detachable
+    /// compositor: `Ctrl+Shift+Q` detaches (`dom0> vm-attach` resumes), `Ctrl+Shift+E` tears the
+    /// session down, and `--ticks N` bounds a scripted run before detaching again.
+    fn vm_xfce_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let mut ticks: Option<u32> = None;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                "--ticks" => {
+                    i += 1;
+                    match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                        Some(v) => ticks = Some(v),
+                        None => return Err(CmdError::Usage),
+                    }
+                }
+                _ => return Err(CmdError::Usage),
+            }
+            i += 1;
+        }
+        if !Self::gui_workstation_available() {
+            return Err(CmdError::Msg(
+                "vm-xfce-desktop: requires persist0 + a read-only GUI template disk \
+                 (launch with HVOS_GUI_TEMPLATE=xfce so xfce-rootfs.ext4 is attached)",
+            ));
+        }
+        let lay = DeskLayout::native(false)?;
+        if Self::desktop_session_present() {
+            let _ = writeln!(
+                out,
+                "alpine-xfce: re-attaching to the running desktop session"
+            );
+        } else {
+            Self::desktop_session_launch_kind(lay, out, true)?;
+        }
+        let end = if ticks.is_some() {
+            TickEnd::Detach
+        } else {
+            TickEnd::Shutdown
+        };
+        Self::desktop_session_run(ticks, end, out)?;
+        Ok(())
+    }
+
+    /// `dom0> xfce-desktop-test` (card 42.2): boots Tab 1 `[GUI]` (`512 MiB`, 2 vCPUs,
+    /// `xfce-rootfs.ext4` read-only + `SND_ATTACH`) with `hvos_gui=xfce`, waits for the guest to
+    /// verify Xorg `:0` + `xfce4-session` + `xfce4-panel` + `xfwm4` + `firefox-esr` and print
+    /// `HVOS_REAL_XFCE_SESSION_OK`, asserts non-zero scanout frames reached `virtio-gpu`, tears
+    /// down, and prints `HVOS_XFCE_DESKTOP_OK` with `mem: free=` before == after.
+    fn xfce_desktop_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        if !Self::gui_workstation_available() {
+            return Err(CmdError::Msg(
+                "xfce-desktop-test: requires persist0 + a read-only GUI template disk \
+                 (launch with HVOS_GUI_TEMPLATE=xfce so xfce-rootfs.ext4 is attached)",
+            ));
+        }
+        let free_before = sysinfo()?.pool_free_pages;
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
+        let res = (|| -> Result<(u32, u32, u32, u64), CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let (_i1, d_gui, _p1) = sess.tab_open_custom(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_XFCE_DESKTOP),
+                Some((tw, th)),
+            )?;
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
+            if sectors <= 0 {
+                return Err(CmdError::Msg(
+                    "xfce-desktop-test: xfce-rootfs.ext4 not attached on host \
+                     (run with HVOS_GUI_TEMPLATE=xfce)",
+                ));
+            }
+            let mut slices = 0u32;
+            let mut done = false;
+            while !done && slices < REAL_MAX_SLICES {
+                if Self::is_dying(d_gui as i64)? {
+                    done = true;
+                } else {
+                    let sub = hc(
+                        Hc::DomSmpRun,
+                        hv_abi::SMP_RUN_SUBMIT_SLICE,
+                        u64::from(d_gui),
+                    );
+                    if sub >= 0 {
+                        loop {
+                            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, u64::from(d_gui));
+                            if p >= 0 {
+                                break;
+                            }
+                            if p != hv_abi::Errno::Busy as i64 {
+                                return Err(errmsg(p));
+                            }
+                            let _ = hc(Hc::SchedYield, 0, 0);
+                        }
+                    } else {
+                        let r = hc(Hc::DomUnpause, u64::from(d_gui), 0);
+                        if r < 0 {
+                            return Err(errmsg(r));
+                        }
+                    }
+                }
+                slices += 1;
+            }
+            if !done {
+                return Err(CmdError::Msg("xfce-desktop-test: guest timed out"));
+            }
+            let px = Self::flushed_px(d_gui as i64)?;
+            if px <= 50_000 {
+                return Err(CmdError::Msg(match px {
+                    0 => "xfce-desktop-test: zero desktop pixels blitted to Gpu2d",
+                    _ => "xfce-desktop-test: expected >50000 painted XFCE desktop pixels in Gpu2d",
+                }));
+            }
+            Ok((d_gui, tw, th, px))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, tw, th, px) = res?;
+        close_res?;
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(
+                "xfce-desktop-test: frames leaked (mem: free= before != after)",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_XFCE_DESKTOP_OK gui=d{d_gui} ram=512MiB vcpus=2 mode={tw}x{th} px={px} \
+             xfce=1 panel=1 firefox=1 free={free_before}"
         );
         Ok(())
     }
@@ -19959,6 +20141,8 @@ impl TabSession {
                 || c == LINUX_CMDLINE_GUI_OPENBOX
                 || c == LINUX_CMDLINE_APPS_GUI
                 || c == LINUX_CMDLINE_DIRTY_RECT
+                || c == LINUX_CMDLINE_XFCE_DESKTOP
+                || c == LINUX_CMDLINE_XFCE_LIVE
         });
         let use_alpine = (!self.lightweight_disk || is_gui_profile)
             && (cmdline_override.is_none() || is_gui_profile)
@@ -21403,6 +21587,8 @@ impl Backend for Dom0Backend {
             "vm-attach" => self.vm_attach(args, out),
             "vm-session-stop" => self.vm_session_stop(out),
             "desktop-detach-test" => self.desktop_detach_test(out),
+            "vm-xfce-desktop" => self.vm_xfce_desktop(args, out),
+            "xfce-desktop-test" => self.xfce_desktop_test(out),
             "gpu-dirty-rect-test" => self.gpu_dirty_rect_test(out),
             "vm-template" => self.vm_template_dispatch(args, out),
             "vm-template-test" => self.vm_template_test(out),

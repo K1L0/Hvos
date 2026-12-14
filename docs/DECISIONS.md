@@ -364,3 +364,40 @@
   checked from the bottom-right corner (20x10 of a 64x48 request) and invalid inputs are rejected
   without framebuffer writes. `dom0` staging: `DIRTY_RECT_GPA = 0x0181_5900`,
   `DIRTY_BOUNDS_GPA = 0x0181_5A00` (between `SPLASH_GPA = ...5800` and `HwInfo` at `...6000`).
+- 42.2: Full XFCE4 + Firefox ESR desktop template (`alpine-xfce`), guest-side root merge, and host audio
+  probe. (a) `xtask/src/alpine_gui.rs` gains `build-alpine-xfce` (`XFCE_ROOTFS_OUT =
+  target/alpine-xfce/xfce-rootfs.ext4`, `XFCE_ROOTFS_MIB = 1024`) staging the cached Alpine 3.21
+  minirootfs plus `XFCE_PKGS` (`xfce4`, `xfce4-session`, `xfce4-panel`, `xfwm4`, `xfdesktop`,
+  `xfce4-terminal`, `thunar`, `dbus`/`dbus-x11`, `eudev`, `gcompat`, `adw-gtk3`, `font-dejavu`,
+  `alsa-utils`, `firefox-esr`, `xkeyboard-config`) with `apk.static ... --no-scripts`; 768 MiB was too
+  small (firefox-esr alone is 196 MiB of `/usr/lib/firefox-esr`, the installed tree is ~900 MiB), so the
+  image is 1024 MiB. `xtask/src/main.rs` also registers the new subcommand (not in the card's Files
+  line — required for `cargo xtask build-alpine-xfce`). (b) Because `--no-scripts` skips post-install
+  hooks, the guest `hvos_gui=xfce` arm (`TERM_INIT` in `xtask/src/iso.rs`) compiles
+  `glib-compile-schemas --targetdir=/var/lib/hvos-gschemas` and `gdk-pixbuf-query-loaders` into tmpfs
+  and exports `GSETTINGS_SCHEMA_DIR`/`GDK_PIXBUF_MODULE_FILE`; it also builds a fresh
+  `/var/lib/dbus/machine-id` via `dbus-uuidgen`. Instead of `chroot` (Alpine's busybox has no chroot
+  applet and the 128 MiB guest root ships none) the arm **bind-merges** the template's `/usr` and `/etc`
+  over the guest root — `/var`, `/run`, `/tmp` are already tmpfs and `/root` is the writable guest root,
+  so Xorg `:0`, `dbus-daemon --system`, `dbus-launch --exit-with-session startxfce4`, `xfce4-session`
+  (xfconfd at `/usr/lib/xfce4/xfconf/xfconfd`), `xfce4-panel` and `xfwm4` all resolve and are verified
+  before printing `HVOS_REAL_XFCE_SESSION_OK display=:0 xfce=1 panel=1 firefox=1`. (c) Volume selection:
+  the pre-existing `/dev/vd*` probe in `/init` now keys on the desktop the cmdline asked for
+  (`/usr/bin/xfce4-session` for `hvos_gui=xfce`, `/usr/bin/openbox` otherwise), so an `alpine-xfce`
+  image can never shadow the fast `gui-rootfs.ext4` (both carry `/usr/bin/Xorg`). The host side picks
+  the image with `HVOS_GUI_TEMPLATE=xfce` (`xtask/src/qemu.rs` `gui_rootfs_image()`), replacing
+  `gui-rootfs.ext4` in the same read-only `gui0` slot — no new hypercall or `DISK_ATTACH_*` opcode, and
+  unchanged behaviour (and gate speed) when the variable is unset. (d) Host audio:
+  `detect_audio_backend()` probes `pa` (`$XDG_RUNTIME_DIR/pulse/native` or `PULSE_SERVER`) → `pipewire`
+  (`pipewire-0`/`PIPEWIRE_REMOTE`) → `sdl` (needs a display) → `alsa` (`/dev/snd`), validating each
+  against `qemu-system-x86_64 -audiodev help` so a QEMU built without a backend can never abort at
+  startup; `HVOS_AUDIO_BACKEND` overrides it. `build_args` only uses a probed sink when the run selects a
+  real display (`--qemu-arg -display --qemu-arg gtk`), so scripted headless gates keep the deterministic
+  `-audiodev none,id=snd0` (card 33.2 timing/gate behaviour preserved); `live-gui`/`run_uefi_q35` use the
+  same helper. (e) `crates/dom0-rt/src/shell.rs`: `LINUX_CMDLINE_XFCE_DESKTOP`/`_LIVE` added to the
+  `is_gui_profile` set (Alpine rootfs + Xorg), `TEMPLATE_CATALOG` gains `("alpine-xfce", 3)`,
+  `desktop_session_launch_kind(lay, out, xfce)` shares the detachable `DesktopSession` (GuiWork 512 MiB /
+  2 vCPUs + `SND_ATTACH` + `DISK_ATTACH_GUI_RO`, Tab 2 `[WORK]`), and `vm-xfce-desktop [--ticks N]` /
+  `xfce-desktop-test` (`HVOS_XFCE_DESKTOP_OK ... px>50000`, `mem: free=` before == after) are registered
+  with `scripts/gate-42.2.sh`. Note the `COMMANDS` help text must not contain `];` — the
+  `every_dom0_command_is_documented_in_usage_md` test terminates the block at the first `];`.

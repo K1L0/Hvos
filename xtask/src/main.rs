@@ -44,6 +44,10 @@ fn main() {
             let code = alpine_gui::run(&args[1..]);
             std::process::exit(code);
         }
+        Some("build-alpine-xfce") => {
+            let code = alpine_gui::run_xfce(&args[1..]);
+            std::process::exit(code);
+        }
         Some("iso") => {
             let code = iso::run(&args[1..]);
             std::process::exit(code);

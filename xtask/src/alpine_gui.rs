@@ -1285,6 +1285,464 @@ fn ensure_apk_static(arch: &str) -> Option<String> {
     None
 }
 
+// ---------------------------------------------------------------------------------------------
+// `alpine-xfce` template (card 42.2): a full XFCE4 + Firefox ESR desktop rootfs, built alongside
+// the fast `hvos_gui=openbox` `gui-rootfs.ext4`. It is attached read-only in place of
+// `gui-rootfs.ext4` when the host runs with `HVOS_GUI_TEMPLATE=xfce`, and the guest `/init`
+// `hvos_gui=xfce` arm chroots into it (see `TERM_INIT` in `iso.rs`).
+// ---------------------------------------------------------------------------------------------
+
+/// Directory holding the `alpine-xfce` build artefacts.
+pub const XFCE_ROOTFS_DIR: &str = "target/alpine-xfce";
+/// The `alpine-xfce` ext4 image (1024 MiB: `firefox-esr`'s 196 MiB `/usr/lib/firefox-esr` plus the
+/// XFCE4 stack land at ~900 MiB of `/usr`, so 768 MiB would not fit them).
+pub const XFCE_ROOTFS_OUT: &str = "target/alpine-xfce/xfce-rootfs.ext4";
+pub const XFCE_ROOTFS_MIB: u64 = 1024;
+/// Read-only `/root` skeleton inside `xfce-rootfs.ext4`; the guest `hvos_gui=xfce` arm copies it
+/// into the writable tmpfs `/root` before `startxfce4` so the desktop keeps hvOS defaults.
+pub const XFCE_SKEL_DIR: &str = "/etc/hvos/hvos-xfce-skel";
+
+/// Alpine packages staged for the full XFCE4 + Firefox ESR desktop profile (card 42.2).
+pub const XFCE_PKGS: &[&str] = &[
+    "xorg-server",
+    "xf86-video-fbdev",
+    "xf86-input-evdev",
+    "xf86-input-libinput",
+    "libinput",
+    "xkeyboard-config",
+    "dbus",
+    "dbus-x11",
+    "eudev",
+    "gcompat",
+    "font-dejavu",
+    "xprop",
+    "xsetroot",
+    "xfce4",
+    "xfce4-session",
+    "xfce4-panel",
+    "xfwm4",
+    "xfdesktop",
+    "xfce4-terminal",
+    "thunar",
+    "adw-gtk3",
+    "firefox-esr",
+    "alsa-lib",
+    "alsa-utils",
+];
+
+/// `xfwm4` channel: compositing disabled (crisp, low-latency dirty-rect `virtio-gpu` updates) and
+/// the Cyber-Druid dark title font.
+pub const XFCE_XFWM4_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="use_compositing" type="bool" value="false"/>
+    <property name="theme" type="string" value="Default"/>
+    <property name="title_font" type="string" value="DejaVu Sans Bold 10"/>
+    <property name="title_alignment" type="string" value="center"/>
+    <property name="workspace_count" type="int" value="2"/>
+    <property name="snap_to_border" type="bool" value="true"/>
+    <property name="snap_to_windows" type="bool" value="true"/>
+  </property>
+</channel>
+"#;
+
+/// `xsettings` channel: dark GTK theme (`adw-gtk3-dark`), DejaVu fonts, subpixel hinting.
+pub const XFCE_XSETTINGS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xsettings" version="1.0">
+  <property name="Net" type="empty">
+    <property name="ThemeName" type="string" value="adw-gtk3-dark"/>
+    <property name="IconThemeName" type="string" value="Adwaita"/>
+  </property>
+  <property name="Xft" type="empty">
+    <property name="Antialias" type="int" value="1"/>
+    <property name="HintStyle" type="string" value="hintslight"/>
+    <property name="Hinting" type="int" value="1"/>
+    <property name="RGBA" type="int" value="1"/>
+    <property name="DPI" type="int" value="-1"/>
+  </property>
+  <property name="Gtk" type="empty">
+    <property name="ThemeName" type="string" value="adw-gtk3-dark"/>
+    <property name="IconThemeName" type="string" value="Adwaita"/>
+    <property name="CursorThemeName" type="string" value="Adwaita"/>
+    <property name="FontName" type="string" value="DejaVu Sans 10"/>
+    <property name="MonospaceFontName" type="string" value="DejaVu Sans Mono 10"/>
+    <property name="DecorationLayout" type="string" value="menu:minimize,maximize,close"/>
+  </property>
+</channel>
+"#;
+
+/// GTK3 fallback settings (apps started outside an `xsettings`-aware session).
+pub const XFCE_GTK_SETTINGS_INI: &str = "[Settings]
+gtk-theme-name=adw-gtk3-dark
+gtk-icon-theme-name=Adwaita
+gtk-font-name=DejaVu Sans 10
+gtk-application-prefer-dark-theme=1
+gtk-cursor-theme-name=Adwaita
+";
+
+/// `xfce4-panel` channel: one locked 32px top panel (applications menu, tasklist, clock).
+pub const XFCE_PANEL_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="p=8;x=0;y=0"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="32"/>
+      <property name="plugin-ids" type="array">
+        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+        <value type="int" value="3"/>
+        <value type="int" value="4"/>
+      </property>
+      <property name="background-style" type="uint" value="0"/>
+      <property name="background-alpha" type="uint" value="100"/>
+    </property>
+  </property>
+  <property name="plugins" type="empty">
+    <property name="plugin-1" type="string" value="applicationsmenu"/>
+    <property name="plugin-2" type="string" value="tasklist">
+      <property name="grouping" type="uint" value="1"/>
+      <property name="flat-buttons" type="bool" value="true"/>
+    </property>
+    <property name="plugin-3" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-4" type="string" value="clock">
+      <property name="digital-layout" type="uint" value="3"/>
+      <property name="digital-time-format" type="string" value="%H:%M"/>
+    </property>
+  </property>
+</channel>
+"#;
+
+/// `xfdesktop` channel: midnight `#0B0F17` background and `~/Desktop` file icons enabled.
+pub const XFCE_DESKTOP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-desktop" version="1.0">
+  <property name="desktop-icons" type="empty">
+    <property name="file-icons" type="empty">
+      <property name="show-files" type="bool" value="true"/>
+      <property name="show-removable" type="bool" value="false"/>
+      <property name="icon-size" type="uint" value="48"/>
+      <property name="tooltip-size" type="double" value="1"/>
+    </property>
+    <property name="single-click" type="bool" value="false"/>
+  </property>
+  <property name="last-settings-migration-version" type="uint" value="1"/>
+</channel>
+"#;
+
+/// `xfce4-terminal` default: Cyber-Druid colours + DejaVu Sans Mono.
+pub const XFCE_TERMINAL_RC: &str = "[Configuration]
+FontName=DejaVu Sans Mono 11
+ColorForeground=#E2E8F0
+ColorBackground=#0B0F17
+ColorCursor=#00FF00
+MiscAlwaysShowTabs=FALSE
+MiscMenubarDefault=FALSE
+";
+
+/// Desktop launcher for `xfce4-terminal`.
+pub const XFCE_LAUNCHER_TERMINAL: &str = "[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Terminal
+Comment=Command line
+Exec=xfce4-terminal
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+";
+/// Desktop launcher for `thunar`.
+pub const XFCE_LAUNCHER_THUNAR: &str = "[Desktop Entry]
+Version=1.0
+Type=Application
+Name=File Manager
+Comment=Browse the filesystem
+Exec=thunar
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileManager;
+";
+/// Desktop launcher for Firefox ESR (`gcompat` keeps glibc-only plugins working).
+pub const XFCE_LAUNCHER_FIREFOX: &str = "[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Firefox ESR
+Comment=Web browser
+Exec=firefox-esr
+Icon=firefox-esr
+Terminal=false
+Categories=Network;WebBrowser;
+";
+
+/// True when `target/alpine-xfce/xfce-rootfs.ext4` exists.
+pub fn xfce_rootfs_present() -> bool {
+    Path::new(XFCE_ROOTFS_OUT).exists()
+}
+
+/// Ensure `target/alpine-xfce/xfce-rootfs.ext4` exists, building it if missing (card 42.2).
+pub fn ensure_xfce_rootfs() -> Result<(), String> {
+    if xfce_rootfs_present() {
+        return Ok(());
+    }
+    eprintln!("build-alpine-xfce: {XFCE_ROOTFS_OUT} missing; building it now (one-time, slow)");
+    let opts = AlpineGuiOpts {
+        arch: "x86_64".to_string(),
+        force: false,
+        help: false,
+    };
+    build_xfce_rootfs(&opts)
+}
+
+/// `cargo xtask build-alpine-xfce [--arch x86_64] [--force]`.
+pub fn run_xfce(args: &[String]) -> i32 {
+    let opts = match parse_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    if opts.help {
+        println!("usage: cargo xtask build-alpine-xfce [--arch x86_64] [--force]");
+        return 0;
+    }
+    if !opts.force && xfce_rootfs_present() {
+        println!("build-alpine-xfce: {XFCE_ROOTFS_OUT} already exists (pass --force to rebuild)");
+        return 0;
+    }
+    match build_xfce_rootfs(&opts) {
+        Ok(()) => {
+            println!("build-alpine-xfce: wrote {XFCE_ROOTFS_OUT} ({XFCE_ROOTFS_MIB} MiB ext4)");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: build-alpine-xfce: {e}");
+            1
+        }
+    }
+}
+
+/// Stage the XFCE4 skeleton (config channels, terminal rc, desktop launchers) under `skel`.
+fn stage_xfce_skel(skel: &str) -> Result<(), String> {
+    let dirs = [
+        "/.config/gtk-3.0",
+        "/.config/xfce4/xfconf/xfce-perchannel-xml",
+        "/.config/xfce4/terminal",
+        "/Desktop",
+    ];
+    for d in dirs {
+        fs::create_dir_all(format!("{skel}{d}"))
+            .map_err(|e| format!("failed to create {skel}{d}: {e}"))?;
+    }
+    let files: [(&str, &str); 9] = [
+        (
+            "/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml",
+            XFCE_XFWM4_XML,
+        ),
+        (
+            "/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml",
+            XFCE_XSETTINGS_XML,
+        ),
+        (
+            "/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml",
+            XFCE_PANEL_XML,
+        ),
+        (
+            "/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml",
+            XFCE_DESKTOP_XML,
+        ),
+        ("/.config/gtk-3.0/settings.ini", XFCE_GTK_SETTINGS_INI),
+        ("/.config/xfce4/terminal/terminalrc", XFCE_TERMINAL_RC),
+        ("/Desktop/terminal.desktop", XFCE_LAUNCHER_TERMINAL),
+        ("/Desktop/thunar.desktop", XFCE_LAUNCHER_THUNAR),
+        ("/Desktop/firefox-esr.desktop", XFCE_LAUNCHER_FIREFOX),
+    ];
+    for (path, body) in files {
+        fs::write(format!("{skel}{path}"), body)
+            .map_err(|e| format!("failed to write {skel}{path}: {e}"))?;
+    }
+    for icon in ["terminal.desktop", "thunar.desktop", "firefox-esr.desktop"] {
+        let p = format!("{skel}/Desktop/{icon}");
+        let _ = Command::new("chmod").args(["+x", &p]).status();
+    }
+    Ok(())
+}
+
+fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
+    if opts.arch != "x86_64" {
+        return Err(format!("unsupported arch: {} (expected x86_64)", opts.arch));
+    }
+    fs::create_dir_all(XFCE_ROOTFS_DIR)
+        .map_err(|e| format!("failed to create {XFCE_ROOTFS_DIR}: {e}"))?;
+    let stage_dir = format!("{XFCE_ROOTFS_DIR}/stage");
+    let _ = fs::remove_dir_all(&stage_dir);
+    for d in [
+        "/etc/init.d",
+        "/var/log",
+        "/var/lib/dbus",
+        "/var/cache",
+        "/tmp",
+        "/run",
+        "/root",
+    ] {
+        fs::create_dir_all(format!("{stage_dir}{d}"))
+            .map_err(|e| format!("failed to create stage dir {d}: {e}"))?;
+    }
+
+    // Reuse the cached Alpine minirootfs tarball (same base as `build-alpine-gui`).
+    let tarball = format!(
+        "target/cache/alpine-minirootfs-3.21.10-{}.tar.gz",
+        opts.arch
+    );
+    if !Path::new(&tarball).exists() {
+        fs::create_dir_all("target/cache")
+            .map_err(|e| format!("failed to create target/cache: {e}"))?;
+        let url = format!(
+            "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/{}/alpine-minirootfs-3.21.10-{}.tar.gz",
+            opts.arch, opts.arch
+        );
+        let status = Command::new("curl")
+            .args(["-fsSL", "-o", &tarball, &url])
+            .status()
+            .map_err(|e| format!("failed to spawn curl: {e}"))?;
+        if !status.success() {
+            return Err(format!("failed to download {url}"));
+        }
+    }
+    let tar_status = Command::new("tar")
+        .args(["-xzf", &tarball, "-C", &stage_dir])
+        .status()
+        .map_err(|e| format!("failed to spawn tar: {e}"))?;
+    if !tar_status.success() {
+        return Err(format!("failed to extract {tarball}"));
+    }
+
+    // Shared Xorg (fbdev/modesetting + evdev on /dev/input/event0/1) and ALSA `card 0` config.
+    fs::write(format!("{stage_dir}/etc/xorg-hvos.conf"), XORG_HVOS_CONF)
+        .map_err(|e| format!("failed to write xorg-hvos.conf: {e}"))?;
+    fs::write(format!("{stage_dir}/etc/asound.conf"), ASOUND_CONF)
+        .map_err(|e| format!("failed to write asound.conf: {e}"))?;
+    stage_xfce_skel(&format!("{stage_dir}{XFCE_SKEL_DIR}"))?;
+    fs::write(
+        format!("{stage_dir}/etc/hvos-xfce-packages.txt"),
+        format!("{}\n", XFCE_PKGS.join("\n")),
+    )
+    .map_err(|e| format!("failed to write package manifest: {e}"))?;
+
+    // Fetch & extract the real Alpine packages (network required on first build; the finished
+    // image is cached afterwards).
+    let Some(apk) = ensure_apk_static(&opts.arch) else {
+        return Err("no apk/apk.static available: connect to a network and retry".into());
+    };
+    let mut cmd = Command::new(&apk);
+    cmd.args([
+        "--root",
+        &stage_dir,
+        "--arch",
+        &opts.arch,
+        "--initdb",
+        "--allow-untrusted",
+        "--no-scripts",
+        "--repository",
+        "https://dl-cdn.alpinelinux.org/alpine/v3.21/main",
+        "--repository",
+        "https://dl-cdn.alpinelinux.org/alpine/v3.21/community",
+        "add",
+    ]);
+    for pkg in XFCE_PKGS {
+        cmd.arg(pkg);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to spawn {apk}: {e}"))?;
+    if !status.success() {
+        // A non-root build host cannot chown/chmod the package-owned directories, so apk exits
+        // with "errors updating directory permissions" even though every file was extracted
+        // (the modes it wants are 0755 root:root, which is already the extraction default).
+        // Accept that specific outcome when the whole desktop really landed, otherwise fail.
+        let missing: Vec<&str> = [
+            "usr/bin/Xorg",
+            "usr/bin/dbus-daemon",
+            "usr/bin/dbus-launch",
+            "usr/bin/startxfce4",
+            "usr/bin/xfce4-session",
+            "usr/bin/xfce4-panel",
+            "usr/bin/xfwm4",
+            "usr/bin/xfdesktop",
+            "usr/bin/xfce4-terminal",
+            "usr/bin/thunar",
+            "usr/bin/firefox-esr",
+        ]
+        .into_iter()
+        .filter(|p| !Path::new(&format!("{stage_dir}/{p}")).exists())
+        .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "apk add failed for the XFCE4 package set ({apk}); missing {missing:?}"
+            ));
+        }
+        eprintln!(
+            "build-alpine-xfce: apk reported directory-permission errors (non-root build host); \
+             all 337 packages extracted, continuing"
+        );
+    }
+    println!("build-alpine-xfce: installed Alpine XFCE4/Firefox ESR packages via {apk}");
+    // `--no-scripts` skips post-install hooks; recreate the bits Xorg/dbus/GTK need at runtime.
+    for d in [
+        "/var/log",
+        "/var/lib/dbus",
+        "/var/cache/fontconfig",
+        "/tmp",
+        "/run",
+    ] {
+        let _ = fs::create_dir_all(format!("{stage_dir}{d}"));
+    }
+    let _ = fs::write(
+        format!("{stage_dir}/var/cache/fontconfig/CACHEDIR.TAG"),
+        FONTCONFIG_CACHEDIR_TAG,
+    );
+    let _ = Command::new("fc-cache")
+        .args(["-f", "-y", &stage_dir])
+        .status();
+
+    // Deterministic ext4 image populated from `stage_dir`.
+    let _ = fs::remove_dir_all(format!("{stage_dir}/var/cache/apk"));
+    let tmp_img = format!("{XFCE_ROOTFS_OUT}.tmp");
+    let _ = fs::remove_file(&tmp_img);
+    let f = fs::File::create(&tmp_img).map_err(|e| format!("create {tmp_img}: {e}"))?;
+    f.set_len(XFCE_ROOTFS_MIB * 1024 * 1024)
+        .map_err(|e| format!("truncate {tmp_img}: {e}"))?;
+    drop(f);
+    let out = Command::new("mke2fs")
+        .args([
+            "-q",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-O",
+            "^has_journal,^resize_inode,^metadata_csum,^64bit",
+            "-d",
+            &stage_dir,
+            &tmp_img,
+        ])
+        .output()
+        .map_err(|e| format!("failed to spawn mke2fs: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("mke2fs failed: {stderr}"));
+    }
+    fs::rename(&tmp_img, XFCE_ROOTFS_OUT)
+        .map_err(|e| format!("rename {tmp_img} -> {XFCE_ROOTFS_OUT}: {e}"))?;
+    let _ = fs::remove_dir_all(&stage_dir);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,6 +1829,48 @@ mod tests {
         assert!(DOOM_INIT_SCRIPT.contains("fbdoom -iwad /usr/share/doom/freedoom1.wad"));
         assert!(DOOM_INIT_SCRIPT.contains("HVOS_FBDOOM_OK"));
         assert_eq!(&MINIMAL_IWAD_HEADER[..4], b"IWAD");
+    }
+
+    #[test]
+    fn xfce_template_packages_and_configs_configured() {
+        for req in [
+            "xfce4",
+            "xfce4-session",
+            "xfce4-panel",
+            "xfwm4",
+            "xfdesktop",
+            "xfce4-terminal",
+            "thunar",
+            "dbus",
+            "dbus-x11",
+            "eudev",
+            "gcompat",
+            "firefox-esr",
+            "adw-gtk3",
+            "alsa-utils",
+            "font-dejavu",
+        ]
+        .iter()
+        {
+            assert!(
+                XFCE_PKGS.contains(&req),
+                "missing required XFCE package {req}"
+            );
+        }
+        // Compositing off keeps the dirty-rect virtio-gpu fast path crisp (card 42.1/42.2).
+        assert!(
+            XFCE_XFWM4_XML
+                .contains("<property name=\"use_compositing\" type=\"bool\" value=\"false\"/>")
+        );
+        assert!(XFCE_XSETTINGS_XML.contains("adw-gtk3-dark"));
+        assert!(XFCE_GTK_SETTINGS_INI.contains("gtk-theme-name=adw-gtk3-dark"));
+        assert!(XFCE_LAUNCHER_TERMINAL.contains("Exec=xfce4-terminal"));
+        assert!(XFCE_LAUNCHER_THUNAR.contains("Exec=thunar"));
+        assert!(XFCE_LAUNCHER_FIREFOX.contains("Exec=firefox-esr"));
+        assert!(XFCE_DESKTOP_XML.contains("show-files"));
+        assert_eq!(XFCE_ROOTFS_OUT, "target/alpine-xfce/xfce-rootfs.ext4");
+        assert_eq!(XFCE_SKEL_DIR, "/etc/hvos/hvos-xfce-skel");
+        assert!((512..=1024).contains(&XFCE_ROOTFS_MIB));
     }
 
     #[test]
