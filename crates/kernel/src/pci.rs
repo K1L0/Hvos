@@ -35,6 +35,14 @@ pub const BLK2_GSI: u8 = CONSOLE_GSI;
 /// IOAPIC GSI wired to `virtio-snd` (`00:08.0`, card 33.0).
 /// Shares GSI 12 (`VSOCK_GSI`), which already has an active-low level MADT override.
 pub const SND_GSI: u8 = VSOCK_GSI;
+/// IOAPIC GSIs wired to the writable overlay-slice `virtio-blk` devices (card 41.1): the CoW
+/// upperdir (`/dev/vdc`, `00:09.0`) and the `/home` partition (`/dev/vdd`, `00:0A.0`). The DSDT
+/// `_PRT` only routes slots 1..6, so — exactly like `blk2` (shares GSI 11 / `CONSOLE_GSI`) and
+/// `snd` (shares GSI 12 / `VSOCK_GSI`) — the overlay slices reuse the level-triggered GSIs already
+/// carried in `_PRT`, avoiding any DSDT change: the CoW slice shares the console GSI (11) and the
+/// `/home` slice shares the vsock GSI (12). Linux treats both pins as shared level IRQs.
+pub const COW_GSI: u8 = CONSOLE_GSI;
+pub const HOME_GSI: u8 = VSOCK_GSI;
 
 /// PCI device ID of the modern (non-transitional) virtio-gpu: 0x1040 + virtio type 16.
 const VIRTIO_DEV_GPU: u16 = 0x1050;
@@ -113,6 +121,8 @@ const BLK_BAR0: u32 = 0xC041;
 const VSOCK_BAR0: u32 = 0xC081;
 const BLK2_BAR0: u32 = 0xC0C1;
 const SND_BAR0: u32 = 0xC0E1;
+const BLK3_BAR0: u32 = 0xC101;
+const BLK4_BAR0: u32 = 0xC121;
 
 const VIRTIO_VSOCK: DevInfo = DevInfo {
     vendor: VIRTIO_VENDOR_ID,
@@ -187,6 +197,14 @@ pub struct PciBus {
     pub snd_bar0: u32,
     /// Whether `00:08.0` (`virtio-snd`) is exposed on this domain's bus (`SND_ATTACH`).
     snd_present: bool,
+    /// BAR0 of `00:09.0` (writable CoW slice `/dev/vdc`, card 41.1).
+    pub blk3_bar0: u32,
+    /// Whether `00:09.0` (CoW upperdir slice) is exposed (`DISK_ATTACH_COW_SLICE`).
+    blk3_present: bool,
+    /// BAR0 of `00:0A.0` (writable `/home` slice `/dev/vdd`, card 41.1).
+    pub blk4_bar0: u32,
+    /// Whether `00:0A.0` (`/home` slice) is exposed (`DISK_ATTACH_HOME_SLICE`).
+    blk4_present: bool,
     /// BAR4 (low and high dword of the 64-bit memory BAR) of `00:04.0` (virtio-gpu).
     gpu_bar4: u32,
     gpu_bar5: u32,
@@ -199,8 +217,8 @@ pub struct PciBus {
     /// BAR4 of `00:08.0` (virtio-snd).
     snd_bar4: u32,
     snd_bar5: u32,
-    /// Command register of each device (host bridge, console, blk, vsock, gpu, input, net, blk2, snd).
-    command: [u16; 9],
+    /// Command register of each device (host bridge, console, blk, vsock, gpu, input, net, blk2, snd, blk3, blk4).
+    command: [u16; 11],
     /// Linux-loaded domain: Interrupt Line (0x3C) reports the IOAPIC GSI (10/11/12) instead of the
     /// legacy vectors 0x41/0x42 that `pci-ls` (gate-9.4) pins for synthetic domains.
     linux_irq_lines: bool,
@@ -217,6 +235,10 @@ impl PciBus {
             blk2_present: false,
             snd_bar0: SND_BAR0,
             snd_present: false,
+            blk3_bar0: BLK3_BAR0,
+            blk3_present: false,
+            blk4_bar0: BLK4_BAR0,
+            blk4_present: false,
             gpu_bar4: GPU_BAR4_RESET,
             gpu_bar5: 0,
             input_bar4: INPUT_BAR4_RESET,
@@ -225,7 +247,7 @@ impl PciBus {
             net_bar5: 0,
             snd_bar4: SND_BAR4_RESET,
             snd_bar5: 0,
-            command: [0; 9],
+            command: [0; 11],
             linux_irq_lines: false,
         }
     }
@@ -238,6 +260,16 @@ impl PciBus {
     /// Expose slot `00:08.0` (`virtio-snd` audio controller, card 33.0).
     pub fn enable_snd(&mut self) {
         self.snd_present = true;
+    }
+
+    /// Expose slot `00:09.0` (writable CoW upperdir slice `/dev/vdc`, card 41.1).
+    pub fn enable_blk3(&mut self) {
+        self.blk3_present = true;
+    }
+
+    /// Expose slot `00:0A.0` (writable `/home` slice `/dev/vdd`, card 41.1).
+    pub fn enable_blk4(&mut self) {
+        self.blk4_present = true;
     }
 
     /// Report GSI numbers in the Interrupt Line register (used by `DomLoadLinux` domains).
@@ -258,6 +290,8 @@ impl PciBus {
             6 => NET_GSI,
             7 => BLK2_GSI,
             8 => SND_GSI,
+            9 => COW_GSI,
+            10 => HOME_GSI,
             _ => d.irq_line,
         }
     }
@@ -273,6 +307,8 @@ impl PciBus {
             6 => Some(VIRTIO_NET),
             7 if self.blk2_present => Some(VIRTIO_BLK),
             8 if self.snd_present => Some(VIRTIO_SND),
+            9 if self.blk3_present => Some(VIRTIO_BLK),
+            10 if self.blk4_present => Some(VIRTIO_BLK),
             _ => None,
         }
     }
@@ -293,6 +329,8 @@ impl PciBus {
             3 => self.vsock_bar0,
             7 => self.blk2_bar0,
             8 => self.snd_bar0,
+            9 => self.blk3_bar0,
+            10 => self.blk4_bar0,
             _ => 0,
         }
     }
@@ -336,7 +374,7 @@ impl PciBus {
         match reg {
             0x04 => self.command[slot as usize] = val as u16,
             0x10 if d.has_bar0 => {
-                let mask = if slot == 7 || slot == 8 {
+                let mask = if slot == 7 || slot == 8 || slot == 9 || slot == 10 {
                     BAR_IO_MASK_32
                 } else {
                     BAR_IO_MASK
@@ -348,6 +386,8 @@ impl PciBus {
                     3 => self.vsock_bar0 = new,
                     7 => self.blk2_bar0 = new,
                     8 => self.snd_bar0 = new,
+                    9 => self.blk3_bar0 = new,
+                    10 => self.blk4_bar0 = new,
                     _ => {}
                 }
             }

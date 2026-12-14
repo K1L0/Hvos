@@ -411,6 +411,40 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             d.virtio.blk2.enable(sectors);
             Ok(sectors)
         }
+        hv_abi::DISK_ATTACH_COW_SLICE => {
+            // Card 41.1: expose the domain's persistent CoW upperdir slice from its template bind.
+            let info = crate::template::query(target)?;
+            if info.mode() != Some(hv_abi::TemplateMode::CowPersist) {
+                return Err(Errno::Inval);
+            }
+            if info.cow_sectors == 0 {
+                return Err(Errno::Inval);
+            }
+            d.pci.enable_blk3();
+            d.virtio.blk3.enable(
+                info.cow_start_lba,
+                info.cow_sectors,
+                crate::virtio::BLK3_IRQ,
+            );
+            Ok(info.cow_sectors)
+        }
+        hv_abi::DISK_ATTACH_HOME_SLICE => {
+            // Card 41.1: expose the domain's persistent /home slice from its template bind.
+            let info = crate::template::query(target)?;
+            if info.mode() != Some(hv_abi::TemplateMode::CowPersist) {
+                return Err(Errno::Inval);
+            }
+            if info.home_sectors == 0 {
+                return Err(Errno::Inval);
+            }
+            d.pci.enable_blk4();
+            d.virtio.blk4.enable(
+                info.home_start_lba,
+                info.home_sectors,
+                crate::virtio::BLK4_IRQ,
+            );
+            Ok(info.home_sectors)
+        }
         hv_abi::SND_ATTACH => {
             d.pci.enable_snd();
             d.virtio.snd.enable();

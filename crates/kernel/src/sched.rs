@@ -640,6 +640,10 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                             crate::pci::SND_GSI
                         } else if raised == crate::virtio::BLK2_IRQ {
                             crate::pci::BLK2_GSI
+                        } else if raised == crate::virtio::BLK3_IRQ {
+                            crate::pci::COW_GSI
+                        } else if raised == crate::virtio::BLK4_IRQ {
+                            crate::pci::HOME_GSI
                         } else if raised == crate::virtio::VSOCK_IRQ {
                             crate::pci::VSOCK_GSI
                         } else if raised == crate::virtio::BLK_IRQ {
@@ -1226,6 +1230,12 @@ fn reassert_level_irqs(hhdm: u64, d: &mut Domain, off: u32, val: u32) {
         if d.virtio.blk2.isr_pending() {
             d.raise_gsi(hhdm, crate::pci::BLK2_GSI);
         }
+        if d.virtio.blk3.isr_pending() {
+            d.raise_gsi(hhdm, crate::pci::COW_GSI);
+        }
+        if d.virtio.blk4.isr_pending() {
+            d.raise_gsi(hhdm, crate::pci::HOME_GSI);
+        }
         if d.virtio.snd.isr_pending() {
             d.raise_gsi(hhdm, crate::pci::SND_GSI);
         }
@@ -1745,6 +1755,10 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                             crate::pci::SND_GSI
                         } else if raised == crate::virtio::BLK2_IRQ {
                             crate::pci::BLK2_GSI
+                        } else if raised == crate::virtio::BLK3_IRQ {
+                            crate::pci::COW_GSI
+                        } else if raised == crate::virtio::BLK4_IRQ {
+                            crate::pci::HOME_GSI
                         } else if raised == crate::virtio::VSOCK_IRQ {
                             crate::pci::VSOCK_GSI
                         } else if raised == crate::virtio::BLK_IRQ {

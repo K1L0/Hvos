@@ -2793,6 +2793,7 @@ CONFIG_VIRTIO_PCI_LEGACY=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_VIRTIO_CONSOLE=y
 CONFIG_EXT4_FS=y
+CONFIG_OVERLAY_FS=y
 CONFIG_NET=y
 CONFIG_VSOCKETS=y
 CONFIG_VIRTIO_VSOCKETS=y
@@ -2861,11 +2862,61 @@ echo HVOS_REAL_LINUX_READY
 app=
 bro=0
 hn=0
-for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; hvos_net=1) hn=1 ;; esac; done
+cow=
+for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; hvos_net=1) hn=1 ;; hvos_cow=*) cow=${a#hvos_cow=} ;; esac; done
 if [ $hn = 1 ]; then
   /bin/net-probe || exec /bin/busybox sleep 3600
   /bin/busybox sync
   exec /bin/busybox poweroff -f
+fi
+if [ -n \"$cow\" ]; then
+  # Card 41.1: TemplateVM copy-on-write overlay root. The read-only base rootfs (`/dev/vda`) is the
+  # `lowerdir`; the CoW upperdir lives on the persistent `/dev/vdc` slice (`hvos_cow=persist`) or a
+  # volatile `tmpfs` (`hvos_cow=volatile`, [DISP]); the persistent `/home` is `/dev/vdd`. OS writes
+  # land in the upperdir, leaving the base and `gui-rootfs` untouched.
+  i=0
+  while [ $i -lt 60 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
+  mkdir -p /mnt/root-ro
+  /bin/busybox mount -t ext4 -o ro /dev/vda /mnt/root-ro || { echo HVOS_COW_LOWERD_FAIL; exec /bin/busybox sleep 3600; }
+  mkdir -p /mnt/cow
+  if [ \"$cow\" = persist ]; then
+    # Discover the CoW (2048 sectors) and /home (4096 sectors) slices by capacity from
+    # /sys/block; their /dev/vd* names shift when the read-only gui-rootfs (/dev/vdb) is or is not
+    # attached, so never hardcode them. dom0 pre-formats both as ext4 before the first bind.
+    cow_dev=
+    home_dev=
+    i=0
+    while [ $i -lt 30 ]; do
+      for b in /sys/block/vd*; do
+        [ -e \"$b/size\" ] || continue
+        sz=$(cat \"$b/size\" 2>/dev/null)
+        n=${b#/sys/block/}
+        [ \"$sz\" = 4096 ] && cow_dev=/dev/$n
+        [ \"$sz\" = 8192 ] && home_dev=/dev/$n
+      done
+      [ -n \"$cow_dev\" ] && [ -n \"$home_dev\" ] && break
+      i=$((i+1)); sleep 1
+    done
+    # Slices are pre-formatted ext4 by dom0 (HostBlkIo) before the first bind; mount them directly.
+    /bin/busybox mount -t ext4 \"$cow_dev\" /mnt/cow || { echo HVOS_COW_UPPER_FAIL; exec /bin/busybox sleep 3600; }
+    mkdir -p /mnt/home2
+    /bin/busybox mount -t ext4 \"$home_dev\" /mnt/home2 || { echo HVOS_COW_HOME_FAIL; exec /bin/busybox sleep 3600; }
+  else
+    /bin/busybox mount -t tmpfs tmpfs /mnt/cow
+    /bin/busybox mkdir -p /mnt/cow/upper /mnt/cow/work
+    /bin/busybox mount -t tmpfs tmpfs /mnt/home2 2>/dev/null || { mkdir -p /mnt/home2; /bin/busybox mount -t tmpfs tmpfs /mnt/home2; }
+  fi
+  [ -d /mnt/cow/upper ] || mkdir -p /mnt/cow/upper
+  [ -d /mnt/cow/work ] || mkdir -p /mnt/cow/work
+  mkdir -p /mnt/newroot
+  /bin/busybox mount -t overlay overlay -o lowerdir=/mnt/root-ro,upperdir=/mnt/cow/upper,workdir=/mnt/cow/work /mnt/newroot || { echo HVOS_COW_OVERLAY_FAIL; exec /bin/busybox sleep 3600; }
+  mkdir -p /mnt/newroot/home
+  /bin/busybox mount --move /mnt/home2 /mnt/newroot/home 2>/dev/null || /bin/busybox mount --bind /mnt/home2 /mnt/newroot/home
+  /bin/busybox mount --move /dev /mnt/newroot/dev
+  /bin/busybox mount --move /proc /mnt/newroot/proc
+  /bin/busybox mount --move /sys /mnt/newroot/sys
+  echo HVOS_COW_MOUNT_OK mode=$cow
+  exec /bin/busybox switch_root /mnt/newroot /sbin/init
 fi
 if [ $bro = 1 ]; then
   i=0
@@ -4279,6 +4330,69 @@ fn build_ext2(path: &str, stage: &str, blocks: u32) -> Result<(), String> {
 
 // ---- Alpine Linux rootfs (card 24.0) ----
 
+/// Deterministic ext4 CoW upperdir slice image (card 41.1): 2048 sectors (1 MiB) holding `upper/`
+/// and `work/` directories, written by dom0 into the `persist0` `cow_start_lba..` region before the
+/// first `[WORK]` bind. The guest mounts it read-write as the overlay upperdir.
+const COW_SLICE: &str = "cow-slice.img";
+/// Deterministic ext4 `/home` slice image (card 41.1): 4096 sectors (2 MiB), written by dom0 into
+/// the `persist0` `home_start_lba..` region before the first `[WORK]` bind.
+const HOME_SLICE: &str = "home-slice.img";
+/// Sector counts (512-byte) of the CoW and `/home` slices — card 41.1 uses `CoW = 43000..47096`
+/// (4096 sectors = 2 MiB) and `/home = 47096..55288` (8192 sectors = 4 MiB) so the overlay
+/// upperdir/`workdir` have room (an overlay needs far more inodes/blocks than a tiny test disk).
+pub const COW_SLICE_SECTORS: u64 = 4096;
+pub const HOME_SLICE_SECTORS: u64 = 8192;
+
+/// Build the deterministic CoW (`upper`/`work` dirs) and `/home` ext4 slice images into
+/// `target/linux-guest/`, using a full ext4 (journal, default inode table) so the overlay upperdir
+/// and `/home` can hold real files. dom0-rt embeds them (`include_bytes!`) and writes them to
+/// `persist0` via `Hc::HostBlkIo`.
+fn build_cow_slice_images() -> Result<(), String> {
+    fs::create_dir_all(LINUX_GUEST_DIR)
+        .map_err(|e| format!("failed to create {LINUX_GUEST_DIR}: {e}"))?;
+    let cow_path = format!("{LINUX_GUEST_DIR}/{COW_SLICE}");
+    let home_path = format!("{LINUX_GUEST_DIR}/{HOME_SLICE}");
+    let cow_stage = format!("{cow_path}.stage");
+    let home_stage = format!("{home_path}.stage");
+    let _ = fs::remove_dir_all(&cow_stage);
+    let _ = fs::remove_dir_all(&home_stage);
+    fs::create_dir_all(format!("{cow_stage}/upper")).map_err(|e| format!("{cow_stage}: {e}"))?;
+    fs::create_dir_all(format!("{cow_stage}/work")).map_err(|e| format!("{cow_stage}: {e}"))?;
+    fs::create_dir_all(&home_stage).map_err(|e| format!("{home_stage}: {e}"))?;
+    // Full ext4 with a default (large) inode table; 4096 sectors x 512 B = 2 MiB = 2048 x 1 KiB blocks.
+    build_ext4_slice(&cow_path, &cow_stage, COW_SLICE_SECTORS)?;
+    build_ext4_slice(&home_path, &home_stage, HOME_SLICE_SECTORS)?;
+    Ok(())
+}
+
+/// `mke2fs -t ext4 -d <stage>` into a `sectors` x 512-byte ext4 image at `path` (card 41.1 slice
+/// images); removes `stage`. Unlike [`build_ext2`] this keeps the journal and the full default
+/// inode table so the CoW upperdir and `/home` are genuinely usable.
+fn build_ext4_slice(path: &str, stage: &str, sectors: u64) -> Result<(), String> {
+    let _ = fs::remove_file(path);
+    // mke2fs's final positional is a *block* count: with `-b 1024`, 1 block = 1 KiB = 2 sectors.
+    let blocks = (sectors / 2).to_string();
+    let res = run_cmd(
+        "mke2fs",
+        &[
+            "-q", "-F", "-t", "ext4", "-b", "1024", "-m", "0", "-L", "hvosovl", "-d", stage, path,
+            &blocks,
+        ],
+    );
+    let _ = fs::remove_dir_all(stage);
+    res?;
+    let len = fs::metadata(path)
+        .map_err(|e| format!("{path}: {e}"))?
+        .len();
+    if len != sectors * 512 {
+        return Err(format!(
+            "{path}: unexpected image size {len} (want {})",
+            sectors * 512
+        ));
+    }
+    Ok(())
+}
+
 /// Pinned `alpine-minirootfs` release (x86_64). The tarball is cached in `target/cache/` and its
 /// SHA-256 is checked on every build, so a changed or truncated download never reaches the image.
 const ALPINE_TARBALL: &str = "alpine-minirootfs-3.21.10-x86_64.tar.gz";
@@ -4328,6 +4442,37 @@ case " $(cat /proc/cmdline) " in
     fi
     echo HVOS_ALPINE_GUEST_FAIL
     exec sleep 3600
+    ;;
+  *" hvos_cow=persist "*)
+    # Card 41.1 [WORK]/[VAULT]: / is the overlay root (upperdir on the persistent /dev/vdc CoW
+    # slice), /home is the persistent /dev/vdd slice. `hvos_cow_phase=write` stamps both markers and
+    # powers off; `hvos_cow_phase=check` (respawn) verifies both survived and powers off.
+    phase=
+    for a in $(cat /proc/cmdline); do case $a in hvos_cow_phase=*) phase=${a#hvos_cow_phase=} ;; esac; done
+    if [ "$phase" = write ]; then
+      echo HVOS_COW_WORK_SECRET > /home/work-secret.txt
+      echo HVOS_COW_ETC_MARKER > /etc/cow-marker
+      sync
+      echo HVOS_COW_WRITE_OK
+      exec poweroff -f
+    fi
+    if [ "$(cat /home/work-secret.txt 2>/dev/null)" = HVOS_COW_WORK_SECRET ] \
+        && [ "$(cat /etc/cow-marker 2>/dev/null)" = HVOS_COW_ETC_MARKER ]; then
+      echo HVOS_COW_PERSIST_OK
+      sync
+      exec poweroff -f
+    fi
+    echo HVOS_COW_PERSIST_FAIL
+    exec sleep 3600
+    ;;
+  *" hvos_cow=volatile "*)
+    # Card 41.1 [DISP]: / is the overlay root with a tmpfs upperdir, /home is a tmpfs. Stamps both
+    # markers (they must vanish on destroy) and powers off.
+    echo HVOS_DISP_EPHEMERAL > /home/disp-ephemeral.txt
+    echo HVOS_DISP_MARKER > /etc/disp-marker
+    sync
+    echo HVOS_COW_VOLATILE_OK
+    exec poweroff -f
     ;;
   *" hvos_alpine_dns=1 "*)
     # Card 24.1: DHCP lease from the NetSwitch gateway, then an active DNS query against
@@ -5295,6 +5440,9 @@ fn build_alpine_guest_inner() -> Result<(), String> {
     let (img_changed, head_changed) = swapped?;
     // Card 40.1: stage the deterministic hvpkg-probe `.tar.gz` that dom0-rt embeds.
     stage_hvpkg_probe_targz()?;
+    // Card 41.1: build the deterministic CoW (upper/work) and /home slice images dom0 writes to
+    // persist0 before the first [WORK] bind.
+    build_cow_slice_images()?;
     println!(
         "build-alpine-guest: {img} sha256 {} ({})",
         sha256_file(&img)?,

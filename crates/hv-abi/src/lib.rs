@@ -970,6 +970,17 @@ pub const SND_DRAIN: u64 = 12;
 /// (48 bytes), `r10` = flags (bit 0 = reset cumulative host audio counters before pumping).
 /// Returns cumulative focused bytes submitted to the host audio sink.
 pub const SND_PUMP: u64 = 13;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 41.1): expose the target domain's persistent CoW
+/// upperdir slice (`TemplateInfo.cow_start_lba..cow_start_lba+cow_sectors`, from its `DomTemplateOp
+/// Bind` binding) as a writable slice-offset `virtio-blk` device (`00:09.0` -> `/dev/vdc`, BAR0
+/// `0xC101`). Requires a `CowPersist` binding; returns the slice capacity in 512-byte sectors,
+/// `NoEnt` when unbound, `Inval` for a non-`CowPersist` binding.
+pub const DISK_ATTACH_COW_SLICE: u64 = 14;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 41.1): expose the target domain's persistent `/home`
+/// slice (`TemplateInfo.home_start_lba..home_start_lba+home_sectors`) as a writable slice-offset
+/// `virtio-blk` device (`00:0A.0` -> `/dev/vdd`, BAR0 `0xC121`). Returns the slice capacity in
+/// 512-byte sectors (same error conditions as `DISK_ATTACH_COW_SLICE`).
+pub const DISK_ATTACH_HOME_SLICE: u64 = 15;
 /// Host audio backend identifiers reported in [`HostAudioStats::backend`].
 pub const AUDIO_BACKEND_NONE: u32 = 0;
 pub const AUDIO_BACKEND_AC97: u32 = 1;

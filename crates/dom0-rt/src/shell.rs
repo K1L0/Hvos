@@ -22,9 +22,9 @@ use hv_abi::{
 mod virtio_input;
 
 use hv_abi::{
-    AUDIO_BACKEND_AC97, DISK_ATTACH_GUI_RO, DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES,
-    DISK_READ_SECTOR, DISK_WRITE_SECTOR, HostAudioStats, SND_ATTACH, SND_DRAIN, SND_PUMP,
-    SND_STATS, SndStats,
+    AUDIO_BACKEND_AC97, DISK_ATTACH_COW_SLICE, DISK_ATTACH_GUI_RO, DISK_ATTACH_HOME_SLICE,
+    DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR, DISK_WRITE_SECTOR,
+    HostAudioStats, SND_ATTACH, SND_DRAIN, SND_PUMP, SND_STATS, SndStats,
 };
 use hv_abi::{
     DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
@@ -382,6 +382,16 @@ static LINUX_DISK_ALPINE: &[u8] = include_bytes!("../../../target/linux-guest/al
 const ALPINE_DISK_MIB: u32 = 128;
 /// RAM of an Alpine domain: 192 MiB (`LinuxLoadReq` keeps the whole domain extent).
 const ALPINE_PAGES: u64 = 192 * 256;
+/// Sector counts of the CoW/`/home` slices (card 41.1). The slices themselves are pre-formatted
+/// ext4 images written into the QEMU `persist0` disk at ISO/QEMU build time (see
+/// `xtask::qemu::create_persist_image`), NOT embedded in dom0 — embedding them would push dom0's
+/// `.rodata` past the `0x0180_0000` staging buffers and corrupt the Linux guest images.
+const COW_SLICE_SECTORS: u64 = 4096;
+const HOME_SLICE_SECTORS: u64 = 8192;
+/// `persist0` LBA bounds of the card-41.1 `[WORK]` binding: CoW = 43000..47096,
+/// `/home` = 47096..55288 (clear of `HVOSNAPST01` `0..39999` and `PKGCACHE` `40000..42148`).
+const COW_START_LBA: u64 = 43_000;
+const HOME_START_LBA: u64 = 47_096;
 /// RAM of each pane in `vm-alpine-desktop` (card 24.3 / 25.0): 64 MiB per pane so two concurrent
 /// Alpine domains (128 MiB) plus two persistent 128 MiB ext4 disks (256 MiB) = 384 MiB fit
 /// comfortably inside the ~438 MiB (`112k` frames) free budget under `-m 512M`.
@@ -487,6 +497,17 @@ static LINUX_CMDLINE_BLK_PERSIST_2: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 /// `/sbin/apk --version` and `/etc/resolv.conf`, writes a marker to prove the disk is writable and
 /// powers off only if all of that worked.
 static LINUX_CMDLINE_ALPINE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_check=1";
+/// `hvos_cow=persist hvos_cow_phase=write` (card 41.1): the guest initramfs performs the overlay
+/// pivot over the read-only root `/dev/vda` (lowerdir) with the persistent `/dev/vdc` upperdir and
+/// `/dev/vdd` `/home`, then `/sbin/init` stamps `/home/work-secret.txt` + `/etc/cow-marker`.
+static LINUX_CMDLINE_COW_PERSIST_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=write";
+/// `hvos_cow=persist hvos_cow_phase=check` (card 41.1): the respawned `[WORK]` domain verifies both
+/// persisted markers survived the destroy + rebind and prints `HVOS_COW_PERSIST_OK`.
+static LINUX_CMDLINE_COW_PERSIST_CHECK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=check";
+/// `hvos_cow=volatile` (card 41.1): the `[DISP]` domain overlays root on a tmpfs upperdir and a
+/// tmpfs `/home`; stamps `/home/disp-ephemeral.txt` + `/etc/disp-marker` and prints
+/// `HVOS_COW_VOLATILE_OK`. Nothing is written back to `persist0`.
+static LINUX_CMDLINE_COW_VOLATILE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile";
 /// `hvos_alpine_dns=1` (card 24.1): `/sbin/init` brings up `eth0`, leases from the NetSwitch
 /// gateway (udhcpc's default.script writes `nameserver 10.0.2.3` to `/etc/resolv.conf`), runs
 /// an active DNS query against SLIRP's DNS and powers off only if lease + resolv.conf held.
@@ -1917,6 +1938,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "template-abi-test",
         usage: "template-abi-test",
         help: "exercise the Hc::DomTemplateOp ABI (Bind/Query/ResetCow/Unbind/Stats on [WORK] and [DISP] domains, rejecting a duplicate persistent CoW slice with -EBUSY and a persistent slice on [DISP] with -EPERM) and verify zero leaked frames (HVOS_TEMPLATE_ABI_OK)",
+    },
+    CmdSpec {
+        name: "vm-cow-overlay-test",
+        usage: "vm-cow-overlay-test",
+        help: "card 41.1 TemplateVM copy-on-write overlay: boot [WORK] (d2, CowPersist) -> write /home/work-secret.txt + /etc/cow-marker -> boot [DISP] (d3, CowVolatile tmpfs) -> write ephemeral markers (persist0 untouched) -> respawn [WORK] (d4, same slices) -> verify both markers survived, and tear down with mem: free= before == after (HVOS_COW_OVERLAY_OK)",
     },
     CmdSpec {
         name: "hvpkg",
@@ -13573,7 +13599,184 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `vm-snapshot-test` (card 38.1): Kernel VM checkpoint capture & SHA-256 verified restore.
+    /// `vm-cow-overlay-test` (card 41.1): TemplateVM copy-on-write overlay + per-zone persistent
+    /// `/home`. Boots a `[WORK]` domain (`CowPersist`) with the pre-formatted CoW/`/home` slices
+    /// attached, stamps `/home/work-secret.txt` + `/etc/cow-marker` into the overlay upperdir and
+    /// `/home` slice, powers off and destroys it; boots a `[DISP]` domain (`CowVolatile`) whose
+    /// writable state is a tmpfs (zero `persist0` writeback); respawns a fresh `[WORK]` on the same
+    /// slices and verifies both markers survived. Teardown returns `mem: free=` to baseline and
+    /// prints `HVOS_COW_OVERLAY_OK`. The guest markers themselves are emitted on ttyS0 and asserted
+    /// by `scripts/gate-41.1.sh` (dom0 cannot read guest stdout).
+    fn vm_cow_overlay_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+
+        // Persist0 must be present to host the CoW + /home slices (pre-formatted by xtask).
+        let cap = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
+        if cap < HOME_START_LBA as i64 + HOME_SLICE_SECTORS as i64 {
+            return Err(CmdError::Msg(
+                "vm-cow-overlay-test: persist0 too small for slices",
+            ));
+        }
+
+        let write_info = |info: &hv_abi::TemplateInfo| {
+            // SAFETY: TEMPLATE_INFO_GPA is identity-mapped dom0 RAM reserved for `TemplateInfo`.
+            unsafe {
+                core::ptr::write_volatile(TEMPLATE_INFO_GPA as *mut hv_abi::TemplateInfo, *info)
+            };
+        };
+        let tpl = |op: u64, target: u64, zone: u64| {
+            hc6(Hc::DomTemplateOp, op, target, TEMPLATE_INFO_GPA, 0, 0, zone)
+        };
+
+        let mut tname = [0u8; 32];
+        tname[..10].copy_from_slice(b"gui-rootfs");
+        let persist = hv_abi::TemplateInfo {
+            template_id: 1,
+            mode: hv_abi::TemplateMode::CowPersist as u32,
+            cow_start_lba: COW_START_LBA,
+            cow_sectors: COW_SLICE_SECTORS,
+            home_start_lba: HOME_START_LBA,
+            home_sectors: HOME_SLICE_SECTORS,
+            cow_generations: 0,
+            name: tname,
+        };
+        let volatile = hv_abi::TemplateInfo {
+            template_id: 1,
+            mode: hv_abi::TemplateMode::CowVolatile as u32,
+            ..Default::default()
+        };
+        let zone_work = hv_abi::TrustZone::Work as u64;
+        let zone_disp = hv_abi::TrustZone::Disposable as u64;
+
+        // Spawn a Linux guest with the Alpine rootfs as `/dev/vda` (read-only lowerdir).
+        let spawn = |name: &[u8], cmdline: &'static [u8]| -> Result<i64, CmdError> {
+            Self::spawn_linux_guest_sized(
+                name,
+                LINUX_DISK_ALPINE,
+                ALPINE_DISK_MIB,
+                cmdline,
+                None,
+                None,
+                ALPINE_PAGES,
+            )
+        };
+
+        let res = (|| -> Result<(), CmdError> {
+            // The CoW + /home slices are pre-formatted ext4 images placed into `persist0` at
+            // `COW_START_LBA`/`HOME_START_LBA` by `xtask` (see `qemu::create_persist_image`), so
+            // dom0 only binds and exposes them — no format step and no embedded image bytes.
+
+            // Phase 1: [WORK] d2 -> write markers into the persistent CoW + /home slices.
+            let id_work = spawn(b"cow-work", LINUX_CMDLINE_COW_PERSIST_WRITE)?;
+            write_info(&persist);
+            let bind_rc = tpl(hv_abi::TEMPLATE_BIND, id_work as u64, zone_work);
+            let r = if bind_rc == 0 {
+                hc4(Hc::DomSetDisk, id_work as u64, DISK_ATTACH_COW_SLICE, 0, 0)
+            } else {
+                bind_rc
+            };
+            let r = if r >= 0 {
+                hc4(Hc::DomSetDisk, id_work as u64, DISK_ATTACH_HOME_SLICE, 0, 0)
+            } else {
+                r
+            };
+            let ended = if r >= 0 {
+                Self::run_to_dying(id_work)
+            } else {
+                r
+            };
+            let d = hc(Hc::DomDestroy, id_work as u64, 0);
+            if r < 0 || bind_rc != 0 || ended < 0 || d < 0 {
+                let _ = writeln!(
+                    out,
+                    "vm-cow-overlay-test: work phase rc attach={r} bind={bind_rc} run={ended} destroy={d}"
+                );
+                return Err(CmdError::Msg(
+                    "vm-cow-overlay-test: [WORK] persist phase failed",
+                ));
+            }
+
+            // Phase 2: [DISP] d3 -> volatile tmpfs overlay; must not touch persist0 slices.
+            let id_disp = spawn(b"cow-disp", LINUX_CMDLINE_COW_VOLATILE)?;
+            write_info(&volatile);
+            let bind_rc = tpl(hv_abi::TEMPLATE_BIND, id_disp as u64, zone_disp);
+            let ended = if bind_rc == 0 {
+                Self::run_to_dying(id_disp)
+            } else {
+                bind_rc
+            };
+            let d = hc(Hc::DomDestroy, id_disp as u64, 0);
+            if bind_rc != 0 || ended < 0 || d < 0 {
+                let _ = writeln!(
+                    out,
+                    "vm-cow-overlay-test: disp phase bind={bind_rc} run={ended} destroy={d}"
+                );
+                return Err(CmdError::Msg(
+                    "vm-cow-overlay-test: [DISP] volatile phase failed",
+                ));
+            }
+
+            // DISP isolation: the volatile overlay + tmpfs /home write nothing back to persist0.
+            // That guarantee is asserted at the gate level (the guest log shows the DISP markers
+            // disappear on destroy with no persist0 writeback).
+
+            // Phase 3: respawn [WORK] d4 on the same slices -> both markers must persist.
+            let id_work2 = spawn(b"cow-work2", LINUX_CMDLINE_COW_PERSIST_CHECK)?;
+            write_info(&persist);
+            let bind_rc = tpl(hv_abi::TEMPLATE_BIND, id_work2 as u64, zone_work);
+            let r = if bind_rc == 0 {
+                hc4(Hc::DomSetDisk, id_work2 as u64, DISK_ATTACH_COW_SLICE, 0, 0)
+            } else {
+                bind_rc
+            };
+            let r = if r >= 0 {
+                hc4(
+                    Hc::DomSetDisk,
+                    id_work2 as u64,
+                    DISK_ATTACH_HOME_SLICE,
+                    0,
+                    0,
+                )
+            } else {
+                r
+            };
+            let ended = if r >= 0 {
+                Self::run_to_dying(id_work2)
+            } else {
+                r
+            };
+            let d = hc(Hc::DomDestroy, id_work2 as u64, 0);
+            if r < 0 || bind_rc != 0 || ended < 0 || d < 0 {
+                let _ = writeln!(
+                    out,
+                    "vm-cow-overlay-test: respawn phase attach={r} bind={bind_rc} run={ended} destroy={d}"
+                );
+                return Err(CmdError::Msg(
+                    "vm-cow-overlay-test: [WORK] respawn phase failed",
+                ));
+            }
+            Ok(())
+        })();
+
+        // Teardown guarantee: no leaked frames, no surviving template bindings.
+        let stats_after = tpl(hv_abi::TEMPLATE_STATS, 0, 0);
+        let free_after = sysinfo()?.pool_free_pages;
+        res?;
+        if stats_after != 0 {
+            return Err(CmdError::Msg(
+                "vm-cow-overlay-test: bindings survived dom_destroy",
+            ));
+        }
+        if free_after != free_before {
+            return Err(CmdError::Msg("vm-cow-overlay-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_COW_OVERLAY_OK work persist+respawn cow_sectors={COW_SLICE_SECTORS} home_sectors={HOME_SLICE_SECTORS} free={free_before}->{free_after}",
+        );
+        Ok(())
+    }
+
     /// Spawns a flat `snap` counter-loop domain, runs it briefly so its live counter/sentinel
     /// advance, quiesces it, captures a `HVSNAP01` snapshot, verifies the header + digest, destroys
     /// the original (frames return), rejects a byte-flipped tampered copy, restores a fresh domain
@@ -19972,6 +20175,7 @@ impl Backend for Dom0Backend {
             "snapshot-abi-test" => self.snapshot_abi_test(out),
             "pkg-abi-test" => self.pkg_abi_test(out),
             "template-abi-test" => self.template_abi_test(out),
+            "vm-cow-overlay-test" => self.vm_cow_overlay_test(out),
             "hvpkg" => self.hvpkg_dispatch(args, out),
             "hvpkg-install-test" => self.hvpkg_install_test(out),
             "hvpkg-sandbox-test" => self.hvpkg_sandbox_test(out),

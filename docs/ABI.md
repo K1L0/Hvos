@@ -733,3 +733,39 @@ snapshot store (`0..39999`), the small `PKGCACHE` (`40_000..40_008`) and the ext
 Every call emits `TRACE_TEMPLATE = 12` (`TemplateOp` in `flags`, target `dom_id` in `arg0`, encoded
 result in `arg1`). `dom0> template-abi-test` + `scripts/gate-41.0.sh` exercise the whole path
 (`HVOS_TEMPLATE_ABI_OK`, `mem: free=` before == after, zero `TRACE_FAULT`).
+
+## Batch 41 (card 41.1): slice-backed `virtio-blk` overlay devices & guest `overlayfs`
+
+No new hypercall *number* beyond `Hc::DomTemplateOp = 51`; card 41.1 adds two dom0-only sub-ops to
+the existing `Hc::DomSetDisk = 39` (`DomDevCtrl`) multiplexor, plus two new guest PCI `virtio-blk`
+devices (`VirtioBlkSlice`):
+
+- `DISK_ATTACH_COW_SLICE = 14` (dom0-only): `rdi = dom_id`. Reads the target's `DomTemplateOp` `Bind`
+  binding (`CowPersist` only, else `-EINVAL`/`-ENOENT`) and exposes the persistent CoW upperdir slice
+  (`cow_start_lba..cow_start_lba+cow_sectors`) as a **writable** slice-offset `virtio-blk` device at
+  PCI `00:09.0` (BAR0 `0xC101`, `COW_GSI = 11` = `CONSOLE_GSI`, legacy vector `BLK3_IRQ = 0x49`).
+  Returns the slice capacity in 512-byte sectors.
+- `DISK_ATTACH_HOME_SLICE = 15` (dom0-only): same, but exposes the `/home` slice
+  (`home_start_lba..home_start_lba+home_sectors`) at `00:0A.0` (BAR0 `0xC121`, `HOME_GSI = 12` =
+  `VSOCK_GSI`, `BLK4_IRQ = 0x4A`).
+
+Both slice devices are served by `VirtioBlkSlice` (`crates/kernel/src/virtio.rs`): a legacy
+`virtio-blk` whose `T_IN`/`T_OUT`/`T_FLUSH` route straight to `host_blk::read`/`write`/`flush` at
+`slice_start_lba + <guest sector>`, so guest writes go directly to the bound `persist0` region — no
+guest-RAM copy, no frame log. The overlay and `/home` GSIs reuse the level-triggered `_PRT` lines
+(GSI 11/12) exactly as `blk2`/`snd` do, avoiding any DSDT `_PRT` change.
+
+Guest contract (initramfs `/init`, `hvos_cow=persist|volatile`): the read-only Alpine rootfs
+(`/dev/vda`) is the overlay `lowerdir`; the CoW `upperdir`/`workdir` live on the persistent `/dev/vdc*`
+CoW slice (`persist`) or a `tmpfs` (`volatile`); `/home` is the persistent `/dev/vdd*` slice (`persist`)
+or a `tmpfs` (`volatile`). The slices are discovered by `/sys/block/vd*/size` (4096 = CoW, 8192 =
+`/home`) so their `vd*` names may shift. `/sbin/init` (TERM_INIT) then stamps or verifies
+`/home/work-secret.txt` + `/etc/cow-marker` depending on `hvos_cow_phase=write|check`, emitting
+`HVOS_COW_MOUNT_OK`, `HVOS_COW_WRITE_OK`, `HVOS_COW_VOLATILE_OK`, `HVOS_COW_PERSIST_OK` on ttyS0.
+
+The CoW/`/home` slices are pre-formatted ext4 images spliced into the QEMU `persist0` disk by
+`xtask::qemu::create_persist_image` at LBAs `43000..47096` (CoW, 4096 sectors) and `47096..55288`
+(`/home`, 8192 sectors) — deliberately NOT embedded in dom0, since doing so would push dom0's
+`.rodata` past the `0x0180_0000` staging buffers. `dom0> vm-cow-overlay-test` +
+`scripts/gate-41.1.sh` exercise the whole path (`HVOS_COW_OVERLAY_OK`, `mem: free=` before == after,
+zero `TRACE_FAULT`).

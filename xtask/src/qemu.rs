@@ -643,16 +643,34 @@ pub const PERSIST_DISK_BYTES: u64 = 32 * 1024 * 1024;
 pub const LIVE_GUI_PERSIST_DISK_BYTES: u64 = 2048 * 1024 * 1024;
 
 /// Create (or truncate back to zeros) the per-run persistence disk image `path`: a sparse raw
-/// file of `PERSIST_DISK_BYTES` zero bytes. The name embeds `--name`, so parallel workers never
-/// share an image.
+/// file of `PERSIST_DISK_BYTES` zero bytes, with the card-41.1 CoW (`43000..47096`) and `/home`
+/// (`47096..55288`) ext4 slice images spliced in at their LBA offsets. The name embeds `--name`,
+/// so parallel workers never share an image.
 fn create_persist_image(path: &str) -> std::io::Result<()> {
     create_persist_image_sized(path, PERSIST_DISK_BYTES)
 }
 
 fn create_persist_image_sized(path: &str, bytes: u64) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
     let _ = fs::remove_file(path);
     let f = fs::File::create(path)?;
-    f.set_len(bytes)
+    f.set_len(bytes)?;
+    // Card 41.1: splice the pre-formatted CoW + /home slice images in place (if built) so [WORK]
+    // AppVMs can bind persistent overlay slices without dom0 embedding the image bytes.
+    if bytes >= 47_096 * 512 + 8_192 * 512 {
+        for (name, lba) in [("cow-slice.img", 43_000u64), ("home-slice.img", 47_096u64)] {
+            let img = std::path::Path::new("target/linux-guest").join(name);
+            if !img.is_file() {
+                continue;
+            }
+            let data = fs::read(&img)?;
+            let mut w = fs::OpenOptions::new().write(true).open(path)?;
+            w.seek(SeekFrom::Start(lba * 512))?;
+            use std::io::Write;
+            w.write_all(&data)?;
+        }
+    }
+    Ok(())
 }
 
 fn build_args(
@@ -1378,7 +1396,9 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         assert_eq!(bytes.len() as u64, super::PERSIST_DISK_BYTES);
-        assert!(bytes.iter().all(|&b| b == 0));
+        // Card 41.1: the CoW/home slice images are spliced in at LBAs >= 43000, so only the
+        // region below the first slice (and the dirty marker just rewritten) must be zero.
+        assert!(bytes[..43_000 * 512].iter().all(|&b| b == 0));
     }
 
     #[test]
