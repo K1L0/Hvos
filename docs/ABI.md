@@ -838,3 +838,52 @@ express "`/home` survived, `/etc` root-delta is gone".
   than 75% of the viewport is blitted 1:1 with `FOCUS_BLIT_RECT`; anything larger (or a failed
   clipped blit) falls back to `FOCUS_BLIT_SURFACE`. Split mode is scaled and keeps the kernel flush
   path, and a pane still showing its boot splash keeps the full-surface splash-teardown blit.
+
+## Batch 42 (card 42.0): detachable compositor sessions
+
+No new hypercall number, opcode, struct, or `TRACE_*` kind is added. Detach/attach is a `dom0`
+operator-lifecycle feature on the existing `Hc::DomDestroy` / `Hc::DomSetFocus` surface:
+
+- `crates/virtio-modern/src/input.rs` gains `KeyAction::ShutdownDesktop` (`Ctrl+Shift+E`); `HidBridge`
+  records `detach_req` (`Ctrl+Shift+Q`) separately from `shutdown_req` (`Ctrl+Shift+E` / `Ctrl+Alt+Q`).
+- `crates/dom0-rt/src/shell.rs` stores the live `TabSession` plus `gui_dom`/`vault_dom`/`disp_dom` in a
+  persistent `DesktopSession` while detached, so `Ctrl+Shift+Q` returns to `dom0>` **without** destroying
+  the domains (their slice bindings and frames stay allocated). `dom0> vm-attach [--ticks N]` resumes the
+  compositor loop (re-applying the tab layout), while `Ctrl+Shift+E`, `Ctrl+Alt+Q`, and
+  `dom0> vm-session-stop` flush NVMe, destroy the tabs, release persist slots and return all frames.
+- `dom0> desktop-detach-test` + `scripts/gate-42.0.sh` prove spawn → detach (`domain_alive` +
+  `vm-template list`) → `vm-attach --ticks 10` → `vm-session-stop` → `vm-attach` reports no session with
+  `HVOS_DESKTOP_DETACH_OK`, `mem: free=` before == after, and zero `TRACE_FAULT` (`kind=7`) entries.
+- `hvsh` gains grouped `help` (`HelpGroup` / `Backend::help_groups()`); bare `help` lists operator groups
+  and `help --tests` lists the verification catalogue.
+
+## Batch 42 (card 42.2): `alpine-xfce` template template id & host audio probe
+
+- The built-in `TemplateInfo` catalog (Batch 41/42 ABI) gains a third immutable template:
+  `alpine-xfce` (`template_id = 3`). No `Hc::DomTemplateOp = 51` encoding change — `vm-template list`
+  reports it alongside `alpine-gui` (1) and `alpine-base` (2), and `vm-template clone alpine-xfce work`
+  uses the same `TemplateMode` / LBA-slice contract.
+- Host-side environment knobs (not guest ABI):
+  - `HVOS_GUI_TEMPLATE=xfce`: `xtask/src/qemu.rs` swaps `target/alpine-xfce/xfce-rootfs.ext4` into the
+    read-only `gui0` drive (`virtio-blk`, `readonly=on`) in place of `gui-rootfs.ext4`. The guest
+    `hvos_gui=xfce` arm probes `/dev/vd*` for `/usr/bin/xfce4-session` while `hvos_gui=openbox` probes
+    `/usr/bin/openbox`, so the template volumes never shadow one another.
+  - `HVOS_AUDIO_BACKEND=<none|pa|pipewire|sdl|alsa>` overrides the interactive host `-audiodev` probe
+    (`pa` → `pipewire` → `sdl` → `alsa`, each validated against `qemu-system-x86_64 -audiodev help`);
+    scripted headless gates keep deterministic `-audiodev none,id=snd0`.
+- `dom0> xfce-desktop-test` boots `[GUI]` (`512 MiB`, 2 vCPUs, `SND_ATTACH`, `hvos_gui=xfce`), waits for
+  the guest `HVOS_REAL_XFCE_SESSION_OK display=:0 xfce=1 panel=1 firefox=1`, asserts >50000 painted
+  pixels, tears down, and prints `HVOS_XFCE_DESKTOP_OK` with `mem: free=` before == after
+  (`scripts/gate-42.2.sh`).
+
+## Batch 42 (card 42.3): end-to-end integration & `v3.3.0` closeout
+
+No further ABI surface is added. `scripts/gate-42.3.sh` runs the entire Batch 42 lifecycle in one KVM
+q35 `-smp 4 -m 1536M` session with `HVOS_GUI_TEMPLATE=xfce` and a 280 MiB NVMe image:
+`desktop-detach-test` → `gpu-dirty-rect-test` → `xfce-desktop-test`, asserting `HVOS_DESKTOP_DETACH_OK`,
+`HVOS_GPU_DIRTY_RECT_OK`, `HVOS_REAL_XFCE_SESSION_OK`, and `HVOS_XFCE_DESKTOP_OK`, `mem: free=` before
+== after, and zero `TRACE_FAULT` (`kind=7`) entries. The full regression suite (`gate-42.0`..`42.3`,
+`gate-41.3`, `gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, the `hv-abi` /
+`virtio-modern` / `hvsh` / `xtask` unit tests, and `cargo fmt --all --check`) passes with zero leaked
+frames, `handoff-baseline` is force-moved onto the clean closeout commit, and annotated tag `v3.3.0`
+closes out Batches 0–42.

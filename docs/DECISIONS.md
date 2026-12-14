@@ -401,3 +401,24 @@
   `xfce-desktop-test` (`HVOS_XFCE_DESKTOP_OK ... px>50000`, `mem: free=` before == after) are registered
   with `scripts/gate-42.2.sh`. Note the `COMMANDS` help text must not contain `];` — the
   `every_dom0_command_is_documented_in_usage_md` test terminates the block at the first `];`.
+- 42.3: Batch 42 end-to-end gate (`scripts/gate-42.3.sh`) runs under `HVOS_GUI_TEMPLATE=xfce` so the
+  read-only `gui0` slot carries `xfce-rootfs.ext4` for the whole session, with a 280 MiB NVMe image
+  (`target/qemu-test/nvme-42.3.img`, `-drive if=none,id=nvme0` + `-device nvme,serial=hvos0`) attached
+  because `desktop-detach-test` launches persistent `[GUI]`+`[VAULT]` tabs. One KVM q35 `-smp 4 -m 1536M`
+  run drives `desktop-detach-test` -> `gpu-dirty-rect-test` -> `xfce-desktop-test` and asserts
+  `HVOS_DESKTOP_DETACH_OK`, `HVOS_GPU_DIRTY_RECT_OK`, `HVOS_REAL_XFCE_SESSION_OK`, `HVOS_XFCE_DESKTOP_OK`,
+  `mem: free=` before == after, and zero `kind=7` (`TRACE_FAULT`) entries. The first two tests need no
+  code changes to run with the XFCE template: the openbox `[GUI]` guest of `desktop-detach-test` simply
+  misses its `/usr/bin/openbox` probe and stays alive (only domains-alive/teardown are checked), and the
+  dirty-rect fixture is the freestanding `/bin/hvos-openbox-fb` injected into the Alpine guest rootfs,
+  which does not depend on a mounted `gui-rootfs`. `gate-42.3.sh` also keeps `build-alpine-xfce` and
+  `build-alpine-gui` cached (mirroring `gate-42.2.sh`) so later gates stay fast. Full regression for
+  `v3.3.0` covers `gate-42.0`..`42.3`, `gate-41.3`, `gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`,
+  `gate-33.4`, `cargo test -p hv-abi/virtio-modern/hvsh/xtask`, `cargo fmt --all --check`, and
+  `bash scripts/guard.sh --clean` after force-moving `handoff-baseline` and creating annotated tag `v3.3.0`.
+- 42.3 (regression hygiene): `cargo xtask test-qemu` reuses `target/qemu-test/<name>-persist.img` between
+  runs (`ensure_run_persist_image`), so the extended package cache (`PKGCACHE02`, `PKGCACHE_MAX = 6`) in
+  the `p403-hvpkg-e2e` image can already be full when `gate-40.3.sh` is rerun (`hvpkg-pack-test` adds the
+  `hvpkg-pack-40` entry and `hvpkg-catalog-test` adds four). Delete that untracked
+  `target/qemu-test/*-persist.img` artifact (or the whole `target/qemu-test/` cache) before rerunning a
+  package gate; it is not a source regression.
