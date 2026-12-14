@@ -646,31 +646,155 @@ pub const LIVE_GUI_PERSIST_DISK_BYTES: u64 = 2048 * 1024 * 1024;
 /// file of `PERSIST_DISK_BYTES` zero bytes, with the card-41.1 CoW (`43000..47096`) and `/home`
 /// (`47096..55288`) ext4 slice images spliced in at their LBA offsets. The name embeds `--name`,
 /// so parallel workers never share an image.
-fn create_persist_image(path: &str) -> std::io::Result<()> {
+///
+/// `run` (interactive `cargo xtask run-qemu`) goes through [`ensure_run_persist_image`] instead:
+/// the image name is fixed per VM (`vm-template-test`, `vm-cow-overlay-test`, ...), so it is
+/// *reused* across runs and only the missing (zeroed) slice regions are re-spliced.
+pub fn create_persist_image(path: &str) -> std::io::Result<()> {
     create_persist_image_sized(path, PERSIST_DISK_BYTES)
 }
 
 fn create_persist_image_sized(path: &str, bytes: u64) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom};
     let _ = fs::remove_file(path);
     let f = fs::File::create(path)?;
     f.set_len(bytes)?;
     // Card 41.1: splice the pre-formatted CoW + /home slice images in place (if built) so [WORK]
     // AppVMs can bind persistent overlay slices without dom0 embedding the image bytes.
-    if bytes >= 47_096 * 512 + 8_192 * 512 {
-        for (name, lba) in [("cow-slice.img", 43_000u64), ("home-slice.img", 47_096u64)] {
-            let img = std::path::Path::new("target/linux-guest").join(name);
-            if !img.is_file() {
-                continue;
+    splice_pristine_slices(path, bytes, true).map(|_| ())
+}
+
+/// Card 41.1 CoW upperdir slice: `persist0` LBA `43000..47096`, pre-formatted ext4 (`upper/`,
+/// `work/`) built by `iso::build_cow_slice_images` into `target/linux-guest/cow-slice.img`.
+const COW_SLICE_FILE: &str = "cow-slice.img";
+const COW_SPLICE_LBA: u64 = 43_000;
+const COW_SPLICE_SECTORS: u64 = 4_096;
+/// Card 41.1 `/home` slice: `persist0` LBA `47096..55288`, pre-formatted ext4.
+const HOME_SLICE_FILE: &str = "home-slice.img";
+const HOME_SPLICE_LBA: u64 = 47_096;
+const HOME_SPLICE_SECTORS: u64 = 8_192;
+/// Smallest `persist0` (in sectors) holding both slices; below this dom0's `[WORK]` bind cannot
+/// map them, so the image never carries them.
+pub const SLICE_DISK_MIN_SECTORS: u64 = HOME_SPLICE_LBA + HOME_SPLICE_SECTORS;
+
+/// `(slice image, LBA, sectors)` in splice order.
+const SLICES: [(&str, u64, u64); 2] = [
+    (COW_SLICE_FILE, COW_SPLICE_LBA, COW_SPLICE_SECTORS),
+    (HOME_SLICE_FILE, HOME_SPLICE_LBA, HOME_SPLICE_SECTORS),
+];
+
+/// ext4 superblock magic `0xEF53` (little-endian `[0x53, 0xEF]`): the superblock is 1024 bytes into
+/// the filesystem and `s_magic` is at offset 56 inside it.
+const EXT4_MAGIC_OFFSET: u64 = 1_024 + 56;
+const EXT4_MAGIC: [u8; 2] = [0x53, 0xEF];
+
+/// Persistent image `run` boots: `target/qemu-test/<name>-persist.img` (reused across runs).
+pub fn run_persist_path(name: &str) -> String {
+    format!("target/qemu-test/{name}-persist.img")
+}
+
+/// Make sure `path` exists as a `PERSIST_DISK_BYTES` image whose CoW and `/home` regions carry a
+/// pristine ext4 filesystem, then return it.
+///
+/// Unlike [`create_persist_image`] a missing image is *not* recreated on every launch: the guest
+/// keeps its upperdir and `/home` between two `run-qemu` launches of the same VM. When a slice
+/// region holds no ext4 superblock (never spliced, truncated, or zeroed) it is re-spliced from the
+/// pristine image; everything else — snapshots (`0..39999`), `PKGCACHE` (`40000..42148`) and a
+/// healthy slice's own contents — is left untouched.
+pub fn ensure_run_persist_image(path: &str) -> std::io::Result<()> {
+    const BYTES: u64 = PERSIST_DISK_BYTES;
+    let p = std::path::Path::new(path);
+    if let Some(dir) = p.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let mut created = false;
+    match fs::metadata(p) {
+        Ok(m) if m.is_file() => {
+            let len = m.len();
+            if len < BYTES {
+                // Grow (never shrink: a live-GUI image is 2 GiB and still slice-compatible) and
+                // re-splice only what the new tail cannot hold.
+                fs::OpenOptions::new().write(true).open(p)?.set_len(BYTES)?;
             }
-            let data = fs::read(&img)?;
-            let mut w = fs::OpenOptions::new().write(true).open(path)?;
-            w.seek(SeekFrom::Start(lba * 512))?;
-            use std::io::Write;
-            w.write_all(&data)?;
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{path} is not a regular file"),
+            ));
+        }
+        Err(_) => {
+            fs::File::create(p)?.set_len(BYTES)?;
+            created = true;
+        }
+    }
+    let spliced = splice_pristine_slices(path, fs::metadata(p)?.len(), created)?;
+    for (i, (name, lba, sectors)) in SLICES.iter().enumerate() {
+        if !spliced[i] {
+            let cap = fs::metadata(p)?.len() / 512;
+            return Err(std::io::Error::other(format!(
+                "{}: [{}..{}) has no ext4 superblock and no pristine {} to splice \
+                 (persist0 holds {cap} sectors, need {})",
+                path,
+                lba,
+                lba + sectors,
+                name,
+                SLICE_DISK_MIN_SECTORS
+            )));
         }
     }
     Ok(())
+}
+
+/// Write each card-41.1 slice image into its region of the raw disk `path` and report, per slice in
+/// [`SLICES`] order, whether the region now holds a pristine ext4 filesystem.
+///
+/// With `force` every slice image that exists on the host is written. Without it a region is only
+/// written when it carries no ext4 superblock — the guest's own writes (a populated upperdir, a
+/// real `/home`) are otherwise preserved. A missing slice image never counts as ok; a disk too
+/// small to hold a region at all is reported `ok` (dom0 refuses the bind on its own).
+fn splice_pristine_slices(path: &str, bytes: u64, force: bool) -> std::io::Result<[bool; 2]> {
+    use std::io::{Seek, SeekFrom};
+    let mut ok = [false; 2];
+    for (i, (name, lba, sectors)) in SLICES.iter().enumerate() {
+        if bytes / 512 < lba + sectors {
+            ok[i] = true;
+            continue;
+        }
+        let img = std::path::Path::new("target/linux-guest").join(name);
+        let data = match fs::read(&img) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        if (data.len() as u64) < sectors * 512 {
+            return Err(std::io::Error::other(format!(
+                "{}: {} bytes, want {} ({} sectors)",
+                img.display(),
+                data.len(),
+                sectors * 512,
+                sectors
+            )));
+        }
+        let mut w = fs::OpenOptions::new().write(true).read(true).open(path)?;
+        if !force && region_has_ext4(&mut w, *lba)? {
+            ok[i] = true;
+            continue;
+        }
+        w.seek(SeekFrom::Start(lba * 512))?;
+        w.write_all(&data)?;
+        ok[i] = region_has_ext4(&mut w, *lba)?;
+    }
+    Ok(ok)
+}
+
+/// Does sector `lba` of `f` hold an ext4 superblock (`0xEF53` at filesystem byte `1024 + 56`)?
+fn region_has_ext4(f: &mut fs::File, lba: u64) -> std::io::Result<bool> {
+    use std::io::{Seek, SeekFrom};
+    let mut magic = [0u8; 2];
+    f.seek(SeekFrom::Start(lba * 512 + EXT4_MAGIC_OFFSET))?;
+    f.read_exact(&mut magic)?;
+    Ok(magic == EXT4_MAGIC)
 }
 
 fn build_args(
@@ -1130,8 +1254,15 @@ pub fn run(opts: &Opts) -> Result {
         fs::write(&p, bytes).expect("failed to write scripted input file");
         p
     });
-    let persist_path = format!("{log_dir}/{}-persist.img", opts.name);
-    create_persist_image(&persist_path).expect("failed to create persistence disk image");
+    let persist_path = run_persist_path(&opts.name);
+    if let Err(e) = ensure_run_persist_image(&persist_path) {
+        eprintln!(
+            "failed to prepare {persist_path}: {e}\n\
+             hint: `cargo xtask build-linux-guest` writes the pristine ext4 cow-slice.img / \
+             home-slice.img that a [WORK] CoW domain binds"
+        );
+        std::process::exit(1);
+    }
     let responder = HttpResponder::start().expect("failed to bind host HTTP responder");
     // Small delay to ensure the HTTP responder thread is ready to accept connections
     // before QEMU attempts to connect via guestfwd.
@@ -1239,6 +1370,8 @@ pub fn run_uefi_q35(
         p
     });
     let persist_path = format!("{log_dir}/{name}-persist.img");
+    // Fixed per-run name (gate scripts pass `--name p413-...`), so recreate: the slices must be
+    // pristine on every gate run, not the previous run's upperdir.
     create_persist_image(&persist_path).expect("failed to create persistence disk image");
     let responder = HttpResponder::start().expect("failed to bind host HTTP responder");
 
@@ -1386,6 +1519,22 @@ pub fn run_uefi_q35(
 mod tests {
     use super::decode_input;
 
+    /// Write `magic` at the ext4 superblock `s_magic` offset of slice `lba` in `path`.
+    fn set_magic(path: &std::path::Path, lba: u64, magic: [u8; 2]) {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.seek(SeekFrom::Start(lba * 512 + super::EXT4_MAGIC_OFFSET))
+            .unwrap();
+        use std::io::Write;
+        f.write_all(&magic).unwrap();
+    }
+
+    fn slice(lba: u64, sectors: u64, path: &std::path::Path) -> Vec<u8> {
+        let bytes = std::fs::read(path).unwrap();
+        let start = (lba * 512) as usize;
+        bytes[start..start + (sectors * 512) as usize].to_vec()
+    }
+
     #[test]
     fn persist_image_is_zeroed_32_mib_and_retruncated() {
         let p = std::env::temp_dir().join(format!("hvos-persist-{}.img", std::process::id()));
@@ -1399,6 +1548,104 @@ mod tests {
         // Card 41.1: the CoW/home slice images are spliced in at LBAs >= 43000, so only the
         // region below the first slice (and the dirty marker just rewritten) must be zero.
         assert!(bytes[..43_000 * 512].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn persist_image_splices_pristine_slices_at_43000_and_47096() {
+        let cow = std::path::Path::new("target/linux-guest/cow-slice.img");
+        let home = std::path::Path::new("target/linux-guest/home-slice.img");
+        if !cow.is_file() || !home.is_file() {
+            eprintln!("skipping: run `cargo xtask build-linux-guest` to build the slice images");
+            return;
+        }
+        let p = std::env::temp_dir().join(format!("hvos-splice-{}.img", std::process::id()));
+        let path = p.to_str().unwrap();
+        super::create_persist_image(path).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        let cow_img = std::fs::read(cow).unwrap();
+        let home_img = std::fs::read(home).unwrap();
+        let c = 43_000 * 512;
+        let h = 47_096 * 512;
+        assert_eq!(&bytes[c..c + cow_img.len()], &cow_img[..]);
+        assert_eq!(&bytes[h..h + home_img.len()], &home_img[..]);
+        // ext4 magic relative to each slice start (byte 1024 + 56).
+        assert_eq!(&bytes[c + 1_080..c + 1_082], &super::EXT4_MAGIC);
+        assert_eq!(&bytes[h + 1_080..h + 1_082], &super::EXT4_MAGIC);
+        // Everything between the slices and after `/home` stays zero.
+        assert!(bytes[c + cow_img.len()..h].iter().all(|&b| b == 0));
+        assert!(bytes[h + home_img.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn run_persist_image_is_created_with_slices() {
+        let p = std::env::temp_dir().join(format!("hvos-run-create-{}.img", std::process::id()));
+        let path = p.to_str().unwrap();
+        let _ = std::fs::remove_file(&p);
+        let r = super::ensure_run_persist_image(path);
+        let cow = std::path::Path::new("target/linux-guest/cow-slice.img");
+        let home = std::path::Path::new("target/linux-guest/home-slice.img");
+        let have_slices = cow.is_file() && home.is_file();
+        if have_slices {
+            r.unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            assert_eq!(bytes.len() as u64, super::PERSIST_DISK_BYTES);
+            assert_eq!(slice(43_000, 4_096, &p), std::fs::read(cow).unwrap());
+            assert_eq!(slice(47_096, 8_192, &p), std::fs::read(home).unwrap());
+        } else {
+            // Without the pristine images the run path must fail loudly, not boot a guest that
+            // dies with HVOS_COW_UPPER_FAIL.
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("no ext4 superblock"), "unexpected error: {e}");
+            // The disk itself is still there (sized), just uninitialised.
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().len(),
+                super::PERSIST_DISK_BYTES
+            );
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A reused image whose slices hold a filesystem keeps the guest's writes, but an
+    /// uninitialised (zero) slice is re-spliced without touching the snapshot/PKGCACHE regions.
+    #[test]
+    fn run_persist_image_repairs_only_uninitialised_slices() {
+        if !std::path::Path::new("target/linux-guest/cow-slice.img").is_file()
+            || !std::path::Path::new("target/linux-guest/home-slice.img").is_file()
+        {
+            eprintln!("skipping: run `cargo xtask build-linux-guest` to build the slice images");
+            return;
+        }
+        let p = std::env::temp_dir().join(format!("hvos-run-reuse-{}.img", std::process::id()));
+        let path = p.to_str().unwrap();
+        super::create_persist_image(path).unwrap();
+
+        // Stamp the snapshot region, PKGCACHE, and a guest write inside the CoW slice.
+        let mut bytes = std::fs::read(&p).unwrap();
+        bytes[0..11].copy_from_slice(b"HVOSNAPST01");
+        bytes[40_000 * 512] = 0xAB;
+        let cow_start = 43_000 * 512;
+        bytes[cow_start + 500_000] = 0x11;
+        std::fs::write(&p, &bytes).unwrap();
+
+        // Corrupt the /home superblock so the ext4 check must catch it.
+        set_magic(&p, 47_096, [0, 0]);
+
+        super::ensure_run_persist_image(path).unwrap();
+        let home_after = slice(47_096, 8_192, std::path::Path::new(path)).to_vec();
+        let after = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        // Snapshot + PKGCACHE + the CoW slice's own write survive.
+        assert_eq!(&after[0..11], b"HVOSNAPST01");
+        assert_eq!(after[40_000 * 512], 0xAB);
+        assert_eq!(after[cow_start + 500_000], 0x11);
+        // /home was re-spliced back to the pristine image.
+        assert_eq!(
+            home_after,
+            std::fs::read("target/linux-guest/home-slice.img").unwrap()
+        );
     }
 
     #[test]

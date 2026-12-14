@@ -2898,9 +2898,36 @@ if [ -n \"$cow\" ]; then
       i=$((i+1)); sleep 1
     done
     # Slices are pre-formatted ext4 by dom0 (HostBlkIo) before the first bind; mount them directly.
-    /bin/busybox mount -t ext4 \"$cow_dev\" /mnt/cow || { echo HVOS_COW_UPPER_FAIL; exec /bin/busybox sleep 3600; }
+    # Self-healing fallback: if the runtime did not carry the pristine ext4 slice (an old persist
+    # image, or a hand-made disk), format the empty region in the guest instead of dying.
+    if ! /bin/busybox mount -t ext4 \"$cow_dev\" /mnt/cow; then
+      echo HVOS_COW_UPPER_UNFORMATTED dev=$cow_dev
+      mkfs=
+      for m in /sbin/mkfs.ext4 /usr/sbin/mkfs.ext4 /sbin/mke2fs /usr/sbin/mke2fs /mnt/gui/sbin/mkfs.ext4 /mnt/gui/usr/sbin/mke2fs; do
+        [ -x \"$m\" ] && mkfs=$m && break
+      done
+      [ -n \"$mkfs\" ] || mkfs=$(/bin/busybox command -v mkfs.ext4 2>/dev/null)
+      [ -n \"$mkfs\" ] || mkfs=$(/bin/busybox command -v mke2fs 2>/dev/null)
+      if [ -n \"$mkfs\" ] && \"$mkfs\" -t ext4 -q -F -L hvosovl \"$cow_dev\" \
+          && /bin/busybox mount -t ext4 \"$cow_dev\" /mnt/cow; then
+        mkdir -p /mnt/cow/upper /mnt/cow/work
+        echo HVOS_COW_UPPER_FORMATTED mkfs=$mkfs
+      else
+        echo HVOS_COW_UPPER_FAIL
+        exec /bin/busybox sleep 3600
+      fi
+    fi
     mkdir -p /mnt/home2
-    /bin/busybox mount -t ext4 \"$home_dev\" /mnt/home2 || { echo HVOS_COW_HOME_FAIL; exec /bin/busybox sleep 3600; }
+    if ! /bin/busybox mount -t ext4 \"$home_dev\" /mnt/home2; then
+      echo HVOS_COW_HOME_UNFORMATTED dev=$home_dev
+      if [ -n \"$mkfs\" ] && \"$mkfs\" -t ext4 -q -F -L hvoshome \"$home_dev\" \
+          && /bin/busybox mount -t ext4 \"$home_dev\" /mnt/home2; then
+        echo HVOS_COW_HOME_FORMATTED mkfs=$mkfs
+      else
+        echo HVOS_COW_HOME_FAIL
+        exec /bin/busybox sleep 3600
+      fi
+    fi
   else
     /bin/busybox mount -t tmpfs tmpfs /mnt/cow
     /bin/busybox mkdir -p /mnt/cow/upper /mnt/cow/work
