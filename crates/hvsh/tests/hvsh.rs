@@ -242,6 +242,70 @@ fn dispatch_help_lists_builtins_and_backend_commands() {
     assert!(be.calls.is_empty());
 }
 
+const GROUP_SPECS: &[CmdSpec] = &[
+    CmdSpec {
+        name: "vm-list",
+        usage: "vm-list",
+        help: "list domains",
+    },
+    CmdSpec {
+        name: "vm-widget-test",
+        usage: "vm-widget-test",
+        help: "verify widgets",
+    },
+    CmdSpec {
+        name: "host-net-probe",
+        usage: "host-net-probe",
+        help: "probe the NIC",
+    },
+];
+
+struct Grouped;
+
+impl Backend for Grouped {
+    fn commands(&self) -> &'static [CmdSpec] {
+        GROUP_SPECS
+    }
+    fn execute(
+        &mut self,
+        _name: &str,
+        _args: &[&str],
+        _out: &mut dyn core::fmt::Write,
+    ) -> Result<(), CmdError> {
+        Ok(())
+    }
+    fn help_groups(&self) -> Option<&'static [HelpGroup]> {
+        Some(&[HelpGroup {
+            title: "System & Diagnostics",
+            names: &["vm-list", "vm-widget-test"],
+        }])
+    }
+}
+
+#[test]
+fn dispatch_grouped_help_hides_tests_behind_the_flag() {
+    let mut be = Grouped;
+    let mut out = String::new();
+    dispatch("help", &mut be, &mut out);
+    assert!(out.contains("commands:"));
+    assert!(out.contains("System & Diagnostics:"));
+    assert!(out.contains("vm-list"));
+    assert!(!out.contains("vm-widget-test"), "test leaked: {out}");
+    assert!(!out.contains("host-net-probe"), "probe leaked: {out}");
+    assert!(out.contains("run 'help --tests' for automated verification suites"));
+
+    let mut out = String::new();
+    dispatch("help --tests", &mut be, &mut out);
+    assert!(out.contains("verification suites:"));
+    assert!(out.contains("vm-widget-test"));
+    assert!(out.contains("host-net-probe"));
+    assert!(!out.contains("vm-list "), "operator cmd leaked: {out}");
+
+    let mut out = String::new();
+    dispatch("help all", &mut be, &mut out);
+    assert!(out.contains("vm-widget-test"));
+}
+
 #[test]
 fn dispatch_echo_and_quit() {
     let mut be = Fake::new();

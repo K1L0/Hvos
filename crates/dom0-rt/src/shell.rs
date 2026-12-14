@@ -43,7 +43,7 @@ use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
 mod net_gw;
 use hv_abi::{HOST_NET_INFO, HOST_NET_RX, HOST_NET_TX};
 use hv_abi::{NET_FRAME_MAX, NET_RX_PUSH, NET_STATS, NET_TX_POP, NetStats};
-use hvsh::{Backend, CmdError, CmdSpec, Feed, LineEditor, Outcome};
+use hvsh::{Backend, CmdError, CmdSpec, Feed, HelpGroup, LineEditor, Outcome};
 
 use super::{CHILD_LOAD_GPA, DOMBUILD_GPA, DOMCREATE_GPA, SYSINFO_GPA, hc, hello_end, hello_start};
 
@@ -1800,6 +1800,69 @@ impl Write for Console {
     }
 }
 
+/// Grouped operator help (card 42.0): bare `help` lists only these daily-driver commands,
+/// while every `*-test` / `*-probe` / `*-bench` entry stays behind `help --tests`.
+const HELP_GROUPS: &[HelpGroup] = &[
+    HelpGroup {
+        title: "Desktop & Tabs",
+        names: &[
+            "vm-alpine-desktop",
+            "vm-desktop-live",
+            "vm-term-desktop",
+            "vm-net-desktop",
+            "tab-open",
+            "tab-close",
+            "doom-tab",
+            "dispvm-open",
+            "vm-open-dispvm",
+            "win-layout",
+            "win-focus",
+            "win-bar",
+            "vm-attach",
+            "vm-session-stop",
+        ],
+    },
+    HelpGroup {
+        title: "Templates & Snapshots",
+        names: &["vm-template", "vm-save", "vm-restore", "vm-snapshots"],
+    },
+    HelpGroup {
+        title: "Packages & Security",
+        names: &[
+            "hvpkg",
+            "hvpkg-demo",
+            "policy-list",
+            "policy-set",
+            "clipboard",
+            "sec-audit",
+            "vm-copy",
+            "send-file",
+        ],
+    },
+    HelpGroup {
+        title: "System & Diagnostics",
+        names: &[
+            "mem",
+            "sys-info",
+            "vm-list",
+            "vm-run",
+            "vm-kill",
+            "vm-create",
+            "hw-report",
+            "hv-trace",
+            "pci-ls",
+            "host-nvme-probe",
+            "nvme-format-hvos",
+            "sys-net-restart",
+            "cpuid",
+            "chan-ping",
+            "irq-ping",
+            "vm-gfx",
+            "vm-desktop",
+        ],
+    },
+];
+
 const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "sys-info",
@@ -1985,6 +2048,21 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-cow-overlay-test",
         usage: "vm-cow-overlay-test",
         help: "card 41.1 TemplateVM copy-on-write overlay: boot [WORK] (d2, CowPersist) -> write /home/work-secret.txt + /etc/cow-marker -> boot [DISP] (d3, CowVolatile tmpfs) -> write ephemeral markers (persist0 untouched) -> respawn [WORK] (d4, same slices) -> verify both markers survived, and tear down with mem: free= before == after (HVOS_COW_OVERLAY_OK)",
+    },
+    CmdSpec {
+        name: "vm-attach",
+        usage: "vm-attach [--ticks N]",
+        help: "re-enter the running (detached) desktop compositor, redrawing the tab bar and focused pane; --ticks N runs N compositor slices then detaches again (scripted tests)",
+    },
+    CmdSpec {
+        name: "vm-session-stop",
+        usage: "vm-session-stop",
+        help: "tear down a detached desktop session from dom0> (flush dirty NVMe sectors, destroy [GUI]/[VAULT]/[DISP] domains, release persist slots and all frames)",
+    },
+    CmdSpec {
+        name: "desktop-detach-test",
+        usage: "desktop-detach-test",
+        help: "card 42.0 end-to-end: launch [GUI]+[VAULT] -> Ctrl+Shift+Q detach (domains verified alive + vm-template list) -> vm-attach --ticks 10 -> vm-session-stop -> vm-attach reports no session -> mem: free= before == after with zero TRACE_FAULT (HVOS_DESKTOP_DETACH_OK)",
     },
     CmdSpec {
         name: "vm-template",
@@ -8845,11 +8923,35 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `vm-alpine-desktop --gui [--font-scale 1|2]` (card 30.3): interactive GUI workstation
-    /// booting Tab 1 `[GUI]` (`256 MiB`, `hvos_gui=openbox`, NVMe slot 0) and Tab 2 `[VAULT]`
-    /// (`64 MiB`, air-gapped, NVMe slot 1) in `ViewMode::Tabbed` at native `1264x752` resolution,
-    /// with `Ctrl+Shift+D` ready for `fbDOOM` and `Ctrl+Shift+Q` returning cleanly to `dom0>`.
+    /// `vm-alpine-desktop --gui [--font-scale 1|2]` (card 30.3 / 42.0): interactive GUI
+    /// workstation booting Tab 1 `[GUI]` (`256 MiB`, `hvos_gui=openbox`, NVMe slot 0) and Tab 2
+    /// `[VAULT]` (`64 MiB`, air-gapped, NVMe slot 1) in `ViewMode::Tabbed` at native resolution.
+    /// `Ctrl+Shift+Q` detaches back to `dom0>` without destroying either domain; `dom0>
+    /// vm-attach` resumes the compositor, and `Ctrl+Shift+E` / `dom0> vm-session-stop` performs
+    /// the full teardown.
     fn run_alpine_gui_live(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+        if Self::desktop_session_present() {
+            let _ = writeln!(
+                out,
+                "alpine-gui: re-attaching to the running desktop session"
+            );
+        } else {
+            Self::desktop_session_launch(lay, out)?;
+        }
+        Self::desktop_session_run(None, TickEnd::Shutdown, out)?;
+        Ok(())
+    }
+
+    /// True while an interactive desktop session (attached or detached) is stored.
+    fn desktop_session_present() -> bool {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
+        unsafe { (*(&raw const DESKTOP_SESSION)).is_some() }
+    }
+
+    /// Creates the `[GUI]` + `[VAULT]` tab session and stores it in `DESKTOP_SESSION` so it
+    /// survives a `Ctrl+Shift+Q` detach (card 42.0). On any spawn error every tab is closed and
+    /// the NVMe persist slots are released before the error is returned.
+    fn desktop_session_launch(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
         let _ = writeln!(
             out,
@@ -8879,8 +8981,7 @@ impl Dom0Backend {
         };
         let (_, _, tab_w, tab_h) = sess.tm.tabbed_rect();
         let tab_mode = Some((tab_w, tab_h));
-        let mut exited_info = None;
-        let res = (|| -> Result<(), CmdError> {
+        let built = (|| -> Result<(i64, i64), CmdError> {
             let (_i1, d1, _p1) = sess.tab_open_custom(
                 TrustZone::GuiWork,
                 true,
@@ -8891,24 +8992,66 @@ impl Dom0Backend {
                 sess.tab_open_custom(TrustZone::Vault, true, Some(cmd_vault), tab_mode)?;
             let _ = sess.tm.select_tab(1);
             let _ = Self::apply_tab_layout(&sess.tm)?;
-            let mut splash = SplashTracker::new();
-            let mut br = HidBridge::new_tabbed(sess.tm);
-            let _ = br.sync_tab_focus_and_layout()?;
-            while !br.exit && sess.tm.count() > 0 {
+            Ok((d1 as i64, d2 as i64))
+        })();
+        let (gui_dom, vault_dom) = match built {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = sess.close_all();
+                return Err(e);
+            }
+        };
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
+        unsafe {
+            let slot = &mut *(&raw mut DESKTOP_SESSION);
+            *slot = Some(DesktopSession {
+                sess,
+                gui_dom,
+                vault_dom,
+                disp_dom: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Runs the compositor loop against the stored `DesktopSession` (card 42.0). `ticks` bounds
+    /// the number of slices for scripted runs; when the limit is hit the session is either
+    /// detached (`TickEnd::Detach`) or fully torn down (`TickEnd::Shutdown`). `Ctrl+Shift+Q`
+    /// always detaches and `Ctrl+Shift+E` / `Ctrl+Alt+Q` always tear down.
+    fn desktop_session_run(
+        ticks: Option<u32>,
+        tick_end: TickEnd,
+        out: &mut dyn Write,
+    ) -> Result<DesktopExit, CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
+        let ds = unsafe {
+            let slot = &mut *(&raw mut DESKTOP_SESSION);
+            match slot.as_mut() {
+                Some(ds) => ds,
+                None => {
+                    return Err(CmdError::Msg("vm-attach: no detached desktop session"));
+                }
+            }
+        };
+        // (Re-)attach: redraw the tab bar and focused pane immediately before pumping.
+        let _ = Self::apply_tab_layout(&ds.sess.tm)?;
+        let mut splash = SplashTracker::new();
+        let mut br = HidBridge::new_tabbed(ds.sess.tm);
+        let _ = br.sync_tab_focus_and_layout()?;
+        let mut n = 0u32;
+        let res = (|| -> Result<(), CmdError> {
+            while !br.exit && ds.sess.tm.count() > 0 && ticks.is_none_or(|t| n < t) {
                 br.pump_host()?;
                 if br.exit {
-                    if let Some(tm) = br.tabs {
-                        sess.tm = tm;
-                    }
                     break;
                 }
-                let _ = br.drain_tab_actions(&mut sess)?;
+                let _ = br.drain_tab_actions(&mut ds.sess)?;
                 if !br.launcher_open {
                     // Idle compositor tick: only repaints splashes whose state actually changed.
-                    Self::tick_boot_splashes(&sess.tm, &mut splash)?;
+                    Self::tick_boot_splashes(&ds.sess.tm, &mut splash)?;
                 }
                 for slot in 0..super::tabs::MAX_TABS {
-                    if let Some(tab) = sess.tm.tab(slot) {
+                    if let Some(tab) = ds.sess.tm.tab(slot) {
                         let id = tab.dom_id as i64;
                         if !Self::is_dying(id)? {
                             let r = hc(Hc::DomUnpause, tab.dom_id as u64, 0);
@@ -8918,28 +9061,214 @@ impl Dom0Backend {
                         }
                     }
                 }
-                sess.pump_net()?;
-                let focused_dom = sess.tm.active_tab().map(|t| t.dom_id).unwrap_or(FOCUS_NONE);
+                ds.sess.pump_net()?;
+                let focused_dom = ds
+                    .sess
+                    .tm
+                    .active_tab()
+                    .map(|t| t.dom_id)
+                    .unwrap_or(FOCUS_NONE);
                 let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
+                n += 1;
             }
-            exited_info = Some((d1, d2, br.hotkeys));
             Ok(())
         })();
-        // Clean teardown: hide cursor, destroy all active tab domains, release NVMe PersistDisk
-        // slots 0/1, reset Gpu2d scanout focus/tab bar, and drain any lingering exit break keys.
+        // Persist the compositor's tab state (Ctrl+T/W, view mode, focus) into the session.
+        if let Some(tm) = br.tabs {
+            ds.sess.tm = tm;
+        }
+        let hotkeys = br.hotkeys;
+        let detach = br.detach_req;
+        let tick_limit = ticks.is_some_and(|t| n >= t) && !br.exit;
+        let (gui_dom, vault_dom, disp_dom) = (ds.gui_dom, ds.vault_dom, ds.disp_dom);
         let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
-        let close_res = sess.close_all();
-        let flushes = sess.nvme_flushes;
+        if let Err(e) = res {
+            // Never leak domains if the compositor loop fails mid-session.
+            let dead = unsafe { (*(&raw mut DESKTOP_SESSION)).take() };
+            if let Some(mut dead) = dead {
+                let _ = dead.sess.close_all();
+            }
+            let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+            drain_i8042_bounded();
+            return Err(e);
+        }
+        if detach || (tick_limit && tick_end == TickEnd::Detach) {
+            let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+            drain_i8042_bounded();
+            match disp_dom {
+                Some(d) => {
+                    let _ = writeln!(
+                        out,
+                        "desktop: detached to dom0> (gui=d{gui_dom} vault=d{vault_dom} disp=d{d}; run 'vm-attach' to resume or 'vm-session-stop' / Ctrl+Shift+E to shut down)"
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "desktop: detached to dom0> (gui=d{gui_dom} vault=d{vault_dom}; run 'vm-attach' to resume or 'vm-session-stop' / Ctrl+Shift+E to shut down)"
+                    );
+                }
+            }
+            return Ok(DesktopExit::Detached);
+        }
+        // Full teardown: flush NVMe, destroy the domains, and return every frame.
+        let dead = unsafe { (*(&raw mut DESKTOP_SESSION)).take() };
+        let mut close_res = Ok(());
+        let mut flushes = 0u32;
+        if let Some(mut dead) = dead {
+            close_res = dead.sess.close_all();
+            flushes = dead.sess.nvme_flushes;
+        }
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         drain_i8042_bounded();
-        res?;
         close_res?;
-        if let Some((d1, d2, hotkeys)) = exited_info {
-            let _ = writeln!(
-                out,
-                "alpine-gui: returned to dom0> (gui=d{d1} vault=d{d2} nvme_flushed={flushes} hotkeys={hotkeys})"
-            );
+        let _ = writeln!(
+            out,
+            "alpine-gui: returned to dom0> (gui=d{gui_dom} vault=d{vault_dom} nvme_flushed={flushes} hotkeys={hotkeys})"
+        );
+        Ok(DesktopExit::Shutdown)
+    }
+
+    /// `dom0> vm-attach [--ticks N]` (card 42.0): re-enters the compositor loop attached to the
+    /// stored `DesktopSession`, redrawing the tab bar and focused pane immediately. `--ticks N`
+    /// runs `N` slices and detaches again so scripted tests can re-inspect dom0 state.
+    fn vm_attach(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let ticks = match args {
+            [] => None,
+            ["--ticks", n] => Some(n.parse::<u32>().map_err(|_| CmdError::Usage)?),
+            _ => return Err(CmdError::Usage),
+        };
+        if !Self::desktop_session_present() {
+            return Err(CmdError::Msg("vm-attach: no detached desktop session"));
         }
+        let _ = writeln!(out, "vm-attach: resuming desktop compositor");
+        Self::desktop_session_run(ticks, TickEnd::Detach, out)?;
+        Ok(())
+    }
+
+    /// `dom0> vm-session-stop` (card 42.0): tears down a detached desktop session — flush dirty
+    /// NVMe sectors, destroy every tab domain, release the persist slots, and return all frames.
+    fn vm_session_stop(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
+        let prev = unsafe { (*(&raw mut DESKTOP_SESSION)).take() };
+        let mut ds = match prev {
+            Some(ds) => ds,
+            None => {
+                return Err(CmdError::Msg(
+                    "vm-session-stop: no detached desktop session",
+                ));
+            }
+        };
+        let (gui_dom, vault_dom) = (ds.gui_dom, ds.vault_dom);
+        let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
+        let close_res = ds.sess.close_all();
+        let flushes = ds.sess.nvme_flushes;
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        drain_i8042_bounded();
+        close_res?;
+        let _ = writeln!(
+            out,
+            "vm-session-stop: stopped desktop session (gui=d{gui_dom} vault=d{vault_dom} nvme_flushed={flushes})"
+        );
+        Ok(())
+    }
+
+    /// `dom0> desktop-detach-test` (card 42.0): end-to-end detach/attach/stop lifecycle under
+    /// KVM. Launches `[GUI]` + `[VAULT]`, detaches (domains stay alive, `vm-template list`
+    /// inspects them), re-attaches with `vm-attach --ticks 10`, stops the session with
+    /// `vm-session-stop`, verifies `vm-attach` then reports no session, asserts `mem: free=`
+    /// before == after, and prints `HVOS_DESKTOP_DETACH_OK`.
+    fn desktop_detach_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        if !Self::gui_workstation_available() {
+            return Err(CmdError::Msg(
+                "desktop-detach-test: requires persist0 + gui-rootfs host disks",
+            ));
+        }
+        if Self::desktop_session_present() {
+            return Err(CmdError::Msg(
+                "desktop-detach-test: a desktop session is already active",
+            ));
+        }
+        let free_before = sysinfo()?.pool_free_pages;
+        let lay = DeskLayout::native(true)?;
+        // 1. Launch the detachable [GUI] + [VAULT] session.
+        Self::desktop_session_launch(lay, out)?;
+        let (gui_dom, vault_dom) = {
+            // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
+            let ds = unsafe { (*(&raw const DESKTOP_SESSION)).as_ref() };
+            match ds {
+                Some(ds) => (ds.gui_dom, ds.vault_dom),
+                None => {
+                    return Err(CmdError::Msg(
+                        "desktop-detach-test: launch did not store a session",
+                    ));
+                }
+            }
+        };
+        // 2. Detach after ten compositor slices (the `Ctrl+Shift+Q` path) and verify the
+        //    domains are still alive with their persist bindings visible.
+        match Self::desktop_session_run(Some(10), TickEnd::Detach, out)? {
+            DesktopExit::Detached => {}
+            DesktopExit::Shutdown => {
+                return Err(CmdError::Msg(
+                    "desktop-detach-test: tick budget tore the session down",
+                ));
+            }
+        }
+        if !Self::desktop_session_present() {
+            return Err(CmdError::Msg(
+                "desktop-detach-test: detach dropped the session state",
+            ));
+        }
+        if !Self::domain_alive(gui_dom)? || !Self::domain_alive(vault_dom)? {
+            return Err(CmdError::Msg("desktop-detach-test: domains died on detach"));
+        }
+        let _ = writeln!(
+            out,
+            "desktop-detach-test: detached gui=d{gui_dom} vault=d{vault_dom}; both domains alive"
+        );
+        self.vm_template_list(out)?;
+        // 3. Re-attach for ten slices, then detach again.
+        self.vm_attach(&["--ticks", "10"], out)?;
+        if !Self::desktop_session_present()
+            || !Self::domain_alive(gui_dom)?
+            || !Self::domain_alive(vault_dom)?
+        {
+            return Err(CmdError::Msg(
+                "desktop-detach-test: re-attach lost the session or a domain",
+            ));
+        }
+        // 4. Stop the detached session from dom0> and verify full teardown.
+        self.vm_session_stop(out)?;
+        if Self::desktop_session_present() {
+            return Err(CmdError::Msg(
+                "desktop-detach-test: vm-session-stop left session state",
+            ));
+        }
+        if Self::domain_alive(gui_dom)? || Self::domain_alive(vault_dom)? {
+            return Err(CmdError::Msg(
+                "desktop-detach-test: vm-session-stop left a domain alive",
+            ));
+        }
+        // 5. vm-attach must now report that there is no detached session.
+        match self.vm_attach(&[], out) {
+            Err(CmdError::Msg(m)) if m == "vm-attach: no detached desktop session" => {}
+            _ => {
+                return Err(CmdError::Msg(
+                    "desktop-detach-test: vm-attach did not report a missing session",
+                ));
+            }
+        }
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(
+                "desktop-detach-test: frames leaked (mem: free= before != after)",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_DESKTOP_DETACH_OK gui=d{gui_dom} vault=d{vault_dom} free={free_before}"
+        );
         Ok(())
     }
 
@@ -19096,6 +19425,34 @@ struct TabSession {
 
 /// Interactive `dom0>` shell tab session backing `tab-open` and `tab-close`.
 static mut SHELL_TABS: Option<TabSession> = None;
+
+/// Persistent interactive desktop session (card 42.0). Kept alive across a `Ctrl+Shift+Q`
+/// detach so `[GUI]`/`[VAULT]`/`[DISP]` domains, their persist/NVMe slots, and the tab layout
+/// remain live until `dom0> vm-attach` resumes the compositor or `vm-session-stop` /
+/// `Ctrl+Shift+E` tears the whole session down.
+struct DesktopSession {
+    sess: TabSession,
+    gui_dom: i64,
+    vault_dom: i64,
+    disp_dom: Option<i64>,
+}
+
+/// Result of one compositor loop run against the stored `DesktopSession`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesktopExit {
+    Detached,
+    Shutdown,
+}
+
+/// What a tick-limited compositor run does when it reaches its slice budget.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TickEnd {
+    Detach,
+    Shutdown,
+}
+
+static mut DESKTOP_SESSION: Option<DesktopSession> = None;
+
 /// Interactive `dom0>` shell `sys-net` driver domain backing `sys-net-restart`.
 static mut SHELL_SYSNET: Option<super::sys_net::NetVmSession> = None;
 static mut SHELL_SYSNET_XID: u32 = 0x2903_1000;
@@ -19499,6 +19856,10 @@ struct HidBridge {
     ptr_fwd: u32,
     /// Set when the `Ctrl+Alt+Q` exit chord was seen (never forwarded to a guest).
     exit: bool,
+    /// Set when `Ctrl+Shift+Q` (`KeyAction::QuitDesktop`) was seen: detach, not teardown (42.0).
+    detach_req: bool,
+    /// Set when `Ctrl+Shift+E` (`KeyAction::ShutdownDesktop`) was seen: full teardown (42.0).
+    shutdown_req: bool,
     /// Set when `Ctrl+T` (`KeyAction::TabNew`) was seen; drained by `drain_tab_actions`.
     tab_new_req: bool,
     /// Set when `Ctrl+Shift+T` (`KeyAction::DispTabNew`) was seen; drained by `drain_tab_actions`.
@@ -19545,6 +19906,8 @@ impl HidBridge {
             keys_fwd: 0,
             ptr_fwd: 0,
             exit: false,
+            detach_req: false,
+            shutdown_req: false,
             tab_new_req: false,
             disp_tab_new_req: false,
             doom_tab_new_req: false,
@@ -19577,6 +19940,8 @@ impl HidBridge {
             keys_fwd: 0,
             ptr_fwd: 0,
             exit: false,
+            detach_req: false,
+            shutdown_req: false,
             tab_new_req: false,
             disp_tab_new_req: false,
             doom_tab_new_req: false,
@@ -19950,10 +20315,23 @@ impl HidBridge {
                 self.hotkeys += 1;
                 self.tab_close_req = true;
             }
-            KeyAction::Exit | KeyAction::QuitDesktop => {
+            KeyAction::Exit => {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.exit = true;
+                self.shutdown_req = true;
+            }
+            KeyAction::QuitDesktop => {
+                self.release_held_modifiers();
+                self.hotkeys += 1;
+                self.exit = true;
+                self.detach_req = true;
+            }
+            KeyAction::ShutdownDesktop => {
+                self.release_held_modifiers();
+                self.hotkeys += 1;
+                self.exit = true;
+                self.shutdown_req = true;
             }
             KeyAction::ClipCopy => {
                 self.release_held_modifiers();
@@ -20108,6 +20486,10 @@ impl HidBridge {
 impl Backend for Dom0Backend {
     fn commands(&self) -> &'static [CmdSpec] {
         COMMANDS
+    }
+
+    fn help_groups(&self) -> Option<&'static [HelpGroup]> {
+        Some(HELP_GROUPS)
     }
 
     fn execute(&mut self, name: &str, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
@@ -20708,6 +21090,9 @@ impl Backend for Dom0Backend {
             "pkg-abi-test" => self.pkg_abi_test(out),
             "template-abi-test" => self.template_abi_test(out),
             "vm-cow-overlay-test" => self.vm_cow_overlay_test(out),
+            "vm-attach" => self.vm_attach(args, out),
+            "vm-session-stop" => self.vm_session_stop(out),
+            "desktop-detach-test" => self.desktop_detach_test(out),
             "vm-template" => self.vm_template_dispatch(args, out),
             "vm-template-test" => self.vm_template_test(out),
             "hvpkg" => self.hvpkg_dispatch(args, out),

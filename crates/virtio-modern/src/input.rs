@@ -148,6 +148,7 @@ pub const KEY_4: u16 = 5;
 pub const KEY_TAB: u16 = 15;
 pub const KEY_Q: u16 = 16;
 pub const KEY_W: u16 = 17;
+pub const KEY_E: u16 = 18;
 pub const KEY_T: u16 = 20;
 pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_RIGHTALT: u16 = 100;
@@ -270,6 +271,8 @@ pub enum KeyAction {
     Exit,
     /// `Ctrl+Shift+Q`: cleanly exit the tabbed desktop back to `dom0>` (never forwarded).
     QuitDesktop,
+    /// `Ctrl+Shift+E`: shut down the tabbed desktop and tear the session down (never forwarded).
+    ShutdownDesktop,
     /// `Ctrl+Shift+C`: pull focused domain's clipboard into `dom0` global staging buffer.
     ClipCopy,
     /// `Ctrl+Shift+V`: push `dom0` global staging clipboard into focused domain (one-shot).
@@ -358,6 +361,9 @@ impl Hotkeys {
             KEY_W if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabClose,
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
             KEY_Q if self.ctrl != 0 && self.shift != 0 && self.alt == 0 => KeyAction::QuitDesktop,
+            KEY_E if self.ctrl != 0 && self.shift != 0 && self.alt == 0 => {
+                KeyAction::ShutdownDesktop
+            }
             KEY_C if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipCopy,
             KEY_V if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipPaste,
             KEY_X if self.ctrl != 0 && self.shift != 0 => KeyAction::ClipWipe,
@@ -798,6 +804,19 @@ mod tests {
         let _ = act(&mut h, KEY_LEFTCTRL, false);
         // Plain Q after releasing modifiers is forwarded again.
         assert!(matches!(act(&mut h, KEY_Q, true), KeyAction::Forward(_)));
+    }
+
+    #[test]
+    fn ctrl_shift_e_shuts_down_desktop_and_swallows_release() {
+        let mut h = Hotkeys::new();
+        let _ = act(&mut h, KEY_LEFTCTRL, true);
+        let _ = act(&mut h, 42, true); // KEY_LEFTSHIFT
+        assert_eq!(act(&mut h, KEY_E, true), KeyAction::ShutdownDesktop);
+        assert_eq!(act(&mut h, KEY_E, false), KeyAction::Swallow);
+        let _ = act(&mut h, 42, false);
+        let _ = act(&mut h, KEY_LEFTCTRL, false);
+        // Plain E after releasing modifiers is forwarded again.
+        assert!(matches!(act(&mut h, KEY_E, true), KeyAction::Forward(_)));
     }
 
     #[test]

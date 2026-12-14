@@ -162,9 +162,27 @@ pub struct CmdSpec {
     pub help: &'static str,
 }
 
+/// One titled section of the grouped operator help (card 42.0). Backends that return
+/// [`Backend::help_groups`] get a concise daily-driver `help`; every `*-test` / `*-probe` /
+/// `*-bench` command is hidden behind `help --tests` (or `help all`).
+#[derive(Clone, Copy)]
+pub struct HelpGroup {
+    pub title: &'static str,
+    pub names: &'static [&'static str],
+}
+
 pub trait Backend {
     fn commands(&self) -> &'static [CmdSpec];
     fn execute(&mut self, name: &str, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError>;
+    /// Optional grouped operator help layout. `None` keeps the flat command dump.
+    fn help_groups(&self) -> Option<&'static [HelpGroup]> {
+        None
+    }
+}
+
+/// True for automated verification commands hidden from the grouped operator help.
+pub fn is_test_command(name: &str) -> bool {
+    name.ends_with("-test") || name.ends_with("-probe") || name.ends_with("-bench")
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -181,6 +199,54 @@ const BUILTINS: &[(&str, &str)] = &[
 
 fn help_line(out: &mut dyn Write, usage: &str, help: &str) {
     let _ = writeln!(out, "  {:<24} {}", usage, help);
+}
+
+/// Flat fallback used by backends without a grouped layout (pre-42.0 behaviour).
+fn help_flat(be: &dyn Backend, out: &mut dyn Write) {
+    let _ = out.write_str("commands:\n");
+    for (u, h) in BUILTINS {
+        help_line(out, u, h);
+    }
+    for spec in be.commands() {
+        help_line(out, spec.usage, spec.help);
+    }
+}
+
+/// Concise daily-driver help: builtins, then the backend's titled groups. Every
+/// `*-test` / `*-probe` / `*-bench` command is omitted (see `help --tests`).
+fn help_grouped(be: &dyn Backend, groups: &[HelpGroup], out: &mut dyn Write) {
+    let _ = out.write_str("commands:\n");
+    for (u, h) in BUILTINS {
+        help_line(out, u, h);
+    }
+    for group in groups {
+        let mut printed = false;
+        for spec in be.commands() {
+            if group.names.contains(&spec.name) && !is_test_command(spec.name) {
+                if !printed {
+                    let _ = writeln!(out, "\n{}:", group.title);
+                    printed = true;
+                }
+                help_line(out, spec.usage, spec.help);
+            }
+        }
+    }
+    let _ = out.write_str("\nrun 'help --tests' for automated verification suites\n");
+}
+
+/// Full automated verification catalogue: every `*-test`, `*-probe` and `*-bench` command.
+fn help_tests(be: &dyn Backend, out: &mut dyn Write) {
+    let _ = out.write_str("verification suites:\n");
+    let mut printed = false;
+    for spec in be.commands() {
+        if is_test_command(spec.name) {
+            help_line(out, spec.usage, spec.help);
+            printed = true;
+        }
+    }
+    if !printed {
+        let _ = out.write_str("  (none)\n");
+    }
 }
 
 pub fn dispatch(line: &str, be: &mut dyn Backend, out: &mut dyn Write) -> Outcome {
@@ -203,12 +269,15 @@ pub fn dispatch(line: &str, be: &mut dyn Backend, out: &mut dyn Write) -> Outcom
     let args = &toks[1..n];
     match name {
         "help" => {
-            let _ = out.write_str("commands:\n");
-            for (u, h) in BUILTINS {
-                help_line(out, u, h);
-            }
-            for spec in be.commands() {
-                help_line(out, spec.usage, spec.help);
+            match args {
+                [] => match be.help_groups() {
+                    Some(groups) => help_grouped(be, groups, out),
+                    None => help_flat(be, out),
+                },
+                ["--tests"] | ["all"] => help_tests(be, out),
+                _ => {
+                    let _ = out.write_str("usage: help [--tests | all]\n");
+                }
             }
             return Outcome::Continue;
         }

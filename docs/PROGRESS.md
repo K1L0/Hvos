@@ -414,7 +414,8 @@ Upgrade `hvOS` from a bare Openbox + `xterm` terminal environment into a respons
 4. **End-to-End Integration & Release (`v3.3.0`):** Single-session KVM integration gate (`gate-42.3.sh`), full regression suite, `docs/BOOK.md` Chapter 28, and annotated tag `v3.3.0`.
 
 ### Cards
-- [ ] `42.0` — **Detachable Compositor Sessions (`Ctrl+Shift+Q` Detach / `Ctrl+Shift+E` Shutdown / `dom0> vm-attach`) (`desktop-detach-test`)**
+- [x] `42.0` — **Detachable Compositor Sessions (`Ctrl+Shift+Q` Detach / `Ctrl+Shift+E` Shutdown / `dom0> vm-attach`) (`desktop-detach-test`)**
+  - **Status:** done — `bash scripts/gate-42.0.sh` PASS (KVM q35 `-smp 4 -m 1536M` + 280 MiB NVMe + read-only `gui-rootfs`): `desktop-detach-test` launches `[GUI]`+`[VAULT]` (d2/d3), detaches with the session retained (`desktop-detach-test: detached gui=d2 vault=d3; both domains alive` + `vm-template list`), re-attaches (`vm-attach --ticks 10`), stops via `vm-session-stop`, and `vm-attach` then reports no session; `HVOS_DESKTOP_DETACH_OK ... free=368847`, `mem: free=368847` before==after, zero `TRACE_FAULT`. Bare `help` now prints the four grouped operator sections with a `help --tests` footer; `help --tests`/`help all` lists every `*-test`/`*-probe`/`*-bench` command.
   - **Scope:** `crates/dom0-rt/src/shell.rs` (persistent `DesktopSession` state holding active `[GUI]`/`[VAULT]`/`[DISP]` domain IDs and slice bindings across compositor detach; `Ctrl+Shift+Q` detaches without destroying domains; `Ctrl+Shift+E` destroys and cleans up; `dom0> vm-attach` resumes compositor loop; `desktop-detach-test`), `scripts/gate-42.0.sh`.
   - **Deliverables:**
     - Operators can drop from `[GUI]` to `dom0>` via `Ctrl+Shift+Q`, run `hvpkg list` or `vm-template list` against live `[GUI]`/`[DISP]` domains, and jump back into the running desktop via `vm-attach`.
@@ -449,7 +450,8 @@ Upgrade `hvOS` from a bare Openbox + `xterm` terminal environment into a respons
 4. **End-to-End Integration & Release (`v3.3.0`):** Single-session KVM integration gate (`gate-42.3.sh`), full regression suite, `docs/BOOK.md` Chapter 28, and annotated tag `v3.3.0`.
 
 ### Cards
-- [ ] `42.0` — **Detachable Compositor Sessions (`Ctrl+Shift+Q` Detach / `Ctrl+Shift+E` Shutdown / `dom0> vm-attach`) (`desktop-detach-test`)**
+- [x] `42.0` — **Detachable Compositor Sessions (`Ctrl+Shift+Q` Detach / `Ctrl+Shift+E` Shutdown / `dom0> vm-attach`) (`desktop-detach-test`)**
+  - **Status:** done — `bash scripts/gate-42.0.sh` PASS (KVM q35 `-smp 4 -m 1536M` + 280 MiB NVMe + read-only `gui-rootfs`): `desktop-detach-test` launches `[GUI]`+`[VAULT]` (d2/d3), detaches with the session retained (`desktop-detach-test: detached gui=d2 vault=d3; both domains alive` + `vm-template list`), re-attaches (`vm-attach --ticks 10`), stops via `vm-session-stop`, and `vm-attach` then reports no session; `HVOS_DESKTOP_DETACH_OK ... free=368847`, `mem: free=368847` before==after, zero `TRACE_FAULT`. Bare `help` now prints the four grouped operator sections with a `help --tests` footer; `help --tests`/`help all` lists every `*-test`/`*-probe`/`*-bench` command.
   - **Scope:** `crates/dom0-rt/src/shell.rs` (persistent `DesktopSession` state holding active `[GUI]`/`[VAULT]`/`[DISP]` domain IDs and slice bindings across compositor detach; `Ctrl+Shift+Q` detaches without destroying domains; `Ctrl+Shift+E` destroys and cleans up; `dom0> vm-attach` resumes compositor loop; `desktop-detach-test`), `scripts/gate-42.0.sh`.
   - **Deliverables:**
     - Operators can drop from `[GUI]` to `dom0>` via `Ctrl+Shift+Q`, run `hvpkg list` or `vm-template list` against live `[GUI]`/`[DISP]` domains, and jump back into the running desktop via `vm-attach`.
