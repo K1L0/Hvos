@@ -769,3 +769,43 @@ The CoW/`/home` slices are pre-formatted ext4 images spliced into the QEMU `pers
 `.rodata` past the `0x0180_0000` staging buffers. `dom0> vm-cow-overlay-test` +
 `scripts/gate-41.1.sh` exercise the whole path (`HVOS_COW_OVERLAY_OK`, `mem: free=` before == after,
 zero `TRACE_FAULT`).
+
+## Batch 41 (card 41.2): `dom0> vm-template` manager & CoW-reset semantics
+
+No new hypercall beyond `Hc::DomTemplateOp = 51`; card 41.2 builds the `dom0> vm-template` CLI on
+top of the 41.0/41.1 surface. The built-in OS template catalog is `alpine-gui` (`template_id` 1) and
+`alpine-base` (`template_id` 2). Each persistent AppVM "slot" reserves three `persist0` regions
+(`TplSlot`): the CoW slice (`cow_lba`), the `/home` slice (`home_lba`), and a pristine CoW backup —
+slot 0 is the card-41.1 pair (CoW `43000..47096`, `/home` `47096..55288`), backup at sector `55288`
+(magic `b"HVOSCOWBK01"`) + `55289..59385`.
+
+- `vm-template list`: prints the catalog plus, via `DomTemplateOp` `Query`/`Stats`, every live bound
+  child AppVM — `dom`, `zone` (resolved from `DomSetCaps` `CAPS_GET`, since `TemplateInfo` has no
+  zone field), `template`, `mode` (`cow-persist`/`cow-volatile`/`read-only`), `cow_lba`, `home_lba`,
+  `cow_gen` — and the binding count.
+- `vm-template clone <alpine-gui|alpine-base> <work|disp> [--slot N]`: spawns a template AppVM, sets
+  the canonical `tabs::TrustZone::default_caps()`, and `Bind`s it. `work` = `CowPersist` on slot 0
+  (CoW + `/home`, with `DISK_ATTACH_COW_SLICE`/`DISK_ATTACH_HOME_SLICE` attached); `disp` =
+  `CowVolatile` (`tmpfs`, no persistent LBAs). Prints the new `dom_id` and leaves the domain `Ready`.
+  The **first** `work` clone captures a pristine (empty `upper`/`work`) CoW image into the backup
+  region via `Hc::HostBlkIo` 8-sector streaming (`COW_COPY_GPA = 0x01D8_0000`).
+- `vm-template reset-cow <dom_id>`: streams the pristine CoW slice back from the backup over the live
+  CoW slice (never zeroes it — the guest `mount -t ext4` would fail), then `ResetCow` bumps
+  `cow_generations`. The `/home` slice is a separate LBA range and is never written, so `/home` data
+  survives a root-delta reset. `[DISP]`/unbound domains and slots without a backup are rejected.
+
+`vm-template-test` (`scripts/gate-41.2.sh`) drives the whole path — `list` → `clone alpine-gui work`
+(writes `/home/keep-me.txt` + `/etc/wipe-me.txt`, `cow_gen=0`) → `reset-cow` (`cow_gen=1`, pristine
+CoW restored) → respawn on the same slot (`keep-me` present, `wipe-me` gone) → `HVOS_VM_TEMPLATE_OK`
+with `mem: free=` before == after and zero `TRACE_FAULT`. The guest phases (`hvos_cow=persist`
+`boot`/`twrite`/`tcheck`) exist because the 41.1 `check` phase requires *both* markers and cannot
+express "`/home` survived, `/etc` root-delta is gone".
+
+## Batch 41 (card 41.3): end-to-end integration & `v3.2.0` closeout
+
+`scripts/gate-41.3.sh` runs the whole Batch 41 lifecycle in one KVM q35 `-smp 4` session —
+`template-abi-test` → `vm-cow-overlay-test` → `vm-template-test` — asserting `HVOS_TEMPLATE_ABI_OK`,
+`HVOS_COW_OVERLAY_OK`, and `HVOS_VM_TEMPLATE_OK` with `mem: free=` before == after and zero
+`TRACE_FAULT`. No further ABI surface is added; the full regression suite (`gate-41.0`..`41.3`,
+`gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, plus the `hv-abi`/`virtio-modern`/
+`xtask` unit tests and `cargo fmt --all --check`) passes with zero leaked frames.

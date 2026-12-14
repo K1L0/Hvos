@@ -396,7 +396,8 @@ Separate immutable OS templates from mutable per-VM user state (Qubes OS `Templa
     - `vm-template reset-cow <dom_id>` restores that pristine CoW slice (so the overlay root delta is wiped) and bumps `cow_generations`, leaving the AppVM's `/home` slice untouched.
     - `dom0> vm-template-test` + `scripts/gate-41.2.sh` verifying clone, root delta reset with `/home` preserved (`/home/keep-me.txt` survives, `/etc/wipe-me.txt` gone), and `HVOS_VM_TEMPLATE_OK` (`mem: free=` before == after, zero `TRACE_FAULT`).
 
-- [ ] `41.3` — **Batch 41 End-to-End Integration (`gate-41.3.sh`), Full Regression & `v3.2.0` Release**
+- [x] `41.3` — **Batch 41 End-to-End Integration (`gate-41.3.sh`), Full Regression & `v3.2.0` Release**
+  - **Status:** done — `bash scripts/gate-41.3.sh` PASS (single KVM q35 `-smp 4` session: `template-abi-test` -> `vm-cow-overlay-test` -> `vm-template-test` asserting `HVOS_TEMPLATE_ABI_OK` + `HVOS_COW_OVERLAY_OK` + `HVOS_VM_TEMPLATE_OK`, `mem: free=` before==after, zero `TRACE_FAULT`). Full regression green: `gate-41.0`/`41.1`/`41.2`/`41.3`, `gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, plus `hv-abi` 32/32 + `virtio-modern` 114/114 + `xtask` 35/35 unit tests and `cargo fmt --all --check`. `bash scripts/guard.sh --clean` PASS; `handoff-baseline` force-moved; annotated tag `v3.2.0` created.
   - **Scope:** `scripts/gate-41.3.sh`, `docs/BOOK.md` (Chapter 27), `docs/ABI.md`, `docs/USAGE.md`, `docs/DECISIONS.md`, `docs/RUN_LOG.md`, `docs/PROGRESS.md`, annotated tag `v3.2.0`.
   - **Deliverables:**
     - Single-session KVM integration gate (`scripts/gate-41.3.sh`) exercising `template-abi-test` -> `vm-cow-overlay-test` -> `vm-template-test` with `mem: free=` before == after and zero `TRACE_FAULT`.
