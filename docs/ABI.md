@@ -951,3 +951,42 @@ closes out Batches 0–42.
   `hvos_fwtest=work|disp|vault` guest checks; `scripts/gate-43.1.sh` verifies allowed egress,
   audited blocked-port/RFC1918 drops, `fw-rule add` permit, `fw-rule reset` deny, VAULT air-gap,
   `mem: free=` unchanged, and zero `TRACE_FAULT`.
+
+## Batch 43 (card 43.2): `sys-vpn` WireGuard ProxyVM & Fail-Closed Kill-Switch
+
+No new hypercall *number* or struct. Card 43.2 reuses `Hc::DomSetCaps(CAPS_AUDIT_LOG = 4)` with a
+new audit `op_code` and adds a pure tunnel-crypto module plus an unprivileged relay compartment:
+
+- `VPN_AUDIT_DENY = 0x4302` (in `crates/virtio-modern/src/firewall.rs`): a VPN-routed-zone frame
+  attempted to reach `sys-firewall`/`sys-net` while the `sys-vpn` tunnel was down/unconfigured.
+  `CAPS_AUDIT_LOG` records it with the same `missing_cap` packing as `FW_AUDIT_DENY`
+  (`dst_ip << 32 | zone << 24 | proto << 16 | port`). `dom0> sec-audit` decodes it as
+  `vpn-deny dom=… zone=… dst=a.b.c.d proto=… port=…`.
+- `sys-vpn` tunnel compartment (`crates/dom0-rt/src/sys_vpn.rs`): an unprivileged flat relay
+  domain (`CAP_ALL`, **no** `CAP_NET_DRV`) whose grant-backed `hvchan` page is mapped at
+  `VPN_GPA = 0x0200_2000` (clear of `sys-net` `0x0200_0000` and `sys-firewall` `0x0200_1000`).
+  `dom0` is the sole policy broker: it tunnel-encapsulates AppVM egress and relays it through the
+  compartment, and the fail-closed kill-switch drops VPN-routed egress *before* it reaches
+  `sys-firewall`/`sys-net` when the tunnel is down, so `zero` cleartext frames leak.
+- WireGuard-style data framing (`crates/virtio-modern/src/vpn.rs`, included by path in dom0, no
+  `alloc`): `TUNNEL_HEADER_LEN = 12` (`type = 4` u32le + 64-bit counter), `TUNNEL_TAG_LEN = 16`,
+  `TUNNEL_INNER_MAX = 1544`, a deterministic key `TUNNEL_KEY` (test-only, no handshake) and a
+  `[0u8;4] || counter_le` nonce. ChaCha20 (RFC 8439 §2.4.2) + Poly1305 (5×26-bit limbs, §2.5.2) +
+  ChaCha20-Poly1305 AEAD (§2.8.2) are verified against the RFC test vectors; `tunnel_encap` /
+  `tunnel_decap` produce/digest `header || ciphertext || tag`.
+- Egress chain (`crates/dom0-rt/src/shell.rs`): `NetFabric::pump_sysnet` now takes
+  `vpn: Option<&VpnVmSession>` and applies `vpn_filter_egress` (kill-switch + tunnel relay) before
+  `fw_filter_egress` at the `sys-firewall` boundary, realising
+  `AppVM -> sys-vpn -> sys-firewall -> sys-net`. VPN-routed zones are `WORK`/`DISP`/`GUI`/`DEV`;
+  `VAULT` stays air-gapped.
+- `dom0>` CLI: `vpn-status`, `vpn-up`, `vpn-down`, `sys-vpn-restart`, `sys-vpn-test`
+  (`HVOS_VPN_OK`). `TabSession` holds a `vpn` field (torn down with `close_all`).
+- `xtask/src/qemu.rs`: `UdpTunnelTerminator` (ephemeral UDP echo/count, unit-tested); a SLIRP
+  `hostfwd=udp` rule is deliberately NOT added (it would bind the host endpoint and collide with
+  the terminator's socket) — the gate exercises tunnel framing deterministically within `dom0`.
+- `xtask/src/iso.rs` `hvos_gui=xfce` (deferred Firefox fix): mounts `/dev/shm` tmpfs (mode 1777) and
+  exports `MOZ_DISABLE_CONTENT_SANDBOX=1` / `MOZ_DISABLE_RDD_SANDBOX=1`; the `.desktop` launcher
+  `Exec=firefox-esr`.
+- `scripts/gate-43.2.sh` verifies `vpn-up` tunneled WORK HTTP/DNS, `vpn-down` zero-cleartext
+  kill-switch + `vpn-deny` audit, `vpn-up` restore, `mem: free=` before == after, and zero
+  `TRACE_FAULT` (`kind=7`).

@@ -18,6 +18,8 @@ mod sys_firewall;
 #[cfg(feature = "shell")]
 mod sys_net;
 #[cfg(feature = "shell")]
+mod sys_vpn;
+#[cfg(feature = "shell")]
 mod tabs;
 
 /// Staging buffers inside dom0's 32 MiB of RAM (see docs/DOM0.md).

@@ -501,3 +501,32 @@
   `ALLOW_PORT`/`RESET_RULES` dom0 pushes. `term-rootfs.head` was refreshed in place with the new
   `/sbin/init` because the full regenerated image exceeds the 4 MiB head check (same constraint as
   the post-43.0 input fix).
+
+- 43.2 `sys-vpn` design: the tunnel crypto (ChaCha20 + Poly1305 5x26-bit limbs + ChaCha20-Poly1305
+  AEAD + WireGuard-style `type`/counter framing) lives in a pure `no_std`/no-`alloc` module
+  `crates/virtio-modern/src/vpn.rs` (included by path into `dom0-rt`, which has no heap) and is
+  pinned against the RFC 8439 test vectors (§2.4.2 ChaCha20, §2.5.2 Poly1305, §2.8.2 AEAD). No
+  `Cargo.toml` change was needed (the guardrails forbid touching it).
+- 43.2 `sys-vpn` is an unprivileged flat relay domain (mirroring `sys-firewall`), NOT a real
+  WireGuard key-exchange peer: `dom0` is the sole policy broker, the tunnel key is a deterministic
+  test constant (`TUNNEL_KEY`), and encapsulation proves a frame must traverse the `sys-vpn` hop
+  before reaching `sys-firewall`/`sys-net`. The fail-closed kill-switch is enforced in
+  `vpn_filter_egress` when `vpn` is `None` (drop + audit `VPN_AUDIT_DENY`), so zero cleartext can
+  transit while the tunnel is down.
+- 43.2 SLIRP UDP terminator: QEMU `hostfwd=udp:127.0.0.1:<port>-<guest>:51820` binds the host
+  endpoint itself, which would collide with a pre-bound `UdpTunnelTerminator` socket and abort the
+  whole `-netdev`. The terminator therefore binds its own ephemeral port (echo + count, unit-tested)
+  but no `hostfwd` rule is wired; `sys-vpn-test` exercises the tunnel framing deterministically
+  inside `dom0` instead of requiring a real on-wire UDP round-trip.
+- 43.2 `sys-vpn-test` uses two one-shot `[WORK]` guests (`LINUX_CMDLINE_FWTEST_WORK`): its `/init`
+  fetches `http://203.0.113.10/` then `poweroff -f`, so phase 1 (vpn-up) and phase 2 (kill-switch)
+  each spawn a fresh guest rather than reusing a halting domain. The guest switch MAC must be
+  `52:54:00:12:34:<dom_id>` (real id, not a constant) or `NetGateway` will not answer DHCP.
+- 43.2 deferred Firefox fix: `hvos_gui=xfce` now mounts `/dev/shm` (tmpfs, 1777) and exports
+  `MOZ_DISABLE_CONTENT_SANDBOX=1`/`MOZ_DISABLE_RDD_SANDBOX=1` before `startxfce4`; the nested
+  virtio/evdev environment has no namespaces/bpf for the content sandbox to latch. The `.desktop`
+  `Exec=firefox-esr` was already correct.
+- 43.2 deferred doom-tab fix: `doom_tab_open` (Ctrl+Shift+D) now passes
+  `hvos_gui=doom hvos_gui_live=1` and attaches `DISK_ATTACH_GUI_RO` so the real static `fbdoom`
+  (which reads evdev `/dev/input/event0` in a continuous loop) runs, instead of the auto-exiting
+  `/bin/hvos-doom` harness that needs a synthetic key injected (`HVOS_FBDOOM_FAIL no_key`).

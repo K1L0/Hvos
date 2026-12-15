@@ -23,6 +23,11 @@ pub const MAX_RULES: usize = 128;
 
 /// Kernel security audit `op_code` used for firewall egress denials.
 pub const FW_AUDIT_DENY: u32 = 0x4301;
+/// Kernel security audit `op_code` used for `sys-vpn` kill-switch leak denials (card 43.2):
+/// a VPN-routed-zone frame attempted to reach `sys-firewall`/`sys-net` while the tunnel was
+/// down / unconfigured. `missing_cap` packs the same `(dst_ip << 32 | zone << 24 | proto << 16 | port)`
+/// metadata as [`FW_AUDIT_DENY`].
+pub const VPN_AUDIT_DENY: u32 = 0x4302;
 
 /// Rule source selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

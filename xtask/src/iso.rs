@@ -2313,6 +2313,15 @@ case " $(cat /proc/cmdline) " in
     export XDG_CURRENT_DESKTOP=XFCE
     export XDG_SESSION_TYPE=x11
     export GTK_THEME=adw-gtk3-dark
+    # Deferred live-desktop fix (card 43.2): Firefox ESR needs a writable `/dev/shm` (tmpfs)
+    # and the sandbox disabled under this L1 guest — the nested virtio/evdev environment has no
+    # namespaces/bpf for the Chromium sandbox to latch, so without these flags `firefox-esr`
+    # aborts before mapping its X11 window.
+    mkdir -p /dev/shm 2>/dev/null || true
+    mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+    chmod 1777 /dev/shm 2>/dev/null || true
+    export MOZ_DISABLE_CONTENT_SANDBOX=1
+    export MOZ_DISABLE_RDD_SANDBOX=1
     mkdir -p /run/dbus 2>/dev/null || true
     # `apk add --no-scripts` skips the post-install cache builders. `build-alpine-xfce`
     # pre-bakes `gschemas.compiled` and `loaders.cache` into the template's `/usr`; only rebuild

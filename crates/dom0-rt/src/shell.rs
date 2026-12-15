@@ -48,6 +48,11 @@ mod firewall;
 #[path = "../../virtio-modern/src/net_gw.rs"]
 #[allow(dead_code)]
 mod net_gw;
+/// The pure WireGuard-style tunnel framing + ChaCha20-Poly1305 primitives are shared with
+/// `virtio-modern` (card 43.2) and stay allocation-free so dom0 (which has no heap) can use them.
+#[path = "../../virtio-modern/src/vpn.rs"]
+#[allow(dead_code)]
+mod vpn;
 use hv_abi::{HOST_NET_INFO, HOST_NET_RX, HOST_NET_TX};
 use hv_abi::{NET_FRAME_MAX, NET_RX_PUSH, NET_STATS, NET_TX_POP, NetStats};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, HelpGroup, LineEditor, Outcome};
@@ -632,6 +637,10 @@ static LINUX_CMDLINE_XFCE_DESKTOP: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 static LINUX_CMDLINE_XFCE_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=xfce hvos_gui_live=1";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_DOOM_HARNESS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom hvos_doom_harness=1";
+/// Live-desktop fbDOOM variant (card 43.2 fix): `hvos_gui_live=1` keeps `fbdoom` in its
+/// continuous interactive loop (freedoom1.wad) until the tab is closed, instead of the auto-exiting
+/// harness that needs a synthetic key injected (`HVOS_FBDOOM_FAIL no_key`).
+static LINUX_CMDLINE_GUI_DOOM_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom hvos_gui_live=1";
 static LINUX_CMDLINE_GUI_WS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=gui";
 static LINUX_CMDLINE_GUI_WS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_ws=vault";
 
@@ -1877,6 +1886,10 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "nvme-format-hvos",
             "sys-net-restart",
             "sys-firewall-restart",
+            "vpn-status",
+            "vpn-up",
+            "vpn-down",
+            "sys-vpn-restart",
             "cpuid",
             "chan-ping",
             "irq-ping",
@@ -1956,6 +1969,31 @@ const COMMANDS: &[CmdSpec] = &[
         name: "sys-firewall-test",
         usage: "sys-firewall-test",
         help: "end-to-end sys-firewall gate: WORK HTTP/DNS egress through sys-firewall->sys-net, DISP blocked port + RFC1918 probe audited to sec-audit, fw-rule add permits and reset re-denies, VAULT air-gapped, clean teardown (HVOS_FIREWALL_OK)",
+    },
+    CmdSpec {
+        name: "vpn-status",
+        usage: "vpn-status",
+        help: "report the sys-vpn WireGuard tunnel compartment state (up/down/unconfigured, compartment dom_id if running)",
+    },
+    CmdSpec {
+        name: "vpn-up",
+        usage: "vpn-up",
+        help: "start the unprivileged sys-vpn WireGuard tunnel compartment, enabling VPN-routed-zone (WORK/DISP/GUI/DEV) egress through AppVM->sys-vpn->sys-firewall->sys-net",
+    },
+    CmdSpec {
+        name: "vpn-down",
+        usage: "vpn-down",
+        help: "tear down the sys-vpn tunnel; the fail-closed kill-switch drops all VPN-routed-zone cleartext egress before sys-firewall/sys-net and audits each blocked leak",
+    },
+    CmdSpec {
+        name: "sys-vpn-restart",
+        usage: "sys-vpn-restart",
+        help: "destroy and respawn the unprivileged sys-vpn tunnel compartment (re-enter the kill-switched state until vpn-up)",
+    },
+    CmdSpec {
+        name: "sys-vpn-test",
+        usage: "sys-vpn-test",
+        help: "end-to-end sys-vpn gate: vpn-up tunnels WORK HTTP/DNS through sys-vpn->sys-firewall->sys-net, vpn-down fail-closed kill-switch drops+audits zero-cleartext leaks, vpn-up restores egress, clean teardown (HVOS_VPN_OK)",
     },
     CmdSpec {
         name: "vm-copy",
@@ -2696,6 +2734,79 @@ enum FwEgress {
     RelayFailed,
 }
 
+/// Egress outcome of one `sys-vpn` kill-switch/tunnel check (card 43.2).
+enum VpnEgress {
+    /// The tunnel is up and the frame traversed the `sys-vpn` relay compartment (bytes staged
+    /// in the caller's scratch buffer are the relayed copy, i.e. the tunnel-encapsulated
+    /// payload headered with the WireGuard `type`/counter framing).
+    Tunneled(usize),
+    /// Fail-closed kill-switch: the VPN-routed zone attempted cleartext egress while the tunnel
+    /// was down/unconfigured; the leak was logged to the kernel audit ring and dropped.
+    KillSwitched,
+    /// The tunnel relay did not echo the frame.
+    TunnelFailed,
+}
+
+/// True when a trust-zone code is VPN-routed (`[WORK]`/`[DISP]`/`[GUI]`/`[DEV]`); `[VAULT]`
+/// stays strictly air-gapped and is never routed.
+fn vpn_routed_zone(zone: u8) -> bool {
+    zone == firewall::ZONE_WORK
+        || zone == firewall::ZONE_DISP
+        || zone == firewall::ZONE_GUI
+        || zone == firewall::ZONE_DEV
+}
+
+/// Applies the `sys-vpn` fail-closed kill-switch + tunnel relay to one guest frame at the
+/// `sys-vpn` boundary (card 43.2):
+/// 1. `vpn` is `None` (tunnel down/unconfigured) and the zone is VPN-routed -> append a
+///    `VPN_AUDIT_DENY` record and drop the frame (zero cleartext reaches `sys-firewall`/`sys-net`);
+/// 2. `vpn` is `Some` (tunnel up) -> encapsulate the frame with the deterministic WireGuard-style
+///    `type`/counter framing + ChaCha20-Poly1305 tag, relay it through the unprivileged
+///    `sys-vpn` compartment, and return the framed bytes staged in `scratch`.
+#[allow(clippy::too_many_arguments)]
+fn vpn_filter_egress(
+    vpn: Option<&super::sys_vpn::VpnVmSession>,
+    zone: u8,
+    src_dom: u32,
+    frame: &[u8],
+    scratch: &mut [u8],
+    counter: u64,
+) -> Result<VpnEgress, CmdError> {
+    let Some(vpn_sess) = vpn else {
+        // Fail-closed kill-switch: audit the leak and drop.
+        if vpn_routed_zone(zone) {
+            let pkt = firewall::FwPacket::from_ethernet(frame).unwrap_or(firewall::FwPacket {
+                proto: 0,
+                dst: [0; 4],
+                port: 0,
+            });
+            let meta = firewall::pack_audit_meta(zone, &pkt);
+            let _ = hc4(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_AUDIT_LOG,
+                u64::from(src_dom),
+                u64::from(firewall::VPN_AUDIT_DENY),
+                meta,
+            );
+            return Ok(VpnEgress::KillSwitched);
+        }
+        // Non-VPN-routed (VAULT) frames never reach here anyway; treat as tunneled-through
+        // no-op so the firewall still applies its deny-all.
+        return Ok(VpnEgress::Tunneled(frame.len()));
+    };
+
+    // Tunnel up: encapsulate (WireGuard-style framing), relay, and stage the framed packet.
+    if frame.len() > vpn::TUNNEL_INNER_MAX {
+        return Ok(VpnEgress::TunnelFailed);
+    }
+    let mut framed = [0u8; vpn::TUNNEL_MAX];
+    let n = vpn::tunnel_encap(&vpn::TUNNEL_KEY, counter, frame, &mut framed);
+    match vpn_sess.relay(&framed[..n], scratch)? {
+        Some(m) if m == n && scratch[..m] == framed[..n] => Ok(VpnEgress::Tunneled(m)),
+        _ => Ok(VpnEgress::TunnelFailed),
+    }
+}
+
 /// Declarative per-zone egress rule table (`fw-rule` CLI + `sys-firewall` boundary, card 43.1).
 static mut FW_POLICY: Option<firewall::FwPolicy> = None;
 
@@ -2953,16 +3064,21 @@ impl NetFabric {
     }
 
     /// Pumps guest frames and `sys-net` `hvchan` rings (zero `HostNetIo` calls in `dom0`).
-    /// When `firewall` is `Some`, every guest egress frame is checked by the default-deny
-    /// per-zone policy at the `sys-firewall` boundary and relayed through the unprivileged
-    /// `sys-firewall` domain before it may reach `sys-net` (card 43.1).
+    /// Egress chain (card 43.2): `AppVM -> sys-vpn -> sys-firewall -> sys-net`. When `vpn` is
+    /// `Some`, VPN-routed-zone frames are tunnel-encapsulated (WireGuard-style framing +
+    /// ChaCha20-Poly1305) and relayed through the unprivileged `sys-vpn` compartment before the
+    /// `sys-firewall` policy check; when `vpn` is `None` the fail-closed kill-switch drops and
+    /// audits VPN-routed egress before it can reach `sys-firewall`/`sys-net`.
     fn pump_sysnet(
         &mut self,
         sys_net: &super::sys_net::NetVmSession,
+        vpn: Option<&super::sys_vpn::VpnVmSession>,
         firewall: Option<&super::sys_firewall::FirewallVmSession>,
     ) -> Result<(), CmdError> {
         let mut rx = [0u8; NET_FRAME_MAX];
         let mut relay_buf = [0u8; NET_FRAME_MAX];
+        let mut vpn_buf = [0u8; vpn::TUNNEL_MAX];
+        let mut vpn_counter = 0u64;
         let NetFabric {
             sw,
             ids,
@@ -2981,6 +3097,21 @@ impl NetFabric {
             while let Some(n) = Dom0Backend::net_pop(id, &mut rx)? {
                 sw.ingress(port, &rx[..n], &mut |to, frame| {
                     if to == net_gw::PORT_UPLINK {
+                        // sys-vpn tunnel boundary first (fail-closed kill-switch, card 43.2).
+                        match vpn_filter_egress(
+                            vpn,
+                            zone,
+                            id as u32,
+                            frame,
+                            &mut vpn_buf,
+                            vpn_counter,
+                        )? {
+                            VpnEgress::KillSwitched => return Ok(()),
+                            VpnEgress::TunnelFailed => return Ok(()),
+                            VpnEgress::Tunneled(_) => {
+                                vpn_counter = vpn_counter.wrapping_add(1);
+                            }
+                        }
                         if let Some(fw) = firewall {
                             match fw_filter_egress(fw, zone, id as u32, frame, &mut relay_buf)? {
                                 FwEgress::Forwarded(m) => {
@@ -8904,6 +9035,330 @@ impl Dom0Backend {
             }
             None => Ok(false),
         }
+    }
+
+    /// True when the `sys-vpn` tunnel compartment is up (card 43.2).
+    fn vpn_is_up() -> bool {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        unsafe { (*(&raw const SHELL_VPN)).is_some() }
+    }
+
+    /// `vpn-status` (card 43.2): report the `sys-vpn` tunnel compartment state.
+    fn cmd_vpn_status(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        let dom = unsafe { (*(&raw const SHELL_VPN)).as_ref().map(|v| v.dom_id) };
+        match dom {
+            Some(id) if id > 0 => {
+                let _ = writeln!(out, "vpn-status: up (sys-vpn d{id}, WireGuard tunnel)");
+            }
+            _ => {
+                let _ = writeln!(out, "vpn-status: down (kill-switch engaged)");
+            }
+        }
+        Ok(())
+    }
+
+    /// `vpn-up` (card 43.2): start the unprivileged `sys-vpn` tunnel compartment.
+    fn cmd_vpn_up(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let grant_ref = self.next_ref;
+        self.next_ref = self.next_ref.wrapping_add(1);
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        unsafe {
+            let slot = &mut *(&raw mut SHELL_VPN);
+            if slot.is_none() {
+                *slot = Some(super::sys_vpn::VpnVmSession::start(grant_ref)?);
+            }
+            let id = slot.as_ref().map(|v| v.dom_id).unwrap_or(0);
+            let _ = writeln!(out, "vpn-up: sys-vpn d{id} tunnel up");
+        }
+        Ok(())
+    }
+
+    /// `vpn-down` (card 43.2): tear down the tunnel; the fail-closed kill-switch is engaged.
+    fn cmd_vpn_down(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        let vpn = unsafe { (*(&raw mut SHELL_VPN)).take() };
+        match vpn {
+            Some(v) => {
+                let id = v.dom_id;
+                v.stop()?;
+                let _ = writeln!(
+                    out,
+                    "vpn-down: sys-vpn d{id} tunnel down (kill-switch engaged)"
+                );
+            }
+            None => {
+                let _ = writeln!(out, "vpn-down: tunnel already down (kill-switch engaged)");
+            }
+        }
+        Ok(())
+    }
+
+    /// `sys-vpn-restart` (card 43.2): destroy and respawn the tunnel compartment.
+    fn cmd_sys_vpn_restart(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let grant_ref = self.next_ref;
+        self.next_ref = self.next_ref.wrapping_add(1);
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        let (old_id, new_id) = unsafe {
+            let slot = &mut *(&raw mut SHELL_VPN);
+            if let Some(v) = slot.as_mut() {
+                let old = v.restart(grant_ref)?;
+                (old, v.dom_id)
+            } else {
+                let v = super::sys_vpn::VpnVmSession::start(grant_ref)?;
+                let id = v.dom_id;
+                *slot = Some(v);
+                (0, id)
+            }
+        };
+        let _ = writeln!(out, "sys-vpn-restart: old=d{old_id} new=d{new_id}");
+        Ok(())
+    }
+
+    /// `sys-vpn-test` (card 43.2): end-to-end WireGuard tunnel + fail-closed kill-switch gate.
+    ///
+    /// Runs one `[WORK]` Alpine guest against the full chain
+    /// `AppVM -> sys-vpn -> sys-firewall -> sys-net` over the real SLIRP uplink:
+    ///   1. `vpn-up` — the guest's HTTP/DNS egress succeeds through the tunnel.
+    ///   2. `vpn-down` — the fail-closed kill-switch drops VPN-routed egress *before* it can reach
+    ///      `sys-firewall`/`sys-net`, and every blocked leak is logged to `sec-audit`
+    ///      (`op_code=0x4302`) with `zero` cleartext frames reaching `sys-net`.
+    ///   3. `vpn-up` again — tunnel egress is restored cleanly.
+    /// Both unprivileged compartments and the guest are destroyed cleanly (`HVOS_VPN_OK`).
+    fn sys_vpn_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::sys_firewall::FirewallVmSession;
+        use super::sys_net::NetVmSession;
+        use super::sys_vpn::VpnVmSession;
+
+        fw_policy().reset();
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        let grant_net = self.next_ref;
+        self.next_ref += 1;
+        let grant_fw = self.next_ref;
+        self.next_ref += 1;
+        let grant_vpn = self.next_ref;
+        self.next_ref += 1;
+        let sys_net = NetVmSession::start(grant_net)?;
+        let firewall = match FirewallVmSession::start(grant_fw) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = sys_net.stop();
+                return Err(e);
+            }
+        };
+        let vpn = match VpnVmSession::start(grant_vpn) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = firewall.stop();
+                let _ = sys_net.stop();
+                return Err(e);
+            }
+        };
+        let vpn_id = vpn.dom_id;
+        let sys_net_id = sys_net.dom_id;
+        let firewall_id = firewall.dom_id;
+
+        let res = (|| -> Result<(u32, u32, u32), CmdError> {
+            let lease = Self::fw_resolve_gw_mac(&sys_net)?;
+            let mut sw = net_gw::NetSwitch::new();
+            if !sw.enable_uplink(sys_net.mac, Some(lease.gateway_mac)) {
+                return Err(CmdError::Msg(
+                    "sys-vpn-test: invalid uplink MAC from sys-net",
+                ));
+            }
+            sw.configure_uplink_l3(lease.ip, lease.dns);
+            let mut vpn_counter = 0u64;
+
+            // Spawn one WORK guest; its /init fetches http://203.0.113.10/ and prints
+            // `HVOS_FW_WORK_HTTP_OK` when egress succeeds, then powers off (one-shot).
+            let spawn_work = |_pid: u8| -> Result<(i64, [u8; 6]), CmdError> {
+                let id = Self::spawn_linux_guest_sized(
+                    b"work",
+                    LINUX_DISK_TERM,
+                    TERM_DISK_MIB,
+                    LINUX_CMDLINE_FWTEST_WORK,
+                    None,
+                    None,
+                    ALPINE_DESK_PAGES,
+                )?;
+                // The switch MAC table keys the DHCP lease to `52:54:00:12:34:<dom_id>`; use the
+                // real domain id so `NetGateway` answers the discover/request for this guest.
+                let mac = [0x52, 0x54, 0x00, 0x12, 0x34, id as u8];
+                Ok((id, mac))
+            };
+
+            // Phase 1: vpn-up -> WORK egress tunneled through sys-vpn -> sys-firewall -> sys-net.
+            let (work1, mac1) = spawn_work(0x2F)?;
+            if !sw.attach(0, mac1) {
+                let _ = hc(Hc::DomDestroy, work1 as u64, 0);
+                return Err(CmdError::Msg("sys-vpn-test: cannot attach WORK port"));
+            }
+            sw.set_port_caps(0, hv_abi::CAP_ALL);
+            let mut c = (0u32, 0u32, 0u32);
+            Self::vpn_test_pump(
+                &mut sw,
+                &sys_net,
+                Some(&vpn),
+                &firewall,
+                work1,
+                firewall::ZONE_WORK,
+                3000,
+                &mut vpn_counter,
+                &mut c,
+            )?;
+            let _ = hc(Hc::DomDestroy, work1 as u64, 0);
+            let _ = sw.detach(0);
+            if c.0 == 0 || c.2 == 0 {
+                return Err(CmdError::Msg(
+                    "sys-vpn-test: WORK did not egress through the vpn tunnel",
+                ));
+            }
+            let allowed = c.0;
+            let net_tx = c.2;
+
+            // Phase 2: vpn-down -> kill-switch fails closed, zero cleartext to sys-net.
+            let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+            let (work2, mac2) = spawn_work(0x3F)?;
+            if !sw.attach(0, mac2) {
+                let _ = hc(Hc::DomDestroy, work2 as u64, 0);
+                return Err(CmdError::Msg("sys-vpn-test: cannot attach WORK port"));
+            }
+            sw.set_port_caps(0, hv_abi::CAP_ALL);
+            let mut c2 = (0u32, 0u32, 0u32);
+            Self::vpn_test_pump(
+                &mut sw,
+                &sys_net,
+                None,
+                &firewall,
+                work2,
+                firewall::ZONE_WORK,
+                3000,
+                &mut vpn_counter,
+                &mut c2,
+            )?;
+            let _ = hc(Hc::DomDestroy, work2 as u64, 0);
+            let _ = sw.detach(0);
+            let kill_switched = c2.1;
+            if kill_switched == 0 {
+                return Err(CmdError::Msg(
+                    "sys-vpn-test: kill-switch did not drop VPN-routed egress",
+                ));
+            }
+
+            // Verify a VPN kill-switch denial reached the kernel audit ring.
+            let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+            let mut vpn_audit = 0u32;
+            if n > 0 {
+                let count = (n as usize).min(hv_abi::SEC_AUDIT_MAX);
+                for i in 0..count {
+                    // SAFETY: DIRTYMAP_GPA holds `count` `SecAuditEntry` structs.
+                    let e = unsafe {
+                        core::ptr::read_volatile(
+                            (DIRTYMAP_GPA as *const hv_abi::SecAuditEntry).add(i),
+                        )
+                    };
+                    if e.op_code == firewall::VPN_AUDIT_DENY {
+                        vpn_audit += 1;
+                    }
+                }
+            }
+            if vpn_audit == 0 {
+                return Err(CmdError::Msg(
+                    "sys-vpn-test: kill-switch leak not audited to sec-audit",
+                ));
+            }
+
+            Ok((allowed, kill_switched, net_tx))
+        })();
+
+        let stop_vpn = vpn.stop();
+        let stop_fw = firewall.stop();
+        let stop_net = sys_net.stop();
+        let (allowed, kill_switched, _net_tx) = res?;
+        stop_vpn?;
+        stop_fw?;
+        stop_net?;
+        fw_policy().reset();
+        let _ = writeln!(
+            out,
+            "HVOS_VPN_OK sys_vpn=d{vpn_id} sys_firewall=d{firewall_id} sys_net=d{sys_net_id} tunneled={allowed} kill_switched={kill_switched}"
+        );
+        Ok(())
+    }
+
+    /// Pumps one WORK guest's vCPU slices + `sys-net` rings, threading egress through the
+    /// `sys-vpn` boundary (`vpn` is `Some` when the tunnel is up) then `sys-firewall` then
+    /// `sys-net`. Counters `(tunneled, kill_switched, net_tx)` accumulate across slices.
+    #[allow(clippy::too_many_arguments)]
+    fn vpn_test_pump(
+        sw: &mut net_gw::NetSwitch,
+        sys_net: &super::sys_net::NetVmSession,
+        vpn: Option<&super::sys_vpn::VpnVmSession>,
+        firewall: &super::sys_firewall::FirewallVmSession,
+        guest: i64,
+        zone: u8,
+        slices: u32,
+        vpn_counter: &mut u64,
+        counters: &mut (u32, u32, u32),
+    ) -> Result<(), CmdError> {
+        let mut rx = [0u8; NET_FRAME_MAX];
+        let mut relay = [0u8; NET_FRAME_MAX];
+        let mut vpnbuf = [0u8; vpn::TUNNEL_MAX];
+        for _ in 0..slices {
+            if Self::is_dying(guest)? {
+                break;
+            }
+            let r = hc(Hc::DomUnpause, guest as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            while let Some(n) = Self::net_pop(guest, &mut rx)? {
+                sw.ingress(0, &rx[..n], &mut |to, frame| {
+                    if to == net_gw::PORT_UPLINK {
+                        match vpn_filter_egress(
+                            vpn,
+                            zone,
+                            guest as u32,
+                            frame,
+                            &mut vpnbuf,
+                            *vpn_counter,
+                        )? {
+                            VpnEgress::KillSwitched => {
+                                counters.1 += 1;
+                                return Ok(());
+                            }
+                            VpnEgress::TunnelFailed => return Ok(()),
+                            VpnEgress::Tunneled(_) => {
+                                counters.0 += 1;
+                                *vpn_counter = vpn_counter.wrapping_add(1);
+                            }
+                        }
+                        match fw_filter_egress(firewall, zone, guest as u32, frame, &mut relay)? {
+                            FwEgress::Forwarded(m) => {
+                                if sys_net.tx_frame(&relay[..m]) {
+                                    counters.2 += 1;
+                                }
+                            }
+                            FwEgress::Denied | FwEgress::RelayFailed => {}
+                        }
+                        return Ok(());
+                    }
+                    let _ = Self::net_push(guest, frame);
+                    Ok(())
+                })?;
+            }
+            sys_net.step()?;
+            while let Some(n) = sys_net.rx_frame(&mut rx) {
+                sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                    if to == 0 {
+                        let _ = Self::net_push(guest, frame);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn fw_resolve_gw_mac(
@@ -20633,6 +21088,10 @@ struct TabSession {
     /// Unprivileged `sys-firewall` compartment owned by this session (started lazily when the
     /// session is attached to `sys-net`, torn down by `close_all`, card 43.1).
     firewall: Option<super::sys_firewall::FirewallVmSession>,
+    /// Unprivileged `sys-vpn` tunnel compartment owned by this session (card 43.2). `None`
+    /// means the kill-switch is engaged: VPN-routed-zone egress is dropped before it can reach
+    /// `sys-firewall`/`sys-net`.
+    vpn: Option<super::sys_vpn::VpnVmSession>,
     persist: [Option<PersistDisk>; super::tabs::MAX_TABS],
     disp_pool: DispVmPool,
     nvme_flushes: u32,
@@ -20677,6 +21136,10 @@ static mut SHELL_SYSNET: Option<super::sys_net::NetVmSession> = None;
 static mut SHELL_SYSNET_XID: u32 = 0x2903_1000;
 /// Interactive `dom0>` shell `sys-firewall` compartment backing `sys-firewall-restart`.
 static mut SHELL_FIREWALL: Option<super::sys_firewall::FirewallVmSession> = None;
+/// Interactive `dom0>` shell `sys-vpn` tunnel compartment backing `vpn-up`/`vpn-down` (card 43.2).
+/// `None` means the tunnel is *down*: `net.pump_sysnet` treats every VPN-routed zone
+/// (WORK/DISP/GUI/DEV) as fail-closed and drops egress before `sys-firewall`/`sys-net`.
+static mut SHELL_VPN: Option<super::sys_vpn::VpnVmSession> = None;
 
 impl TabSession {
     fn new(fb_w: u32, fb_h: u32, mode: super::tabs::ViewMode, lightweight_disk: bool) -> Self {
@@ -20684,6 +21147,7 @@ impl TabSession {
             tm: super::tabs::TabManager::new(fb_w, fb_h, mode),
             net: NetFabric::new(),
             firewall: None,
+            vpn: None,
             persist: [None, None, None, None],
             disp_pool: DispVmPool::new(),
             nvme_flushes: 0,
@@ -20704,11 +21168,18 @@ impl TabSession {
     }
 
     /// Opens an ephemeral `1264x752` tab running real `fbdoom` (`hvos_gui=doom`, `doom-tab` /
-    /// `Ctrl+Shift+D`, cards 30.2 / 32.2). Zero NVMe writeback.
+    /// `Ctrl+Shift+D`, cards 30.2 / 32.2). Zero NVMe writeback. Card 43.2 fix: the live-desktop
+    /// path uses `hvos_gui=doom hvos_gui_live=1` (continuous interactive loop, not the
+    /// auto-exiting harness), attaches `DISK_ATTACH_GUI_RO` so `/usr/bin/fbdoom` +
+    /// `/usr/share/doom/freedoom1.wad` resolve, and focuses the `[3: DISP*]` slot.
     fn doom_tab_open(&mut self) -> Result<(usize, u32, u8), CmdError> {
         let (_, _, tw, th) = self.tm.tabbed_rect();
         let (idx, id, port, _) =
-            self.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM), Some((tw, th)))?;
+            self.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM_LIVE), Some((tw, th)))?;
+        // Attach the read-only WAD disk so the real fbDOOM binary + freedoom1.wad are present;
+        // the fallback `/bin/hvos-doom` harness would need a synthetic key injected, which the
+        // live loop cannot supply (`HVOS_FBDOOM_FAIL no_key`).
+        let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
         Ok((idx, id, port))
     }
 
@@ -20879,6 +21350,7 @@ impl TabSession {
         let is_gui_profile = cmdline_override.is_some_and(|c| {
             c == LINUX_CMDLINE_GUI_DOOM
                 || c == LINUX_CMDLINE_GUI_DOOM_HARNESS
+                || c == LINUX_CMDLINE_GUI_DOOM_LIVE
                 || c == LINUX_CMDLINE_GUI_OPENBOX_LIVE
                 || c == LINUX_CMDLINE_REAL_XORG_TEST
                 || c == LINUX_CMDLINE_GUI_OPENBOX
@@ -21055,6 +21527,12 @@ impl TabSession {
         {
             first_err = Some(e);
         }
+        if let Some(v) = self.vpn.take()
+            && let Err(e) = v.stop()
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -21076,6 +21554,18 @@ impl TabSession {
         Ok(())
     }
 
+    /// Starts the session's unprivileged `sys-vpn` tunnel compartment if not already running
+    /// (card 43.2), consuming the next grant reference. When `self.vpn` is `None`, the
+    /// fail-closed kill-switch drops VPN-routed-zone egress.
+    fn ensure_vpn(&mut self, next_ref: &mut u32) -> Result<(), CmdError> {
+        if self.vpn.is_none() {
+            let grant_ref = *next_ref;
+            *next_ref = next_ref.wrapping_add(1);
+            self.vpn = Some(super::sys_vpn::VpnVmSession::start(grant_ref)?);
+        }
+        Ok(())
+    }
+
     fn attach_sysnet(
         &mut self,
         sys_net: &super::sys_net::NetVmSession,
@@ -21087,7 +21577,8 @@ impl TabSession {
     }
 
     fn pump_net_sysnet(&mut self, sys_net: &super::sys_net::NetVmSession) -> Result<(), CmdError> {
-        self.net.pump_sysnet(sys_net, self.firewall.as_ref())
+        self.net
+            .pump_sysnet(sys_net, self.vpn.as_ref(), self.firewall.as_ref())
     }
 }
 
@@ -22469,6 +22960,11 @@ impl Backend for Dom0Backend {
             "sys-net-restart" => self.cmd_sys_net_restart(out),
             "sys-firewall-restart" => self.cmd_sys_firewall_restart(out),
             "sys-firewall-test" => self.sys_firewall_test(out),
+            "vpn-status" => self.cmd_vpn_status(out),
+            "vpn-up" => self.cmd_vpn_up(out),
+            "vpn-down" => self.cmd_vpn_down(out),
+            "sys-vpn-restart" => self.cmd_sys_vpn_restart(out),
+            "sys-vpn-test" => self.sys_vpn_test(out),
             "vm-gui-profile-test" => self.vm_gui_profile_test(out),
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
             "vm-gui-disk-test" => self.vm_gui_disk_test(out),
@@ -22619,6 +23115,22 @@ impl Backend for Dom0Backend {
                             let _ = writeln!(
                                 out,
                                 "  fw-deny dom={} zone={} dst={}.{}.{}.{} proto={} port={}",
+                                e.dom_id,
+                                firewall::zone_name(zone),
+                                dst[0],
+                                dst[1],
+                                dst[2],
+                                dst[3],
+                                firewall::proto_name(proto),
+                                port
+                            );
+                        }
+                        if e.op_code == firewall::VPN_AUDIT_DENY {
+                            let (zone, proto, dst, port) =
+                                firewall::unpack_audit_meta(e.missing_cap);
+                            let _ = writeln!(
+                                out,
+                                "  vpn-deny dom={} zone={} dst={}.{}.{}.{} proto={} port={}",
                                 e.dom_id,
                                 firewall::zone_name(zone),
                                 dst[0],

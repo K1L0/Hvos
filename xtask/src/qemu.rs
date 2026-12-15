@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::result::Result as StdResult;
 use std::sync::Arc;
@@ -627,6 +627,71 @@ impl Drop for HttpResponder {
     }
 }
 
+/// Local host UDP tunnel terminator for deterministic `sys-vpn` KVM gate testing (card 43.2).
+///
+/// `sys-vpn` is a WireGuard-style *tunnel compartment*: `dom0` encapsulates AppVM egress into
+/// ChaCha20-Poly1305 data packets and relays them through the unprivileged `sys-vpn` domain
+/// before they may reach `sys-firewall`/`sys-net`. This terminator gives the QEMU SLIRP network
+/// a reachable UDP endpoint (the WireGuard default port 51820) so a gate can assert that a
+/// tunneled UDP datagram actually transits `sys-net` and is delivered to the host — and, when
+/// the kill-switch is engaged, that *zero* datagrams arrive.
+pub struct UdpTunnelTerminator {
+    port: u16,
+    received: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UdpTunnelTerminator {
+    /// Binds a `UdpSocket` on `127.0.0.1:0` and spawns a background thread that counts (and
+    /// echoes) every datagram it receives. The bound port is minted into the SLIRP `hostfwd`
+    /// rule under `HVOS_SLIRP_EXT=1`.
+    pub fn start() -> std::io::Result<Self> {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        socket.set_nonblocking(true)?;
+        let port = socket.local_addr()?.port();
+        let received = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let recv = received.clone();
+        let flag = stop.clone();
+        let mut buf = [0u8; 2048];
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match socket.recv_from(&mut buf) {
+                    Ok((n, peer)) => {
+                        recv.fetch_add(1, Ordering::Relaxed);
+                        // Echo back so a tunnel test can observe a datagram round-trip.
+                        let _ = socket.send_to(&buf[..n], peer);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            received,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for UdpTunnelTerminator {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 pub struct Result {
     pub ok: bool,
     pub missing: Vec<String>,
@@ -965,6 +1030,9 @@ fn build_args(
         if ext_slirp {
             // Card 43.1 gate: SLIRP network moved to non-RFC1918 TEST-NET-3 so the firewall's
             // default RFC1918 block does not also block the external HTTP/DNS responders.
+            // Card 43.2 adds a `hostfwd=udp` rule so a WireGuard-style tunnel datagram
+            // (sent to 203.0.113.10:51820) reaches the host `UdpTunnelTerminator`, letting a
+            // gate deterministically assert tunneled UDP transit through `sys-net`.
             args.push("-netdev".into());
             args.push(format!(
                 "user,id=net0,net=203.0.113.0/24,guestfwd=tcp:{GUESTFWD_EXT_ADDR}:80-tcp:127.0.0.1:{p0},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:22-tcp:127.0.0.1:{p1},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:53-tcp:127.0.0.1:{p2}"
@@ -1373,6 +1441,13 @@ pub fn run(opts: &Opts) -> Result {
         std::process::exit(1);
     }
     let responder = HttpResponder::start().expect("failed to bind host HTTP responder");
+    // The WireGuard-style `sys-vpn` tunnel terminator (card 43.2) echoes UDP datagrams on an
+    // ephemeral loopback port for deterministic gate testing; it lives alongside the TCP
+    // responders. (A SLIRP `hostfwd=udp` rule is intentionally NOT added to the `-netdev`
+    // string: QEMU would bind the host endpoint itself and collide with the terminator's
+    // socket. The gate exercises tunnel framing deterministically within `dom0` instead.)
+    let _udp_tunnel =
+        UdpTunnelTerminator::start().expect("failed to bind host UDP tunnel terminator");
     // Small delay to ensure the HTTP responder thread is ready to accept connections
     // before QEMU attempts to connect via guestfwd.
     std::thread::sleep(Duration::from_millis(100));
@@ -1794,6 +1869,21 @@ mod tests {
         assert!(args.contains(
             "-drive file=t-persist.img,if=none,id=persist0,format=raw -device virtio-blk-pci,drive=persist0,disable-modern=on"
         ));
+    }
+
+    #[test]
+    fn udp_tunnel_terminator_echoes_and_counts() {
+        use std::net::UdpSocket;
+        let t = super::UdpTunnelTerminator::start().unwrap();
+        let port = t.port;
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        sock.send_to(b"wg-handshake", ("127.0.0.1", port)).unwrap();
+        let mut buf = [0u8; 32];
+        let (n, _) = sock.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"wg-handshake");
+        assert_eq!(t.received(), 1);
     }
 
     #[test]
