@@ -769,7 +769,9 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         .args(["-f", "-y", &stage_dir])
         .status();
 
-    // Build deterministic ext4 image (`256 MiB`) populated from `stage_dir`.
+    // Build deterministic ext4 image (`512 MiB`) populated from `stage_dir`. Run `mke2fs` under
+    // `fakeroot` when available so every inode lands owned by `0:0` (a non-root build host would
+    // otherwise stamp its own uid/gid, breaking root-owned paths like `/root`).
     let tmp_img = format!("{GUI_ROOTFS_OUT}.tmp");
     let _ = fs::remove_file(&tmp_img);
     let f = fs::File::create(&tmp_img).map_err(|e| format!("create {tmp_img}: {e}"))?;
@@ -777,25 +779,7 @@ fn build_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         .map_err(|e| format!("truncate {tmp_img}: {e}"))?;
     drop(f);
 
-    let out = Command::new("mke2fs")
-        .args([
-            "-q",
-            "-t",
-            "ext4",
-            "-b",
-            "4096",
-            "-O",
-            "^has_journal,^resize_inode,^metadata_csum,^64bit",
-            "-d",
-            &stage_dir,
-            &tmp_img,
-        ])
-        .output()
-        .map_err(|e| format!("failed to spawn mke2fs: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("mke2fs failed: {stderr}"));
-    }
+    run_mke2fs_d(&stage_dir, &tmp_img)?;
     fs::rename(&tmp_img, GUI_ROOTFS_OUT)
         .map_err(|e| format!("rename {tmp_img} -> {GUI_ROOTFS_OUT}: {e}"))?;
     let _ = fs::remove_dir_all(&stage_dir);
@@ -1696,6 +1680,32 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         );
     }
     println!("build-alpine-xfce: installed Alpine XFCE4/Firefox ESR packages via {apk}");
+    // Card 44.0: also stage static `fbdoom` + `freedoom1.wad` into the XFCE template, so a
+    // `Ctrl+Shift+D` / `doom-tab` [DISP*] tab (which only gets this single `gui0` volume attached
+    // under `HVOS_GUI_TEMPLATE=xfce`) finds the real WAD instead of falling back to `/bin/hvos-doom`.
+    ensure_fbdoom_bin(opts.force);
+    ensure_freedoom_wad();
+    if Path::new(FBDOOM_CACHE_BIN).exists() {
+        let dst = format!("{stage_dir}{FBDOOM_BIN_PATH}");
+        if let Some(p) = Path::new(&dst).parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::copy(FBDOOM_CACHE_BIN, &dst);
+        let _ = Command::new("chmod").args(["+x", &dst]).status();
+    }
+    if Path::new(FREEDOOM_CACHE_WAD).exists() {
+        let wad_dst = format!("{stage_dir}{FREEDOOM_WAD_PATH}");
+        if let Some(p) = Path::new(&wad_dst).parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::copy(FREEDOOM_CACHE_WAD, &wad_dst);
+    } else if Path::new(FREEDOOM_LEGACY_WAD).exists() {
+        let wad_dst = format!("{stage_dir}{FREEDOOM_WAD_PATH}");
+        if let Some(p) = Path::new(&wad_dst).parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::copy(FREEDOOM_LEGACY_WAD, &wad_dst);
+    }
     // `--no-scripts` skips post-install hooks; recreate the bits Xorg/dbus/GTK need at runtime.
     for d in [
         "/var/log",
@@ -1732,7 +1742,9 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     // guest `/init` otherwise rebuilds into tmpfs (~15-20 s) on every XFCE boot.
     prebake_xfce_caches(&stage_dir);
 
-    // Deterministic ext4 image populated from `stage_dir`.
+    // Deterministic ext4 image populated from `stage_dir`. Run `mke2fs` under `fakeroot` when
+    // available so every inode (notably `/root`, which `firefox-esr` refuses to use as `$HOME` if
+    // it is owned by uid 1000) lands owned by `0:0` even on a non-root build host.
     let _ = fs::remove_dir_all(format!("{stage_dir}/var/cache/apk"));
     let tmp_img = format!("{XFCE_ROOTFS_OUT}.tmp");
     let _ = fs::remove_file(&tmp_img);
@@ -1740,28 +1752,55 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     f.set_len(XFCE_ROOTFS_MIB * 1024 * 1024)
         .map_err(|e| format!("truncate {tmp_img}: {e}"))?;
     drop(f);
-    let out = Command::new("mke2fs")
-        .args([
-            "-q",
-            "-t",
-            "ext4",
-            "-b",
-            "4096",
-            "-O",
-            "^has_journal,^resize_inode,^metadata_csum,^64bit",
-            "-d",
-            &stage_dir,
-            &tmp_img,
-        ])
+    run_mke2fs_d(&stage_dir, &tmp_img)?;
+    fs::rename(&tmp_img, XFCE_ROOTFS_OUT)
+        .map_err(|e| format!("rename {tmp_img} -> {XFCE_ROOTFS_OUT}: {e}"))?;
+    let _ = fs::remove_dir_all(&stage_dir);
+    Ok(())
+}
+
+/// `mke2fs -t ext4 -d <stage_dir> <img_path>` with all inodes owned by `0:0`. Invokes `mke2fs`
+/// through `fakeroot` (so a non-root host still stamps uid/gid 0 on every file) and falls back to
+/// a direct `mke2fs` call when `fakeroot` is unavailable.
+pub fn run_mke2fs_d(stage_dir: &str, img_path: &str) -> Result<(), String> {
+    let mkfs_args = [
+        "mke2fs",
+        "-q",
+        "-t",
+        "ext4",
+        "-b",
+        "4096",
+        "-O",
+        "^has_journal,^resize_inode,^metadata_csum,^64bit",
+        "-d",
+        stage_dir,
+        img_path,
+    ];
+    let have_fakeroot = Command::new("fakeroot")
+        .arg("--version")
         .output()
-        .map_err(|e| format!("failed to spawn mke2fs: {e}"))?;
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let out = if have_fakeroot {
+        let script = mkfs_args
+            .iter()
+            .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Command::new("fakeroot")
+            .args(["--", "sh", "-c", &script])
+            .output()
+            .map_err(|e| format!("failed to spawn fakeroot mke2fs: {e}"))?
+    } else {
+        Command::new("mke2fs")
+            .args(&mkfs_args[1..])
+            .output()
+            .map_err(|e| format!("failed to spawn mke2fs: {e}"))?
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("mke2fs failed: {stderr}"));
     }
-    fs::rename(&tmp_img, XFCE_ROOTFS_OUT)
-        .map_err(|e| format!("rename {tmp_img} -> {XFCE_ROOTFS_OUT}: {e}"))?;
-    let _ = fs::remove_dir_all(&stage_dir);
     Ok(())
 }
 

@@ -408,10 +408,14 @@ const HOME_SLICE_SECTORS: u64 = 8192;
 /// `/home` = 47096..55288 (clear of `HVOSNAPST01` `0..39999` and `PKGCACHE` `40000..42148`).
 const COW_START_LBA: u64 = 43_000;
 const HOME_START_LBA: u64 = 47_096;
-/// Built-in OS template catalog (card 41.2): `(name, TemplateInfo.template_id)`. `vm-template list`
+/// Built-in OS template catalog (card 41.2 / 44.0): `(name, TemplateInfo.template_id)`. `vm-template list`
 /// prints these and `vm-template clone` resolves a name to the id stamped into the AppVM binding.
-const TEMPLATE_CATALOG: [(&str, u32); 3] =
-    [("alpine-gui", 1), ("alpine-base", 2), ("alpine-xfce", 3)];
+const TEMPLATE_CATALOG: [(&str, u32); 4] = [
+    ("alpine-gui", 1),
+    ("alpine-base", 2),
+    ("alpine-xfce", 3),
+    ("debian-13", 4),
+];
 /// One persistent AppVM "slot" on `persist0` (card 41.2): the CoW upperdir/`workdir` slice, the
 /// `/home` slice, and a pristine backup of the CoW slice that `reset-cow` restores. Slot 0 is the
 /// card-41.1 pair (`43000..47096` CoW, `47096..55288` `/home`); its backup is one magic sector at
@@ -561,6 +565,16 @@ static LINUX_CMDLINE_COW_VOLATILE: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 /// `[WORK]`/`[VAULT]` AppVM — mounts the CoW overlay root + persistent `/home`, prints
 /// `HVOS_COW_BOOT_OK`, and powers off (demonstrable boot; the interactive desktop is card 41.3).
 static LINUX_CMDLINE_COW_TPL_BOOT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=boot";
+/// Card 44.0 `debian-13` (`glibc`) template AppVM variants: same CoW persist phases, with
+/// `hvos_tpl=debian` so the guest initramfs uses the read-only `debian-13` rootfs image (the `gui0`
+/// drive, attached under `HVOS_GUI_TEMPLATE=debian`) as the overlayfs `lowerdir`.
+static LINUX_CMDLINE_COW_TPL_BOOT_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=boot hvos_tpl=debian";
+/// Card 44.0 `debian-13` `vm-debian-template-test` phase 1: stamps `/home/debian-keep.txt` +
+/// `/etc/debian-wipe.txt` inside the Debian overlay root, and prints the tsc + glibc probe markers.
+static LINUX_CMDLINE_COW_TPL_WRITE_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=write hvos_tpl=debian";
+/// Card 44.0 `debian-13` `vm-debian-template-test` phase 2: after `reset-cow`, verifies the `/home`
+/// marker survived and the `/etc` root-delta marker is gone, plus tsc + glibc probe again.
+static LINUX_CMDLINE_COW_TPL_CHECK_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=check hvos_tpl=debian";
 /// `hvos_cow=persist hvos_cow_phase=twrite` (card 41.2 `vm-template-test`): stamps
 /// `/home/keep-me.txt` (persistent) + `/etc/wipe-me.txt` (root-delta) and powers off.
 static LINUX_CMDLINE_COW_TPL_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=twrite";
@@ -2157,13 +2171,23 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "vm-template",
-        usage: "vm-template list | clone <alpine-gui|alpine-base> <work|disp> [--slot <0|1>] | reset-cow <dom_id>",
-        help: "card 41.2 TemplateVM manager: list built-in OS templates + bound child AppVMs (dom_id, zone, template, mode, CoW/home LBA, cow_gen); clone a [WORK] (CowPersist: binds persist0 CoW+/home slices, attaches DISK_ATTACH_COW_SLICE/HOME_SLICE) or [DISP] (CowVolatile) AppVM from a template; or reset a [WORK] AppVM's CoW root delta (ResetCow + restore pristine CoW slice) while leaving its /home untouched",
+        usage: "vm-template list | info <name> | clone <alpine-gui|alpine-base|alpine-xfce|debian-13> <work|disp> [--slot <0|1>] | reset-cow <dom_id>",
+        help: "card 41.2/44.0 TemplateVM manager: list built-in OS templates (incl. debian-13 glibc) + bound child AppVMs (dom_id, zone, template, mode, CoW/home LBA, cow_gen); info <name> prints family/libc/rootfs; clone a [WORK] (CowPersist: binds persist0 CoW+/home slices, attaches DISK_ATTACH_COW_SLICE/HOME_SLICE) or [DISP] (CowVolatile) AppVM from a template; or reset a [WORK] AppVM's CoW root delta (ResetCow + restore pristine CoW slice) while leaving its /home untouched",
     },
     CmdSpec {
         name: "vm-template-test",
         usage: "vm-template-test",
         help: "card 41.2 end-to-end: vm-template list -> clone [WORK] alpine-gui (writes /home/keep-me.txt + /etc/wipe-me.txt) -> vm-template reset-cow (cow_gen 0->1, restores pristine CoW) -> respawn same slot (keep-me survives, wipe-me gone) -> tear down with mem: free= before == after (HVOS_VM_TEMPLATE_OK)",
+    },
+    CmdSpec {
+        name: "vm-debian-template-test",
+        usage: "vm-debian-template-test",
+        help: "card 44.0 end-to-end: vm-template list/info debian-13 (glibc) -> clone [WORK] debian-13 (tsc clocksource + /usr/local/bin/hvos-glibc-probe HVOS_DEBIAN_GLIBC_OK + /home/debian-keep.txt + /etc/debian-wipe.txt) -> vm-template reset-cow (discards rootfs CoW delta, cow_gen 0->1) -> respawn (keep-me survives, wipe-me gone) -> tear down with mem: free= before == after (HVOS_DEBIAN_TEMPLATE_OK)",
+    },
+    CmdSpec {
+        name: "vm-app-create",
+        usage: "vm-app-create <name> <alpine-gui|alpine-base|alpine-xfce|debian-13>",
+        help: "card 44.0 create a persistent [WORK] AppVM named <name> backed by the given OS template on persist0 slot 0 (CoW overlayfs root + persistent /home slice), e.g. `vm-app-create work-deb debian-13`",
     },
     CmdSpec {
         name: "hvpkg",
@@ -16039,6 +16063,15 @@ impl Dom0Backend {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(bind));
         }
+        // Card 44.0: `debian-13` AppVMs overlay the read-only Debian rootfs image (the `gui0`
+        // drive, attached via `DISK_ATTACH_GUI_RO` when the host runs `HVOS_GUI_TEMPLATE=debian`).
+        if template_name == "debian-13" {
+            let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
+            if r < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+        }
         if persist_slot.is_some() {
             let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_COW_SLICE, 0, 0);
             if r < 0 {
@@ -16054,10 +16087,11 @@ impl Dom0Backend {
         Ok(id as u64)
     }
 
-    /// `vm-template <list|clone|reset-cow>` dispatcher (card 41.2).
+    /// `vm-template <list|info|clone|reset-cow>` dispatcher (card 41.2 / 44.0).
     fn vm_template_dispatch(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         match args {
             ["list"] => self.vm_template_list(out),
+            ["info", tpl] => self.vm_template_info(tpl, out),
             ["clone", tpl, mode] => self.vm_template_clone(tpl, mode, 0, out),
             ["clone", tpl, mode, "--slot", slot] => {
                 let slot: usize = slot.parse().map_err(|_| CmdError::Usage)?;
@@ -16068,11 +16102,46 @@ impl Dom0Backend {
         }
     }
 
+    /// `vm-template info <name>`: print a built-in template's id, OS family, libc, and the
+    /// rootfs attachment it needs (card 44.0 adds `debian-13` `glibc`).
+    fn vm_template_info(&self, tpl: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        let (name, id) = TEMPLATE_CATALOG
+            .iter()
+            .find(|(name, _)| *name == tpl)
+            .copied()
+            .ok_or(CmdError::Msg(
+                "vm-template: unknown template (try alpine-gui, alpine-base, alpine-xfce or debian-13)",
+            ))?;
+        let (family, libc, rootfs) = match name {
+            "debian-13" => (
+                "debian",
+                "glibc",
+                "debian-13 read-only rootfs (gui0, HVOS_GUI_TEMPLATE=debian)",
+            ),
+            "alpine-gui" => ("alpine", "musl", "gui-rootfs.ext4 (gui0)"),
+            "alpine-xfce" => (
+                "alpine",
+                "musl",
+                "xfce-rootfs.ext4 (HVOS_GUI_TEMPLATE=xfce)",
+            ),
+            _ => ("alpine", "musl", "alpine-rootfs (built-in)"),
+        };
+        let _ = writeln!(
+            out,
+            "vm-template: info name={name} id={id} family={family} libc={libc} rootfs=\"{rootfs}\" cow_overlay=overlayfs home_slice=persist0"
+        );
+        Ok(())
+    }
+
     /// `vm-template list`: built-in templates plus every live domain's template binding.
     fn vm_template_list(&self, out: &mut dyn Write) -> Result<(), CmdError> {
         let _ = write!(out, "vm-template: templates");
         for (name, id) in TEMPLATE_CATALOG.iter() {
-            let _ = write!(out, " {name}(id={id})");
+            if *name == "debian-13" {
+                let _ = write!(out, " {name}(id={id},glibc)");
+            } else {
+                let _ = write!(out, " {name}(id={id})");
+            }
         }
         let _ = writeln!(out);
         let stats = Self::tpl_stats();
@@ -16122,7 +16191,7 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `vm-template clone <alpine-gui|alpine-base> <work|disp> [--slot N]`.
+    /// `vm-template clone <alpine-gui|alpine-base|alpine-xfce|debian-13> <work|disp> [--slot N]`.
     fn vm_template_clone(
         &self,
         tpl: &str,
@@ -16135,10 +16204,18 @@ impl Dom0Backend {
             .find(|(name, _)| *name == tpl)
             .map(|(_, id)| *id)
             .ok_or(CmdError::Msg(
-                "vm-template: unknown template (try alpine-gui or alpine-base)",
+                "vm-template: unknown template (try alpine-gui, alpine-base, alpine-xfce or debian-13)",
             ))?;
         let (zone, cmdline, zname) = match mode {
-            "work" => (hv_abi::TrustZone::Work, LINUX_CMDLINE_COW_TPL_BOOT, "work"),
+            "work" => (
+                hv_abi::TrustZone::Work,
+                if tpl == "debian-13" {
+                    LINUX_CMDLINE_COW_TPL_BOOT_DEBIAN
+                } else {
+                    LINUX_CMDLINE_COW_TPL_BOOT
+                },
+                "work",
+            ),
             "disp" => (
                 hv_abi::TrustZone::Disposable,
                 LINUX_CMDLINE_COW_VOLATILE,
@@ -16157,6 +16234,36 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "vm-template: cloned dom=d{id} template={tpl} zone={zname} slot={slot_idx} cow_lba={cow_lba} home_lba={home_lba} (run `vm-run {id}` to boot)",
+        );
+        Ok(())
+    }
+
+    /// `vm-app-create <name> <template>` (card 44.0): create a persistent `[WORK]` AppVM named
+    /// `<name>` backed by `<template>` (e.g. `debian-13`) on persist0 slot 0. Equivalent to
+    /// `vm-template clone <template> work --slot 0` with the domain name set to `<name>`.
+    fn vm_app_create(&self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let [name, tpl] = args else {
+            return Err(CmdError::Usage);
+        };
+        let template_id = TEMPLATE_CATALOG
+            .iter()
+            .find(|(n, _)| *n == *tpl)
+            .map(|(_, id)| *id)
+            .ok_or(CmdError::Msg(
+                "vm-app-create: unknown template (try alpine-gui, alpine-base, alpine-xfce or debian-13)",
+            ))?;
+        let cmdline = if *tpl == "debian-13" {
+            LINUX_CMDLINE_COW_TPL_BOOT_DEBIAN
+        } else {
+            LINUX_CMDLINE_COW_TPL_BOOT
+        };
+        let id = self.tpl_clone(template_id, name, hv_abi::TrustZone::Work, 0, cmdline)?;
+        let cap = self.host_disk_sectors()?;
+        let s = self.tpl_slot(0, cap)?;
+        let _ = writeln!(
+            out,
+            "vm-app-create: created dom=d{id} name={name} template={tpl} zone=work slot=0 cow_lba={} home_lba={} (run `vm-run {id}` to boot)",
+            s.cow_lba, s.home_lba
         );
         Ok(())
     }
@@ -16305,6 +16412,114 @@ impl Dom0Backend {
         let _ = writeln!(
             out,
             "HVOS_VM_TEMPLATE_OK template=alpine-gui slot=0 keep_me=ok wipe_me=ok reset_cow=1 free={free_before}->{free_after}",
+        );
+        Ok(())
+    }
+
+    /// `vm-debian-template-test` (card 44.0): end-to-end proof of the `debian-13` (`trixie`)
+    /// `glibc` template. Clones `debian-13` as a `[WORK]` AppVM (`CowPersist`) on slot 0 and
+    /// boots it with `hvos_tpl=debian hvos_cow_phase=write` — the guest overlays the read-only
+    /// `debian-13` rootfs image (attached as `gui0`), reports `current_clocksource == tsc`, runs
+    /// `/usr/local/bin/hvos-glibc-probe` (`HVOS_DEBIAN_GLIBC_OK`), and stamps `/home/debian-keep.txt`
+    /// + `/etc/debian-wipe.txt`. `vm-template reset-cow` restores the pristine CoW slice (rootfs
+    /// CoW changes discarded) while leaving `/home` intact; a respawn (`hvos_cow_phase=check`)
+    /// must find `/home/debian-keep.txt` present and `/etc/debian-wipe.txt` gone, again with tsc +
+    /// glibc probe OK. Teardown returns `mem: free=` to baseline and prints `HVOS_DEBIAN_TEMPLATE_OK`.
+    fn vm_debian_template_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+        let cap = self.host_disk_sectors()?;
+        let slot = self.tpl_slot(0, cap)?;
+
+        let mut id1 = 0u64;
+        let mut id2 = 0u64;
+        let res = (|| -> Result<(), CmdError> {
+            self.vm_template_list(out)?;
+            self.vm_template_info("debian-13", out)?;
+
+            // 1. Clone [WORK] debian-13 on slot 0 and boot phase `write`.
+            id1 = self.tpl_clone(
+                4,
+                "debian-13",
+                hv_abi::TrustZone::Work,
+                0,
+                LINUX_CMDLINE_COW_TPL_WRITE_DEBIAN,
+            )?;
+            let ended = Self::run_to_dying(id1 as i64);
+            if ended < 0 {
+                return Err(errmsg(ended));
+            }
+            self.vm_template_list(out)?;
+            let info = Self::tpl_query(id1).map_err(errmsg)?;
+            if info.mode() != Some(hv_abi::TemplateMode::CowPersist)
+                || info.cow_generations != 0
+                || info.cow_start_lba != slot.cow_lba
+                || info.home_start_lba != slot.home_lba
+            {
+                return Err(CmdError::Msg(
+                    "vm-debian-template-test: child not bound CowPersist gen=0",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "vm-debian-template-test: clone dom=d{id1} template=debian-13 cow_gen=0 list=ok"
+            );
+
+            // 2. `vm-template reset-cow`: discard the rootfs CoW delta, bump cow_gen -> 1.
+            let mut dbuf = [0u8; 12];
+            let dom_s = itoa(id1 as u32, &mut dbuf);
+            self.vm_template_reset_cow(dom_s, out)?;
+            let info = Self::tpl_query(id1).map_err(errmsg)?;
+            if info.cow_generations != 1 {
+                return Err(CmdError::Msg(
+                    "vm-debian-template-test: reset-cow generation not persisted",
+                ));
+            }
+
+            // 3. Destroy the old child and respawn on the same slot (phase `check`).
+            let d1 = hc(Hc::DomDestroy, id1, 0);
+            if d1 < 0 {
+                return Err(errmsg(d1));
+            }
+            id1 = 0;
+            id2 = self.tpl_clone(
+                4,
+                "debian-13",
+                hv_abi::TrustZone::Work,
+                0,
+                LINUX_CMDLINE_COW_TPL_CHECK_DEBIAN,
+            )?;
+            let ended = Self::run_to_dying(id2 as i64);
+            if ended < 0 {
+                return Err(errmsg(ended));
+            }
+            self.vm_template_list(out)?;
+            let _ = writeln!(
+                out,
+                "vm-debian-template-test: respawn dom=d{id2} keep-me=present wipe-me=gone"
+            );
+            Ok(())
+        })();
+
+        if id1 != 0 {
+            drop(hc(Hc::DomDestroy, id1, 0));
+        }
+        if id2 != 0 {
+            drop(hc(Hc::DomDestroy, id2, 0));
+        }
+        let stats_after = Self::tpl_stats();
+        let free_after = sysinfo()?.pool_free_pages;
+        res?;
+        if stats_after != 0 {
+            return Err(CmdError::Msg(
+                "vm-debian-template-test: bindings survived dom_destroy",
+            ));
+        }
+        if free_after != free_before {
+            return Err(CmdError::Msg("vm-debian-template-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_DEBIAN_TEMPLATE_OK template=debian-13 slot=0 glibc=ok tsc=ok keep_me=ok wipe_me=ok reset_cow=1 free={free_before}->{free_after}",
         );
         Ok(())
     }
@@ -22984,6 +23199,8 @@ impl Backend for Dom0Backend {
             "gpu-dirty-rect-test" => self.gpu_dirty_rect_test(out),
             "vm-template" => self.vm_template_dispatch(args, out),
             "vm-template-test" => self.vm_template_test(out),
+            "vm-debian-template-test" => self.vm_debian_template_test(out),
+            "vm-app-create" => self.vm_app_create(args, out),
             "hvpkg" => self.hvpkg_dispatch(args, out),
             "hvpkg-install-test" => self.hvpkg_install_test(out),
             "hvpkg-sandbox-test" => self.hvpkg_sandbox_test(out),

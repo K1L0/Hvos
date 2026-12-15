@@ -538,3 +538,60 @@
   from the blocked WORK guest, so the gate counts `HVOS_FW_WORK_HTTP_OK` (must be exactly 2: one
   from `sys-firewall-test`, one from `sys-vpn-test` phase 1) instead of forbidding guest-fail
   markers.
+
+## Batch 44 (card 44.0): `debian-13` (`trixie`, `glibc`) template
+- 44.0 image build (`xtask/src/debian_trixie.rs`): `cargo xtask build-debian-trixie [--force]`
+  resolves the Debian 13 (`trixie`, `amd64`) `Packages.gz` dependency closure for `bash`,
+  `ca-certificates`, `curl`, `iproute2`, `wireguard-tools` + the minimal `glibc` userland
+  (`libc6`, `util-linux`, `mount` — trixie splits `mount`/`umount` out of `util-linux`, etc.),
+  downloads the `.deb`s into `target/debian-trixie/cache/`, extracts them with `dpkg-deb -x`
+  (unprivileged, no debootstrap/mmdebstrap host dependency), and packs the stage into a 384 MiB
+  ext4 `target/debian-trixie/trixie-rootfs.ext4` via `mke2fs -d` under `fakeroot` so every inode
+  is `0:0`-owned. A content stamp (`target/debian-trixie/stamp`, FNV-1a over the guest `/sbin/init`
+  + helper sources + package lists) invalidates the cached image automatically if the builder
+  changes; `--force` always rebuilds. Staged extras: `/etc/hvos-debian-release`,
+  `/sbin/init` (`DEBIAN_INIT`, lightweight guest hook for `hvos_cow=persist hvos_tpl=debian
+  hvos_cow_phase=write|check`), a dynamically-linked `/usr/local/bin/hvos-glibc-probe` (host gcc,
+  `NEEDED libc.so.6` + `/lib64/ld-linux-x86-64.so.2` resolved from the Debian rootfs; prints
+  `HVOS_DEBIAN_GLIBC_OK version=2.41`), a freestanding static `/usr/local/bin/hvOS-poweroff`
+  (`sys_reboot` `LINUX_REBOOT_CMD_POWER_OFF` — the minimal trixie rootfs ships no `sysvinit`
+  `poweroff`), and `/etc/ssl/certs/ca-certificates.crt` built from the extracted Mozilla bundle.
+- 44.0 transport (no new kernel/ABI hypercalls, no `Cargo.toml` change): the Debian rootfs is
+  ~140 MiB of files, far above the 12 MiB `MAX_LINUX_DISK` dom0 embed head limit, so it is
+  attached read-only as the `gui0` drive (`HVOS_GUI_TEMPLATE=debian` in `xtask/src/qemu.rs`
+  selects `target/debian-trixie/trixie-rootfs.ext4` in `gui_rootfs_image()`), not embedded in
+  dom0. The guest initramfs `REAL_INIT` cow arm now parses `hvos_tpl=`; for `hvos_tpl=debian` it
+  scans `/dev/vd*` for the volume carrying `/etc/hvos-debian-release` + `/sbin/init` and uses it
+  as the `overlayfs` `lowerdir` (instead of `/dev/vda`, the Alpine head), with the same
+  `persist0` CoW upperdir (2 MiB) and persistent `/home` slice (4 MiB) as the Alpine templates.
+  `dom0` `tpl_clone` attaches `DISK_ATTACH_GUI_RO` for the `debian-13` template, and the
+  `debian-13` cmdlines add `hvos_tpl=debian` (`LINUX_CMDLINE_COW_TPL_{BOOT,WRITE,CHECK}_DEBIAN`).
+- 44.0 dom0 CLI (`crates/dom0-rt/src/shell.rs`): `TEMPLATE_CATALOG` gains `("debian-13", 4)`;
+  `vm-template list` prints `debian-13(id=4,glibc)`, new `vm-template info <name>` prints
+  `family`/`libc`/`rootfs`/slice layout, `vm-template clone debian-13 work` boots the Debian
+  overlay, and new `vm-app-create <name> <template>` creates a named persistent `[WORK]` AppVM on
+  slot 0. `vm-debian-template-test` drives clone (tsc + glibc probe + `/home/debian-keep.txt` +
+  `/etc/debian-wipe.txt`) -> `vm-template reset-cow` (root CoW delta reset, `/home` kept) ->
+  respawn (`keep-me=present wipe-me=gone`) -> `HVOS_DEBIAN_TEMPLATE_OK`.
+- 44.0 deferred live-desktop fixes: (a) `alpine-xfce` `/root` was uid `1000` because the image was
+  packed with `mke2fs -d` on a non-root host — `alpine_gui.rs` now runs `mke2fs` under `fakeroot`
+  (`run_mke2fs_d`, also used by `build-alpine-gui` and the Debian image), the guest
+  `hvos_gui=xfce` init does `chown -R 0:0 /root` before `startxfce4`, and `xfce-rootfs.ext4` was
+  rebuilt `0:0`-owned (fixes `firefox-esr`: "Running Firefox as root in a regular user's session
+  is not supported"); (b) `Ctrl+Shift+D` (`hvos_gui=doom`) rendered the red/grey `/bin/hvos-doom`
+  fallback under `HVOS_GUI_TEMPLATE=xfce` because `xfce-rootfs.ext4` had no `/usr/bin/fbdoom` +
+  `freedoom1.wad`; `build_xfce_rootfs` now also stages both, and the guest `gui_dev` probe keys
+  `hvos_gui=doom` on `/usr/bin/fbdoom` + `/usr/share/doom/freedoom1.wad` instead of
+  `/usr/bin/openbox`. `build_term_rootfs` (`xtask/src/iso.rs`) no longer packs `bin/hvos-send` /
+  `bin/hvos-recv` (the Alpine rootfs already carries them at `/usr/local/bin/`), so the
+  deterministic `term-rootfs.img`/`term-rootfs.head` fits the 4 MiB head check again and
+  `cargo xtask build-linux-guest` succeeds; `dom0-rt` `.rodata` stays below `0x1A0_0000`
+  (`SNAP_IMG_GPA`).
+- 44.0 gate (`scripts/gate-44.0.sh`): `HVOS_GUI_TEMPLATE=debian` single KVM q35 `-smp 4 -m 1536M`
+  session with `vm-template list`, `vm-template info debian-13`, `vm-debian-template-test`;
+  asserts `debian-13(id=4,glibc)`, `info name=debian-13 id=4 family=debian libc=glibc`,
+  `HVOS_GUEST_CLOCKSOURCE_OK current=tsc`, `HVOS_DEBIAN_GLIBC_OK version=`, `HVOS_DEBIAN_OS_RELEASE_OK`,
+  `HVOS_DEBIAN_PHASE_WRITE_OK`, `HVOS_DEBIAN_PHASE_CHECK_OK`, `HVOS_DEBIAN_TEMPLATE_OK`,
+  `vm-template: reset-cow ... cow_gen=1`, `mem: free=` before == after, zero `kind=7`
+  (`TRACE_FAULT`). `handoff-baseline` is force-moved onto the clean card commit so
+  `guard.sh --clean` passes with the new gate script in `scripts/` (precedent 25.0/38.4).

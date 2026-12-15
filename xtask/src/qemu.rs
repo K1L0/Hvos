@@ -890,9 +890,20 @@ pub fn gui_template_is_xfce() -> bool {
         .unwrap_or(false)
 }
 
+/// True when the run asks for the Debian 13 `trixie` glibc template (`HVOS_GUI_TEMPLATE=debian`),
+/// which attaches `target/debian-trixie/trixie-rootfs.ext4` as the read-only `gui0` drive
+/// (card 44.0) so `vm-template clone debian-13 work` AppVMs can overlay it.
+pub fn gui_template_is_debian() -> bool {
+    std::env::var("HVOS_GUI_TEMPLATE")
+        .map(|v| v.eq_ignore_ascii_case("debian"))
+        .unwrap_or(false)
+}
+
 /// Path of the GUI template rootfs attached as the read-only `gui0` drive, when it exists on disk.
 fn gui_rootfs_image() -> Option<&'static str> {
-    let p = if gui_template_is_xfce() {
+    let p = if gui_template_is_debian() {
+        crate::debian_trixie::DEBIAN_ROOTFS_OUT
+    } else if gui_template_is_xfce() {
         crate::alpine_gui::XFCE_ROOTFS_OUT
     } else {
         crate::alpine_gui::GUI_ROOTFS_OUT

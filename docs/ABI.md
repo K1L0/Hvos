@@ -1002,3 +1002,37 @@ new audit `op_code` and adds a pure tunnel-crypto module plus an unprivileged re
   entries, exactly two kill-switch-free WORK HTTP runs) and the `vpn-up`/`vpn-status`/
   `sys-vpn-restart`/`vpn-down` CLI lifecycle. Asserts `mem: free=` before == after and zero
   `TRACE_FAULT` (`kind=7`).
+
+## Batch 44 (card 44.0): `debian-13` (`trixie`, `glibc`) template
+
+No new hypercall or ABI change. The template is selected from the host side and the existing
+`Hc::DomTemplateOp = 51` `Bind` / `Hc::DomSetDisk` ops are reused.
+
+- `xtask` `build-debian-trixie [--force]` (`xtask/src/debian_trixie.rs`): builds
+  `target/debian-trixie/trixie-rootfs.ext4` (384 MiB ext4, 0:0-owned via `fakeroot mke2fs -d`)
+  from the Debian 13 `trixie` `amd64` `Packages.gz` closure (`bash`, `ca-certificates`, `curl`,
+  `iproute2`, `wireguard-tools`, `libc6`, `util-linux`, `mount`, …), with `/sbin/init`
+  (`hvos_cow_phase=write|check` -> `HVOS_DEBIAN_PHASE_{WRITE,CHECK}_OK`), a dynamically-linked
+  `/usr/local/bin/hvos-glibc-probe` (`HVOS_DEBIAN_GLIBC_OK version=2.41`), a static
+  `/usr/local/bin/hvOS-poweroff`, and `/etc/hvos-debian-release` as the overlay-probe marker.
+- `HVOS_GUI_TEMPLATE=debian` (`xtask/src/qemu.rs` `gui_rootfs_image()`): attaches
+  `target/debian-trixie/trixie-rootfs.ext4` as the read-only `gui0` drive in place of
+  `gui-rootfs.ext4` / `xfce-rootfs.ext4`.
+- Guest initramfs (`xtask/src/iso.rs` `REAL_INIT`, `hvos_cow=persist`): `hvos_tpl=debian` makes it
+  scan `/dev/vd*` for `/etc/hvos-debian-release` + `/sbin/init` and use that volume as the
+  `overlayfs` `lowerdir` (instead of `/dev/vda`), with the existing `persist0` CoW upperdir
+  (`/dev/vdc`, 2 MiB) and persistent `/home` slice (`/dev/vdd`, 4 MiB).
+- `dom0> vm-template list` prints `debian-13(id=4,glibc)` alongside the three Alpine templates;
+  `vm-template info debian-13` prints `family=debian libc=glibc` and its rootfs/slice layout;
+  `vm-template clone debian-13 work` and `vm-app-create <name> debian-13` spawn a `[WORK]`
+  `CowPersist` AppVM (attaching `DISK_ATTACH_GUI_RO` + `DISK_ATTACH_COW_SLICE` +
+  `DISK_ATTACH_HOME_SLICE`) with the `hvos_tpl=debian` cmdline; `vm-debian-template-test` runs the
+  clone → `reset-cow` → respawn cycle (`HVOS_DEBIAN_TEMPLATE_OK`).
+- Deferred live-desktop fixes: `alpine-xfce` `/root` is `0:0`-owned (fakeroot-built image +
+  `chown -R 0:0 /root` at boot) for `firefox-esr`; `hvos_gui=doom` / `Ctrl+Shift+D` finds
+  `/usr/bin/fbdoom` + `/usr/share/doom/freedoom1.wad` (staged in `xfce-rootfs.ext4`; the guest
+  `gui_dev` probe keys `hvos_gui=doom` on them).
+- `scripts/gate-44.0.sh`: single KVM q35 `-smp 4 -m 1536M` session with `HVOS_GUI_TEMPLATE=debian`
+  asserting the `debian-13` listing/info, `current_clocksource == tsc`, `HVOS_DEBIAN_GLIBC_OK`,
+  `/home` persistence with rootfs CoW discard across restart, `mem: free=` before == after, and
+  zero `TRACE_FAULT` (`kind=7`).

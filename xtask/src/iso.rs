@@ -1866,15 +1866,24 @@ mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 gui_dev=""
 # Card 42.2: the `alpine-xfce` template image also carries `/usr/bin/Xorg`, so the volume probe
 # keys on the desktop the cmdline asked for (`xfce4-session` vs `openbox`) to pick the right one.
+# Card 44.0: a `hvos_gui=doom` tab needs a volume carrying `/usr/bin/fbdoom` +
+# `/usr/share/doom/freedoom1.wad`, which may be the fast `gui-rootfs.ext4` even when the host
+# booted the XFCE template into the `gui0` slot.
 gui_marker=/usr/bin/openbox
+gui_extra=
 case " $(cat /proc/cmdline) " in
   *" hvos_gui=xfce "*) gui_marker=/usr/bin/xfce4-session ;;
+  *" hvos_gui=doom "*)
+    gui_marker=/usr/bin/fbdoom
+    gui_extra=/usr/share/doom/freedoom1.wad
+    ;;
 esac
 mkdir -p /mnt/gui 2>/dev/null || true
 for dev in /dev/vd*; do
   [ -b "$dev" ] || continue
   if mount -t ext4 -o ro "$dev" /mnt/gui 2>/dev/null; then
-    if [ -x /mnt/gui/usr/bin/Xorg ] && [ -x "/mnt/gui$gui_marker" ] && [ -d /mnt/gui/usr/lib/xorg/modules ]; then
+    if [ -x /mnt/gui/usr/bin/Xorg ] && [ -x "/mnt/gui$gui_marker" ] && [ -d /mnt/gui/usr/lib/xorg/modules ] \
+        && { [ -z "$gui_extra" ] || [ -s "/mnt/gui$gui_extra" ]; }; then
       gui_dev="$dev"
       break
     fi
@@ -2292,6 +2301,11 @@ case " $(cat /proc/cmdline) " in
     mkdir -p /root/.config /tmp/.X11-unix /run/dbus /var/log /var/lib/dbus /var/cache 2>/dev/null || true
     chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
     cp -a /mnt/gui/etc/hvos/hvos-xfce-skel/. /root/ 2>/dev/null || true
+    # Deferred live-desktop fix (card 44.0): `firefox-esr` refuses to run as root when `$HOME`
+    # (`/root`) is owned by an unprivileged uid ("Running Firefox as root in a regular user's
+    # session is not supported"). Force `/root` to the root account's `0:0` ownership before the
+    # session starts; the template image is also built `0:0`-owned.
+    chown -R 0:0 /root 2>/dev/null || true
     chmod +x /root/Desktop/*.desktop 2>/dev/null || true
     mount --bind /mnt/gui/usr /usr 2>/dev/null || {
       echo "HVOS_REAL_XFCE_FAIL bind=usr"
@@ -3178,7 +3192,8 @@ app=
 bro=0
 hn=0
 cow=
-for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; hvos_net=1) hn=1 ;; hvos_cow=*) cow=${a#hvos_cow=} ;; esac; done
+tpl=
+for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; hvos_net=1) hn=1 ;; hvos_cow=*) cow=${a#hvos_cow=} ;; hvos_tpl=*) tpl=${a#hvos_tpl=} ;; esac; done
 if [ $hn = 1 ]; then
   /bin/net-probe || exec /bin/busybox sleep 3600
   /bin/busybox sync
@@ -3192,7 +3207,34 @@ if [ -n \"$cow\" ]; then
   i=0
   while [ $i -lt 60 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
   mkdir -p /mnt/root-ro
-  /bin/busybox mount -t ext4 -o ro /dev/vda /mnt/root-ro || { echo HVOS_COW_LOWERD_FAIL; exec /bin/busybox sleep 3600; }
+  if [ \"$tpl\" = debian ]; then
+    # Card 44.0: Debian 13 `debian-13` template. Its read-only rootfs image (attached as the
+    # `gui0` drive under `HVOS_GUI_TEMPLATE=debian`) carries `/etc/hvos-debian-release`; scan the
+    # `/dev/vd*` volumes for that marker and use it as the overlayfs `lowerdir` (instead of
+    # `/dev/vda`, which holds the Alpine initramfs-disk head).
+    deb_dev=
+    i=0
+    while [ $i -lt 60 ] && [ -z \"$deb_dev\" ]; do
+      for dev in /dev/vd*; do
+        [ -b \"$dev\" ] || continue
+        if /bin/busybox mount -t ext4 -o ro \"$dev\" /mnt/root-ro 2>/dev/null; then
+          if [ -f /mnt/root-ro/etc/hvos-debian-release ] && [ -x /mnt/root-ro/sbin/init ]; then
+            deb_dev=\"$dev\"
+            break
+          fi
+          /bin/busybox umount /mnt/root-ro 2>/dev/null || true
+        fi
+      done
+      [ -n \"$deb_dev\" ] || { i=$((i+1)); sleep 1; }
+    done
+    if [ -z \"$deb_dev\" ]; then
+      echo HVOS_COW_LOWERD_FAIL tpl=debian
+      exec /bin/busybox sleep 3600
+    fi
+    echo \"HVOS_COW_LOWERD_OK tpl=debian dev=$deb_dev\"
+  else
+    /bin/busybox mount -t ext4 -o ro /dev/vda /mnt/root-ro || { echo HVOS_COW_LOWERD_FAIL; exec /bin/busybox sleep 3600; }
+  fi
   mkdir -p /mnt/cow
   if [ \"$cow\" = persist ]; then
     # Discover the CoW (2048 sectors) and /home (4096 sectors) slices by capacity from
@@ -4491,8 +4533,6 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     let snd_test = format!("{stage}/hvos-snd-test");
     let clip = format!("{stage}/hvos-clip");
     let filexfer = format!("{stage}/hvos-filexfer");
-    let hvos_send = format!("{stage}/hvos-send");
-    let hvos_recv = format!("{stage}/hvos-recv");
     let udhcpc_script = format!("{stage}/udhcpc-default.script");
     fs::write(&fbterm, build_gfx_demo("hvos-fbterm", FBTERM_C)?)
         .map_err(|e| format!("failed to write {fbterm}: {e}"))?;
@@ -4508,10 +4548,6 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     fs::write(&clip, build_hvos_clip()?).map_err(|e| format!("failed to write {clip}: {e}"))?;
     fs::write(&filexfer, build_hvos_filexfer()?)
         .map_err(|e| format!("failed to write {filexfer}: {e}"))?;
-    fs::write(&hvos_send, build_hvos_send()?)
-        .map_err(|e| format!("failed to write {hvos_send}: {e}"))?;
-    fs::write(&hvos_recv, build_hvos_recv()?)
-        .map_err(|e| format!("failed to write {hvos_recv}: {e}"))?;
     fs::write(&udhcpc_script, UDHCPC_SCRIPT)
         .map_err(|e| format!("failed to write {udhcpc_script}: {e}"))?;
     fs::write(&release, TERM_RELEASE).map_err(|e| format!("failed to write {release}: {e}"))?;
@@ -4525,8 +4561,6 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
         (&snd_test, 0o755),
         (&clip, 0o755),
         (&filexfer, 0o755),
-        (&hvos_send, 0o755),
-        (&hvos_recv, 0o755),
         (&udhcpc_script, 0o755),
     ] {
         fs::set_permissions(f, fs::Permissions::from_mode(mode))
@@ -4561,8 +4595,6 @@ fn build_term_rootfs(path: &str, head_path: &str) -> Result<(), String> {
     cmds.push_str(&format!("write {snd_test} bin/hvos-snd-test\n"));
     cmds.push_str(&format!("write {clip} bin/hvos-clip\n"));
     cmds.push_str(&format!("write {filexfer} bin/hvos-filexfer\n"));
-    cmds.push_str(&format!("write {hvos_send} bin/hvos-send\n"));
-    cmds.push_str(&format!("write {hvos_recv} bin/hvos-recv\n"));
     cmds.push_str(&format!(
         "write {udhcpc_script} usr/share/udhcpc/default.script\n"
     ));

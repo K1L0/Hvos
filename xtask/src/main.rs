@@ -1,5 +1,6 @@
 mod alpine_gui;
 mod catalog;
+mod debian_trixie;
 mod iso;
 mod pack_hvpkg;
 mod qemu;
@@ -46,6 +47,10 @@ fn main() {
         }
         Some("build-alpine-xfce") => {
             let code = alpine_gui::run_xfce(&args[1..]);
+            std::process::exit(code);
+        }
+        Some("build-debian-trixie") => {
+            let code = debian_trixie::run(&args[1..]);
             std::process::exit(code);
         }
         Some("iso") => {
