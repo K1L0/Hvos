@@ -252,7 +252,7 @@ fn sys_info(hhdm: u64, dom: &mut Domain) -> HvResult {
         nr_domains: crate::sched::nr_domains().max(1),
         total_pages: total,
         pool_free_pages: free,
-        tsc_khz: 0,
+        tsc_khz: u64::from(crate::cpuid::tsc_khz()),
         vendor,
         _pad: 0,
         brand,
@@ -845,6 +845,9 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             let blitted = crate::fb::with_host_fb(|fb| {
                 d.virtio.gpu.g2d.blit_dirty_or_full(&ram, fb, force_full)
             });
+            if blitted == 0 {
+                return Ok(0);
+            }
             // Record GPU blit for flight recorder (card 36.0).
             crate::trace::record_gpu_blit(
                 d.id as u16,

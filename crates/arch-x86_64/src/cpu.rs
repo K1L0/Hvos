@@ -340,7 +340,7 @@ pub fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// Measure the TSC frequency in kHz against an HPET MMIO counter (~10 ms window).
+/// Measure the TSC frequency in kHz against an HPET MMIO counter (~100 ms window).
 /// Returns `None` if `hpet_phys == 0`, the HPET period is invalid, the counter does not advance,
 /// or the resulting frequency falls outside `[500_000 ..= 10_000_000]` kHz.
 ///
@@ -367,8 +367,9 @@ pub unsafe fn calibrate_tsc_hpet(hhdm: u64, hpet_phys: u64) -> Option<u32> {
         unsafe { core::ptr::write_volatile(cfg_ptr, cfg | 1) };
     }
     let cnt_ptr = (base + 0xF0) as *const u64;
-    // Target ~10 ms = 10^13 femtoseconds.
-    let target_ticks = 10_000_000_000_000u64 / period_fs;
+    // Target ~100 ms = 10^14 femtoseconds. A longer window makes the MMIO exit latency
+    // (tens of microseconds per HPET read under KVM) negligible (<0.05% frequency error).
+    let target_ticks = 100_000_000_000_000u64 / period_fs;
     if target_ticks == 0 {
         return None;
     }
@@ -377,7 +378,7 @@ pub unsafe fn calibrate_tsc_hpet(hhdm: u64, hpet_phys: u64) -> Option<u32> {
     let t0 = rdtsc();
     let mut c1 = c0;
     let mut done = false;
-    for _ in 0..50_000_000u32 {
+    for _ in 0..500_000_000u32 {
         // SAFETY: polling HPET Main Counter Register.
         c1 = unsafe { core::ptr::read_volatile(cnt_ptr) };
         if c1.wrapping_sub(c0) >= target_ticks {

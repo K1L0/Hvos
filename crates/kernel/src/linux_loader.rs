@@ -130,6 +130,15 @@ pub fn load_linux_guest(
 
     // Validate everything before touching the domain.
     let parsed = linux_boot::parse_bzimage(bzimage).map_err(|_| err(Errno::Inval))?;
+    // Card 43.0: every Linux guest gets the calibrated invariant TSC as its clocksource.
+    // `tsc=reliable` keeps it selected across late init and `clocksource=tsc` overrides the
+    // ACPI PM timer fallback, so clock_gettime() stays in vDSO with zero port-I/O exits.
+    let mut cmdline = alloc::vec::Vec::from(cmdline);
+    let has_needle = |buf: &[u8], needle: &[u8]| buf.windows(needle.len()).any(|w| w == needle);
+    if !has_needle(&cmdline, b"clocksource=tsc") {
+        cmdline.extend_from_slice(b" tsc=reliable clocksource=tsc");
+    }
+    let cmdline = cmdline.as_slice();
     if cmdline.len() >= MAX_CMDLINE {
         return Err(err(Errno::Inval));
     }

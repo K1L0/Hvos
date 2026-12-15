@@ -30,6 +30,8 @@ struct CpuRing {
     total_recorded: AtomicU64,
     /// Total events dropped due to buffer full (should be 0 with lock-free design).
     total_dropped: AtomicU64,
+    /// Per-kind event totals since the last clear (kind 0..15) for hot-path profiling.
+    kinds: [AtomicU64; 16],
 }
 
 // SAFETY: each CPU writes only to its own CpuRing slot.
@@ -53,6 +55,7 @@ impl CpuRing {
             head: AtomicU64::new(0),
             total_recorded: AtomicU64::new(0),
             total_dropped: AtomicU64::new(0),
+            kinds: [const { AtomicU64::new(0) }; 16],
         }
     }
 }
@@ -96,6 +99,9 @@ pub fn record(dom_id: u16, vcpu_id: u8, kind: u16, flags: u16, arg0: u32, arg1: 
     }
 
     ring.total_recorded.fetch_add(1, Ordering::Relaxed);
+    if let Some(slot) = ring.kinds.get(kind as usize) {
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Record a VMEXIT event.
@@ -221,6 +227,17 @@ pub fn dump_all(count: usize) -> usize {
             total,
             ring.total_dropped.load(Ordering::Relaxed)
         );
+        let mut kinds = alloc::string::String::new();
+        for (k, slot) in ring.kinds.iter().enumerate() {
+            let n = slot.load(Ordering::Relaxed);
+            if n > 0 {
+                use core::fmt::Write;
+                let _ = write!(kinds, " k{}={}", k, n);
+            }
+        }
+        if !kinds.is_empty() {
+            arch_x86_64::serial_println!("[trace]   kinds:{}", kinds);
+        }
 
         for i in 0..entries {
             let idx = ((start + i as u64) & RING_MASK as u64) as usize;
@@ -247,6 +264,9 @@ pub fn clear_all() {
         ring.head.store(0, Ordering::Relaxed);
         ring.total_recorded.store(0, Ordering::Relaxed);
         ring.total_dropped.store(0, Ordering::Relaxed);
+        for slot in ring.kinds.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
         // Buffer content is left as-is (will be overwritten on next record).
     }
 }

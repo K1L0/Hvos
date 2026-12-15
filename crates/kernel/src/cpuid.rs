@@ -97,13 +97,69 @@ pub const APIC_BUS_KHZ: u32 = 1_000_000;
 const HV_SIG: u32 = u32::from_le_bytes(*b"Hvos");
 const HV_IFACE: u32 = u32::from_le_bytes(*b"HV#1");
 
+/// Best `(EAX denominator, EBX numerator)` for CPUID.15H with a 1 GHz crystal so that
+/// `crystal_khz * EBX / EAX` reproduces `khz` within ~1 kHz while `crystal_khz * EBX` stays
+/// inside a 32-bit unsigned integer (Linux's native_calibrate_tsc arithmetic).
+fn cpuid15_ratio(khz: u32) -> (u32, u32) {
+    use core::sync::atomic::{AtomicU32, AtomicU64};
+    static CACHE_KEY: AtomicU32 = AtomicU32::new(0);
+    static CACHE: AtomicU64 = AtomicU64::new(0);
+    let cached = CACHE.load(Ordering::Relaxed);
+    if cached != 0 && CACHE_KEY.load(Ordering::Relaxed) == khz {
+        return ((cached >> 32) as u32, cached as u32);
+    }
+    const CRYSTAL_KHZ: u64 = 1_000_000;
+    let max_num = (u32::MAX as u64 / CRYSTAL_KHZ) as u32;
+    let mut best_err = u32::MAX;
+    let mut best_eax = 1u32;
+    let mut best_ebx = 1u32;
+    let target = u64::from(khz);
+    for ebx in 1..=max_num {
+        let prod = CRYSTAL_KHZ * u64::from(ebx);
+        let center = ((prod + target / 2) / target.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
+        for eax in [center.saturating_sub(1), center, center.saturating_add(1)] {
+            if eax == 0 {
+                continue;
+            }
+            let val = prod / u64::from(eax);
+            let err = val.abs_diff(target) as u32;
+            if err < best_err {
+                best_err = err;
+                best_eax = eax;
+                best_ebx = ebx;
+                if err == 0 {
+                    break;
+                }
+            }
+        }
+        if best_err == 0 {
+            break;
+        }
+    }
+    CACHE_KEY.store(khz, Ordering::Relaxed);
+    CACHE.store(
+        (u64::from(best_eax) << 32) | u64::from(best_ebx),
+        Ordering::Relaxed,
+    );
+    (best_eax, best_ebx)
+}
+
 /// Compute the CPUID result a guest sees for `(leaf, subleaf)`.
 pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
     match leaf {
         0x0000_0000 => {
             // SAFETY: CPUID is available on every x86-64 CPU and has no side effects.
             let mut r = unsafe { __cpuid(0) };
-            r.eax = r.eax.min(0x0D);
+            // Expose up to leaf 0x16 so guests can read the calibrated TSC frequency via
+            // CPUID.15H/16H (card 43.0); leaves beyond the host max are emulated below.
+            r.eax = 0x16;
+            // Linux's native_calibrate_tsc()/cpu_khz_from_cpuid() only trust CPUID 0x15/0x16
+            // when the guest sees GenuineIntel. Present that vendor string so guests skip the
+            // slow PIT/PM-timer fallback and register the invariant `tsc` clocksource; the
+            // guest CPUID feature leaves still describe the real AMD vCPU.
+            r.ebx = 0x756e_6547; // "Genu"
+            r.edx = 0x4965_6e69; // "ineI"
+            r.ecx = 0x6c65_746e; // "ntel"
             r
         }
         0x0000_0001 => {
@@ -124,8 +180,28 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             }
             r
         }
-        0x0000_000B => CpuidResult {
+        0x0000_000B | 0x0000_0014 => CpuidResult {
             eax: 0,
+            ebx: 0,
+            ecx: 0,
+            edx: 0,
+        },
+        // CPUID.15H reports the core-crystal to TSC ratio. Advertise a 1 GHz crystal (matching
+        // the vLAPIC clock so Linux derives the right lapic_timer_period) and an EAX/EBX ratio
+        // whose 32-bit product in Linux's native_calibrate_tsc() yields the calibrated host TSC
+        // kHz without overflowing (crystal_khz * EBX <= u32::MAX).
+        0x0000_0015 => {
+            let (eax, ebx) = cpuid15_ratio(tsc_khz());
+            CpuidResult {
+                eax,
+                ebx,
+                ecx: 1_000_000_000,
+                edx: 0,
+            }
+        }
+        // CPUID.16H base frequency in MHz (fallback for guests that ignore leaf 0x15).
+        0x0000_0016 => CpuidResult {
+            eax: tsc_khz() / 1000,
             ebx: 0,
             ecx: 0,
             edx: 0,
@@ -197,6 +273,14 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             r.ecx &= !(1 << 22); // no TopoExt: use MADT + Leaf 1 APIC IDs
             r
         }
+        0x8000_0007 => {
+            // SAFETY: as above.
+            let mut r = unsafe { __cpuid(0x8000_0007) };
+            // Invariant TSC (EDX bit 8) is guaranteed by the hypervisor's calibrated host TSC
+            // passthrough (card 43.0), even when the nested host CPUID omits the bit.
+            r.edx |= 1 << 8;
+            r
+        }
         7 => {
             // SAFETY: as above (CPUID is always available on SVM-capable CPUs).
             let mut r = unsafe { __cpuid_count(7, subleaf) };
@@ -248,11 +332,7 @@ pub fn host_init(hhdm: u64, hpet_phys: u64) {
     let inv_tsc = ext_max >= 0x8000_0007 && (unsafe { __cpuid(0x8000_0007) }.edx & (1 << 8)) != 0;
     HOST_INVARIANT_TSC.store(inv_tsc, Ordering::Relaxed);
 
-    let cpuid_khz = if inv_tsc {
-        cpu::tsc_khz_from_cpuid()
-    } else {
-        None
-    };
+    let cpuid_khz = cpu::tsc_khz_from_cpuid();
     let hpet_khz =
         if cpuid_khz.is_none() && hpet_phys != 0 && crate::nvme::map_mmio_2m(hhdm, hpet_phys) {
             // SAFETY: `hpet_phys` is from ACPI HPET table and just mapped uncached via HHDM.

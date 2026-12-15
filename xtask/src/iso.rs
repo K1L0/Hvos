@@ -2348,6 +2348,14 @@ case " $(cat /proc/cmdline) " in
     if [ $stable -eq 0 ]; then
       echo "HVOS_REAL_XFCE_FAIL session-stopped xfce=$xfce panel=$panel wm=$wm desk=$desk"
     fi
+    # Card 43.0: expose the guest's selected clocksource for the TSC stability gate.
+    cs=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)
+    cs_avail=$(cat /sys/devices/system/clocksource/clocksource0/available_clocksource 2>/dev/null)
+    if [ "$cs" = "tsc" ]; then
+      echo "HVOS_GUEST_CLOCKSOURCE_OK current=$cs available=$cs_avail"
+    else
+      echo "HVOS_GUEST_CLOCKSOURCE_FAIL current=${cs:-none} available=${cs_avail:-none}"
+    fi
     if [ $xfce_live -eq 1 ]; then
       wait "$xorg_pid" 2>/dev/null
       exec sleep 3600

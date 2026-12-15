@@ -488,6 +488,58 @@ fn handle_xsetbv(d: &mut Domain) -> Outcome {
     }
 }
 
+/// Wait host-side for the next vLAPIC timer expiry after an idle guest HLT. Returns true when a
+/// virtual interrupt became pending (caller re-enters VMRUN), false when a host timer preempted
+/// the wait (caller yields and the scheduler budget counts it) or no timer is armed.
+fn hlt_wait_for_timer(d: &mut Domain) -> bool {
+    if !d.vlapic.is_enabled()
+        || d.vlapic.timer_ccr == 0
+        || d.vlapic.lvt_timer & vlapic::LVT_MASK_BIT != 0
+    {
+        return false;
+    }
+    let shift = lapic_divide_shift(d.vlapic.timer_dcr);
+    let tsc_khz = crate::cpuid::tsc_khz() as u128;
+    let bus_khz = crate::cpuid::APIC_BUS_KHZ as u128;
+    let bus_ticks = (d.vlapic.timer_ccr as u128) << shift;
+    let cycles = ((bus_ticks * tsc_khz) / bus_khz).min(tsc_khz.saturating_mul(10)) as u64;
+    let cycles = cycles.max(1);
+    // SAFETY: RDTSC is unprivileged and side-effect free.
+    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    let cpu = crate::smp::current_cpu();
+    let mut last_tick = arch_x86_64::lapic::ticks();
+    let mut spins = 0u32;
+    loop {
+        vlapic_sync(d);
+        if d.pending_virq.is_some() || !d.virq_backlog.is_empty() {
+            return true;
+        }
+        // SAFETY: RDTSC is unprivileged and side-effect free.
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        if now.wrapping_sub(start) >= cycles {
+            break;
+        }
+        if spins & 0x3F == 0 {
+            // SAFETY: the host IDT is loaded; a one-instruction interrupt window services a
+            // pending host LAPIC timer (which only records EOI and bumps the tick counter).
+            unsafe {
+                core::arch::asm!("sti", "nop", "cli", options(nomem, nostack));
+            }
+            let t = arch_x86_64::lapic::ticks();
+            if t != last_tick {
+                last_tick = t;
+                cpu.preempted
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+        }
+        spins = spins.wrapping_add(1);
+        core::hint::spin_loop();
+    }
+    vlapic_sync(d);
+    d.pending_virq.is_some()
+}
+
 fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
     loop {
         prepare_virq(hhdm, d);
@@ -589,7 +641,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                         };
                         let rax = d.vcpu.rax();
                         let val = if io.port == linux_boot::acpi::PM_TMR_PORT as u16 {
-                            pm_timer_read() & mask
+                            pm_timer_read_port(io.port, mask)
                         } else {
                             mask
                         };
@@ -720,6 +772,13 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 };
                 if d.pending_virq.is_some() || has_irr {
                     continue; // prepare_virq injects on the next iteration
+                }
+                // Card 43.0: a guest waiting in HLT must not spin VMRUN/VMEXIT(HLT) until
+                // its timer fires. Wait host-side for the next vLAPIC timer deadline while
+                // servicing the host preemption timer (which bounds the slice quantum); a
+                // host tick returns Yield with `preempted` set so the scheduler budget counts.
+                if hlt_wait_for_timer(d) {
+                    continue;
                 }
                 d.halted = true;
                 return Outcome::Yield;
@@ -1003,13 +1062,36 @@ fn fetch_insn(hhdm: u64, d: &Domain, rip: u64) -> Option<[u8; 15]> {
 /// ACPI PM timer frequency in Hz.
 const PM_TMR_HZ: u128 = 3_579_545;
 
-/// Free-running 24-bit ACPI PM timer derived from the host TSC (scaled by the advertised
-/// guest TSC frequency), so a guest calibrating its TSC and LAPIC timer against it stays
-/// self-consistent.
+/// Free-running 24-bit ACPI PM timer derived directly from the host TSC at the calibrated
+/// frequency, so it tracks the guest's RDTSC exactly with zero cumulative drift.
 fn pm_timer_read() -> u64 {
     // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
     let tsc = unsafe { core::arch::x86_64::_rdtsc() } as u128;
     ((tsc * PM_TMR_HZ / (crate::cpuid::tsc_khz() as u128 * 1000)) & 0xFF_FFFF) as u64
+}
+
+/// Read the ACPI PM timer byte lane `port` (`0x608..=0x60B`) masked to `mask`.
+fn pm_timer_read_port(port: u16, mask: u64) -> u64 {
+    let first = linux_boot::acpi::PM_TMR_PORT as u16;
+    let shift = port.saturating_sub(first).min(3) * 8;
+    (pm_timer_read() >> shift) & mask
+}
+
+/// xAPIC timer divide configuration -> log2(divisor) shift count.
+fn lapic_divide_shift(dcr: u32) -> u32 {
+    match ((dcr >> 1) & 4) | (dcr & 3) {
+        7 => 0,
+        n => n + 1,
+    }
+}
+
+/// Convert a host TSC delta into virtual LAPIC timer counts (APIC bus is `APIC_BUS_KHZ`).
+fn tsc_to_apic_delta(tsc_delta: u64) -> u64 {
+    let khz = crate::cpuid::tsc_khz() as u128;
+    if khz == 0 {
+        return tsc_delta;
+    }
+    ((tsc_delta as u128 * crate::cpuid::APIC_BUS_KHZ as u128) / khz) as u64
 }
 
 /// Advance the vLAPIC timer by the TSC time elapsed since the last sync (scaled by the
@@ -1022,11 +1104,8 @@ pub(crate) fn vlapic_sync(d: &mut Domain) {
         return;
     }
     let dcr = d.vlapic.timer_dcr;
-    let shift = match ((dcr >> 1) & 4) | (dcr & 3) {
-        7 => 0,
-        n => n + 1,
-    };
-    let delta = (now.wrapping_sub(last) >> shift).min(u32::MAX as u64) as u32;
+    let shift = lapic_divide_shift(dcr);
+    let delta = (tsc_to_apic_delta(now.wrapping_sub(last)) >> shift).min(u32::MAX as u64) as u32;
     if let Some(vec) = d.vlapic.tick(delta) {
         d.raise_virq(vec);
     }
@@ -1386,11 +1465,8 @@ fn ap_vlapic_sync(ap: &mut crate::domain::ApVcpu) {
         return;
     }
     let dcr = ap.vlapic.timer_dcr;
-    let shift = match ((dcr >> 1) & 4) | (dcr & 3) {
-        7 => 0,
-        n => n + 1,
-    };
-    let delta = (now.wrapping_sub(last) >> shift).min(u32::MAX as u64) as u32;
+    let shift = lapic_divide_shift(dcr);
+    let delta = (tsc_to_apic_delta(now.wrapping_sub(last)) >> shift).min(u32::MAX as u64) as u32;
     if let Some(vec) = ap.vlapic.tick(delta) {
         if ap.pending_virq.is_none() {
             ap.pending_virq = Some(vec);
@@ -1716,7 +1792,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                 } else if (0x600..=0x60F).contains(&io.port) {
                     if io.is_in {
                         let v = if (0x608..=0x60B).contains(&io.port) {
-                            pm_timer_read() & mask
+                            pm_timer_read_port(io.port, mask)
                         } else {
                             mask
                         };

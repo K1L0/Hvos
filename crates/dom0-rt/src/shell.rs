@@ -9150,6 +9150,11 @@ impl Dom0Backend {
         let mut br = HidBridge::new_tabbed(ds.sess.tm);
         let _ = br.sync_tab_focus_and_layout()?;
         let mut n = 0u32;
+        let tsc_khz = sysinfo()
+            .map(|s| s.tsc_khz as u32)
+            .unwrap_or(4_500_000)
+            .max(100_000);
+        let mut tick_start = Self::host_tsc();
         let res = (|| -> Result<(), CmdError> {
             while !br.exit && ds.sess.tm.count() > 0 && ticks.is_none_or(|t| n < t) {
                 br.pump_host()?;
@@ -9160,16 +9165,34 @@ impl Dom0Backend {
                 if !br.launcher_open {
                     // Idle compositor tick: only repaints splashes whose state actually changed.
                     Self::tick_boot_splashes(&ds.sess.tm, &mut splash)?;
-                    // Card 42.1: blit only the focused guest's pending damage rectangle.
+                    // Card 42.1/43.0: blit only the focused guest's pending damage rectangle and
+                    // skip the blit entirely when the guest reports `dirty_w == 0`.
                     Self::tick_dirty_rects(&ds.sess.tm, &mut splash)?;
                 }
-                for slot in 0..super::tabs::MAX_TABS {
-                    if let Some(tab) = ds.sess.tm.tab(slot) {
-                        let id = tab.dom_id as i64;
-                        if !Self::is_dying(id)? {
-                            let r = hc(Hc::DomUnpause, tab.dom_id as u64, 0);
-                            if r < 0 {
-                                return Err(errmsg(r));
+                // Card 43.0: prioritize the focused `[1: GUI]` tab (2 preemption quanta per
+                // tick, executed on spare host APs via `DomSmpRun`), throttling idle unfocused
+                // tabs to one slice every 8 ticks so CPU 0 only runs dom0's compositor work.
+                let active_slot = ds.sess.tm.active_slot();
+                if let Some(slot) = active_slot
+                    && let Some(tab) = ds.sess.tm.tab(slot)
+                {
+                    let id = tab.dom_id as i64;
+                    for _ in 0..2 {
+                        if Self::is_dying(id)? {
+                            break;
+                        }
+                        Self::run_ap_slice(id, tsc_khz, 500)?;
+                    }
+                }
+                if n % 8 == 0 {
+                    for slot in 0..super::tabs::MAX_TABS {
+                        if active_slot == Some(slot) {
+                            continue;
+                        }
+                        if let Some(tab) = ds.sess.tm.tab(slot) {
+                            let id = tab.dom_id as i64;
+                            if !Self::is_dying(id)? {
+                                Self::run_ap_slice(id, tsc_khz, 500)?;
                             }
                         }
                     }
@@ -9182,6 +9205,13 @@ impl Dom0Backend {
                     .map(|t| t.dom_id)
                     .unwrap_or(FOCUS_NONE);
                 let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
+                // Pace the compositor so early HLT yields cannot spin CPU 0 in a tight poll loop.
+                let min_cycles = u64::from(tsc_khz) * 4;
+                let elapsed = Self::host_tsc().wrapping_sub(tick_start);
+                if elapsed < min_cycles {
+                    Self::delay_cycles(min_cycles - elapsed);
+                }
+                tick_start = Self::host_tsc();
                 n += 1;
             }
             Ok(())
@@ -11773,6 +11803,45 @@ impl Dom0Backend {
         }
     }
 
+    /// Host TSC read in dom0 (RDTSC is passthrough, so pacing never causes a VMEXIT).
+    fn host_tsc() -> u64 {
+        // SAFETY: RDTSC is unprivileged and side-effect free in dom0.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
+    /// Busy-wait for `cycles` host TSC ticks without issuing any hypercalls.
+    fn delay_cycles(cycles: u64) {
+        let start = Self::host_tsc();
+        while Self::host_tsc().wrapping_sub(start) < cycles {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Submit one preemption-budgeted slice of `id` to a spare host AP (`Hc::DomSmpRun`) and
+    /// wait for completion, polling with a host TSC delay instead of a tight SchedYield spin.
+    /// Falls back to the synchronous `DomUnpause` path when no AP is available.
+    fn run_ap_slice(id: i64, tsc_khz: u32, poll_us: u64) -> Result<(), CmdError> {
+        let sub = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_SUBMIT_SLICE, id as u64);
+        if sub < 0 {
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            return Ok(());
+        }
+        let poll_cycles = (u64::from(tsc_khz).saturating_mul(poll_us) / 1000).max(1);
+        loop {
+            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, id as u64);
+            if p >= 0 {
+                return Ok(());
+            }
+            if p != hv_abi::Errno::Busy as i64 {
+                return Err(errmsg(p));
+            }
+            Self::delay_cycles(poll_cycles);
+        }
+    }
+
     fn run_desktop_live(
         &mut self,
         ids: &mut [i64; 2],
@@ -11817,8 +11886,13 @@ impl Dom0Backend {
         let mut shown = (br.cursor.x, br.cursor.y);
         show(shown.0, shown.1)?;
         let _ = writeln!(out, "desktop-live: bar drawn for d{} d{}", ids[0], ids[1]);
+        let tsc_khz = sysinfo()
+            .map(|s| s.tsc_khz as u32)
+            .unwrap_or(4_500_000)
+            .max(100_000);
         let mut n = 0u32;
         let mut respawns = 0u32;
+        let mut tick_start = Self::host_tsc();
         while !br.exit && ticks.is_none_or(|t| n < t) {
             for slot in 0..2 {
                 if Self::is_dying(ids[slot])? {
@@ -11846,9 +11920,26 @@ impl Dom0Backend {
                     drawn = None;
                     respawns += 1;
                 }
-                let r = hc(Hc::DomUnpause, ids[slot] as u64, 0);
-                if r < 0 {
-                    return Err(errmsg(r));
+            }
+            // Card 43.0: prioritize the focused pane's vCPU quanta and run them on a spare
+            // host AP via `DomSmpRun` (no CPU 0 serialization). Idle unfocused panes are
+            // throttled to one slice every 8 compositor ticks.
+            let focus_slot = br.focus.unwrap_or(0).min(1);
+            if !br.exit {
+                for _ in 0..2 {
+                    if !Self::is_dying(ids[focus_slot])? {
+                        Self::run_ap_slice(ids[focus_slot], tsc_khz, 500)?;
+                    }
+                }
+                if n % 8 == 0 {
+                    for slot in 0..2 {
+                        if slot == focus_slot {
+                            continue;
+                        }
+                        if !Self::is_dying(ids[slot])? {
+                            Self::run_ap_slice(ids[slot], tsc_khz, 500)?;
+                        }
+                    }
                 }
             }
             // Poll live host input once per slice (the i8042 drains everything pending, so a
@@ -11869,6 +11960,14 @@ impl Dom0Backend {
                 show(at.0, at.1)?;
                 shown = at;
             }
+            // Pace the loop so a guest that yields early on HLT cannot spin CPU 0 in a tight
+            // hypercall poll loop.
+            let min_cycles = u64::from(tsc_khz) * 4;
+            let elapsed = Self::host_tsc().wrapping_sub(tick_start);
+            if elapsed < min_cycles {
+                Self::delay_cycles(min_cycles - elapsed);
+            }
+            tick_start = Self::host_tsc();
             n += 1;
         }
         if respawns > 0 {

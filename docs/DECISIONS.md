@@ -431,3 +431,32 @@
   `dbus-run-session` fallback. `crates/kernel/src/virtio.rs` logs `[virtio-gpu] scanout flush:`
   on each real flush up to flush 32 (still one line per flush) so later renders such as the XFCE
   panel/desktop are observable instead of only the first nonzero `xsetroot` fill.
+
+## Batch 43 (card 43.0): stable guest TSC clocksource & low-latency compositor scheduling
+- Guest CPUID leaf 0 reports the `GenuineIntel` vendor string because Linux 6.12's
+  `native_calibrate_tsc()`/`cpu_khz_from_cpuid()` ignore CPUID 0x15/0x16 unless `x86_vendor` is
+  Intel; all other leaves/features still describe the real AMD vCPU (leaf 0x80000007 EDX bit 8 is
+  forced on for invariant TSC, SVM/VMX/x2APIC/TSC-deadline remain hidden, MSR 0x1A0 already uses
+  `GuestMsrs.misc_enable`). Leaf `0x15` advertises a 1 GHz crystal (`ECX=1_000_000_000`) and a cached
+  best `(EAX, EBX)` ratio so `crystal_khz * EBX / EAX` reproduces the calibrated `tsc_khz` within
+  ~1 kHz while staying inside Linux's 32-bit `crystal_khz * EBX` arithmetic; the 1 GHz crystal also
+  makes Linux's derived `lapic_timer_period` match the vLAPIC's `APIC_BUS_KHZ = 1_000_000`. Leaf
+  `0x16` returns base MHz. `linux_loader` appends `tsc=reliable clocksource=tsc`; `tsc_early_khz` was
+  deliberately not used because that branch skips `X86_FEATURE_TSC_KNOWN_FREQ` and leaves Linux on
+  the temporary `tsc-early` clocksource (the delayed refinement work cannot complete because a
+  3-read PM-timer probe exceeds its 31 µs threshold across nested port-I/O VMEXITs).
+- `sched.rs`: ACPI PM timer byte lanes (`0x608..=0x60B`) are derived from host RDTSC at the
+  calibrated TSC kHz with zero drift; vLAPIC timer deltas scale TSC cycles to APIC-bus ticks at
+  `APIC_BUS_KHZ / tsc_khz`; idle guest HLT waits host-side for the next vLAPIC deadline while
+  servicing the host preemption timer (so one idle guest no longer floods the trace ring with
+  HLT exits on CPU 0). `trace.rs` now counts per-kind events in `hv-trace stats` for hot-path
+  profiling.
+- `dom0-rt`: `desktop_session_run` and `run_desktop_live` run the focused tab on spare host APs via
+  `Hc::DomSmpRun` slices (2 quanta/tick), throttle unfocused tabs to one slice every 8 ticks, poll
+  with TSC-bounded delays instead of SchedYield spin, pace the compositor loop (4 ms floor), and
+  `FOCUS_BLIT_SURFACE` returns early without recording when 0 pixels were blitted (`dirty_w == 0`);
+  serialized per-pane pumps were already reduced to one host input drain per slice.
+- `xtask/src/iso.rs` prints `HVOS_GUEST_CLOCKSOURCE_OK current=<cs> available=<...>` (or `_FAIL`)
+  from sysfs after the XFCE session check; `scripts/gate-43.0.sh` asserts `current=tsc`, idle CPU 0
+  trace delta <= 60,000 over 200 attached compositor ticks, `xfce-desktop-test`/`vm-xfce-desktop`
+  green, `mem: free=` before == after, and zero `kind=7` entries.

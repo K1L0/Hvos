@@ -887,3 +887,20 @@ q35 `-smp 4 -m 1536M` session with `HVOS_GUI_TEMPLATE=xfce` and a 280 MiB NVMe i
 `virtio-modern` / `hvsh` / `xtask` unit tests, and `cargo fmt --all --check`) passes with zero leaked
 frames, `handoff-baseline` is force-moved onto the clean closeout commit, and annotated tag `v3.3.0`
 closes out Batches 0–42.
+
+## Batch 43 (card 43.0): stable guest TSC clocksource & low-latency compositor scheduling
+
+- CPUID: guest leaf 0 advertises `GenuineIntel` (Linux only trusts 0x15/0x16 on Intel); leaf
+  `0x8000_0007` EDX bit 8 (invariant TSC); leaf `0x15` returns a 1 GHz crystal + EAX/EBX ratio for
+  the calibrated `tsc_khz`; leaf `0x16` returns base MHz; leaf `0x4000_0010` keeps EAX=calibrated
+  kHz / EBX=1_000_000. Linux guest cmdlines append `tsc=reliable clocksource=tsc`; guests report
+  `HVOS_GUEST_CLOCKSOURCE_OK current=tsc available=tsc acpi_pm refined-jiffies jiffies`.
+- Guest time: ACPI PM timer lanes `0x608..=0x60B` are derived from host RDTSC at the calibrated
+  TSC kHz; vLAPIC timer deltas scale TSC cycles to the 1 GHz APIC bus; idle HLT waits host-side for
+  the next vLAPIC deadline while servicing the host preemption timer.
+- Dom0: `desktop_session_run`/`run_desktop_live` submit the focused tab's slices via
+  `Hc::DomSmpRun` on spare APs (2 quanta/tick), throttle unfocused tabs (every 8 ticks), avoid
+  tight poll spins, and skip zero-pixel `FOCUS_BLIT_SURFACE` blits/records. `hv-trace stats` adds
+  per-kind counters (`[trace] kinds: k1=...`).
+- `scripts/gate-43.0.sh` verifies `current=tsc`, idle CPU 0 trace delta, `xfce-desktop-test` +
+  `vm-xfce-desktop` green, zero leaked frames, and zero `TRACE_FAULT`.
