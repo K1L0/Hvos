@@ -1086,3 +1086,61 @@ domain allowed to call `UsbRegister`; `dom0` brokers attach/detach against the t
 - `scripts/gate-44.1.sh`: single KVM q35 `-smp 4 -m 1024M` session exercising `usb-ls`,
   `sys-usb-test`, CLI `usb-attach`/`usb-detach`/`sys-usb-restart`/`vm-session-stop`, `sec-audit`
   USB rows, `mem: free=` before == after, and zero `TRACE_FAULT` (`kind=7`).
+
+## Batch 44 (card 44.2): at-rest storage encryption + ACPI S5 poweroff
+
+New `Hc::DomSetDisk = 39` sub-ops (dom0-only; the target domain id is ignored, dom0 names
+`PERSIST_ANCHOR_DOM = u32::MAX`):
+
+- `CRYPT_POLICY = 20`: returns `1` while the encrypted `persist0` slices are locked, `0` unlocked.
+- `CRYPT_UNLOCK = 21`: `rdx` = GPA of a passphrase buffer, `r10` = length `1..=128`; the kernel
+  derives the 256-bit volume key (`crypt_blk::passphrase_to_key`, fixed ChaCha20 keyed hash, domain
+  `b"hvos-persist0"`) and unlocks. Audited `CRYPT_AUDIT_UNLOCK = 0x4502` (`missing_cap` = byte len).
+- `CRYPT_LOCK = 22`: zeroizes the in-memory key (volatile wipe) and re-engages locked state.
+  Audited `CRYPT_AUDIT_LOCK = 0x4503`.
+- `CRYPT_STATUS = 23`: writes a 32-byte `CryptStatus { locked: u32, active_slices: u32,
+  verified: u64, failed: u64, key_present: u32, _pad: u32 }` to dom0 GPA `rdx`; returns `0`.
+- `CRYPT_ENABLE_SLICE = 24`: `rdx` = slice start LBA, `r10` = `sectors | (selector << 32)`
+  (`CRYPT_SLICE_HOME = 0`, `CRYPT_SLICE_COW = 1`); reads the 512-byte `HVOSCRYPTV01` volume header
+  from the tail sidecar, verifies its Poly1305 MAC under the active key (`-EPERM` when locked /
+  wrong passphrase / corrupt header) and registers the encrypted range.
+- `CRYPT_TAMPER_SECTOR = 25` (gate-only): `rdx` = slice start LBA, `r10` = guest sector index; flips
+  one byte in the raw ciphertext sector to prove tamper detection.
+- `CRYPT_FORMAT_SLICE = 26`: `rdx` = slice start LBA, `r10` = `sectors | (selector << 32)`;
+  encrypts a plain slice in place: seals every 512-byte sector with ChaCha20-Poly1305 (per-sector
+  nonce from salt/slice id/generation/sector index, AAD = slice id + generation + sector index),
+  writes the 16-byte Poly1305 tag to the per-slice tag sidecar and the header to the header
+  sidecar, then registers the range. Requires an unlocked volume.
+- `CRYPT_VERIFY_SECTOR = 27`: `rdx` = slice start LBA, `r10` = guest sector index; checks the
+  Poly1305 tag of the raw ciphertext (`0` valid, `-EPERM` tampered/corrupt/locked, `-ENOENT` not in
+  a registered range). A tag mismatch increments `failed` and audits `CRYPT_AUDIT_TAMPER = 0x4504`.
+
+Encrypted slice layout (`start_lba..start_lba+sectors`, capacity unchanged: 4096 CoW / 8192 `/home`):
+- every sector `start_lba + i` holds `ChaCha20-Poly1305` ciphertext of guest sector `i` (1:1);
+- 16-byte Poly1305 tags live in the per-slice tag sidecar at `persist0` tail (`TAG_AREA_SECTORS =
+  512`, two slots of 256 sectors: CoW slot 0, `/home` slot 1);
+- the 512-byte volume header (`magic[12]="HVOSCRYPTV01" | version u32le | salt[8] | slice_id[16] |
+  reserved | mac[16]`) lives in the 2-sector header sidecar at the tail (`cap-2 + selector`);
+- locked-by-default: while locked, every read/write inside a registered encrypted range returns
+  `VIRTIO_BLK_S_IOERR` (fail closed) and is audited `CRYPT_AUDIT_LOCKED = 0x4501`.
+
+`sec-audit` decodes the crypt records: `crypt-locked dom=.. op=crypt-locked lba=..`,
+`crypt-unlock dom=.. bytes=..`, `crypt-lock dom=..`, `crypt-tamper dom=.. lba=..`.
+
+Bare-metal UEFI GOP handoff: `virtio_modern::gpu2d::sanitize_host_fb(pixels_len, width, height,
+pitch)` validates the reported geometry (non-zero, `<= 16384`, `pitch % 4 == 0`, `pitch >= width *
+4`, no overflow) and clamps the height to the mapped bytes; `crates/kernel/src/fb.rs` drops the
+framebuffer (`None`) when validation fails so the compositor never paints out of bounds.
+
+ACPI `S5` poweroff: `dom0> poweroff` performs an orderly teardown (stop detached session/AppVMs,
+`sys-usb`, `sys-vpn`, `sys-firewall`, `sys-net`, destroy leftover domains, zeroize crypt keys) then
+issues `Hc::Shutdown = 31`; the kernel's `arch_x86_64::cpu::acpi_s5_poweroff()` writes
+`SLP_TYPa | SLP_EN` (`0x2000`) to `PM1a_CNT` `0x604` and `0xB004`/`0x4004` and falls back to the ISA
+debug-exit port `0xF4` (`0x20`).
+
+- `scripts/gate-44.2.sh`: single KVM q35 `-smp 4 -m 1024M` session exercising `crypt-status`
+  (locked by default), `crypt-test` (locked fail-closed `HVOS_CRYPT_LOCKED_OK`, unlock, plaintext
+  `/home` write `HVOS_CRYPT_WRITE_OK`, raw ciphertext scan `leak=0`, tamper rejection
+  `tamper_detected=1`, restart persistence `HVOS_CRYPT_PERSIST_OK`, `HVOS_CRYPT_OK`), CLI
+  `crypt-unlock`/`crypt-lock`, `sec-audit` crypt rows, `poweroff` -> ACPI S5 (`bye`, exit 0),
+  `mem: free=` before == after, and zero `TRACE_FAULT` (`kind=7`).

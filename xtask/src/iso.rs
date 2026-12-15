@@ -3193,7 +3193,8 @@ bro=0
 hn=0
 cow=
 tpl=
-for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; hvos_net=1) hn=1 ;; hvos_cow=*) cow=${a#hvos_cow=} ;; hvos_tpl=*) tpl=${a#hvos_tpl=} ;; esac; done
+cphase=
+for a in $(cat /proc/cmdline); do case $a in hvos.app=*) app=${a#hvos.app=} ;; hvos_blk_root=1) bro=1 ;; hvos_net=1) hn=1 ;; hvos_cow=*) cow=${a#hvos_cow=} ;; hvos_tpl=*) tpl=${a#hvos_tpl=} ;; hvos_crypt_phase=*) cphase=${a#hvos_crypt_phase=} ;; esac; done
 if [ $hn = 1 ]; then
   /bin/net-probe || exec /bin/busybox sleep 3600
   /bin/busybox sync
@@ -3204,6 +3205,28 @@ if [ -n \"$cow\" ]; then
   # `lowerdir`; the CoW upperdir lives on the persistent `/dev/vdc` slice (`hvos_cow=persist`) or a
   # volatile `tmpfs` (`hvos_cow=volatile`, [DISP]); the persistent `/home` is `/dev/vdd`. OS writes
   # land in the upperdir, leaving the base and `gui-rootfs` untouched.
+  # Card 44.2: locked-by-default at-rest encryption. With the encrypted persist0 slices locked,
+  # the hypervisor fails every slice read/write closed; verify the /home slice refuses to mount
+  # (the capacity-8192 device) and report HVOS_CRYPT_LOCKED_OK before powering off.
+  if [ \"$cphase\" = locked ]; then
+    home_dev=
+    j=0
+    while [ $j -lt 30 ] && [ -z \"$home_dev\" ]; do
+      for b in /sys/block/vd*; do
+        [ -e \"$b/size\" ] || continue
+        [ \"$(cat \"$b/size\" 2>/dev/null)\" = 8192 ] && home_dev=/dev/${b#/sys/block/}
+      done
+      [ -n \"$home_dev\" ] || { j=$((j+1)); sleep 1; }
+    done
+    if [ -n \"$home_dev\" ] && /bin/busybox mount -t ext4 \"$home_dev\" /mnt/home2 2>/dev/null; then
+      echo HVOS_CRYPT_LOCKED_FAIL
+      /bin/busybox umount /mnt/home2 2>/dev/null || true
+    else
+      echo HVOS_CRYPT_LOCKED_OK
+    fi
+    /bin/busybox sync
+    exec /bin/busybox poweroff -f
+  fi
   i=0
   while [ $i -lt 60 ] && [ ! -b /dev/vda ]; do i=$((i+1)); sleep 1; done
   mkdir -p /mnt/root-ro
@@ -4873,6 +4896,51 @@ case " $(cat /proc/cmdline) " in
         exec poweroff -f
       fi
       echo HVOS_COW_TPL_RESET_FAIL
+      exec sleep 3600
+    fi
+    # Card 44.2: at-rest encryption phases. The encrypted persist0 /home + CoW slices are
+    # transparently decrypted by the hypervisor only after `crypt-unlock`; while locked they fail
+    # closed (mount returns an I/O error). The guest proves fail-closed, transparent read/write,
+    # and tamper rejection.
+    cphase=
+    for a in $(cat /proc/cmdline); do case $a in hvos_crypt_phase=*) cphase=${a#hvos_crypt_phase=} ;; esac; done
+    if [ "$cphase" = locked ]; then
+      if echo HVOS_CRYPT_LOCKED > /home/crypt-locked.txt 2>/dev/null; then
+        echo HVOS_CRYPT_LOCKED_FAIL
+      else
+        echo HVOS_CRYPT_LOCKED_OK
+      fi
+      sync
+      exec poweroff -f
+    fi
+    if [ "$cphase" = write ]; then
+      echo HVOS_CRYPT_PLAINTEXT_MARKER_44_2 > /home/crypt-secret.txt
+      sync
+      if [ "$(cat /home/crypt-secret.txt 2>/dev/null)" = HVOS_CRYPT_PLAINTEXT_MARKER_44_2 ]; then
+        echo HVOS_CRYPT_WRITE_OK
+        exec poweroff -f
+      fi
+      echo HVOS_CRYPT_WRITE_FAIL
+      exec sleep 3600
+    fi
+    if [ "$cphase" = tamper ]; then
+      # The hypervisor flipped a byte in a raw ciphertext sector; reading /home must fail the
+      # Poly1305 tag check (fail closed) rather than return corrupted plaintext.
+      if ! cat /home/crypt-secret.txt >/dev/null 2>&1; then
+        echo HVOS_CRYPT_TAMPER_OK
+      else
+        echo HVOS_CRYPT_TAMPER_FAIL
+      fi
+      sync
+      exec poweroff -f
+    fi
+    if [ "$cphase" = check ]; then
+      if [ "$(cat /home/crypt-secret.txt 2>/dev/null)" = HVOS_CRYPT_PLAINTEXT_MARKER_44_2 ]; then
+        echo HVOS_CRYPT_PERSIST_OK
+        sync
+        exec poweroff -f
+      fi
+      echo HVOS_CRYPT_PERSIST_FAIL
       exec sleep 3600
     fi
     if [ "$phase" = write ]; then

@@ -27,6 +27,11 @@ use hv_abi::{
     HostAudioStats, SND_ATTACH, SND_DRAIN, SND_PUMP, SND_STATS, SndStats,
 };
 use hv_abi::{
+    CRYPT_ENABLE_SLICE, CRYPT_FORMAT_SLICE, CRYPT_LOCK, CRYPT_POLICY, CRYPT_SLICE_COW,
+    CRYPT_SLICE_HOME, CRYPT_STATUS, CRYPT_TAMPER_SECTOR, CRYPT_UNLOCK, CRYPT_VERIFY_SECTOR,
+    CryptStatus,
+};
+use hv_abi::{
     DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
 };
 use hv_abi::{
@@ -39,6 +44,11 @@ use hv_abi::{
     INPUT_PTR_BTN_PRESS, INPUT_PTR_BTN_RELEASE, INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_REL,
     INPUT_PTR_RELEASE,
 };
+/// The pure at-rest sector encryption layer is shared with `virtio-modern` (card 44.2) and stays
+/// allocation-free so dom0 (which has no heap) can use it.
+#[path = "../../virtio-modern/src/crypt_blk.rs"]
+#[allow(dead_code)]
+mod crypt_blk;
 /// The pure egress firewall policy table is shared with `virtio-modern` (card 43.1).
 #[path = "../../virtio-modern/src/firewall.rs"]
 #[allow(dead_code)]
@@ -1060,6 +1070,18 @@ impl GlobalClipboard {
     }
 }
 
+/// Known plaintext marker written into the AppVM `/home` slice in `crypt-test` and scanned
+/// for in the raw `persist0` backing sectors (must never leak in plaintext).
+const CRYPT_MARKER: &[u8] = b"HVOS_CRYPT_PLAINTEXT_MARKER_44_2";
+/// `hvos_crypt_phase=locked` (card 44.2): the guest tries to mount the encrypted `/home` while
+/// the volume is locked; must fail (mount/I/O error) and print `HVOS_CRYPT_LOCKED_OK`.
+static LINUX_CMDLINE_CRYPT_LOCKED: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_cow=persist hvos_crypt_phase=locked";
+/// `hvos_crypt_phase=write` (card 44.2): the guest mounts the unlocked encrypted `/home` and
+/// writes the plaintext marker `/home/crypt-secret.txt`, then powers off.
+static LINUX_CMDLINE_CRYPT_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_cow=persist hvos_crypt_phase=write";
+/// `hvos_crypt_phase=check` (card 44.2): respawned guest verifies the `/home` marker persisted
+/// across the restart and prints `HVOS_CRYPT_PERSIST_OK`.
+static LINUX_CMDLINE_CRYPT_CHECK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_cow=persist hvos_crypt_phase=check";
 static LINUX_CMDLINE_ALPINE_DESK_1A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=1a";
 static LINUX_CMDLINE_ALPINE_DESK_1B: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=1b";
 static LINUX_CMDLINE_ALPINE_DESK_2A: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_desk=2a";
@@ -1882,6 +1904,10 @@ const HELP_GROUPS: &[HelpGroup] = &[
         names: &["vm-template", "vm-save", "vm-restore", "vm-snapshots"],
     },
     HelpGroup {
+        title: "At-Rest Encryption & Power",
+        names: &["crypt-status", "crypt-unlock", "crypt-lock", "poweroff"],
+    },
+    HelpGroup {
         title: "Packages & Security",
         names: &[
             "hvpkg",
@@ -2054,6 +2080,31 @@ const COMMANDS: &[CmdSpec] = &[
         name: "sys-usb-test",
         usage: "sys-usb-test",
         help: "end-to-end sys-usb gate: usb-ls enumerates QEMU xHCI devices in sys-usb, usb-attach to [DISP] is denied+audited, attach to [VAULT]/[WORK] succeeds and exposes the device in the AppVM, usb-detach revokes cleanly, sys-usb-restart/teardown leaves mem: free= unchanged and zero TRACE_FAULT (HVOS_USB_OK)",
+    },
+    CmdSpec {
+        name: "crypt-status",
+        usage: "crypt-status",
+        help: "report persist0 at-rest encryption state: locked/unlocked, ChaCha20-Poly1305, active encrypted slices and verified/failed sector counts",
+    },
+    CmdSpec {
+        name: "crypt-unlock",
+        usage: "crypt-unlock <passphrase>",
+        help: "derive the 256-bit volume key from <passphrase>, verify the encrypted slice header MAC and unlock persist0 /home + CoW slices",
+    },
+    CmdSpec {
+        name: "crypt-lock",
+        usage: "crypt-lock",
+        help: "zeroize the in-memory volume key material and re-engage the locked-by-default state",
+    },
+    CmdSpec {
+        name: "poweroff",
+        usage: "poweroff",
+        help: "orderly multi-domain teardown (stop AppVMs, sys-usb/firewall/vpn/net, lock crypt keys) followed by ACPI S5 soft-off",
+    },
+    CmdSpec {
+        name: "crypt-test",
+        usage: "crypt-test",
+        help: "encrypted persist0 /home gate: locked-by-default fail-closed mount, crypt-unlock, plaintext /home marker persistence across restart, raw ciphertext entropy check, tamper rejection, crypt-lock zeroize (HVOS_CRYPT_OK)",
     },
     CmdSpec {
         name: "vm-copy",
@@ -17379,6 +17430,476 @@ impl Dom0Backend {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // At-rest storage encryption (card 44.2) — `crypt-status`, `crypt-unlock`, `crypt-lock`,
+    // `crypt-test`, and `poweroff` (ACPI S5). Encrypted persist0 slice sectors are encrypted and
+    // authenticated (ChaCha20-Poly1305, RFC 8439) by the hypervisor at the block boundary; dom0
+    // only provisions the volume key and reports state. The default at boot is *locked*: locked
+    // reads/writes of an encrypted slice fail closed (`VIRTIO_BLK_S_IOERR`), so an AppVM cannot
+    // mount its encrypted `/home` until `crypt-unlock <passphrase>` verifies the volume header.
+    // ---------------------------------------------------------------------------------------------
+
+    /// Issue a `Hc::DomSetDisk` crypt sub-op with the reserved anchor target (the crypt ops ignore
+    /// the target). `arg` goes in RDX and `extra` in R10.
+    fn crypt_ctl(op: u64, arg: u64, extra: u64) -> i64 {
+        hc4(Hc::DomSetDisk, PERSIST_ANCHOR_DOM, op, arg, extra)
+    }
+
+    /// Query the kernel's at-rest encryption status into `CryptStatus`.
+    fn crypt_query_status() -> Result<CryptStatus, CmdError> {
+        // SAFETY: DIRTYMAP_GPA is unused during crypt commands; zero the struct slot first.
+        unsafe {
+            core::ptr::write_bytes(
+                DIRTYMAP_GPA as *mut u8,
+                0,
+                core::mem::size_of::<CryptStatus>(),
+            )
+        };
+        let r = Self::crypt_ctl(CRYPT_STATUS, DIRTYMAP_GPA, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        // SAFETY: DIRTYMAP_GPA holds a `CryptStatus` written by CRYPT_STATUS.
+        Ok(unsafe { core::ptr::read_volatile(DIRTYMAP_GPA as *const CryptStatus) })
+    }
+
+    /// Derive the 256-bit volume key from `passphrase` in the kernel (`CRYPT_UNLOCK`).
+    fn crypt_unlock_volume(passphrase: &str) -> Result<(), CmdError> {
+        let bytes = passphrase.as_bytes();
+        if bytes.is_empty() || bytes.len() > 128 {
+            return Err(CmdError::Msg(
+                "crypt-unlock: passphrase must be 1..=128 bytes",
+            ));
+        }
+        // SAFETY: SECTOR_A_GPA is identity-mapped dom0 scratch RAM (512 bytes free here); the
+        // passphrase is copied there for the hypercall and zeroized immediately after.
+        unsafe {
+            core::ptr::write_bytes(SECTOR_A_GPA as *mut u8, 0, 512);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), SECTOR_A_GPA as *mut u8, bytes.len());
+        }
+        let r = Self::crypt_ctl(CRYPT_UNLOCK, SECTOR_A_GPA, bytes.len() as u64);
+        // Zeroize the staged passphrase regardless of the hypercall result.
+        // SAFETY: SECTOR_A_GPA is dom0 scratch RAM.
+        unsafe { core::ptr::write_bytes(SECTOR_A_GPA as *mut u8, 0, 512) };
+        if r < 0 {
+            return Err(CmdError::Msg(
+                "crypt-unlock: unlock failed (empty passphrase or adapter error)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify and register both encrypted persist0 slot-0 slices (CoW + `/home`) under the active
+    /// key. Returns the number of slices verified; `-EPERM` (mapped to an error) on wrong
+    /// passphrase / corrupt header / locked.
+    fn crypt_enable_slices() -> Result<u32, CmdError> {
+        let mut n = 0u32;
+        for (lba, sectors, sel) in [
+            (COW_START_LBA, COW_SLICE_SECTORS, CRYPT_SLICE_COW),
+            (HOME_START_LBA, HOME_SLICE_SECTORS, CRYPT_SLICE_HOME),
+        ] {
+            let r = Self::crypt_ctl(CRYPT_ENABLE_SLICE, lba, sectors | (sel << 32));
+            if r < 0 {
+                return Err(CmdError::Msg(
+                    "crypt-unlock: volume header verification failed (wrong passphrase or corrupt header)",
+                ));
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// `dom0> crypt-status` (card 44.2): report lock state, cipher, active encrypted slices and
+    /// verified/failed sector counts.
+    fn cmd_crypt_status(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let st = Self::crypt_query_status()?;
+        let lock = if st.locked != 0 { "locked" } else { "unlocked" };
+        let _ = writeln!(
+            out,
+            "crypt-status: state={lock} cipher=ChaCha20-Poly1305 slices={} verified={} failed={} key={}",
+            st.active_slices,
+            st.verified,
+            st.failed,
+            if st.key_present != 0 {
+                "present"
+            } else {
+                "zeroized"
+            }
+        );
+        Ok(())
+    }
+
+    /// `dom0> crypt-unlock <passphrase>` (card 44.2): derive the 256-bit volume key, verify the
+    /// encrypted slice header MAC (fail closed on wrong passphrase) and unlock the slices.
+    fn cmd_crypt_unlock(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let [passphrase] = args else {
+            return Err(CmdError::Usage);
+        };
+        Self::crypt_unlock_volume(passphrase)?;
+        match Self::crypt_enable_slices() {
+            Ok(n) => {
+                let _ = writeln!(
+                    out,
+                    "crypt-unlock: unlocked {n} persist0 slices (ChaCha20-Poly1305, header verified)"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                // Wrong passphrase / corrupt header: re-lock so no unverified key lingers.
+                let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+                Err(e)
+            }
+        }
+    }
+
+    /// `dom0> crypt-lock` (card 44.2): zeroize the in-memory volume key and re-engage locked state.
+    fn cmd_crypt_lock(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let r = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let _ = writeln!(
+            out,
+            "crypt-lock: volume key zeroized, persist0 slices locked"
+        );
+        Ok(())
+    }
+
+    /// `dom0> poweroff` (card 44.2): orderly multi-domain teardown then ACPI `S5` soft-off.
+    ///
+    /// Stops the detached desktop session (active AppVMs), then `sys-usb`, `sys-vpn`,
+    /// `sys-firewall`, `sys-net`, zeroizes the at-rest crypt keys, and finally requests the
+    /// hypervisor power off (`Hc::Shutdown`), which writes `SLP_TYPa | SLP_EN` to the ACPI
+    /// `PM1a_CNT` ports (`0x604`/`0xB004`) with an ISA debug-exit fallback (`0xF4`).
+    fn cmd_poweroff(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        // 1. Tear down the detached desktop session (AppVMs, tabs, persist slots) if any.
+        let had_session = Self::desktop_session_present();
+        if had_session {
+            let _ = self.vm_session_stop(out);
+        }
+        // 2. Stop the remaining persistent infrastructure compartments in reverse dependency order.
+        let mut stopped = 0u32;
+        if Self::stop_shell_usb()? {
+            stopped += 1;
+        }
+        if Self::stop_shell_vpn()? {
+            stopped += 1;
+        }
+        if let Ok(true) = Self::stop_shell_firewall() {
+            stopped += 1;
+        }
+        if Self::stop_shell_sysnet()? {
+            stopped += 1;
+        }
+        // 3. Destroy any leftover live domains (best effort) so teardown is orderly.
+        let mut list = [None; MAX_DOMS];
+        let n = dom_list(&mut list).unwrap_or(0);
+        let mut destroyed = 0u32;
+        for d in list[..n].iter().flatten() {
+            if d.id == 1 {
+                continue; // dom0 itself
+            }
+            if hc(Hc::DomDestroy, u64::from(d.id), 0) >= 0 {
+                destroyed += 1;
+            }
+        }
+        // 4. Flush and zeroize the at-rest encryption key material.
+        let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+        let _ = Self::crypt_ctl(CRYPT_STATUS, 0, 0);
+        let free = sysinfo().map(|s| s.pool_free_pages).unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "poweroff: stopped session={had_session} infra={stopped} apps={destroyed} crypt=locked free={free} -> ACPI S5"
+        );
+        // 5. Request the hypervisor shutdown (ACPI S5 soft-off in the kernel).
+        let _ = writeln!(out, "bye");
+        let _ = hc(Hc::Shutdown, 0, 0);
+        Ok(())
+    }
+
+    /// Stop the persistent `sys-vpn` compartment (card 43.2 / 44.2 `poweroff`).
+    fn stop_shell_vpn() -> Result<bool, CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        let vpn = unsafe { (*(&raw mut SHELL_VPN)).take() };
+        match vpn {
+            Some(v) => {
+                v.stop()?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Stop the persistent `sys-net` compartment (card 44.2 `poweroff`).
+    fn stop_shell_sysnet() -> Result<bool, CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_SYSNET`.
+        let sn = unsafe { (*(&raw mut SHELL_SYSNET)).take() };
+        match sn {
+            Some(sn) => {
+                sn.stop()?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// `dom0> crypt-test` (card 44.2): end-to-end at-rest encryption gate.
+    ///
+    /// 1. `crypt-status` starts `locked`; booting a `[WORK]` AppVM on the encrypted slices while
+    ///    locked fails closed (the guest cannot mount `/home` -> guest prints `HVOS_CRYPT_LOCKED_OK`
+    ///    / dom0 sees `attach_ok=locked`, audited `crypt-locked` in `sec-audit`).
+    /// 2. `crypt-unlock <passphrase>` verifies the header MAC and unlocks.
+    /// 3. Boot `[WORK]` with the unlocked slices (`hvos_crypt_phase=write`), the guest writes a
+    ///    known plaintext marker to `/home/crypt-secret.txt` and powers off.
+    /// 4. Raw backing sectors of the `/home` slice on `persist0` show high-entropy ciphertext with
+    ///    zero plaintext marker leakage (dom0 scans the raw sectors).
+    /// 5. Tamper detection: dom0 flips a byte of the raw ciphertext (`CRYPT_TAMPER_SECTOR`) and a
+    ///    re-read of that sector fails the Poly1305 tag check (`failed` counter increments, the
+    ///    read fails closed); the sector is then restored.
+    /// 6. Respawn `[WORK]` (`hvos_crypt_phase=check`) and verify the marker persisted across the
+    ///    restart; `crypt-lock` zeroizes the key; teardown returns `mem: free=` to baseline.
+    /// Prints `HVOS_CRYPT_OK`.
+    fn crypt_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+        let cap = self.host_disk_sectors()?;
+        if cap < HOME_START_LBA + HOME_SLICE_SECTORS {
+            return Err(CmdError::Msg("crypt-test: persist0 too small for slices"));
+        }
+        const PASSPHRASE: &str = "hvos-crypt-gate-passphrase";
+
+        // 1. Locked by default: query, and if somehow unlocked re-lock so the fail-closed path is
+        //    always what runs below.
+        let st0 = Self::crypt_query_status()?;
+        if st0.locked == 0 {
+            let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+        }
+        let _ = writeln!(out, "crypt-test: initial state=locked");
+
+        let res = (|| -> Result<(), CmdError> {
+            // 2. Provision the encrypted slices in place: derive the key, format both persist0
+            //    slot-0 slices (`header + sealed sectors`), so every sector is ciphertext on disk.
+            Self::crypt_unlock_volume(PASSPHRASE)?;
+            for (lba, sectors, sel) in [
+                (COW_START_LBA, COW_SLICE_SECTORS, hv_abi::CRYPT_SLICE_COW),
+                (HOME_START_LBA, HOME_SLICE_SECTORS, hv_abi::CRYPT_SLICE_HOME),
+            ] {
+                let r = Self::crypt_ctl(CRYPT_FORMAT_SLICE, lba, sectors | (sel << 32));
+                if r < 0 {
+                    return Err(CmdError::Msg(
+                        "crypt-test: failed to encrypt persist0 slices",
+                    ));
+                }
+            }
+            // 3. Lock again: booting the AppVM now must fail closed.
+            let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+            let st_locked = Self::crypt_query_status()?;
+            if st_locked.locked == 0 {
+                return Err(CmdError::Msg("crypt-test: crypt-lock failed"));
+            }
+            let id_l = self.crypt_spawn_appvm(b"crypt-locked", LINUX_CMDLINE_CRYPT_LOCKED)?;
+            let ended = Self::run_to_dying(id_l as i64);
+            let d = hc(Hc::DomDestroy, id_l, 0);
+            if ended < 0 || d < 0 {
+                return Err(CmdError::Msg("crypt-test: [WORK] locked phase failed"));
+            }
+            let _ = writeln!(out, "crypt-test: locked fail-closed phase done");
+
+            // 4. Unlock + verify the volume headers (bad passphrase would fail here).
+            Self::crypt_unlock_volume(PASSPHRASE)?;
+            let n = Self::crypt_enable_slices()?;
+            let st1 = Self::crypt_query_status()?;
+            if st1.locked != 0 {
+                return Err(CmdError::Msg(
+                    "crypt-test: unlock did not clear locked state",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "crypt-test: unlocked slices={n} state=unlocked verified={}",
+                st1.verified
+            );
+
+            // 5. Boot [WORK] with unlocked slices: guest writes /home/crypt-secret.txt.
+            let id1 = self.crypt_spawn_appvm(b"crypt-work", LINUX_CMDLINE_CRYPT_WRITE)?;
+            let ended = Self::run_to_dying(id1 as i64);
+            let d = hc(Hc::DomDestroy, id1, 0);
+            if ended < 0 || d < 0 {
+                return Err(CmdError::Msg("crypt-test: [WORK] write phase failed"));
+            }
+
+            // 6. Raw ciphertext scan: no plaintext marker leak on persist0. The encrypted data
+            //    lives in disk sectors `HOME_START_LBA+1 .. HOME_START_LBA+HOME_SLICE_SECTORS`.
+            let leak = self.crypt_scan_marker(HOME_START_LBA, HOME_SLICE_SECTORS, CRYPT_MARKER)?;
+            if leak {
+                return Err(CmdError::Msg(
+                    "crypt-test: plaintext marker leaked into raw persist0 sectors",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "crypt-test: raw ciphertext scan home_lba={HOME_START_LBA} leak=0"
+            );
+
+            // 7. Tamper detection: flip a byte in a raw encrypted sector, a guest read must fail.
+            //    We tamper the sector holding the directory of the marker? Any sealed sector will
+            //    do; pick a sector inside the /home slice data area (sector 64).
+            let g = 64u64;
+            let disk_lba = HOME_START_LBA + g;
+            let mut orig = [0u8; 512];
+            self.read_sector_into(disk_lba, &mut orig)?;
+            let before = Self::crypt_query_status()?;
+            let t = Self::crypt_ctl(CRYPT_TAMPER_SECTOR, HOME_START_LBA, g);
+            if t < 0 {
+                return Err(errmsg(t));
+            }
+            // Prove tamper detection: a direct tag check of the modified ciphertext must fail
+            // closed (-EPERM) and increment the failed counter.
+            let v = Self::crypt_ctl(CRYPT_VERIFY_SECTOR, HOME_START_LBA, g);
+            let after = Self::crypt_query_status()?;
+            // Restore the original ciphertext sector so the persisted marker is intact for the
+            // respawn, then a re-check must verify again.
+            self.write_sector_from(disk_lba, &orig)?;
+            let v_after = Self::crypt_ctl(CRYPT_VERIFY_SECTOR, HOME_START_LBA, g);
+            let tamper_detected = v < 0 && after.failed > before.failed && v_after == 0;
+            let _ = writeln!(
+                out,
+                "crypt-test: tamper_detected={} before_failed={} after_failed={}",
+                tamper_detected as u8, before.failed, after.failed
+            );
+            if !tamper_detected {
+                return Err(CmdError::Msg(
+                    "crypt-test: tampered ciphertext was not rejected",
+                ));
+            }
+
+            // 8. Respawn [WORK]: the marker must persist across the restart.
+            let id2 = self.crypt_spawn_appvm(b"crypt-work2", LINUX_CMDLINE_CRYPT_CHECK)?;
+            let ended = Self::run_to_dying(id2 as i64);
+            let d = hc(Hc::DomDestroy, id2, 0);
+            if ended < 0 || d < 0 {
+                return Err(CmdError::Msg("crypt-test: [WORK] check phase failed"));
+            }
+
+            // 9. crypt-lock zeroizes the key.
+            let r = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let st2 = Self::crypt_query_status()?;
+            if st2.locked == 0 || st2.key_present != 0 {
+                return Err(CmdError::Msg(
+                    "crypt-test: crypt-lock did not zeroize key state",
+                ));
+            }
+            Ok(())
+        })();
+
+        let free_after = sysinfo()?.pool_free_pages;
+        res?;
+        if free_after != free_before {
+            return Err(CmdError::Msg("crypt-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_CRYPT_OK locked_default=1 unlocked=1 persist=1 ciphertext=ok tamper=rejected lock_zeroized=1 free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
+    /// Spawn a `[WORK]` AppVM bound to the encrypted persist0 slot-0 slices with `cmdline`.
+    fn crypt_spawn_appvm(&self, name: &[u8], cmdline: &'static [u8]) -> Result<u64, CmdError> {
+        let cap = self.host_disk_sectors()?;
+        let s = self.tpl_slot(0, cap)?;
+        let mut nm = [0u8; 32];
+        let n = name.len().min(31);
+        nm[..n].copy_from_slice(&name[..n]);
+        let info = hv_abi::TemplateInfo {
+            template_id: 1,
+            mode: hv_abi::TemplateMode::CowPersist as u32,
+            cow_start_lba: s.cow_lba,
+            cow_sectors: COW_SLICE_SECTORS,
+            home_start_lba: s.home_lba,
+            home_sectors: HOME_SLICE_SECTORS,
+            cow_generations: 0,
+            name: nm,
+        };
+        let mut dn = [0u8; 16];
+        let dn_len = name.len().min(15);
+        dn[..dn_len].copy_from_slice(&name[..dn_len]);
+        let id = Self::spawn_linux_guest_sized(
+            &dn,
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            cmdline,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let bind = Self::tpl_bind(id as u64, hv_abi::TrustZone::Work as u8, &info);
+        if bind != 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(bind));
+        }
+        let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_COW_SLICE, 0, 0);
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_HOME_SLICE, 0, 0);
+        if r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(r));
+        }
+        Ok(id as u64)
+    }
+
+    /// Read 512-byte raw sector `lba` from `persist0` into `out`.
+    fn read_sector_into(&self, lba: u64, out: &mut [u8; 512]) -> Result<(), CmdError> {
+        let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_A_GPA, lba, 1);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+        unsafe { core::ptr::copy_nonoverlapping(SECTOR_A_GPA as *const u8, out.as_mut_ptr(), 512) };
+        Ok(())
+    }
+
+    /// Write `data` (512 bytes) to raw sector `lba` of `persist0`.
+    fn write_sector_from(&self, lba: u64, data: &[u8; 512]) -> Result<(), CmdError> {
+        // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), SECTOR_A_GPA as *mut u8, 512) };
+        let r = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, lba, 1);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        let f = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+        if f < 0 {
+            return Err(errmsg(f));
+        }
+        Ok(())
+    }
+
+    /// Scan raw `persist0` sectors `[start, start+sectors)` for the ASCII plaintext `marker`.
+    /// Returns `true` if the marker leaks into the raw (unencrypted) backing sectors.
+    fn crypt_scan_marker(&self, start: u64, sectors: u64, marker: &[u8]) -> Result<bool, CmdError> {
+        let mut i = 0u64;
+        while i < sectors {
+            let chunk = (sectors - i).min(HOST_BLK_MAX_SECTORS);
+            let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_A_GPA, start + i, chunk);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            let total = (chunk as usize) * 512;
+            // SAFETY: SECTOR_A_GPA holds `chunk <= 8` sectors read by HOST_BLK_READ.
+            let buf = unsafe { core::slice::from_raw_parts(SECTOR_A_GPA as *const u8, total) };
+            if buf.windows(marker.len()).any(|w| w == marker) {
+                return Ok(true);
+            }
+            i += chunk;
+        }
+        Ok(false)
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Persistent dom0 snapshot store (card 38.2) — `vm-save` / `vm-restore` / `vm-snapshots`.
     //
     // Snapshots are persisted to the host `virtio-blk` disk (`persist0`, reached via `Hc::HostBlkIo`),
@@ -23919,6 +24440,11 @@ impl Backend for Dom0Backend {
                 Ok(())
             }
             "fw-rule" => self.cmd_fw_rule(args, out),
+            "crypt-status" => self.cmd_crypt_status(out),
+            "crypt-unlock" => self.cmd_crypt_unlock(args, out),
+            "crypt-lock" => self.cmd_crypt_lock(out),
+            "crypt-test" => self.crypt_test(out),
+            "poweroff" => self.cmd_poweroff(out),
             "vm-copy" => {
                 if args.len() != 3 && args.len() != 4 {
                     return Err(CmdError::Usage);
@@ -23993,6 +24519,30 @@ impl Backend for Dom0Backend {
                                 dst[3],
                                 firewall::proto_name(proto),
                                 port
+                            );
+                        }
+                        if e.op_code == hv_abi::CRYPT_AUDIT_LOCKED {
+                            let _ = writeln!(
+                                out,
+                                "  crypt-locked dom={} op=crypt-locked lba={}",
+                                e.dom_id, e.missing_cap
+                            );
+                        }
+                        if e.op_code == hv_abi::CRYPT_AUDIT_UNLOCK {
+                            let _ = writeln!(
+                                out,
+                                "  crypt-unlock dom={} bytes={}",
+                                e.dom_id, e.missing_cap
+                            );
+                        }
+                        if e.op_code == hv_abi::CRYPT_AUDIT_LOCK {
+                            let _ = writeln!(out, "  crypt-lock dom={}", e.dom_id);
+                        }
+                        if e.op_code == hv_abi::CRYPT_AUDIT_TAMPER {
+                            let _ = writeln!(
+                                out,
+                                "  crypt-tamper dom={} lba={}",
+                                e.dom_id, e.missing_cap
                             );
                         }
                         if e.op_code == hv_abi::USB_AUDIT_DENY

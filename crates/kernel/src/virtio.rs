@@ -1693,6 +1693,12 @@ impl VirtioBlkSlice {
                         if crate::host_blk::read(base + sector, &mut tmp[..chunk]).is_err() {
                             return (S_IOERR, written);
                         }
+                        // Card 44.2: decrypt encrypted persist0 slices on read (locked -> I/O error).
+                        if let Err(()) =
+                            crate::crypt::slice_prepare_read(base + sector, &mut tmp[..chunk])
+                        {
+                            return (S_IOERR, written);
+                        }
                         if ram.write(addr + off as u64, &tmp[..chunk]).is_none() {
                             return (S_IOERR, written);
                         }
@@ -1719,6 +1725,12 @@ impl VirtioBlkSlice {
                             return (S_IOERR, written);
                         }
                         if ram.read(addr + off as u64, &mut tmp[..chunk]).is_none() {
+                            return (S_IOERR, written);
+                        }
+                        // Card 44.2: encrypt encrypted persist0 slices before writing.
+                        if let Err(()) =
+                            crate::crypt::slice_prepare_write(base + sector, &mut tmp[..chunk])
+                        {
                             return (S_IOERR, written);
                         }
                         if crate::host_blk::write(base + sector, &tmp[..chunk]).is_err() {

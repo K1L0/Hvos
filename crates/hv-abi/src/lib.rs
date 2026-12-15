@@ -845,6 +845,16 @@ pub const USB_AUDIT_DETACH: u32 = 0x4402;
 /// Kernel security audit `op_code`: attachment denied by trust-zone policy.
 pub const USB_AUDIT_DENY: u32 = 0x4403;
 
+/// `SecAuditEntry.op_code` for at-rest encryption events (card 44.2).
+/// `CRYPT_AUDIT_LOCKED` records a fail-closed access to an encrypted slice while locked.
+pub const CRYPT_AUDIT_LOCKED: u32 = 0x4501;
+/// `CRYPT_AUDIT_UNLOCK` records a successful `crypt-unlock` (volume key derived).
+pub const CRYPT_AUDIT_UNLOCK: u32 = 0x4502;
+/// `CRYPT_AUDIT_LOCK` records a successful `crypt-lock` (key zeroized).
+pub const CRYPT_AUDIT_LOCK: u32 = 0x4503;
+/// `CRYPT_AUDIT_TAMPER` records a Poly1305 tag mismatch on an encrypted slice sector.
+pub const CRYPT_AUDIT_TAMPER: u32 = 0x4504;
+
 /// Packed USB device identity `(bus << 8) | dev` (bus/port pair as reported by `sys-usb`).
 pub const fn usb_device_id(bus: u8, dev: u8) -> u64 {
     ((bus as u64) << 8) | dev as u64
@@ -1154,6 +1164,54 @@ pub const DISK_ATTACH_COW_SLICE: u64 = 14;
 /// `virtio-blk` device (`00:0A.0` -> `/dev/vdd`, BAR0 `0xC121`). Returns the slice capacity in
 /// 512-byte sectors (same error conditions as `DISK_ATTACH_COW_SLICE`).
 pub const DISK_ATTACH_HOME_SLICE: u64 = 15;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 44.2): query at-rest encryption lock state for
+/// `persist0` slices (returns `1` when locked, `0` when unlocked). `rdi` ignored.
+pub const CRYPT_POLICY: u64 = 20;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 44.2): derive the 256-bit volume key from the
+/// passphrase at `rdx` (`r10` bytes, 1..=128) and unlock the encrypted `persist0` slices.
+pub const CRYPT_UNLOCK: u64 = 21;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 44.2): zeroize the in-memory volume key and re-engage
+/// the locked-by-default state.
+pub const CRYPT_LOCK: u64 = 22;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 44.2): copy a [`CryptStatus`] struct to the dom0 GPA
+/// in `rdx` and return `0`.
+pub const CRYPT_STATUS: u64 = 23;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 44.2): verify the volume header at start LBA `rdx`
+/// (`r10` sectors) under the active key and register the encrypted slice range. Returns `0` or
+/// `-EPERM` when locked / wrong passphrase / bad header MAC.
+pub const CRYPT_ENABLE_SLICE: u64 = 24;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 44.2, gate-only): flip a byte in the raw `persist0`
+/// sector at LBA `rdx` so the gate can prove tamper detection rejects modified ciphertext.
+pub const CRYPT_TAMPER_SECTOR: u64 = 25;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 44.2): turn a plain slice at LBA `rdx` (`r10`
+/// sectors) into an encrypted slice in place: seal every data sector with the active key and
+/// write the volume header (`HVOSCRYPTV01`, salt, slice id, MAC) at sector 0. Requires an
+/// unlocked volume (the derived key) and copies the header at `r8` (16-byte slice id) if given.
+pub const CRYPT_FORMAT_SLICE: u64 = 26;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 44.2): verify the Poly1305 tag of the raw encrypted
+/// sector at LBA `rdx` under the active key. Returns `0` when valid, `-EPERM` when tampered /
+/// corrupt / locked (fail closed, increments `failed`), `-ENOENT` when the LBA is not inside an
+/// encrypted slice range.
+pub const CRYPT_VERIFY_SECTOR: u64 = 27;
+/// Slice ID selector for `CRYPT_FORMAT_SLICE` (`r8`): `0` = `/home` slice, `1` = CoW slice.
+pub const CRYPT_SLICE_HOME: u64 = 0;
+pub const CRYPT_SLICE_COW: u64 = 1;
+/// At-rest encryption status reported by `Hc::DomSetDisk(CRYPT_STATUS)` (card 44.2).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CryptStatus {
+    /// `1` = locked (no key), `0` = unlocked.
+    pub locked: u32,
+    /// Number of active encrypted slice ranges.
+    pub active_slices: u32,
+    /// Sectors verified (decrypted or sealed) this boot.
+    pub verified: u64,
+    /// Sectors rejected by Poly1305 tag verification this boot.
+    pub failed: u64,
+    /// `1` = volume key present in memory, `0` = zeroized.
+    pub key_present: u32,
+    pub _pad: u32,
+}
 /// Host audio backend identifiers reported in [`HostAudioStats::backend`].
 pub const AUDIO_BACKEND_NONE: u32 = 0;
 pub const AUDIO_BACKEND_AC97: u32 = 1;

@@ -621,3 +621,34 @@
   session; `usb-ls` fixtures, `[DISP]` deny + `usb-deny` audit, `[VAULT]`/`[WORK]` attach,
   `HVOS_GUEST_USB_EXPOSED dev=1:2 ...`, `usb-detach`, `sys-usb-restart` re-enumeration, `sec-audit`
   USB rows, `mem: free=` before == after, zero `kind=7` (`TRACE_FAULT`) -> `PASS: 44.1`.
+
+- 44.2 at-rest storage encryption (card 44.2): a pure, heap-free `crypt_blk` module in
+  `virtio-modern` (included by path in `dom0-rt` and used by the kernel) implements
+  ChaCha20-Poly1305 per 512-byte sector on top of the verified RFC 8439 primitive in `vpn.rs`
+  (reused unchanged). Each sector has a deterministic 12-byte nonce derived from salt[8] (from the
+  header), slice_id[16], generation byte and the 64-bit sector index, with AAD = slice_id ||
+  generation || sector index so a ciphertext replayed at another LBA / slice / generation fails the
+  tag check; the 16-byte Poly1305 tag is stored in a 512-sector tag sidecar at the `persist0` tail
+  (`cap - 514 .. cap - 2`, two 256-sector slots), and the 512-byte `HVOSCRYPTV01` header (salt,
+  slice id, Poly1305 MAC over the prefix under the passphrase-derived key) in a 2-sector header
+  sidecar at the very tail (`cap - 2 + selector`). Slices keep their full guest-visible capacity
+  (4096 CoW / 8192 `/home`) and 1:1 sector mapping: sector `start_lba+i` holds the ciphertext of
+  guest sector `i`. `passphrase_to_key(passphrase, b"hvos-persist0")` is a fixed ChaCha20 keyed
+  fold (deterministic, no heap, never contains the passphrase bytes); a wrong passphrase fails the
+  header MAC and leaves the volume locked. The kernel enforces the locked-by-default policy at the
+  `VirtioBlkSlice` boundary (`crypt::slice_prepare_read`/`slice_prepare_write`): locked reads/writes
+  return `VIRTIO_BLK_S_IOERR` and audit `CRYPT_AUDIT_LOCKED`; unlocked reads authenticate-decrypt
+  (tag mismatch -> zeroed sector + `Err(())` + `failed` counter + `CRYPT_AUDIT_TAMPER`) and writes
+  seal + update the sidecar tag. `CRYPT_FORMAT_SLICE` encrypts a plain slice in place once after
+  unlock (provisioned by `crypt-test`; existing 41.x/44.0 gates never register a range so their
+  plain slices pass through unchanged). `dom0> poweroff` stops the detached session/AppVMs and the
+  persistent `sys-usb`/`sys-vpn`/`sys-firewall`/`sys-net` compartments, destroys leftover domains,
+  calls `CRYPT_LOCK`, prints `bye` and issues `Hc::Shutdown`; the kernel then performs ACPI `S5`
+  (`SLP_TYPa | SLP_EN` to `0x604`/`0xB004`/`0x4004`, ISA debug-exit `0xF4` fallback) so QEMU exits
+  0 (test-qemu accepts status 0 or 33). UEFI GOP handoff is hardened by
+  `gpu2d::sanitize_host_fb` (pure, 2 host tests) used by `crates/kernel/src/fb.rs`. Gate 44.2
+  (`scripts/gate-44.2.sh`) runs `cargo xtask build-linux-guest` before `build_iso` so the
+  `REAL_INIT` guest arms (`hvos_crypt_phase=locked|write|tamper|check`) are baked into
+  `initramfs-real.cpio`. Known limits: `poweroff` best-effort destroys leftover domains from
+  `DomList`; `CRYPT_FORMAT_SLICE` seals sectors one at a time (~12k host reads/writes for slot 0,
+  ~25 s total gate session).

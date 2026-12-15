@@ -304,6 +304,96 @@ fn needs_privilege(hc: &Hc) -> bool {
     )
 }
 
+/// `DomSetDisk` crypt sub-ops (card 44.2): rsi = `CRYPT_*`, rdx = argument, r10 = extra arg.
+///   * `CRYPT_UNLOCK`: arg = GPA of a passphrase buffer, r10 = length; derive the volume key.
+///   * `CRYPT_LOCK`: zeroize the key and re-engage locked state.
+///   * `CRYPT_STATUS`: write `CryptStatus` to GPA `arg`; returns 0.
+///   * `CRYPT_ENABLE_SLICE`: arg = start LBA, r10 = sector count; verify the slice header under
+///     the active key and register the range (bad passphrase / locked -> `-EPERM`).
+///   * `CRYPT_POLICY`: return `1` when encrypted slices are locked, `0` when unlocked.
+///   * `CRYPT_TAMPER_SECTOR`: arg = LBA, r10 = slice_id selector; flip a byte in the raw sector
+///     (gate-only tamper probe; normal guests have no access).
+fn crypt_op(hhdm: u64, dom: &mut Domain, op: u64, arg: u64, extra: u64) -> HvResult {
+    match op {
+        crate::crypt::CRYPT_POLICY => Ok(if crate::crypt::is_locked() { 1 } else { 0 }),
+        crate::crypt::CRYPT_UNLOCK => {
+            if extra == 0 || extra > 128 {
+                return Err(Errno::Inval);
+            }
+            let mut pw = [0u8; 128];
+            gmem::copy_from_guest(
+                &dom.extents,
+                &HhdmMem { hhdm },
+                arg,
+                &mut pw[..extra as usize],
+            )
+            .map_err(|_| Errno::Fault)?;
+            let res = crate::crypt::unlock(&pw[..extra as usize]);
+            virtio_modern::crypt_blk::zeroize(&mut pw);
+            res?;
+            crate::hypercall::audit_event(dom.id, hv_abi::CRYPT_AUDIT_UNLOCK, extra);
+            Ok(0)
+        }
+        crate::crypt::CRYPT_LOCK => {
+            crate::crypt::lock();
+            audit_event(dom.id, hv_abi::CRYPT_AUDIT_LOCK, 0);
+            Ok(0)
+        }
+        crate::crypt::CRYPT_STATUS => {
+            let (locked, verified, failed, active) = crate::crypt::stats();
+            let st = hv_abi::CryptStatus {
+                locked: locked as u32,
+                active_slices: active,
+                verified,
+                failed,
+                key_present: (!locked) as u32,
+                _pad: 0,
+            };
+            // SAFETY: `CryptStatus` is `repr(C)` plain integer fields.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&st as *const hv_abi::CryptStatus) as *const u8,
+                    core::mem::size_of::<hv_abi::CryptStatus>(),
+                )
+            };
+            gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, bytes)
+                .map_err(|_| Errno::Fault)?;
+            Ok(0)
+        }
+        crate::crypt::CRYPT_ENABLE_SLICE => {
+            // `extra` packs `sectors` in the low 32 bits and the slice selector (0=/home, 1=CoW)
+            // in bit 32.
+            let sectors = extra & 0xFFFF_FFFF;
+            let sel = extra >> 32;
+            crate::crypt::enable_and_verify_slice(arg, sectors, sel)?;
+            Ok(0)
+        }
+        crate::crypt::CRYPT_FORMAT_SLICE => {
+            // `extra` (r10) packs `sectors` in the low 32 bits and the slice selector in bit 32.
+            let sectors = extra & 0xFFFF_FFFF;
+            let sel = extra >> 32;
+            crate::crypt::format_slice(arg, sectors, sel)?;
+            Ok(0)
+        }
+        crate::crypt::CRYPT_VERIFY_SECTOR => {
+            crate::crypt::verify_guest_sector(arg, extra)?;
+            Ok(0)
+        }
+        crate::crypt::CRYPT_TAMPER_SECTOR => {
+            // Flip one byte in the raw ciphertext sector at guest sector index `extra` of the
+            // slice starting at `arg` (gate-only tamper probe: proves Poly1305 rejects it).
+            let mut buf = [0u8; 512];
+            let disk_lba = arg + extra;
+            crate::host_blk::read(disk_lba, &mut buf)?;
+            buf[100] ^= 0x01;
+            crate::host_blk::write(disk_lba, &buf)?;
+            crate::host_blk::flush()?;
+            Ok(0)
+        }
+        _ => Err(Errno::Inval),
+    }
+}
+
 /// `DomSetDisk` (card 22.0): rdi = dom_id, rsi = op (`DISK_*`), rdx = argument. Sets the target
 /// virtio-blk's writable/read-only mode and queries or clears its dirty-sector bitset.
 fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
@@ -347,6 +437,15 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
     }
     if (hv_abi::DISK_PERSIST..=hv_abi::DISK_RELEASE).contains(&op) {
         return disk_slot_op(&mut t, target, op, arg);
+    }
+    // Card 44.2: at-rest encryption control ops (`crypt_policy`, `crypt_unlock`, `crypt_lock`,
+    // `crypt_status`, `crypt_enable_slice`, `crypt_tamper_sector`). The target is unused; dom0
+    // names `PERSIST_ANCHOR_DOM` (not a live domain) so the domain lookup below never runs.
+    if (crate::crypt::CRYPT_POLICY
+        ..=crate::crypt::CRYPT_FORMAT_SLICE.max(crate::crypt::CRYPT_VERIFY_SECTOR))
+        .contains(&op)
+    {
+        return crypt_op(hhdm, dom, op, arg, dom.vcpu.regs.r10);
     }
     let d = t
         .doms

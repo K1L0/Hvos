@@ -10,6 +10,8 @@ mod boot;
 mod clipboard;
 mod cpuid;
 #[cfg(not(test))]
+mod crypt;
+#[cfg(not(test))]
 mod diode;
 #[cfg(not(test))]
 mod domain;
@@ -309,6 +311,12 @@ pub extern "C" fn _start() -> ! {
     payloads6::selftest_preempt(hhdm.offset);
     #[cfg(feature = "shell")]
     shell::run();
+
+    // Card 44.2: orderly shutdown reached here (dom0 `poweroff`/`quit` issued `Hc::Shutdown`).
+    // Perform an ACPI `S5` soft-off (SLP_TYPa | SLP_EN to PM1a_CNT `0x604`/`0xB004`) with an ISA
+    // `isa-debug-exit` fallback, so bare-metal UEFI machines power off cleanly.
+    #[cfg(feature = "dom0")]
+    arch_x86_64::cpu::acpi_s5_poweroff();
 
     #[cfg(not(feature = "shell"))]
     qemu_exit(0x10);

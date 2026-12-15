@@ -15,6 +15,30 @@ pub unsafe fn outb(port: u16, v: u8) {
     }
 }
 
+/// Write a 16-bit word to an I/O port.
+pub unsafe fn outw(port: u16, v: u16) {
+    unsafe {
+        asm!(
+            "out dx, ax",
+            in("dx") port,
+            in("ax") v,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+/// Write a 32-bit dword to an I/O port.
+pub unsafe fn outl(port: u16, v: u32) {
+    unsafe {
+        asm!(
+            "out dx, eax",
+            in("dx") port,
+            in("eax") v,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
 /// Read a byte from an I/O port.
 pub unsafe fn inb(port: u16) -> u8 {
     let ret: u8;
@@ -303,6 +327,29 @@ pub fn report() {
     if vmx {
         let fc = unsafe { rdmsr(0x3A) };
         crate::serial_println!("[vmx] feature_control={:#x}", fc);
+    }
+}
+
+/// ACPI `S5` (soft-off) sleep type write, plus ISA debug-exit fallback (card 44.2).
+///
+/// Writes `SLP_TYPa | SLP_EN` to the PIIX4/Q35 `PM1a_CNT` port `0x604` and the Bochs/older QEMU
+/// `0xB004` port, then falls back to the `isa-debug-exit` port `0xF4` (QEMU reports status
+/// `(code << 1) | 1`). Never returns: on real hardware S5 halts the machine; on QEMU with
+/// `-no-reboot` `0xF4` terminates the VM. If neither takes effect the CPU halts.
+pub fn acpi_s5_poweroff() -> ! {
+    // SLP_TYPa = 0 for S5 on PIIX4/Q35; SLP_EN = bit 13 (0x2000).
+    const SLP_EN: u16 = 1 << 13;
+    // SAFETY: port writes to the ACPI PM1a_CNT control ports and the debug-exit port have no
+    // memory effects and are only performed at CPL 0 during an orderly shutdown.
+    unsafe {
+        outw(0x604, SLP_EN);
+        outw(0xB004, SLP_EN);
+        outw(0x4004, SLP_EN);
+        outb(0xF4, 0x20);
+    }
+    loop {
+        // SAFETY: halting the CPU has no memory effects.
+        unsafe { asm!("hlt", options(nomem, nostack)) }
     }
 }
 

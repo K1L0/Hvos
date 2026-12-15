@@ -51,6 +51,38 @@ pub struct HostFb<'a> {
     pub pitch: u32,
 }
 
+/// Hardened UEFI GOP / Limine framebuffer handoff geometry (card 44.2): validated `(width,
+/// height, pitch)` plus the usable byte length. Rejects zero/absurd dimensions, a pitch that is
+/// not a multiple of 4 bytes or smaller than `width * 4`, a `pitch * height` overflow, and clamps
+/// the height to whatever the pixel buffer can actually address (a GOP mode whose reported
+/// height exceeds the mapped framebuffer must never let the compositor paint out of bounds).
+pub fn sanitize_host_fb(
+    pixels_len: usize,
+    width: u64,
+    height: u64,
+    pitch: u64,
+) -> Option<(u32, u32, u32)> {
+    const MAX_DIM: u64 = 16_384;
+    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+        return None;
+    }
+    if pitch < width.saturating_mul(4) || pitch % 4 != 0 || pitch > u32::MAX as u64 {
+        return None;
+    }
+    let stride = pitch as u32;
+    let row_bytes = stride as u64;
+    if row_bytes.checked_mul(height).is_none() {
+        return None;
+    }
+    // Clamp the height to the bytes the framebuffer actually backs (partial last row dropped).
+    let usable_rows = (pixels_len as u64) / row_bytes;
+    if usable_rows == 0 {
+        return None;
+    }
+    let eff_h = height.min(usable_rows).min(u32::MAX as u64) as u32;
+    Some((width as u32, eff_h, stride))
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Rect {
     x: u32,
@@ -2765,6 +2797,34 @@ mod tests {
         g.mark_full_dirty();
         let full_px = g.blit_dirty_or_full(&mem, Some(&mut fb), false);
         assert_eq!(full_px, 128 * 64);
+    }
+
+    #[test]
+    fn sanitize_host_fb_validates_gop_geometry() {
+        // Normal 1280x800 framebuffer.
+        assert_eq!(
+            sanitize_host_fb(1280 * 800 * 4, 1280, 800, 1280 * 4),
+            Some((1280, 800, 5120))
+        );
+        // Pitch not a multiple of 4 -> rejected.
+        assert_eq!(
+            sanitize_host_fb(1280 * 800 * 4, 1280, 800, 1280 * 4 + 2),
+            None
+        );
+        // Pitch smaller than width*4 -> rejected.
+        assert_eq!(sanitize_host_fb(1280 * 800 * 4, 1280, 800, 1000), None);
+        // Zero width/height -> rejected.
+        assert_eq!(sanitize_host_fb(0, 0, 800, 5120), None);
+        assert_eq!(sanitize_host_fb(4096, 1280, 0, 5120), None);
+        // Height taller than the mapped buffer -> clamped to usable rows.
+        assert_eq!(
+            sanitize_host_fb(5120 * 10, 1280, 800, 5120),
+            Some((1280, 10, 5120))
+        );
+        // Buffer too small for even one row -> rejected.
+        assert_eq!(sanitize_host_fb(5120 - 1, 1280, 800, 5120), None);
+        // Overflow guard.
+        assert_eq!(sanitize_host_fb(usize::MAX, 1280, 800, u64::MAX - 3), None);
     }
 
     #[test]

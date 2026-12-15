@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod blk;
+pub mod crypt_blk;
 pub mod firewall;
 pub mod gpu;
 pub mod gpu2d;

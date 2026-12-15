@@ -39,7 +39,7 @@ pub fn with_host_fb_raw<R>(f: impl FnOnce(Option<&mut HostFb>) -> R) -> R {
     let fb = crate::boot::FRAMEBUFFER
         .response()
         .and_then(|r| r.framebuffers().first().copied())
-        .filter(|fb| fb.bpp == 32 && fb.width <= u32::MAX as u64 && fb.pitch <= u32::MAX as u64);
+        .filter(|fb| fb.bpp == 32);
     let Some(fb) = fb else {
         return f(None);
     };
@@ -47,11 +47,19 @@ pub fn with_host_fb_raw<R>(f: impl FnOnce(Option<&mut HostFb>) -> R) -> R {
     // the kernel's lifetime; the hypervisor is single-CPU and nothing else writes through it
     // while a flush runs, so this is the only live mutable view.
     let pixels = unsafe { fb.as_slice_mut() };
+    // Card 44.2: hardened UEFI GOP handoff. Validate the reported width/height/pitch and clamp
+    // the height to the bytes actually mapped so an out-of-range firmware mode can never make
+    // the compositor paint outside the framebuffer.
+    let Some((w, h, pitch)) =
+        virtio_modern::gpu2d::sanitize_host_fb(pixels.len(), fb.width, fb.height, fb.pitch)
+    else {
+        return f(None);
+    };
     let mut host = HostFb {
         pixels,
-        width: fb.width as u32,
-        height: fb.height as u32,
-        pitch: fb.pitch as u32,
+        width: w,
+        height: h,
+        pitch,
     };
     f(Some(&mut host))
 }
