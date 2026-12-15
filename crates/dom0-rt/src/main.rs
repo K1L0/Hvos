@@ -18,6 +18,8 @@ mod sys_firewall;
 #[cfg(feature = "shell")]
 mod sys_net;
 #[cfg(feature = "shell")]
+mod sys_usb;
+#[cfg(feature = "shell")]
 mod sys_vpn;
 #[cfg(feature = "shell")]
 mod tabs;

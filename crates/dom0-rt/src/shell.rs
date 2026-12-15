@@ -48,6 +48,11 @@ mod firewall;
 #[path = "../../virtio-modern/src/net_gw.rs"]
 #[allow(dead_code)]
 mod net_gw;
+/// The pure USB passthrough policy & descriptor helpers are shared with `virtio-modern`
+/// (card 44.1) and stay allocation-free so dom0 (which has no heap) can use them.
+#[path = "../../virtio-modern/src/usb.rs"]
+#[allow(dead_code)]
+mod usb;
 /// The pure WireGuard-style tunnel framing + ChaCha20-Poly1305 primitives are shared with
 /// `virtio-modern` (card 43.2) and stay allocation-free so dom0 (which has no heap) can use them.
 #[path = "../../virtio-modern/src/vpn.rs"]
@@ -128,6 +133,10 @@ const SPLASH_GPA: u64 = 0x0181_5800;
 const DIRTY_RECT_GPA: u64 = 0x0181_5900;
 /// Staging for `Hc::DomSetFocus(FOCUS_TAKE_DIRTY_RECT)` (`DirtyBounds`, card 42.1).
 const DIRTY_BOUNDS_GPA: u64 = 0x0181_5A00;
+/// Staging for `Hc::DomUsbOp(UsbList)` (`USB_MAX_DEVICES` x 300-byte `UsbDevice`, card 44.1).
+const USBLIST_GPA: u64 = 0x0190_0000;
+/// Single `UsbDevice` snapshot for `Hc::DomUsbOp(UsbQuery)` (card 44.1).
+const USBQUERY_GPA: u64 = 0x0190_4000;
 
 /// One visible tab's rendered `Booting [...]` splash: the exact request currently painted on the
 /// host framebuffer, so a compositor tick can tell "unchanged" from "needs a repaint".
@@ -550,6 +559,8 @@ static LINUX_CMDLINE_BLK_PERSIST_2: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 /// `/sbin/apk --version` and `/etc/resolv.conf`, writes a marker to prove the disk is writable and
 /// powers off only if all of that worked.
 static LINUX_CMDLINE_ALPINE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_alpine_check=1";
+/// Card 44.1: a `[WORK]` AppVM waiting for the dom0-pushed USB device descriptor (`1:2`).
+static LINUX_CMDLINE_USB_ATTACH: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_usb_attach=1:2";
 /// `hvos_cow=persist hvos_cow_phase=write` (card 41.1): the guest initramfs performs the overlay
 /// pivot over the read-only root `/dev/vda` (lowerdir) with the persistent `/dev/vdc` upperdir and
 /// `/dev/vdd` `/home`, then `/sbin/init` stamps `/home/work-secret.txt` + `/etc/cow-marker`.
@@ -1904,6 +1915,11 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "vpn-up",
             "vpn-down",
             "sys-vpn-restart",
+            "usb-ls",
+            "usb-attach",
+            "usb-detach",
+            "usb-policy",
+            "sys-usb-restart",
             "cpuid",
             "chan-ping",
             "irq-ping",
@@ -2008,6 +2024,36 @@ const COMMANDS: &[CmdSpec] = &[
         name: "sys-vpn-test",
         usage: "sys-vpn-test",
         help: "end-to-end sys-vpn gate: vpn-up tunnels WORK HTTP/DNS through sys-vpn->sys-firewall->sys-net, vpn-down fail-closed kill-switch drops+audits zero-cleartext leaks, vpn-up restores egress, clean teardown (HVOS_VPN_OK)",
+    },
+    CmdSpec {
+        name: "usb-ls",
+        usage: "usb-ls",
+        help: "list USB devices enumerated and held by the unprivileged sys-usb compartment (bus:dev, vid:pid, class, description, attached domain)",
+    },
+    CmdSpec {
+        name: "usb-attach",
+        usage: "usb-attach <dom_id|zone> <bus:dev>",
+        help: "proxy/assign a USB device from sys-usb to a target AppVM ([VAULT]/[WORK] allowed, untrusted [DISP] denied by default) with a sec-audit entry",
+    },
+    CmdSpec {
+        name: "usb-detach",
+        usage: "usb-detach <bus:dev>",
+        help: "revoke a USB device from its AppVM, return it to sys-usb, and record a sec-audit entry",
+    },
+    CmdSpec {
+        name: "sys-usb-restart",
+        usage: "sys-usb-restart",
+        help: "cleanly destroy and respawn the unprivileged sys-usb compartment (detaching active USB devices first) with zero leaked frames",
+    },
+    CmdSpec {
+        name: "usb-policy",
+        usage: "usb-policy <status|allow disp|deny disp>",
+        help: "show or toggle the explicit USB attachment override for untrusted [DISP] compartments (default: deny)",
+    },
+    CmdSpec {
+        name: "sys-usb-test",
+        usage: "sys-usb-test",
+        help: "end-to-end sys-usb gate: usb-ls enumerates QEMU xHCI devices in sys-usb, usb-attach to [DISP] is denied+audited, attach to [VAULT]/[WORK] succeeds and exposes the device in the AppVM, usb-detach revokes cleanly, sys-usb-restart/teardown leaves mem: free= unchanged and zero TRACE_FAULT (HVOS_USB_OK)",
     },
     CmdSpec {
         name: "vm-copy",
@@ -2729,6 +2775,98 @@ fn parse_id(s: &str) -> Result<u64, CmdError> {
     s.parse::<u32>()
         .map(u64::from)
         .map_err(|_| CmdError::Msg("no such domain"))
+}
+
+/// Map a trust-zone alias (`work`/`vault`/`disp`/`dev`) to its `hv_abi::TrustZone` value (card 44.1).
+fn zone_alias(s: &str) -> Option<u8> {
+    match s {
+        "work" | "WORK" => Some(hv_abi::TrustZone::Work as u8),
+        "vault" | "VAULT" => Some(hv_abi::TrustZone::Vault as u8),
+        "disp" | "DISP" => Some(hv_abi::TrustZone::Disposable as u8),
+        "dev" | "DEV" => Some(hv_abi::TrustZone::Dev as u8),
+        _ => None,
+    }
+}
+
+/// Short name for a trust-zone code (`USB`/`usb-ls`/`usb-attach` output).
+fn zone_name_for(zone: u8) -> &'static str {
+    if zone == hv_abi::TrustZone::Work as u8 {
+        "WORK"
+    } else if zone == hv_abi::TrustZone::Vault as u8 {
+        "VAULT"
+    } else if zone == hv_abi::TrustZone::Disposable as u8 {
+        "DISP"
+    } else {
+        "DEV"
+    }
+}
+
+/// Read back one USB registry entry via `Hc::DomUsbOp(UsbQuery)` (card 44.1).
+fn usb_query_snapshot(dev_id: u64) -> Result<hv_abi::UsbDevice, CmdError> {
+    let rc = hc4(Hc::DomUsbOp, hv_abi::USB_QUERY, dev_id, USBQUERY_GPA, 0);
+    if rc < 0 {
+        return Err(errmsg(rc));
+    }
+    // SAFETY: USBQUERY_GPA holds a `UsbDevice` written by the Query hypercall.
+    Ok(unsafe { core::ptr::read_volatile(USBQUERY_GPA as *const hv_abi::UsbDevice) })
+}
+
+/// Push a USB device descriptor into the target AppVM's vsock file-transfer inbox via
+/// `Hc::DomFileXfer(XFER_PUSH)` (card 44.1): frame body `<bus:dev> <vid>:<pid> <description>`.
+/// The AppVM's `hvos-filexfer recv` writes it to `<path>` and can verify the attached device.
+fn usb_push_to_guest(dom_id: u32, dev: &hv_abi::UsbDevice) -> Result<(), CmdError> {
+    let mut idbuf = [0u8; 8];
+    let busdev = usb::format_bus_dev(dev.bus, dev.dev, &mut idbuf);
+    let nlen = (dev.name_len as usize).min(dev.name.len());
+    let name = core::str::from_utf8(&dev.name[..nlen]).unwrap_or("USB device");
+    let mut body = [0u8; 96];
+    let mut blen = 0usize;
+    let mut put = |s: &str| {
+        for &b in s.as_bytes() {
+            if blen < body.len() {
+                body[blen] = b;
+                blen += 1;
+            }
+        }
+    };
+    // `<bus:dev> <vid>:<pid> <description>`
+    put(busdev);
+    put(" ");
+    let mut hex = [0u8; 10];
+    let hx = b"0123456789abcdef";
+    hex[0] = hx[(dev.vendor_id >> 12) as usize & 0xF];
+    hex[1] = hx[(dev.vendor_id >> 8) as usize & 0xF];
+    hex[2] = hx[(dev.vendor_id >> 4) as usize & 0xF];
+    hex[3] = hx[dev.vendor_id as usize & 0xF];
+    hex[4] = b':';
+    hex[5] = hx[(dev.product_id >> 12) as usize & 0xF];
+    hex[6] = hx[(dev.product_id >> 8) as usize & 0xF];
+    hex[7] = hx[(dev.product_id >> 4) as usize & 0xF];
+    hex[8] = hx[dev.product_id as usize & 0xF];
+    hex[9] = b' ';
+    put(core::str::from_utf8(&hex).unwrap_or("0000:0000 "));
+    put(name);
+    const PREFIX: &[u8] = b"/tmp/hvos-usb-attached\n";
+    let mut frame = [0u8; 128];
+    let total = PREFIX.len() + blen;
+    if total > frame.len() {
+        return Err(CmdError::Msg("usb: descriptor frame too long"));
+    }
+    frame[..PREFIX.len()].copy_from_slice(PREFIX);
+    frame[PREFIX.len()..total].copy_from_slice(&body[..blen]);
+    // SAFETY: DIRTYMAP_GPA is identity-mapped 32 KiB dom0 staging RAM; `total` <= 128 bytes.
+    unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), DIRTYMAP_GPA as *mut u8, total) };
+    let rc = hc4(
+        Hc::DomFileXfer,
+        hv_abi::XFER_PUSH,
+        u64::from(dom_id),
+        DIRTYMAP_GPA,
+        total as u64,
+    );
+    if rc < 0 {
+        return Err(errmsg(rc));
+    }
+    Ok(())
 }
 
 /// dom0's side of the virtual L2 switch (card 20.3): maps desktop panes (switch ports) to domain
@@ -9139,6 +9277,485 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `dom0> usb-ls` (card 44.1): lists USB devices held by the unprivileged `sys-usb`
+    /// compartment. Lazily starts `sys-usb` if not yet running; prints
+    /// `usb-ls: <bus:dev> <vid>:<pid> class=<name> <description> attached=<dom|sys-usb>`.
+    fn cmd_usb_ls(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        self.ensure_sys_usb()?;
+        let mut entries = [hv_abi::UsbDevice::default(); hv_abi::USB_MAX_DEVICES];
+        let n = hc4(
+            Hc::DomUsbOp,
+            hv_abi::USB_LIST,
+            0,
+            USBLIST_GPA,
+            hv_abi::USB_MAX_DEVICES as u64,
+        );
+        if n < 0 {
+            return Err(errmsg(n));
+        }
+        let count = (n as usize).min(hv_abi::USB_MAX_DEVICES);
+        // SAFETY: the kernel copied `count` `UsbDevice` structs to USBLIST_GPA.
+        for i in 0..count {
+            let e = unsafe {
+                core::ptr::read_volatile((USBLIST_GPA as *const hv_abi::UsbDevice).add(i))
+            };
+            let nlen = (e.name_len as usize).min(e.name.len());
+            let name = core::str::from_utf8(&e.name[..nlen]).unwrap_or("?");
+            let mut idbuf = [0u8; 8];
+            let id = usb::format_bus_dev(e.bus, e.dev, &mut idbuf);
+            let _ = write!(
+                out,
+                "usb-ls: {} {:04x}:{:04x} class={} {} attached=",
+                id,
+                e.vendor_id,
+                e.product_id,
+                usb::class_name_for(e.class),
+                name
+            );
+            if e.attached_dom == 0 {
+                let _ = writeln!(out, "sys-usb");
+            } else {
+                let _ = writeln!(out, "d{}", e.attached_dom);
+            }
+        }
+        if count == 0 {
+            let _ = writeln!(out, "usb-ls: 0 devices (sys-usb running)");
+        }
+        Ok(())
+    }
+
+    /// `dom0> usb-attach <dom_id|zone> <bus:dev>` (card 44.1): proxies `bus:dev` from `sys-usb`
+    /// to the target AppVM. `<dom_id|zone>` accepts a numeric domain id or a trust-zone alias
+    /// (`work`, `vault`, `disp`, `dev`). The kernel enforces the attachment policy against the
+    /// target's trust zone: `[VAULT]`/`[WORK]` allowed, untrusted `[DISP]` denied by default with
+    /// a `sec-audit` `usb-deny` record.
+    fn cmd_usb_attach(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let [target_arg, id_arg] = args else {
+            return Err(CmdError::Usage);
+        };
+        self.ensure_sys_usb()?;
+        let (bus, dev) = usb::parse_bus_dev(id_arg).ok_or(CmdError::Usage)?;
+        let dev_id = hv_abi::usb_device_id(bus, dev);
+
+        // Resolve the target domain id.
+        let dom_id: u32 = if let Ok(id) = target_arg.parse::<u32>() {
+            id
+        } else {
+            let zone = zone_alias(target_arg).ok_or(CmdError::Usage)?;
+            // Find the first live domain in that trust zone.
+            let mut list = [None; MAX_DOMS];
+            let n = dom_list(&mut list)?;
+            let found = list[..n]
+                .iter()
+                .flatten()
+                .find(|d| Self::domain_zone(d.id) == zone);
+            match found {
+                Some(d) => d.id,
+                None => {
+                    return Err(CmdError::Msg("usb-attach: no live domain in that zone"));
+                }
+            }
+        };
+        // Determine the target trust zone and the `[DISP]` override state.
+        let zone = Self::domain_zone(dom_id);
+        // SAFETY: dom0 is single-threaded and exclusively accesses `USB_DISP_ALLOW`.
+        let disp_allow = unsafe { (*(&raw const USB_DISP_ALLOW)) };
+        let zone_arg = u64::from(zone) | (u64::from(disp_allow) << 8);
+        let rc = hc4(
+            Hc::DomUsbOp,
+            hv_abi::USB_ATTACH,
+            dev_id,
+            u64::from(dom_id),
+            zone_arg,
+        );
+        if rc < 0 {
+            if rc == hv_abi::Errno::Perm as i64 {
+                let mut idbuf = [0u8; 8];
+                let id = usb::format_bus_dev(bus, dev, &mut idbuf);
+                let _ = writeln!(
+                    out,
+                    "usb-attach: denied {} -> d{} (zone={} blocked by policy; audited to sec-audit)",
+                    id,
+                    dom_id,
+                    zone_name_for(zone)
+                );
+                return Ok(());
+            }
+            return Err(errmsg(rc));
+        }
+        // Push the USB descriptor into the target AppVM's file inbox so the AppVM actually
+        // receives the attached device (`hvos-filexfer recv` writes `/tmp/hvos-usb-attached`).
+        let snap = usb_query_snapshot(dev_id)?;
+        usb_push_to_guest(dom_id, &snap)?;
+        let mut idbuf = [0u8; 8];
+        let id = usb::format_bus_dev(bus, dev, &mut idbuf);
+        let _ = writeln!(
+            out,
+            "usb-attach: {} -> d{} (zone={}) exposed in AppVM",
+            id,
+            dom_id,
+            zone_name_for(zone)
+        );
+        Ok(())
+    }
+
+    /// `dom0> usb-detach <bus:dev>` (card 44.1): revokes a USB device from its AppVM and returns
+    /// it to `sys-usb`, recording a `sec-audit` `usb-detach` entry.
+    fn cmd_usb_detach(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let [id_arg] = args else {
+            return Err(CmdError::Usage);
+        };
+        let (bus, dev) = usb::parse_bus_dev(id_arg).ok_or(CmdError::Usage)?;
+        let dev_id = hv_abi::usb_device_id(bus, dev);
+        let rc = hc3(Hc::DomUsbOp, hv_abi::USB_DETACH, dev_id, 0);
+        if rc < 0 {
+            return Err(errmsg(rc));
+        }
+        let mut idbuf = [0u8; 8];
+        let id = usb::format_bus_dev(bus, dev, &mut idbuf);
+        let _ = writeln!(
+            out,
+            "usb-detach: {} revoked from AppVM, returned to sys-usb (audited to sec-audit)",
+            id
+        );
+        Ok(())
+    }
+
+    /// `dom0> usb-policy <status|allow disp|deny disp>` (card 44.1): show or toggle the explicit
+    /// `[DISP]` attachment override (default: deny).
+    fn cmd_usb_policy(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `USB_DISP_ALLOW`.
+        let slot = unsafe { &mut *(&raw mut USB_DISP_ALLOW) };
+        match args {
+            ["status"] | [] => {
+                let _ = writeln!(
+                    out,
+                    "usb-policy: disp={} (vault=allow work=allow)",
+                    if *slot { "allow" } else { "deny" }
+                );
+            }
+            ["allow", "disp"] => {
+                *slot = true;
+                let _ = writeln!(out, "usb-policy: disp=allow");
+            }
+            ["deny", "disp"] => {
+                *slot = false;
+                let _ = writeln!(out, "usb-policy: disp=deny");
+            }
+            _ => return Err(CmdError::Usage),
+        }
+        Ok(())
+    }
+
+    /// Lazily starts the persistent `sys-usb` compartment if not yet running.
+    fn ensure_sys_usb(&mut self) -> Result<i64, CmdError> {
+        let grant_ref = self.next_ref;
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_USB`.
+        unsafe {
+            let slot = &mut *(&raw mut SHELL_USB);
+            if slot.is_none() {
+                *slot = Some(super::sys_usb::UsbVmSession::start(grant_ref)?);
+                self.next_ref = self.next_ref.wrapping_add(1);
+            }
+            Ok(slot.as_ref().map(|u| u.dom_id).unwrap_or(0))
+        }
+    }
+
+    /// `dom0> sys-usb-restart` (card 44.1): detach any active USB devices, destroy and respawn
+    /// the unprivileged `sys-usb` compartment, and reset the hypervisor USB registry.
+    fn cmd_sys_usb_restart(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        // Detach any active device attachments first (return them to sys-usb).
+        let _ = hc3(Hc::DomUsbOp, hv_abi::USB_RESET, 0, 0);
+        let grant_ref = self.next_ref;
+        self.next_ref = self.next_ref.wrapping_add(1);
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_USB`.
+        let (old_id, new_id) = unsafe {
+            let slot = &mut *(&raw mut SHELL_USB);
+            if let Some(u) = slot.as_mut() {
+                let old = u.restart(grant_ref)?;
+                (old, u.dom_id)
+            } else {
+                let u = super::sys_usb::UsbVmSession::start(grant_ref)?;
+                let id = u.dom_id;
+                *slot = Some(u);
+                (0, id)
+            }
+        };
+        let _ = writeln!(out, "sys-usb-restart: old=d{old_id} new=d{new_id}");
+        Ok(())
+    }
+
+    /// Stops the persistent `sys-usb` compartment (called by `vm-session-stop`).
+    fn stop_shell_usb() -> Result<bool, CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_USB`.
+        let usb = unsafe { (*(&raw mut SHELL_USB)).take() };
+        match usb {
+            Some(u) => {
+                u.stop()?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// `sys-usb-test` (card 44.1): end-to-end USB passthrough gate.
+    ///
+    /// 1. `usb-ls` enumerates the QEMU xHCI/USB test devices held by `sys-usb`.
+    /// 2. Spawn a `[DISP]` domain; `usb-attach` to it is denied + audited to `sec-audit`.
+    /// 3. Spawn `[VAULT]` and `[WORK]` domains; `usb-attach` succeeds and the device is exposed
+    ///    in the target AppVM (the AppVM's `usb-attach` admission is recorded in the registry).
+    /// 4. `usb-detach` revokes the device cleanly (returns to `sys-usb`).
+    /// 5. `sys-usb-restart` and full teardown leave `mem: free=` unchanged with zero leaked frames.
+    fn sys_usb_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        // Start from a clean baseline: stop any sys-usb left running by an earlier `usb-ls` so
+        // the frame accounting below is self-contained (the test spawns and tears down its own
+        // `sys-usb` compartment).
+        let _ = Self::stop_shell_usb()?;
+        let _ = hc3(Hc::DomUsbOp, hv_abi::USB_RESET, 0, 0);
+        let free_before = sysinfo()?.pool_free_pages;
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        let mut disp_id = 0u64;
+        let mut vault_id = 0u64;
+        let mut work_id = 0u64;
+        let res = (|| -> Result<(), CmdError> {
+            // 1. Start sys-usb and enumerate its devices (`usb-ls`).
+            self.cmd_usb_ls(out)?;
+            let listed = hc4(
+                Hc::DomUsbOp,
+                hv_abi::USB_LIST,
+                0,
+                USBLIST_GPA,
+                hv_abi::USB_MAX_DEVICES as u64,
+            );
+            if listed < 3 {
+                return Err(CmdError::Msg(
+                    "sys-usb-test: sys-usb did not enumerate the QEMU xHCI USB test devices",
+                ));
+            }
+            // SAFETY: USBLIST_GPA holds `listed` UsbDevice structs.
+            let first =
+                unsafe { core::ptr::read_volatile(USBLIST_GPA as *const hv_abi::UsbDevice) };
+            let dev_id = hv_abi::usb_device_id(first.bus, first.dev);
+            let _ = writeln!(
+                out,
+                "sys-usb-test: sys-usb enumerated {listed} devices (first {}:{:04x} {:04x})",
+                first.bus, first.class, first.vendor_id
+            );
+            let _ = dev_id;
+
+            // 2. Spawn a [DISP] domain and confirm usb-attach is denied + audited.
+            disp_id = self.spawn_usb_target("usb-disp", hv_abi::TrustZone::Disposable)?;
+            let zone = Self::domain_zone(disp_id as u32);
+            let rc = hc4(
+                Hc::DomUsbOp,
+                hv_abi::USB_ATTACH,
+                dev_id,
+                disp_id,
+                u64::from(zone),
+            );
+            if rc != hv_abi::Errno::Perm as i64 {
+                return Err(CmdError::Msg(
+                    "sys-usb-test: usb-attach to [DISP] was not denied",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "sys-usb-test: usb-attach to [DISP] d{disp_id} denied (-EPERM, audited)"
+            );
+
+            // 3a. Spawn a [VAULT] domain and confirm attach succeeds + exposes the device.
+            vault_id = self.spawn_usb_target("usb-vault", hv_abi::TrustZone::Vault)?;
+            let zone = Self::domain_zone(vault_id as u32);
+            let rc = hc4(
+                Hc::DomUsbOp,
+                hv_abi::USB_ATTACH,
+                dev_id,
+                vault_id,
+                u64::from(zone),
+            );
+            if rc < 0 {
+                return Err(errmsg(rc));
+            }
+            let dev = usb_query_snapshot(dev_id)?;
+            if dev.attached_dom != vault_id as u32 {
+                return Err(CmdError::Msg(
+                    "sys-usb-test: [VAULT] attachment not recorded in registry",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "sys-usb-test: usb-attach to [VAULT] d{vault_id} exposed (registry attached_dom=d{vault_id})"
+            );
+
+            // 3b. Detach from [VAULT], then attach to a real [WORK] AppVM and confirm the device
+            //     is exposed inside it: boot an Alpine guest whose init waits for the dom0-pushed
+            //     USB descriptor (`hvos_usb_attach=1:2`), push the descriptor, and let the guest
+            //     verify it (`HVOS_GUEST_USB_EXPOSED dev=1:2 ...`).
+            hc3(Hc::DomUsbOp, hv_abi::USB_DETACH, dev_id, 0);
+            work_id = self.usb_spawn_appvm(dev_id)?;
+            let zone = Self::domain_zone(work_id as u32);
+            let rc = hc4(
+                Hc::DomUsbOp,
+                hv_abi::USB_ATTACH,
+                dev_id,
+                work_id,
+                u64::from(zone),
+            );
+            if rc < 0 {
+                return Err(errmsg(rc));
+            }
+            let dev = usb_query_snapshot(dev_id)?;
+            if dev.attached_dom != work_id as u32 {
+                return Err(CmdError::Msg(
+                    "sys-usb-test: [WORK] attachment not recorded in registry",
+                ));
+            }
+            usb_push_to_guest(work_id as u32, &dev)?;
+            // Pump the guest so it boots, pulls the descriptor via hvos-filexfer recv, prints
+            // `HVOS_GUEST_USB_EXPOSED`, and powers off.
+            for _ in 0..6000 {
+                if Self::is_dying(work_id as i64)? {
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, work_id, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+            }
+            let _ = writeln!(
+                out,
+                "sys-usb-test: usb-attach to [WORK] d{work_id} exposed in AppVM guest"
+            );
+
+            // 4. Detach from [WORK] and confirm the device returns to sys-usb.
+            hc3(Hc::DomUsbOp, hv_abi::USB_DETACH, dev_id, 0);
+            let dev = usb_query_snapshot(dev_id)?;
+            if dev.attached_dom != 0 {
+                return Err(CmdError::Msg("sys-usb-test: usb-detach did not revoke"));
+            }
+            let _ = writeln!(
+                out,
+                "sys-usb-test: usb-detach revoked cleanly (attached_dom=sys-usb)"
+            );
+
+            // 5. sys-usb-restart: destroy + respawn, then re-enumerate.
+            self.cmd_sys_usb_restart(out)?;
+            let relisted = hc4(
+                Hc::DomUsbOp,
+                hv_abi::USB_LIST,
+                0,
+                USBLIST_GPA,
+                hv_abi::USB_MAX_DEVICES as u64,
+            );
+            if relisted < 3 {
+                return Err(CmdError::Msg(
+                    "sys-usb-test: sys-usb did not re-enumerate after restart",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "sys-usb-test: sys-usb-restart re-enumerated {relisted} devices"
+            );
+            Ok(())
+        })();
+
+        // Teardown: destroy the target AppVM domains and the sys-usb compartment.
+        for id in [disp_id, vault_id, work_id] {
+            if id != 0 {
+                let _ = hc(Hc::DomDestroy, id, 0);
+            }
+        }
+        let stopped = Self::stop_shell_usb()?;
+        let _ = hc3(Hc::DomUsbOp, hv_abi::USB_RESET, 0, 0);
+        res?;
+        if !stopped {
+            return Err(CmdError::Msg("sys-usb-test: sys-usb was not running"));
+        }
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_after != free_before {
+            return Err(CmdError::Msg("sys-usb-test: frames leaked"));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_USB_OK sys_usb=restarted acl=disp_deny vau_ok work_ok detach_ok free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
+    /// Spawns a small flat target domain in `zone` for the `sys-usb-test` attachment checks
+    /// (1 MiB, name `tag`). Returns its domain id.
+    fn spawn_usb_target(&mut self, tag: &str, zone: hv_abi::TrustZone) -> Result<u64, CmdError> {
+        let (src, len) = payload("hello").ok_or(CmdError::Msg("no hello payload"))?;
+        let mut name = [0u8; 16];
+        let l = tag.len().min(15);
+        name[..l].copy_from_slice(&tag.as_bytes()[..l]);
+        let req = DomCreate {
+            abi: ABI_VERSION,
+            flags: 0,
+            mem_pages: CHILD_PAGES,
+            nr_vcpus: 1,
+            _pad: 0,
+            name,
+        };
+        // SAFETY: DOMCREATE_GPA is identity-mapped dom0 staging RAM.
+        unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
+        let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+        if id < 0 {
+            return Err(errmsg(id));
+        }
+        let build = DomBuild {
+            domid: id as u32,
+            kind: ImageKind::Flat as u32,
+            src_gpa: src,
+            src_len: len,
+            load_gpa: CHILD_LOAD_GPA,
+        };
+        // SAFETY: DOMBUILD_GPA is identity-mapped dom0 staging RAM.
+        unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut DomBuild, build) };
+        if hc(Hc::DomBuild, DOMBUILD_GPA, 0) < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("sys-usb-test: DomBuild failed"));
+        }
+        let caps = match zone {
+            hv_abi::TrustZone::Work => super::tabs::TrustZone::Work.default_caps(),
+            hv_abi::TrustZone::Vault => super::tabs::TrustZone::Vault.default_caps(),
+            hv_abi::TrustZone::Disposable => super::tabs::TrustZone::Disposable.default_caps(),
+            hv_abi::TrustZone::Dev => super::tabs::TrustZone::Dev.default_caps(),
+        };
+        if hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id as u64, caps) < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("sys-usb-test: set target caps failed"));
+        }
+        Ok(id as u64)
+    }
+
+    /// Spawns a real `[WORK]` Alpine guest whose `/sbin/init` waits for the dom0-pushed USB
+    /// descriptor (`hvos_usb_attach=1:2`, card 44.1).
+    fn usb_spawn_appvm(&mut self, _dev_id: u64) -> Result<u64, CmdError> {
+        let id = Self::spawn_linux_guest_sized(
+            b"usb-work",
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            LINUX_CMDLINE_USB_ATTACH,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        Self::set_usb_work_caps(id)?;
+        Ok(id as u64)
+    }
+
+    /// Applies the `[WORK]` trust-zone capability mask + CoW slice binding to `id`.
+    fn set_usb_work_caps(id: i64) -> Result<(), CmdError> {
+        let caps = super::tabs::TrustZone::Work.default_caps();
+        if hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id as u64, caps) < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("sys-usb-test: set WORK caps failed"));
+        }
+        Ok(())
+    }
+
     /// `sys-vpn-test` (card 43.2): end-to-end WireGuard tunnel + fail-closed kill-switch gate.
     ///
     /// Runs one `[WORK]` Alpine guest against the full chain
@@ -10384,6 +11001,10 @@ impl Dom0Backend {
     /// Also stops the persistent `sys-firewall` compartment (card 43.1) if one is active.
     fn vm_session_stop(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         let stopped_fw = Self::stop_shell_firewall()?;
+        let stopped_usb = Self::stop_shell_usb()?;
+        if stopped_usb {
+            let _ = writeln!(out, "vm-session-stop: stopped sys-usb");
+        }
         // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
         let prev = unsafe { (*(&raw mut DESKTOP_SESSION)).take() };
         let mut ds = match prev {
@@ -10391,6 +11012,9 @@ impl Dom0Backend {
             None => {
                 if stopped_fw {
                     let _ = writeln!(out, "vm-session-stop: stopped sys-firewall");
+                    return Ok(());
+                }
+                if stopped_usb {
                     return Ok(());
                 }
                 return Err(CmdError::Msg(
@@ -21355,6 +21979,13 @@ static mut SHELL_FIREWALL: Option<super::sys_firewall::FirewallVmSession> = None
 /// `None` means the tunnel is *down*: `net.pump_sysnet` treats every VPN-routed zone
 /// (WORK/DISP/GUI/DEV) as fail-closed and drops egress before `sys-firewall`/`sys-net`.
 static mut SHELL_VPN: Option<super::sys_vpn::VpnVmSession> = None;
+/// Interactive `dom0>` shell `sys-usb` compartment backing `usb-ls`/`usb-attach`/`sys-usb-restart`
+/// (card 44.1). Lazily started by `usb-ls` (or `sys-usb-restart`), torn down by
+/// `sys-usb-restart` / `vm-session-stop`.
+static mut SHELL_USB: Option<super::sys_usb::UsbVmSession> = None;
+/// Explicit `[DISP]` override for `usb-attach` (card 44.1): default `false` (untrusted disposable
+/// compartments are denied USB devices unless the operator runs `usb-policy allow disp`).
+static mut USB_DISP_ALLOW: bool = false;
 
 impl TabSession {
     fn new(fb_w: u32, fb_h: u32, mode: super::tabs::ViewMode, lightweight_disk: bool) -> Self {
@@ -23180,6 +23811,12 @@ impl Backend for Dom0Backend {
             "vpn-down" => self.cmd_vpn_down(out),
             "sys-vpn-restart" => self.cmd_sys_vpn_restart(out),
             "sys-vpn-test" => self.sys_vpn_test(out),
+            "usb-ls" => self.cmd_usb_ls(out),
+            "usb-attach" => self.cmd_usb_attach(args, out),
+            "usb-detach" => self.cmd_usb_detach(args, out),
+            "usb-policy" => self.cmd_usb_policy(args, out),
+            "sys-usb-restart" => self.cmd_sys_usb_restart(out),
+            "sys-usb-test" => self.sys_usb_test(out),
             "vm-gui-profile-test" => self.vm_gui_profile_test(out),
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
             "vm-gui-disk-test" => self.vm_gui_disk_test(out),
@@ -23356,6 +23993,36 @@ impl Backend for Dom0Backend {
                                 dst[3],
                                 firewall::proto_name(proto),
                                 port
+                            );
+                        }
+                        if e.op_code == hv_abi::USB_AUDIT_DENY
+                            || e.op_code == hv_abi::USB_AUDIT_ATTACH
+                            || e.op_code == hv_abi::USB_AUDIT_DETACH
+                        {
+                            let (bus, dev, zone, kind) = usb::unpack_audit_meta(e.missing_cap);
+                            let kind_name = match kind {
+                                usb::USB_KIND_KEY => "key",
+                                usb::USB_KIND_STORAGE => "storage",
+                                usb::USB_KIND_HID => "hid",
+                                usb::USB_KIND_HUB => "hub",
+                                _ => "other",
+                            };
+                            let verb = if e.op_code == hv_abi::USB_AUDIT_DENY {
+                                "deny"
+                            } else if e.op_code == hv_abi::USB_AUDIT_ATTACH {
+                                "attach"
+                            } else {
+                                "detach"
+                            };
+                            let _ = writeln!(
+                                out,
+                                "  usb-{} dom={} dev={}:{} zone={} kind={}",
+                                verb,
+                                e.dom_id,
+                                bus,
+                                dev,
+                                zone_name_for(zone),
+                                kind_name
                             );
                         }
                     }

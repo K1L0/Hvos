@@ -97,6 +97,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomSnapshotOp) => dom_snapshot_op(hhdm, dom),
         Some(Hc::DomPkgOp) => dom_pkg_op(hhdm, dom),
         Some(Hc::DomTemplateOp) => dom_template_op(hhdm, dom),
+        Some(Hc::DomUsbOp) => dom_usb_op(hhdm, dom),
         Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
         Some(Hc::DomSetVcpus) => dom_set_vcpus(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
@@ -1820,6 +1821,11 @@ static SEC_AUDIT: crate::smp::IrqSpinLock<SecAuditRing> =
 
 /// Record a denied hypercall or capability violation in the kernel security audit ring buffer.
 pub fn audit_deny(dom_id: u32, op_code: u32, missing_cap: u64) {
+    audit_event(dom_id, op_code, missing_cap);
+}
+
+/// Append one record (attach/detach/deny or hypercall denial) to the kernel security audit ring.
+pub fn audit_event(dom_id: u32, op_code: u32, missing_cap: u64) {
     // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
     let tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let seq = {
@@ -2394,6 +2400,92 @@ fn dom_template_op(hhdm: u64, dom: &mut Domain) -> HvResult {
         target,
         hv_abi::encode(res) as u32,
     );
+    res
+}
+
+/// `Hc::DomUsbOp` (card 44.1): hypervisor USB device registry + attachment policy.
+///
+/// Allowed for `dom0` (`UsbAttach`/`UsbDetach`/`UsbQuery`/`UsbList`/`UsbStats`/`UsbReset`) and
+/// for an unprivileged `sys-usb` compartment during `UsbRegister`. The target device is named
+/// by its packed `(bus << 8) | dev` id in `rsi`; the trust zone for `UsbAttach` is `r10` low
+/// byte with an optional `[DISP]` override in `r10` bit 8.
+fn dom_usb_op(hhdm: u64, dom: &mut Domain) -> HvResult {
+    let op = dom.vcpu.regs.rdi;
+    // Only `dom0` may broker attachments; an unprivileged `sys-usb` compartment is permitted to
+    // register the devices it enumerates (`UsbRegister`) and nothing else.
+    if !dom.privileged && op != hv_abi::USB_REGISTER {
+        audit_deny(dom.id, Hc::DomUsbOp as u32, 0);
+        return Err(Errno::Perm);
+    }
+    let id = dom.vcpu.regs.rsi;
+    let (bus, dev) = (((id >> 8) & 0xFF) as u8, (id & 0xFF) as u8);
+    let arg = dom.vcpu.regs.rdx;
+    let zone_arg = dom.vcpu.regs.r10;
+    let res = (|| -> HvResult {
+        match hv_abi::UsbOp::from_u64(op) {
+            Some(hv_abi::UsbOp::UsbRegister) => {
+                let req: hv_abi::UsbDeviceReq = read_struct(hhdm, dom, arg)?;
+                crate::usb::register(&req)
+            }
+            Some(hv_abi::UsbOp::UsbAttach) => {
+                let zone = (zone_arg & 0xFF) as u8;
+                let override_disp = ((zone_arg >> 8) & 1) != 0;
+                let target = u32::try_from(arg).map_err(|_| Errno::Inval)?;
+                crate::usb::attach(bus, dev, target, zone, override_disp)
+            }
+            Some(hv_abi::UsbOp::UsbQuery) => {
+                let d = crate::usb::query(bus, dev)?;
+                // SAFETY: `UsbDevice` is `#[repr(C)]` plain data with no padding holes.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&d as *const hv_abi::UsbDevice).cast::<u8>(),
+                        core::mem::size_of::<hv_abi::UsbDevice>(),
+                    )
+                };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, bytes)
+                    .map_err(|_| Errno::Fault)?;
+                Ok(core::mem::size_of::<hv_abi::UsbDevice>() as u64)
+            }
+            Some(hv_abi::UsbOp::UsbList) => {
+                let max = usize::try_from(zone_arg).map_err(|_| Errno::Inval)?;
+                let max = max.min(hv_abi::USB_MAX_DEVICES);
+                let mut entries = [hv_abi::UsbDevice::default(); hv_abi::USB_MAX_DEVICES];
+                let n = crate::usb::list(max, &mut entries);
+                for (i, e) in entries[..n].iter().enumerate() {
+                    // SAFETY: `UsbDevice` is `#[repr(C)]` plain data with no padding holes.
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            (e as *const hv_abi::UsbDevice).cast::<u8>(),
+                            core::mem::size_of::<hv_abi::UsbDevice>(),
+                        )
+                    };
+                    let at = arg + (i * core::mem::size_of::<hv_abi::UsbDevice>()) as u64;
+                    gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, at, bytes)
+                        .map_err(|_| Errno::Fault)?;
+                }
+                Ok(n as u64)
+            }
+            Some(hv_abi::UsbOp::UsbDetach) => crate::usb::detach(bus, dev),
+            Some(hv_abi::UsbOp::UsbStats) => {
+                let st = crate::usb::stats();
+                // SAFETY: `UsbStats` is `#[repr(C)]` plain data with no padding holes.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&st as *const hv_abi::UsbStats).cast::<u8>(),
+                        core::mem::size_of::<hv_abi::UsbStats>(),
+                    )
+                };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, bytes)
+                    .map_err(|_| Errno::Fault)?;
+                Ok(0)
+            }
+            Some(hv_abi::UsbOp::UsbReset) => {
+                crate::usb::reset();
+                Ok(0)
+            }
+            None => Err(Errno::Inval),
+        }
+    })();
     res
 }
 

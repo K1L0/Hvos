@@ -54,6 +54,7 @@ pub enum Hc {
     DomSnapshotOp = 49,
     DomPkgOp = 50,
     DomTemplateOp = 51,
+    DomUsbOp = 52,
 }
 
 impl Hc {
@@ -99,6 +100,7 @@ impl Hc {
             49 => Self::DomSnapshotOp,
             50 => Self::DomPkgOp,
             51 => Self::DomTemplateOp,
+            52 => Self::DomUsbOp,
             _ => return None,
         })
     }
@@ -776,6 +778,177 @@ impl TemplateInfo {
     pub fn mode(&self) -> Option<TemplateMode> {
         TemplateMode::from_u32(self.mode)
     }
+}
+
+/// Sub-operations for `Hc::DomUsbOp` (card 44.1): `sys-usb` USB passthrough compartment.
+///
+/// `sys-usb` (an unprivileged domain holding `CAP_USB_DRV`) is the only compartment that
+/// enumerates the host xHCI/EHCI controller and parses raw USB descriptors; it records every
+/// enumerated device in the hypervisor USB registry. `dom0` brokers `usb-attach`/`usb-detach`
+/// against the target domain's trust zone (`[VAULT]`/`[WORK]` allowed, `[DISP]` denied unless
+/// explicitly permitted), logging every decision to the kernel security audit ring as
+/// `USB_AUDIT_ATTACH`/`USB_AUDIT_DETACH`/`USB_AUDIT_DENY`.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbOp {
+    /// Register an enumerated USB device (called by `sys-usb`; DOM0-only hypercall). `rsi` = GPA of
+    /// a `UsbDeviceReq`; `r10` = reply GPA where an 8-byte `UsbRegistryAck` is written.
+    UsbRegister = 0,
+    /// Assign/release a USB device: `rsi` = packed `(bus<<8)|dev` (`UsbDeviceId`), `rdx` = target
+    /// dom_id (`0` = return to `sys-usb`), `r10` = target trust zone (`TrustZone` value). Returns
+    /// the new `attached_dom` (`0` on detach). `-EPERM` when the zone is not allowed (audited).
+    UsbAttach = 1,
+    /// Read back one USB registry entry (`rsi` = packed `(bus<<8)|dev`, `rdx` = GPA of `UsbDevice`).
+    UsbQuery = 2,
+    /// Copy up to `r10` `UsbDevice` entries into `rdx` (in registration order). Returns the count.
+    UsbList = 3,
+    /// Drop the device's attachment (revoke from any AppVM, return to `sys-usb`). Returns 0.
+    UsbDetach = 4,
+    /// Active USB registry entry count / attachment count -> `rdx` = GPA of a `UsbStats` struct.
+    UsbStats = 5,
+    /// Clear the registry (called by `sys-usb-restart` before respawn). Returns 0.
+    UsbReset = 6,
+}
+
+impl UsbOp {
+    pub fn from_u64(v: u64) -> Option<Self> {
+        Some(match v {
+            0 => Self::UsbRegister,
+            1 => Self::UsbAttach,
+            2 => Self::UsbQuery,
+            3 => Self::UsbList,
+            4 => Self::UsbDetach,
+            5 => Self::UsbStats,
+            6 => Self::UsbReset,
+            _ => return None,
+        })
+    }
+}
+
+/// `Hc::DomUsbOp` `UsbOp` opcode aliases.
+pub const USB_REGISTER: u64 = UsbOp::UsbRegister as u64;
+pub const USB_ATTACH: u64 = UsbOp::UsbAttach as u64;
+pub const USB_QUERY: u64 = UsbOp::UsbQuery as u64;
+pub const USB_LIST: u64 = UsbOp::UsbList as u64;
+pub const USB_DETACH: u64 = UsbOp::UsbDetach as u64;
+pub const USB_STATS: u64 = UsbOp::UsbStats as u64;
+pub const USB_RESET: u64 = UsbOp::UsbReset as u64;
+
+/// Maximum number of USB devices tracked by the hypervisor registry.
+pub const USB_MAX_DEVICES: usize = 16;
+/// Largest raw USB descriptor blob accepted per registry entry.
+pub const USB_DESC_MAX: usize = 256;
+/// Kernel security audit `op_code`: device attached to a domain.
+pub const USB_AUDIT_ATTACH: u32 = 0x4401;
+/// Kernel security audit `op_code`: device detached / access revoked.
+pub const USB_AUDIT_DETACH: u32 = 0x4402;
+/// Kernel security audit `op_code`: attachment denied by trust-zone policy.
+pub const USB_AUDIT_DENY: u32 = 0x4403;
+
+/// Packed USB device identity `(bus << 8) | dev` (bus/port pair as reported by `sys-usb`).
+pub const fn usb_device_id(bus: u8, dev: u8) -> u64 {
+    ((bus as u64) << 8) | dev as u64
+}
+
+/// Request to register one enumerated USB device (`UsbRegister`, `#[repr(C)]`, 320 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbDeviceReq {
+    /// Bus number (`bBusNumber`, 1..=127) and root-port/device address (`bDeviceAddress`, 1..=127).
+    pub bus: u8,
+    pub dev: u8,
+    /// USB device class (base class byte, `bDeviceClass` / first interface class).
+    pub class: u8,
+    /// Compact kind code (0 = security key, 1 = mass-storage, 2 = HID, 3 = hub, 4 = other).
+    pub kind: u8,
+    /// USB descriptor `idVendor` / `idProduct`.
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// `bDeviceClass` from the device descriptor (0 = per-interface).
+    pub dev_class: u8,
+    /// `_pad` to align the descriptor length.
+    pub desc_len: u16,
+    /// Raw USB descriptor blob (device + configuration/interface descriptors).
+    pub descriptors: [u8; USB_DESC_MAX],
+    /// ASCII description (`"FIDO2/U2F security key"`, ...), NUL-padded.
+    pub name: [u8; 24],
+    /// Length of the description string in `name`.
+    pub name_len: u8,
+    pub _pad2: [u8; 3],
+}
+
+impl Default for UsbDeviceReq {
+    fn default() -> Self {
+        Self {
+            bus: 0,
+            dev: 0,
+            class: 0,
+            kind: 0,
+            vendor_id: 0,
+            product_id: 0,
+            dev_class: 0,
+            desc_len: 0,
+            descriptors: [0u8; USB_DESC_MAX],
+            name: [0u8; 24],
+            name_len: 0,
+            _pad2: [0u8; 3],
+        }
+    }
+}
+
+/// Registry entry snapshot returned by `UsbQuery`/`UsbList` (`#[repr(C)]`, 320 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbDevice {
+    pub bus: u8,
+    pub dev: u8,
+    pub class: u8,
+    pub kind: u8,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// Domain the device is currently attached to (`0` = held by `sys-usb`).
+    pub attached_dom: u32,
+    /// Trust zone of `attached_dom` (0 when unattached).
+    pub attached_zone: u8,
+    pub desc_len: u16,
+    pub name_len: u8,
+    pub _pad: [u8; 2],
+    pub descriptors: [u8; USB_DESC_MAX],
+    pub name: [u8; 24],
+}
+
+impl Default for UsbDevice {
+    fn default() -> Self {
+        Self {
+            bus: 0,
+            dev: 0,
+            class: 0,
+            kind: 0,
+            vendor_id: 0,
+            product_id: 0,
+            attached_dom: 0,
+            attached_zone: 0,
+            desc_len: 0,
+            name_len: 0,
+            _pad: [0u8; 2],
+            descriptors: [0u8; USB_DESC_MAX],
+            name: [0u8; 24],
+        }
+    }
+}
+
+/// USB registry counters returned by `UsbStats` (16 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbStats {
+    /// Registered devices.
+    pub devices: u32,
+    /// Currently attached devices (`attached_dom != 0`).
+    pub attached: u32,
+    /// Successful attach calls since boot.
+    pub attaches: u32,
+    /// Denied attach calls since boot.
+    pub denies: u32,
 }
 
 #[repr(i64)]
@@ -1880,7 +2053,10 @@ mod linux_abi_tests {
         assert_eq!(Hc::DomFileDiodeOp as u64, 48);
         assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
         assert_eq!(Hc::DomSnapshotOp as u64, 49);
-        assert_eq!(Hc::from_u64(52), None);
+        assert_eq!(Hc::from_u64(50), Some(Hc::DomPkgOp));
+        assert_eq!(Hc::from_u64(51), Some(Hc::DomTemplateOp));
+        assert_eq!(Hc::from_u64(52), Some(Hc::DomUsbOp));
+        assert_eq!(Hc::from_u64(53), None);
         assert_eq!(SND_ATTACH, 10);
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
@@ -1942,7 +2118,8 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(48), Some(Hc::DomFileDiodeOp));
         assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
         assert_eq!(Hc::DomSnapshotOp as u64, 49);
-        assert_eq!(Hc::from_u64(52), None);
+        assert_eq!(Hc::from_u64(52), Some(Hc::DomUsbOp));
+        assert_eq!(Hc::from_u64(53), None);
     }
 
     #[test]
@@ -2288,11 +2465,47 @@ mod linux_abi_tests {
         assert_eq!(TEMPLATE_STATS, 4);
         assert_eq!(Hc::DomTemplateOp as u64, 51);
         assert_eq!(Hc::from_u64(51), Some(Hc::DomTemplateOp));
-        assert_eq!(Hc::from_u64(52), None);
+        assert_eq!(Hc::from_u64(52), Some(Hc::DomUsbOp));
+        assert_eq!(Hc::DomUsbOp as u64, 52);
+        assert_eq!(Hc::from_u64(53), None);
         assert_eq!(TRACE_TEMPLATE, 12);
         // A dedicated management capability that stays out of the default `CAP_ALL` mask.
         assert_eq!(CAP_DOM_MANAGE, 1 << 7);
         assert_eq!(CAP_ALL & CAP_DOM_MANAGE, 0);
+    }
+
+    #[test]
+    fn usb_op_numbers_and_layout() {
+        assert_eq!(UsbOp::from_u64(0), Some(UsbOp::UsbRegister));
+        assert_eq!(UsbOp::from_u64(1), Some(UsbOp::UsbAttach));
+        assert_eq!(UsbOp::from_u64(2), Some(UsbOp::UsbQuery));
+        assert_eq!(UsbOp::from_u64(3), Some(UsbOp::UsbList));
+        assert_eq!(UsbOp::from_u64(4), Some(UsbOp::UsbDetach));
+        assert_eq!(UsbOp::from_u64(5), Some(UsbOp::UsbStats));
+        assert_eq!(UsbOp::from_u64(6), Some(UsbOp::UsbReset));
+        assert_eq!(UsbOp::from_u64(7), None);
+        assert_eq!(USB_REGISTER, 0);
+        assert_eq!(USB_ATTACH, 1);
+        assert_eq!(USB_DETACH, 4);
+        assert_eq!(USB_RESET, 6);
+        assert_eq!(usb_device_id(1, 2), 0x0102);
+        assert_eq!(USB_AUDIT_ATTACH, 0x4401);
+        assert_eq!(USB_AUDIT_DETACH, 0x4402);
+        assert_eq!(USB_AUDIT_DENY, 0x4403);
+        // `UsbDeviceReq` is repr(C) plain data with no padding holes (4 + 2+2 + 1+1 + 256 + 24 + 4).
+        assert_eq!(core::mem::size_of::<UsbDeviceReq>(), 296);
+        assert_eq!(core::mem::size_of::<UsbDevice>(), 300);
+        assert_eq!(core::mem::size_of::<UsbStats>(), 16);
+        let req = UsbDeviceReq {
+            bus: 1,
+            dev: 2,
+            vendor_id: 0x096e,
+            product_id: 0x0853,
+            ..Default::default()
+        };
+        assert_eq!(req.bus, 1);
+        let dev = UsbDevice::default();
+        assert_eq!(dev.attached_dom, 0);
     }
 
     #[test]

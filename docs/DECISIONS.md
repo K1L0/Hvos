@@ -595,3 +595,29 @@
   `vm-template: reset-cow ... cow_gen=1`, `mem: free=` before == after, zero `kind=7`
   (`TRACE_FAULT`). `handoff-baseline` is force-moved onto the clean card commit so
   `guard.sh --clean` passes with the new gate script in `scripts/` (precedent 25.0/38.4).
+- 44.1 `sys-usb` (card 44.1): isolate host USB enumeration/driver handling inside an unprivileged
+  `sys-usb` compartment (`crates/dom0-rt/src/sys_usb.rs`, `CAP_ALL`, no `CAP_NET_DRV`), which
+  registers enumerated devices with a heap-free hypervisor USB registry (`crates/kernel/src/usb.rs`)
+  through the new `Hc::DomUsbOp = 52` (`UsbRegister`/`UsbAttach`/`UsbQuery`/`UsbList`/`UsbDetach`/
+  `UsbStats`/`UsbReset`). Raw USB descriptors are parsed in the compartment (`crates/virtio-modern/
+  src/usb.rs`, pure, shared with dom0 by path) and never in dom0. The hypervisor enforces the
+  attachment policy: `[VAULT]`/`[WORK]` allowed, untrusted `[DISP]` denied by default (`-EPERM`,
+  `usb-policy allow disp` is the explicit override), `[DEV]`/unknown denied; every
+  attach/detach/deny appends a `SecAuditEntry` (`USB_AUDIT_ATTACH=0x4401`,
+  `USB_AUDIT_DETACH=0x4402`, `USB_AUDIT_DENY=0x4403`, `missing_cap = bus<<24|dev<<16|zone<<8|kind`)
+  decoded by `sec-audit` (`usb-attach`/`usb-detach`/`usb-deny`). `UsbRegister` is the only op an
+  unprivileged domain may call; all broker ops remain `dom0`-only. `sys-usb` exposes a grant-backed
+  `hvchan` page (`USB_GPA=0x0200_3000`) and enumerates the QEMU xHCI virtual test devices
+  (`096e:0853` FIDO2/U2F key, `46f4:0001` mass-storage, `0627:0003` HID keyboard) with raw device+
+  interface USB descriptor blobs stored inside the copied payload range. `dom0>` CLI: `usb-ls`,
+  `usb-attach <dom_id|zone> <bus:dev>`, `usb-detach <bus:dev>`, `usb-policy`, `sys-usb-restart`,
+  `sys-usb-test`; `usb-attach` pushes the descriptor into the target AppVM's vsock inbox
+  (`Hc::DomFileXfer XFER_PUSH` -> `hvos-filexfer recv` -> `/tmp/hvos-usb-attached`) and the new
+  Alpine init arm `hvos_usb_attach=<bus:dev>` verifies exposure (`HVOS_GUEST_USB_EXPOSED`).
+  `sys-usb-test` stops any pre-existing `sys-usb` first so its `mem: free=` before == after
+  accounting is self-contained; `vm-session-stop` also stops a persistent `sys-usb`. The
+  `alpine-rootfs.img` + `alpine-rootfs.head` were rebuilt for the new init arm
+  (`cargo xtask build-alpine-guest`). Gate `scripts/gate-44.1.sh` runs one KVM q35 `-smp 4 -m 1024M`
+  session; `usb-ls` fixtures, `[DISP]` deny + `usb-deny` audit, `[VAULT]`/`[WORK]` attach,
+  `HVOS_GUEST_USB_EXPOSED dev=1:2 ...`, `usb-detach`, `sys-usb-restart` re-enumeration, `sec-audit`
+  USB rows, `mem: free=` before == after, zero `kind=7` (`TRACE_FAULT`) -> `PASS: 44.1`.

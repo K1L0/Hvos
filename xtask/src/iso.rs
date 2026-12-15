@@ -4817,6 +4817,31 @@ case " $(cat /proc/cmdline) " in
     echo HVOS_ALPINE_GUEST_FAIL
     exec sleep 3600
     ;;
+  *" hvos_usb_attach="*)
+    # Card 44.1: the target AppVM in a `sys-usb` attach test. Wait for the dom0-pushed USB
+    # device descriptor (`<path>\n<body>`) in the vsock inbox via /bin/hvos-filexfer recv,
+    # verify the body names the attached `bus:dev`, and report `HVOS_GUEST_USB_EXPOSED`.
+    want=
+    for t in $(cat /proc/cmdline); do case "$t" in hvos_usb_attach=*) want=${t#hvos_usb_attach=} ;; esac; done
+    i=0
+    got=0
+    while [ $i -lt 300 ]; do
+      dst=$(/bin/hvos-filexfer recv 2>/dev/null)
+      if [ -n "$dst" ] && [ -f "$dst" ]; then
+        body=$(cat "$dst" 2>/dev/null)
+        dev=$(echo "$body" | cut -d' ' -f1)
+        if [ -n "$want" ] && [ "$dev" = "$want" ]; then
+          echo "HVOS_GUEST_USB_EXPOSED dev=$body"
+          sync
+          exec poweroff -f
+        fi
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    echo "HVOS_GUEST_USB_FAIL want=$want"
+    exec sleep 3600
+    ;;
   *" hvos_cow=persist "*)
     # Card 41.1 [WORK]/[VAULT]: / is the overlay root (upperdir on the persistent /dev/vdc CoW
     # slice), /home is the persistent /dev/vdd slice. `hvos_cow_phase=write` stamps both markers and

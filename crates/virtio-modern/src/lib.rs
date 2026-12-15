@@ -16,6 +16,7 @@ pub mod input;
 pub mod mmio;
 pub mod net;
 pub mod net_gw;
+pub mod usb;
 pub mod vpn;
 
 /// Feature bit 32: the device follows the VirtIO 1.0 specification.

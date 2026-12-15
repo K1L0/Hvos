@@ -78,6 +78,8 @@ mod trace;
 #[cfg(not(test))]
 mod uart16550;
 #[cfg(not(test))]
+mod usb;
+#[cfg(not(test))]
 mod virtio;
 #[cfg(not(test))]
 mod virtio_snd;

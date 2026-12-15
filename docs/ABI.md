@@ -47,6 +47,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 49 | DomSnapshotOp |
 | 50 | DomPkgOp |
 | 51 | DomTemplateOp |
+| 52 | DomUsbOp |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -1036,3 +1037,52 @@ No new hypercall or ABI change. The template is selected from the host side and 
   asserting the `debian-13` listing/info, `current_clocksource == tsc`, `HVOS_DEBIAN_GLIBC_OK`,
   `/home` persistence with rootfs CoW discard across restart, `mem: free=` before == after, and
   zero `TRACE_FAULT` (`kind=7`).
+
+## Batch 44 (card 44.1): `sys-usb` isolated USB passthrough compartment
+
+New hypercall `Hc::DomUsbOp = 52` (`UsbOp` sub-ops, card 44.1) backed by the heap-free hypervisor
+USB registry (`crates/kernel/src/usb.rs`). The unprivileged `sys-usb` compartment
+(`crates/dom0-rt/src/sys_usb.rs`, `CAP_ALL`, no host NIC/disk driver capability) is the only
+domain allowed to call `UsbRegister`; `dom0` brokers attach/detach against the target's trust zone.
+
+| Number | Name |
+|---|---|
+| 52 | DomUsbOp |
+
+`Hc::DomUsbOp` (`rdi = op`, `rsi = packed (bus<<8)|dev`, `rdx = arg`, `r10 = zone/flags`):
+
+| Op | Name | Arguments | Result |
+|---|---|---|---|
+| 0 | `UsbRegister` | `rdx` = GPA of `UsbDeviceReq` (296 B) | `0`; also permitted for an unprivileged `sys-usb` domain |
+| 1 | `UsbAttach` | `rdx` = target dom_id, `r10` = `zone | (override_disp << 8)` | new `attached_dom`; `-EPERM` when zone denied (audited `USB_AUDIT_DENY`) |
+| 2 | `UsbQuery` | `rdx` = GPA of `UsbDevice` (300 B) | bytes written; `-ENOENT` when not registered |
+| 3 | `UsbList` | `rdx` = GPA of `UsbDevice[USB_MAX_DEVICES]`, `r10` = capacity | entry count |
+| 4 | `UsbDetach` | `rsi` = device id | `0` (audited `USB_AUDIT_DETACH` when previously attached) |
+| 5 | `UsbStats` | `rdx` = GPA of `UsbStats` (16 B) | `0` |
+| 6 | `UsbReset` | — | `0` (clears registry + counters) |
+
+- `UsbDeviceReq` (`#[repr(C)]`, 296 B): `bus, dev, class, kind` (4 × u8), `vendor_id, product_id`
+  (u16), `dev_class` (u8), `desc_len` (u16), `descriptors[256]` (raw device+interface USB
+  descriptor blob), `name[24]`, `name_len` (u8), pad.
+- `UsbDevice` (`#[repr(C)]`, 300 B): the registry snapshot adding `attached_dom` (u32) and
+  `attached_zone` (u8).
+- `UsbStats` (`#[repr(C)]`, 16 B): `devices`, `attached`, `attaches`, `denies` (4 × u32).
+- `USB_MAX_DEVICES = 16`, `USB_DESC_MAX = 256`, `USB_AUDIT_ATTACH = 0x4401`,
+  `USB_AUDIT_DETACH = 0x4402`, `USB_AUDIT_DENY = 0x4403`. Audit `missing_cap` packs
+  `bus << 24 | dev << 16 | zone << 8 | kind` (kind: 0=key, 1=storage, 2=HID, 3=hub, 4=other).
+- Attachment policy (`crates/virtio-modern/src/usb.rs`, shared with dom0): `[VAULT]` and `[WORK]`
+  allowed; `[DISP]` denied unless the explicit `usb-policy allow disp` override passes the
+  override bit (`r10` bit 8); `[DEV]`/unknown denied. `sec-audit` decodes `usb-attach` / `usb-deny`
+  / `usb-detach` rows.
+- Compartment payload: offers a grant-backed `hvchan` page (`USB_GPA = 0x0200_3000`, ring A/B echo
+  like `sys-firewall`), registers the enumerated QEMU xHCI test devices (`096e:0853` FIDO2/U2F
+  key, `46f4:0001` USB mass-storage, `0627:0003` QEMU USB keyboard) with raw USB descriptor blobs,
+  then echoes frames.
+- `dom0>` CLI: `usb-ls`, `usb-attach <dom_id|zone> <bus:dev>`, `usb-detach <bus:dev>`,
+  `usb-policy <status|allow disp|deny disp>`, `sys-usb-restart`, `sys-usb-test` (`HVOS_USB_OK`);
+  `usb-attach` pushes the descriptor into the target AppVM's vsock inbox (`hvos-filexfer recv` ->
+  `/tmp/hvos-usb-attached`), and a `hvos_usb_attach=<bus:dev>` guest arm verifies it
+  (`HVOS_GUEST_USB_EXPOSED dev=...`). `vm-session-stop` also stops a persistent `sys-usb`.
+- `scripts/gate-44.1.sh`: single KVM q35 `-smp 4 -m 1024M` session exercising `usb-ls`,
+  `sys-usb-test`, CLI `usb-attach`/`usb-detach`/`sys-usb-restart`/`vm-session-stop`, `sec-audit`
+  USB rows, `mem: free=` before == after, and zero `TRACE_FAULT` (`kind=7`).
