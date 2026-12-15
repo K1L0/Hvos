@@ -526,3 +526,21 @@ Upgrade `hvOS` from a bare Openbox + `xterm` terminal environment into a respons
 - **44.1:** `sys-usb` isolated USB passthrough (`usb-ls`, `usb-attach`, `usb-detach`)
 - **44.2:** At-rest storage encryption (`persist0`/NVMe) & bare-metal UEFI/ACPI shutdown polish
 - **44.3:** Batch 44 integration gate, Book Ch. 30 & `v3.5.0` release
+---
+
+## Batch 44 (v3.5.0) — Multi-Distro Templates, USB Isolation & At-Rest Encryption
+
+- **44.0 — `debian-13` (`trixie`) `glibc` Template** (`scripts/gate-44.0.sh`) `[TODO]`
+  - Add `cargo xtask build-debian-trixie` (`mmdebstrap` / `debootstrap` `trixie` `amd64` minimal `glibc` rootfs with `ca-certificates`, `curl`, `iproute2`, `wireguard-tools`, `bash`, and `hvOS` guest agent hooks) and register `debian-13` in `vm-template` alongside `alpine-base` and `alpine-xfce`.
+  - Support CoW `overlayfs` + persistent `/home` AppVMs backed by `debian-13` so standard `glibc` binaries run natively without `musl` compatibility shims.
+  - Gate: `vm-template` lists `debian-13`, AppVM boots on `debian-13` with `current_clocksource == tsc`, runs a `glibc`-linked binary, persists `/home` across restart, and leaks zero frames.
+- **44.1 — `sys-usb` Isolated USB Passthrough Compartment** (`scripts/gate-44.1.sh`) `[TODO]`
+  - Isolate xHCI/EHCI host USB controllers inside an unprivileged `sys-usb` compartment so raw USB descriptors and HID/storage drivers never execute in `dom0`.
+  - Implement `dom0> usb-ls`, `usb-attach <dom> <bus:dev>`, and `usb-detach <bus:dev>` to proxy USB devices (e.g., FIDO2/U2F security keys or mass storage) into `[VAULT]` or `[WORK]` with `sec-audit` logging.
+  - Gate: `usb-ls` enumerates virtual QEMU xHCI/USB test devices in `sys-usb`, `usb-attach` exposes the device inside target AppVM, `usb-detach` revokes access cleanly, and zero frames leak.
+- **44.2 — At-Rest Storage Encryption & Bare-Metal UEFI/ACPI Shutdown Polish** (`scripts/gate-44.2.sh`) `[TODO]`
+  - Encrypt `persist0` / NVMe CoW overlays and `/home` slices at rest using ChaCha20-Poly1305 (reusing the verified RFC 8439 primitive in `virtio-modern`) with passphrase/keyfile unlock (`dom0> crypt-unlock` / `crypt-status`) and locked-by-default boot behavior.
+  - Harden bare-metal UEFI GOP handoff, ACPI `S5` poweroff (`dom0> poweroff`), and clean multi-domain teardown.
+  - Gate: raw disk sectors on `persist0` show high-entropy ciphertext (no plaintext marker leak), unlocked AppVM mounts and reads/writes `/home` transparently, `poweroff` cleanly shuts down QEMU, and zero frames leak.
+- **44.3 — Batch 44 Integration Gate, Book Ch. 30 & `v3.5.0` Release** (`scripts/gate-44.3.sh`) `[TODO]`
+  - End-to-end gate combining `debian-13` AppVM + `sys-usb` attachment + encrypted `persist0` `/home` + `sys-vpn` + `sys-firewall`, full milestone regression (`38.4`–`43.3`), `docs/BOOK.md` Chapter 30, and annotated `v3.5.0` + `handoff-baseline` release tag.
