@@ -530,3 +530,11 @@
   `hvos_gui=doom hvos_gui_live=1` and attaches `DISK_ATTACH_GUI_RO` so the real static `fbdoom`
   (which reads evdev `/dev/input/event0` in a continuous loop) runs, instead of the auto-exiting
   `/bin/hvos-doom` harness that needs a synthetic key injected (`HVOS_FBDOOM_FAIL no_key`).
+- 43.3 integration gate: `scripts/gate-43.3.sh` chains the existing Batch 43 commands in one KVM
+  session with `HVOS_GUI_TEMPLATE=xfce` + `HVOS_SLIRP_EXT=1`; no new hypercalls or `shell.rs`
+  helpers were added. `sys-firewall-test` and `sys-vpn-test` each reset `fw_policy()` and clear
+  the audit ring at start, so `sec-audit` is printed after each command to capture both `fw-deny`
+  and `vpn-deny` rows. The kill-switch phase intentionally logs one `HVOS_FW_GUEST_FAIL http=`
+  from the blocked WORK guest, so the gate counts `HVOS_FW_WORK_HTTP_OK` (must be exactly 2: one
+  from `sys-firewall-test`, one from `sys-vpn-test` phase 1) instead of forbidding guest-fail
+  markers.

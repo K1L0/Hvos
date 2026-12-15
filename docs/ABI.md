@@ -990,3 +990,15 @@ new audit `op_code` and adds a pure tunnel-crypto module plus an unprivileged re
 - `scripts/gate-43.2.sh` verifies `vpn-up` tunneled WORK HTTP/DNS, `vpn-down` zero-cleartext
   kill-switch + `vpn-deny` audit, `vpn-up` restore, `mem: free=` before == after, and zero
   `TRACE_FAULT` (`kind=7`).
+
+## Batch 43 (card 43.3): End-to-End Integration Gate & `v3.4.0` Closeout
+
+- `scripts/gate-43.3.sh`: one KVM q35 `-smp 4 -m 1536M` session (`HVOS_GUI_TEMPLATE=xfce` +
+  `HVOS_SLIRP_EXT=1`) drives the whole Batch 43 stack in order: `xfce-desktop-test` (TSC
+  clocksource + XFCE4), `vm-xfce-desktop --ticks 1500` -> `hv-trace clear` -> `vm-attach --ticks
+  200` -> `hv-trace stats` (CPU 0 idle delta <= 60000) -> `vm-session-stop`; `fw-rule
+  list/add/del` and `sys-firewall-test` (`fw-deny` audit entries for DISP TCP/22, RFC1918
+  `10.0.2.100:80` and VAULT); `vpn-status` + `sys-vpn-test` (`HVOS_VPN_OK`, `vpn-deny` audit
+  entries, exactly two kill-switch-free WORK HTTP runs) and the `vpn-up`/`vpn-status`/
+  `sys-vpn-restart`/`vpn-down` CLI lifecycle. Asserts `mem: free=` before == after and zero
+  `TRACE_FAULT` (`kind=7`).
