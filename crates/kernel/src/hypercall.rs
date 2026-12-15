@@ -682,6 +682,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                         let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
                         if d.virtio.input.release_modifiers(&ram) {
                             d.raise_gsi(hhdm, crate::pci::INPUT_GSI);
+                            d.halted = false;
                         }
                     }
                     if d.id == id {
@@ -703,10 +704,8 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 }
                 let before = d.virtio.input.delivered;
                 let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
-                if d.virtio.input.inject(&input::ENTER_SEQUENCE, &ram)
-                    && let Some(vec) = d.ioapic.route_gsi(crate::pci::INPUT_GSI)
-                {
-                    d.pending_virq = Some(vec);
+                if d.virtio.input.inject(&input::ENTER_SEQUENCE, &ram) {
+                    d.raise_gsi(hhdm, crate::pci::INPUT_GSI);
                     d.halted = false;
                 }
                 (d.virtio.input.delivered - before) as u64
@@ -723,12 +722,14 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
         }
         hv_abi::FOCUS_QUERY => {
             let id = domid_arg(arg)?;
+            let count =
+                |d: &Domain| d.virtio.input.delivered as u64 + d.virtio.input_ptr.delivered as u64;
             if id == dom.id {
-                return Ok(dom.virtio.input.delivered as u64);
+                return Ok(count(dom));
             }
             let t = crate::domain::TABLE.lock();
             let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
-            Ok(d.virtio.input.delivered as u64)
+            Ok(count(d))
         }
         hv_abi::FOCUS_POLL_HID => i8042_poll().ok_or(Errno::NoEnt),
         hv_abi::FOCUS_DRAW_BAR => {
@@ -1092,33 +1093,51 @@ const _: () = {
     assert!(hv_abi::INPUT_PTR_RELEASE == vi::PTR_RELEASE);
     assert!(hv_abi::INPUT_KEY_PRESS == vi::KEY_PRESS);
     assert!(hv_abi::INPUT_KEY_RELEASE == vi::KEY_RELEASE);
+    assert!(hv_abi::INPUT_PTR_REL == vi::PTR_REL);
+    assert!(hv_abi::INPUT_PTR_BTN_PRESS == vi::PTR_BTN_PRESS);
+    assert!(hv_abi::INPUT_PTR_BTN_RELEASE == vi::PTR_BTN_RELEASE);
 };
 
-/// `DomSendInput`: rdi = normalized x, rsi = normalized y (`0..=32767`), rdx = op
-/// (`INPUT_PTR_MOVE` / `INPUT_PTR_PRESS` / `INPUT_PTR_RELEASE`). Dom0-only. Injects the pointer
-/// packet into the focused domain's virtio-input event queue and returns the number of events
-/// delivered; `NoEnt` when no domain is focused, `Inval` for out-of-range coordinates or an
-/// unknown op. Unfocused domains are left untouched.
+/// `DomSendInput`: rdx = op. Keyboard/absolute pointer ops target the focused domain's
+/// keyboard virtio-input function (`00:05.0`); `INPUT_PTR_REL` / `INPUT_PTR_BTN_PRESS` /
+/// `INPUT_PTR_BTN_RELEASE` target its dedicated relative pointer function (`00:0B.0`):
+/// * `INPUT_PTR_MOVE/PRESS/RELEASE`: rdi/rsi = normalized x/y (`0..=32767`) -> `EV_ABS` packet.
+/// * `INPUT_KEY_PRESS/RELEASE`: rdi = Linux `KEY_*` code -> `EV_KEY` + `SYN_REPORT`.
+/// * `INPUT_PTR_REL`: rdi = dx, rsi = dy (two's complement i32) -> `EV_REL REL_X/REL_Y` + `SYN`.
+/// * `INPUT_PTR_BTN_PRESS/RELEASE`: rdi = `BTN_LEFT/RIGHT/MIDDLE` -> `EV_KEY` + `SYN_REPORT`.
+/// Dom0-only. Returns the number of events delivered; `NoEnt` when no domain is focused,
+/// `Inval` for bad coordinates/codes/ops. Unfocused domains are left untouched.
 fn dom_send_input(hhdm: u64, dom: &mut Domain) -> HvResult {
     use virtio_modern::input;
     let (x, y, op) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi, dom.vcpu.regs.rdx);
-    let (evs, n) = if op == input::KEY_PRESS || op == input::KEY_RELEASE {
-        // rdi = Linux KEY_* code (a pressed key must be one the guest can name).
-        if x == 0 || x > 0x2FF {
-            return Err(Errno::Inval);
-        }
-        let [e0, e1] = input::key_events(x as u16, op == input::KEY_PRESS);
-        ([e0, e1, e1, e1], 2)
-    } else {
-        let max = input::ABS_MAX as u64;
-        if x > max || y > max {
-            return Err(Errno::Inval);
-        }
-        match input::pointer_events(x as i32, y as i32, op) {
-            Some(r) => r,
-            None => return Err(Errno::Inval),
-        }
-    };
+    let dummy = input::InputEvent::new(0, 0, 0);
+    let (evs, n, pointer): ([input::InputEvent; 4], usize, bool) =
+        if op == input::KEY_PRESS || op == input::KEY_RELEASE {
+            // rdi = Linux KEY_* code (a pressed key must be one the guest can name).
+            if x == 0 || x > 0x2FF {
+                return Err(Errno::Inval);
+            }
+            let [e0, e1] = input::key_events(x as u16, op == input::KEY_PRESS);
+            ([e0, e1, e1, e1], 2, false)
+        } else if op == input::PTR_REL {
+            let (dx, dy) = (x as u32 as i32, y as u32 as i32);
+            let (e, n) = input::pointer_rel_events(dx, dy);
+            (e, n, true)
+        } else if op == input::PTR_BTN_PRESS || op == input::PTR_BTN_RELEASE {
+            let code = u16::try_from(x).map_err(|_| Errno::Inval)?;
+            let e = input::pointer_button_events(code, op == input::PTR_BTN_PRESS)
+                .ok_or(Errno::Inval)?;
+            ([e[0], e[1], dummy, dummy], 2, true)
+        } else {
+            let max = input::ABS_MAX as u64;
+            if x > max || y > max {
+                return Err(Errno::Inval);
+            }
+            match input::pointer_events(x as i32, y as i32, op) {
+                Some((e, n)) => (e, n, false),
+                None => return Err(Errno::Inval),
+            }
+        };
     let focused = crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed);
     if focused == hv_abi::FOCUS_NONE {
         return Err(Errno::NoEnt);
@@ -1127,15 +1146,27 @@ fn dom_send_input(hhdm: u64, dom: &mut Domain) -> HvResult {
         if d.id != focused {
             return 0;
         }
-        let before = d.virtio.input.delivered;
         let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
-        if d.virtio.input.inject(&evs[..n], &ram)
-            && let Some(vec) = d.ioapic.route_gsi(crate::pci::INPUT_GSI)
-        {
-            d.pending_virq = Some(vec);
+        let (ok, before) = if pointer {
+            let before = d.virtio.input_ptr.delivered;
+            (d.virtio.input_ptr.inject(&evs[..n], &ram), before)
+        } else {
+            let before = d.virtio.input.delivered;
+            (d.virtio.input.inject(&evs[..n], &ram), before)
+        };
+        if ok {
+            // Raise through the IOAPIC redirection table so the interrupt follows the guest's
+            // programmed vector *and* destination vCPU (Linux routes virtio-input to CPU1 on
+            // multi-vCPU guests), and wake an idle/halted target either way.
+            d.raise_gsi(hhdm, crate::pci::INPUT_GSI);
             d.halted = false;
         }
-        (d.virtio.input.delivered - before) as u64
+        let after = if pointer {
+            d.virtio.input_ptr.delivered
+        } else {
+            d.virtio.input.delivered
+        };
+        (after - before) as u64
     };
     if focused == dom.id {
         return Ok(route(dom));
@@ -1982,6 +2013,7 @@ fn dom_smp_run(hhdm: u64, dom: &mut Domain) -> HvResult {
                 t.doms.remove(pos)
             };
             child.state = hv_abi::DomState::Running;
+            child.halted = false;
             let budget = if op == hv_abi::SMP_RUN_SUBMIT_SLICE {
                 Some(UNPAUSE_PREEMPT_BUDGET)
             } else {

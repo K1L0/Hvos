@@ -460,3 +460,12 @@
   from sysfs after the XFCE session check; `scripts/gate-43.0.sh` asserts `current=tsc`, idle CPU 0
   trace delta <= 60,000 over 200 attached compositor ticks, `xfce-desktop-test`/`vm-xfce-desktop`
   green, `mem: free=` before == after, and zero `kind=7` entries.
+- Post-43.0 input fix: root cause of both input failures was `dom_send_input` writing a raw
+  IOAPIC `route_gsi` vector into `pending_virq` (bypassing the IOAPIC redirection destination,
+  which Linux points at CPU1 on 2-vCPU guests, and `hlt_wait_for_timer` only checking
+  `pending_virq`) — fix raises IRQs via `Domain::raise_gsi` with halted wake and vLAPIC IRR wake.
+  Pointer is a separate modern `virtio-input` function at `00:0B.0` (not a combined device) so
+  Linux 6.12 exposes `/dev/input/event0` keyboard + `/dev/input/event1` relative pointer and Xorg's
+  existing `hvOSPointer` evdev section binds unchanged; it shares GSI 14 like blk2/snd share GSIs.
+  `HidBridge` keeps old absolute `DomSendInput` ops for split-pane legacy tests and forwards
+  relative/button events on the tabbed GUI path.

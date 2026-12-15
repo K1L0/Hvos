@@ -1008,6 +1008,14 @@ pub const INPUT_PTR_RELEASE: u64 = 2;
 pub const INPUT_KEY_PRESS: u64 = 3;
 /// `Hc::DomSendInput` op: key release of Linux `KEY_*` code `rdi` (`EV_KEY` value 0 + `SYN_REPORT`).
 pub const INPUT_KEY_RELEASE: u64 = 4;
+/// `Hc::DomSendInput` op (pointer device): relative motion `rdi = dx`, `rsi = dy` (low 32 bits,
+/// two's complement) -> `EV_REL REL_X`, `EV_REL REL_Y`, `EV_SYN SYN_REPORT`.
+pub const INPUT_PTR_REL: u64 = 5;
+/// `Hc::DomSendInput` op (pointer device): press mouse button `rdi` (`BTN_LEFT/RIGHT/MIDDLE`)
+/// -> `EV_KEY` value 1 + `SYN_REPORT`.
+pub const INPUT_PTR_BTN_PRESS: u64 = 6;
+/// `Hc::DomSendInput` op (pointer device): release mouse button `rdi` -> `EV_KEY` value 0 + `SYN_REPORT`.
+pub const INPUT_PTR_BTN_RELEASE: u64 = 7;
 /// `Hc::DomSetFocus` op (dom0-only): pop one byte from the host i8042 output buffer. Returns
 /// `byte | 1 << 8` when it came from the mouse (aux) port, `byte` for the keyboard, `NoEnt`
 /// when nothing is pending.

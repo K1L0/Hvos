@@ -54,6 +54,8 @@ const GPU_BAR4_MASK: u32 = !(virtio_modern::BAR_SIZE as u32 - 1);
 
 /// Reset value of the virtio-input BAR4 (64-bit memory BAR right behind the gpu's).
 const INPUT_BAR4_RESET: u32 = 0xFE00_4004;
+/// Reset value of the dedicated virtio-input pointer BAR4 (`00:0B.0`), after virtio-snd's window.
+const INPUT_PTR_BAR4_RESET: u32 = 0xFE01_0004;
 /// Reset value of the virtio-net BAR4 (right behind the input device's).
 const NET_BAR4_RESET: u32 = 0xFE00_8004;
 /// Reset value of the virtio-snd BAR4 (transitional VirtIO 1.0 MMIO window, right behind net's).
@@ -157,6 +159,19 @@ const VIRTIO_INPUT: DevInfo = DevInfo {
     irq_line: 0x45,
 };
 
+/// Dedicated relative pointer `virtio-input` function (`00:0B.0`): same device ID/class as the
+/// keyboard, different subsystem/name so Linux registers a second evdev device (`event1`).
+const VIRTIO_INPUT_PTR: DevInfo = DevInfo {
+    vendor: VIRTIO_VENDOR_ID,
+    device: virtio_modern::input::PCI_DEVICE_ID,
+    subsys_vendor: VIRTIO_VENDOR_ID,
+    subsys_id: 0x1101,
+    class: 0x098000,
+    has_bar0: false,
+    modern: true,
+    irq_line: 0x4B,
+};
+
 const VIRTIO_NET: DevInfo = DevInfo {
     vendor: VIRTIO_VENDOR_ID,
     device: virtio_modern::net::PCI_DEVICE_ID,
@@ -211,14 +226,17 @@ pub struct PciBus {
     /// BAR4 of `00:05.0` (virtio-input).
     input_bar4: u32,
     input_bar5: u32,
+    /// BAR4 of `00:0B.0` (virtio-input pointer function).
+    input_ptr_bar4: u32,
+    input_ptr_bar5: u32,
     /// BAR4 of `00:06.0` (virtio-net).
     net_bar4: u32,
     net_bar5: u32,
     /// BAR4 of `00:08.0` (virtio-snd).
     snd_bar4: u32,
     snd_bar5: u32,
-    /// Command register of each device (host bridge, console, blk, vsock, gpu, input, net, blk2, snd, blk3, blk4).
-    command: [u16; 11],
+    /// Command register of each device (host bridge, console, blk, vsock, gpu, input, net, blk2, snd, blk3, blk4, input pointer).
+    command: [u16; 12],
     /// Linux-loaded domain: Interrupt Line (0x3C) reports the IOAPIC GSI (10/11/12) instead of the
     /// legacy vectors 0x41/0x42 that `pci-ls` (gate-9.4) pins for synthetic domains.
     linux_irq_lines: bool,
@@ -243,11 +261,13 @@ impl PciBus {
             gpu_bar5: 0,
             input_bar4: INPUT_BAR4_RESET,
             input_bar5: 0,
+            input_ptr_bar4: INPUT_PTR_BAR4_RESET,
+            input_ptr_bar5: 0,
             net_bar4: NET_BAR4_RESET,
             net_bar5: 0,
             snd_bar4: SND_BAR4_RESET,
             snd_bar5: 0,
-            command: [0; 11],
+            command: [0; 12],
             linux_irq_lines: false,
         }
     }
@@ -292,6 +312,7 @@ impl PciBus {
             8 => SND_GSI,
             9 => COW_GSI,
             10 => HOME_GSI,
+            11 => INPUT_GSI,
             _ => d.irq_line,
         }
     }
@@ -309,6 +330,7 @@ impl PciBus {
             8 if self.snd_present => Some(VIRTIO_SND),
             9 if self.blk3_present => Some(VIRTIO_BLK),
             10 if self.blk4_present => Some(VIRTIO_BLK),
+            11 => Some(VIRTIO_INPUT_PTR),
             _ => None,
         }
     }
@@ -351,12 +373,14 @@ impl PciBus {
                 5 => self.input_bar4,
                 6 => self.net_bar4,
                 8 => self.snd_bar4,
+                11 => self.input_ptr_bar4,
                 _ => self.gpu_bar4,
             },
             0x24 if d.modern => match slot {
                 5 => self.input_bar5,
                 6 => self.net_bar5,
                 8 => self.snd_bar5,
+                11 => self.input_ptr_bar5,
                 _ => self.gpu_bar5,
             },
             0x2C => (d.subsys_id as u32) << 16 | d.subsys_vendor as u32,
@@ -397,6 +421,7 @@ impl PciBus {
                     5 => self.input_bar4 = new,
                     6 => self.net_bar4 = new,
                     8 => self.snd_bar4 = new,
+                    11 => self.input_ptr_bar4 = new,
                     _ => self.gpu_bar4 = new,
                 }
             }
@@ -404,6 +429,7 @@ impl PciBus {
                 5 => self.input_bar5 = val,
                 6 => self.net_bar5 = val,
                 8 => self.snd_bar5 = val,
+                11 => self.input_ptr_bar5 = val,
                 _ => self.gpu_bar5 = val,
             },
             _ => {}
@@ -424,6 +450,13 @@ impl PciBus {
     /// Offset inside the virtio-input BAR4 window when `gpa` falls into it.
     pub fn input_bar4_offset(&self, gpa: u64) -> Option<u32> {
         let base = ((self.input_bar5 as u64) << 32) | (self.input_bar4 & GPU_BAR4_MASK) as u64;
+        (gpa >= base && gpa - base < virtio_modern::BAR_SIZE).then(|| (gpa - base) as u32)
+    }
+
+    /// Offset inside the dedicated virtio-input pointer BAR4 window (`00:0B.0`).
+    pub fn input_ptr_bar4_offset(&self, gpa: u64) -> Option<u32> {
+        let base =
+            ((self.input_ptr_bar5 as u64) << 32) | (self.input_ptr_bar4 & GPU_BAR4_MASK) as u64;
         (gpa >= base && gpa - base < virtio_modern::BAR_SIZE).then(|| (gpa - base) as u32)
     }
 

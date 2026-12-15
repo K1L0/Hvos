@@ -953,6 +953,10 @@ pub struct VirtioInput {
     /// Bitmask of currently held modifier keys (`LShift=0, RShift=1, LCtrl=2, RCtrl=3, LAlt=4, RAlt=5`)
     /// so focus switches can release stuck modifiers cleanly (card 34.1).
     held_mods: u8,
+    /// Dedicated relative pointer function (`00:0B.0`) instead of the keyboard (`00:05.0`):
+    /// advertises `EV_REL REL_X/REL_Y/REL_WHEEL` + `EV_KEY BTN_LEFT/RIGHT/MIDDLE` so Linux
+    /// registers a second evdev node (`event1`) for Xorg's core pointer.
+    pointer: bool,
 }
 
 const MOD_CODES: [u16; 6] = [42, 54, 29, 97, 56, 100];
@@ -963,6 +967,15 @@ fn mod_bit(code: u16) -> Option<u8> {
 
 impl VirtioInput {
     pub const fn new() -> Self {
+        Self::with_kind(false)
+    }
+
+    /// Dedicated relative pointer virtio-input function (`EV_REL` + mouse buttons).
+    pub const fn new_pointer() -> Self {
+        Self::with_kind(true)
+    }
+
+    const fn with_kind(pointer: bool) -> Self {
         Self {
             cfg: CommonCfg::new(vm::VIRTIO_F_VERSION_1),
             isr: 0,
@@ -974,6 +987,7 @@ impl VirtioInput {
             delivered: 0,
             allowed: true,
             held_mods: 0,
+            pointer,
         }
     }
 
@@ -1002,7 +1016,15 @@ impl VirtioInput {
             }
             vm::DEVICE_OFF..=0x2FFF => {
                 for i in 0..size as u32 {
-                    let b = input::config_byte(self.select, self.subsel, off - vm::DEVICE_OFF + i);
+                    let b = if self.pointer {
+                        input::pointer_config_byte(
+                            self.select,
+                            self.subsel,
+                            off - vm::DEVICE_OFF + i,
+                        )
+                    } else {
+                        input::config_byte(self.select, self.subsel, off - vm::DEVICE_OFF + i)
+                    };
                     out |= (b as u32) << (8 * i);
                 }
             }
@@ -1072,6 +1094,7 @@ impl VirtioInput {
                     continue;
                 }
                 if let Some(ev) = InputEvent::from_bytes(&b)
+                    && !self.pointer
                     && ev.ty == input::EV_LED
                     && !self.injected
                     && self.allowed
@@ -1725,6 +1748,7 @@ pub struct VirtioDevices {
     pub vsock: VirtioVsock,
     pub gpu: VirtioGpu,
     pub input: VirtioInput,
+    pub input_ptr: VirtioInput,
     pub net: VirtioNet,
     pub snd: VirtioSnd,
     pub blk3: VirtioBlkSlice,
@@ -1740,6 +1764,7 @@ impl VirtioDevices {
             vsock: VirtioVsock::new(),
             gpu: VirtioGpu::new(),
             input: VirtioInput::new(),
+            input_ptr: VirtioInput::new_pointer(),
             net: VirtioNet::new(dom_id),
             snd: VirtioSnd::new(),
             blk3: VirtioBlkSlice::new(),

@@ -35,7 +35,10 @@ use hv_abi::{
     HOST_BLK_NVME_FORMAT, HOST_BLK_NVME_SET_SAFE_RO, HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS,
     HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE, HVOS_NVME_MAGIC,
 };
-use hv_abi::{INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_RELEASE};
+use hv_abi::{
+    INPUT_PTR_BTN_PRESS, INPUT_PTR_BTN_RELEASE, INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_REL,
+    INPUT_PTR_RELEASE,
+};
 /// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
 /// includes the file by path like `virtio_input`.
 #[path = "../../virtio-modern/src/net_gw.rs"]
@@ -20486,6 +20489,10 @@ struct HidBridge {
     paste_allowed: u32,
     paste_denied: u32,
     paste_chars: u32,
+    /// Last host mouse button mask (`bit0=left, bit1=right, bit2=middle`) seen by the bridge.
+    ptr_buttons: u8,
+    /// Buttons currently held down in the focused guest's relative pointer device.
+    guest_ptr_buttons: u8,
 }
 
 /// `Errno::NoEnt` as returned by a hypercall.
@@ -20522,6 +20529,8 @@ impl HidBridge {
             paste_allowed: 0,
             paste_denied: 0,
             paste_chars: 0,
+            ptr_buttons: 0,
+            guest_ptr_buttons: 0,
         }
     }
 
@@ -20556,6 +20565,8 @@ impl HidBridge {
             paste_allowed: 0,
             paste_denied: 0,
             paste_chars: 0,
+            ptr_buttons: 0,
+            guest_ptr_buttons: 0,
         }
     }
 
@@ -21018,8 +21029,150 @@ impl HidBridge {
         Ok(())
     }
 
+    /// Send a relative pointer motion packet (`dx`, `dy` in guest `EV_REL` units, +Y down) to the
+    /// focused domain's dedicated pointer virtio-input function (`00:0B.0`).
+    fn send_ptr_rel(&mut self, dx: i32, dy: i32) -> Result<(), CmdError> {
+        let r = hc3(
+            Hc::DomSendInput,
+            dx as u32 as u64,
+            dy as u32 as u64,
+            INPUT_PTR_REL,
+        );
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        self.ptr_fwd += 1;
+        Ok(())
+    }
+
+    /// Send a pointer button transition to the focused domain's relative pointer function.
+    fn send_ptr_btn(&mut self, code: u16, down: bool) -> Result<(), CmdError> {
+        let op = if down {
+            INPUT_PTR_BTN_PRESS
+        } else {
+            INPUT_PTR_BTN_RELEASE
+        };
+        let r = hc3(Hc::DomSendInput, u64::from(code), 0, op);
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        self.ptr_fwd += 1;
+        Ok(())
+    }
+
+    /// Reconcile the host button mask with the buttons currently held in the focused guest,
+    /// forwarding presses only when `allow_press` (cursor is inside the guest viewport) and
+    /// always forwarding releases so a button can never stick when the cursor crosses the dom0
+    /// top bar.
+    fn sync_guest_buttons(&mut self, mask: u8, allow_press: bool) -> Result<(), CmdError> {
+        if self.focus.is_none() {
+            self.guest_ptr_buttons = 0;
+            return Ok(());
+        }
+        const BTNS: [(u8, u16); 3] = [
+            (1, virtio_input::BTN_LEFT),
+            (2, virtio_input::BTN_RIGHT),
+            (4, virtio_input::BTN_MIDDLE),
+        ];
+        for (bit, code) in BTNS {
+            let was = self.ptr_buttons & bit != 0;
+            let now = mask & bit != 0;
+            if now && !was && allow_press {
+                self.send_ptr_btn(code, true)?;
+                self.guest_ptr_buttons |= bit;
+            } else if !now && self.guest_ptr_buttons & bit != 0 {
+                self.send_ptr_btn(code, false)?;
+                self.guest_ptr_buttons &= !bit;
+            }
+        }
+        Ok(())
+    }
+
     fn on_mouse(&mut self, p: &virtio_input::MousePacket) -> Result<(), CmdError> {
         self.cursor.apply(p);
+        if self.tabs.is_none() {
+            return self.on_mouse_legacy(p);
+        }
+        // Tabbed compositor (Xorg/XFCE guests): forward relative motion and button transitions
+        // to the focused domain's dedicated pointer virtio-input function (`/dev/input/event1`)
+        // while keeping the dom0 top bar (y < 36) clicks local.
+        let cx = self.cursor.x.max(0) as u32;
+        let cy = self.cursor.y.max(0) as u32;
+        let mask = u8::from(p.left) | (u8::from(p.right) << 1) | (u8::from(p.middle) << 2);
+        if self.launcher_open {
+            if p.left && !self.left {
+                self.left = true;
+                let (fw, fh) = (DESK_BASE_FB.0, DESK_BASE_FB.1);
+                let mx = fw.saturating_sub(420) / 2;
+                let my = fh.saturating_sub(232) / 2;
+                if cx >= mx + 16 && cx < mx + 404 && cy >= my + 52 {
+                    let idx = (cy - (my + 52)) / 36;
+                    if idx < 4 && (cy - (my + 52)) % 36 < 30 {
+                        self.launcher_sel = idx as u8;
+                        self.choose_launcher(idx as u8 + 1);
+                        self.ptr_buttons = mask;
+                        return Ok(());
+                    }
+                }
+                self.close_launcher_restore();
+            } else if !p.left {
+                self.left = false;
+            }
+            self.sync_guest_buttons(mask, false)?;
+            self.ptr_buttons = mask;
+            return Ok(());
+        }
+        if cy < 36 {
+            if p.left && !self.left {
+                self.left = true;
+                // Click on the `[+ TAB]` pill in the 32px top bar opens the launcher overlay.
+                if (48..=680).contains(&cx)
+                    && let Some(ref tm) = self.tabs
+                {
+                    let mut bx = 54u32;
+                    for i in 0..super::tabs::MAX_TABS {
+                        if let Some(t) = tm.tab(i) {
+                            let lbl_len = t.label_len as u32 + 5 + u32::from(t.is_disposable);
+                            bx += 28 + lbl_len * 8 + 6;
+                        }
+                    }
+                    if cx >= bx && cx < bx + 68 {
+                        self.release_held_modifiers();
+                        self.hotkeys += 1;
+                        self.launcher_open = true;
+                        self.launcher_repaint(0);
+                        self.ptr_buttons = mask;
+                        return Ok(());
+                    }
+                }
+            } else if !p.left {
+                self.left = false;
+            }
+            // Still forward releases (never presses) so a guest button cannot stick.
+            self.sync_guest_buttons(mask, false)?;
+            self.ptr_buttons = mask;
+            return Ok(());
+        }
+        if let Some((i, _abs)) = self.window_at(self.cursor.x, self.cursor.y)
+            && self.focus != Some(i)
+            && (p.left || p.right || p.middle)
+        {
+            self.auto_focus += 1;
+            self.focus_slot(i)?;
+        }
+        self.left = p.left;
+        self.sync_guest_buttons(mask, true)?;
+        if self.focus.is_some() && (p.dx != 0 || p.dy != 0) {
+            // PS/2 `dy` is positive upwards; Linux `REL_Y` is positive downwards.
+            self.send_ptr_rel(p.dx, -p.dy)?;
+        }
+        self.ptr_buttons = mask;
+        Ok(())
+    }
+
+    /// Legacy two-pane (`HidBridge::new`) absolute-pointer path kept for the split-pane
+    /// desktop tests (`vm-focused-input-test`, `vm-desktop-live --self-test`).
+    fn on_mouse_legacy(&mut self, p: &virtio_input::MousePacket) -> Result<(), CmdError> {
         let at = self.window_at(self.cursor.x, self.cursor.y);
         if p.left && !self.left {
             self.left = true;
@@ -21038,25 +21191,6 @@ impl HidBridge {
                 }
                 self.close_launcher_restore();
                 return Ok(());
-            }
-            if cy < 32 && self.tabs.is_some() && (48..=680).contains(&cx) {
-                // Click on [+ TAB] button pill in the 32px top bar opens the launcher overlay.
-                if let Some(ref tm) = self.tabs {
-                    let mut bx = 54u32;
-                    for i in 0..super::tabs::MAX_TABS {
-                        if let Some(t) = tm.tab(i) {
-                            let lbl_len = t.label_len as u32 + 5 + u32::from(t.is_disposable);
-                            bx += 28 + lbl_len * 8 + 6;
-                        }
-                    }
-                    if cx >= bx && cx < bx + 68 {
-                        self.release_held_modifiers();
-                        self.hotkeys += 1;
-                        self.launcher_open = true;
-                        self.launcher_repaint(0);
-                        return Ok(());
-                    }
-                }
             }
             if let Some((i, abs)) = at {
                 if self.focus != Some(i) {

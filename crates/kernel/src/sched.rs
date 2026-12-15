@@ -511,7 +511,7 @@ fn hlt_wait_for_timer(d: &mut Domain) -> bool {
     let mut spins = 0u32;
     loop {
         vlapic_sync(d);
-        if d.pending_virq.is_some() || !d.virq_backlog.is_empty() {
+        if halt_wake_pending(d) {
             return true;
         }
         // SAFETY: RDTSC is unprivileged and side-effect free.
@@ -537,7 +537,24 @@ fn hlt_wait_for_timer(d: &mut Domain) -> bool {
         core::hint::spin_loop();
     }
     vlapic_sync(d);
-    d.pending_virq.is_some()
+    halt_wake_pending(d)
+}
+
+/// True when the halted vCPU has any deliverable IRQ pending: a queued virtual vector
+/// (`pending_virq`/`virq_backlog`), a latched vLAPIC IRR entry (IOAPIC/PIC/virtio-input
+/// injection on multi-vCPU guests goes through the redirection table into IRR), or an armed
+/// UART RX interrupt. `hlt_wait_for_timer` polls this so an input event wakes the guest
+/// immediately instead of waiting for the next vLAPIC timer deadline.
+fn halt_wake_pending(d: &Domain) -> bool {
+    d.pending_virq.is_some() || !d.virq_backlog.is_empty() || d.uart.irq_pending() || {
+        let irr = if d.nr_vcpus > 1 {
+            let _g = crate::domain::lock_dev(d.id);
+            d.vlapic.irr.iter().any(|&w| w != 0)
+        } else {
+            d.vlapic.irr.iter().any(|&w| w != 0)
+        };
+        irr
+    }
 }
 
 fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
@@ -832,6 +849,18 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                             None
                         };
                         handle_modern_mmio(hhdm, d, ModernDev::Input, off)
+                    }
+                {
+                    continue;
+                }
+                if let Some(off) = d.pci.input_ptr_bar4_offset(n.gpa)
+                    && {
+                        let _g = if d.nr_vcpus > 1 {
+                            Some(crate::domain::lock_dev(d.id))
+                        } else {
+                            None
+                        };
+                        handle_modern_mmio(hhdm, d, ModernDev::InputPtr, off)
                     }
                 {
                     continue;
@@ -1211,6 +1240,7 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
 enum ModernDev {
     Gpu,
     Input,
+    InputPtr,
     Net,
     Snd,
 }
@@ -1231,6 +1261,7 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
             let v = match dev {
                 ModernDev::Gpu => d.virtio.gpu.mmio_read(off, insn.size),
                 ModernDev::Input => d.virtio.input.mmio_read(off, insn.size),
+                ModernDev::InputPtr => d.virtio.input_ptr.mmio_read(off, insn.size),
                 ModernDev::Net => d.virtio.net.mmio_read(off, insn.size),
                 ModernDev::Snd => d.virtio.snd.mmio_read(off, insn.size),
             };
@@ -1253,6 +1284,13 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
                     {
                         d.virtio.input.allowed = crate::virtio::input_allowed(d.id);
                         d.virtio.input.mmio_write(off, insn.size, val, &ram)
+                    },
+                    crate::pci::INPUT_GSI,
+                ),
+                ModernDev::InputPtr => (
+                    {
+                        d.virtio.input_ptr.allowed = crate::virtio::input_allowed(d.id);
+                        d.virtio.input_ptr.mmio_write(off, insn.size, val, &ram)
                     },
                     crate::pci::INPUT_GSI,
                 ),
@@ -1971,6 +2009,8 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                     Some((ModernDev::Gpu, off))
                 } else if let Some(off) = dom.pci.input_bar4_offset(n.gpa) {
                     Some((ModernDev::Input, off))
+                } else if let Some(off) = dom.pci.input_ptr_bar4_offset(n.gpa) {
+                    Some((ModernDev::InputPtr, off))
                 } else if let Some(off) = dom.pci.net_bar4_offset(n.gpa) {
                     Some((ModernDev::Net, off))
                 } else {
@@ -1995,6 +2035,9 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                             let v = match dev {
                                 ModernDev::Gpu => dom.virtio.gpu.mmio_read(off, insn.size),
                                 ModernDev::Input => dom.virtio.input.mmio_read(off, insn.size),
+                                ModernDev::InputPtr => {
+                                    dom.virtio.input_ptr.mmio_read(off, insn.size)
+                                }
                                 ModernDev::Net => dom.virtio.net.mmio_read(off, insn.size),
                                 ModernDev::Snd => dom.virtio.snd.mmio_read(off, insn.size),
                             };
@@ -2020,6 +2063,14 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                                         dom.virtio.input.allowed =
                                             crate::virtio::input_allowed(dom.id);
                                         dom.virtio.input.mmio_write(off, insn.size, val, &ram)
+                                    },
+                                    crate::pci::INPUT_GSI,
+                                ),
+                                ModernDev::InputPtr => (
+                                    {
+                                        dom.virtio.input_ptr.allowed =
+                                            crate::virtio::input_allowed(dom.id);
+                                        dom.virtio.input_ptr.mmio_write(off, insn.size, val, &ram)
                                     },
                                     crate::pci::INPUT_GSI,
                                 ),

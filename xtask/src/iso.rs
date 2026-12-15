@@ -2097,9 +2097,11 @@ case " $(cat /proc/cmdline) " in
     echo "HVOS_GUI_MEM_OK mem_kb=$mem_kb"
     /bin/hvos-fbterm --render-only || { echo HVOS_GUI_PROFILE_FAIL; exec sleep 3600; }
     i=0
-    while [ $i -lt 60 ] && [ ! -e /dev/input/event0 ]; do i=$((i+1)); sleep 1; done
-    [ -e /dev/input/event0 ] || { echo HVOS_GUI_PROFILE_FAIL; exec sleep 3600; }
-    n=$(/bin/busybox dd if=/dev/input/event0 bs=24 count=1 2>/dev/null | /bin/busybox wc -c)
+    while [ $i -lt 60 ] && [ ! -e /dev/input/event1 ]; do i=$((i+1)); sleep 1; done
+    [ -e /dev/input/event1 ] || { echo HVOS_GUI_PROFILE_FAIL; exec sleep 3600; }
+    grep -q "hvos virtio pointer" /proc/bus/input/devices 2>/dev/null || { echo "HVOS_GUI_PROFILE_FAIL no_pointer_device"; exec sleep 3600; }
+    echo "HVOS_GUI_PTR_DEVICE_OK dev=/dev/input/event1"
+    n=$(/bin/busybox dd if=/dev/input/event1 bs=24 count=1 2>/dev/null | /bin/busybox wc -c)
     [ "$n" -eq 24 ] || { echo "HVOS_GUI_PROFILE_FAIL ptr_bytes=$n"; exec sleep 3600; }
     echo "HVOS_GUI_PTR_OK bytes=$n"
     exec poweroff -f
@@ -2333,6 +2335,11 @@ case " $(cat /proc/cmdline) " in
       fi
       i=$((i+1)); sleep 1
     done
+    if [ -c /dev/input/event0 ] && [ -c /dev/input/event1 ] && grep -q "hvos virtio keyboard" /proc/bus/input/devices 2>/dev/null && grep -q "hvos virtio pointer" /proc/bus/input/devices 2>/dev/null; then
+      echo "HVOS_INPUT_POINTER_OK dev=/dev/input/event1 kbd=/dev/input/event0"
+    else
+      echo "HVOS_INPUT_POINTER_FAIL"
+    fi
     if [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ] && [ $desk -eq 1 ] && [ $wm_ok -eq 1 ] && [ $desk_ok -eq 1 ] && [ $drawn -eq 1 ] && [ $ff -eq 1 ]; then
       echo "HVOS_REAL_XFCE_SESSION_OK display=:0 xfce=1 panel=1 firefox=1"
     else
@@ -2475,6 +2482,11 @@ case " $(cat /proc/cmdline) " in
       fi
       if [ -r /usr/share/themes/CyberDruid/openbox-3/themerc ] && [ -r /root/.config/openbox/menu.xml ] && grep -q "CyberDruid" "$ob_rc" 2>/dev/null; then
         echo "HVOS_CYBER_DRUID_THEME_OK theme=CyberDruid menu=1"
+      fi
+      if [ -c /dev/input/event0 ] && [ -c /dev/input/event1 ] && grep -q "hvos virtio keyboard" /proc/bus/input/devices 2>/dev/null && grep -q "hvos virtio pointer" /proc/bus/input/devices 2>/dev/null; then
+        echo "HVOS_INPUT_POINTER_OK dev=/dev/input/event1 kbd=/dev/input/event0"
+      else
+        echo "HVOS_INPUT_POINTER_FAIL"
       fi
       echo "HVOS_REAL_XORG_SESSION_OK display=:0 ob=$ob_ok xterm=$xterm_ok pcmanfm=$fm_ok"
       echo "HVOS_XORG_OPENBOX_OK mode=$fb_sz driver=modesetting"

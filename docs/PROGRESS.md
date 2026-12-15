@@ -493,6 +493,14 @@ Upgrade `hvOS` from a bare Openbox + `xterm` terminal environment into a respons
     - Host TSC calibrated at `hvOS` boot; guests see invariant TSC + calibrated `tsc_khz` via CPUID and Linux 6.12 selects `tsc` as `current_clocksource` (`tsc=reliable clocksource=tsc`), with RDTSC-derived zero-drift `acpi_pm` lanes.
     - `run_desktop_live`/`desktop_session_run` no longer serialize onto CPU 0: focused `[1: GUI]` runs via AP slices, idle unfocused tabs are throttled, poll loops use TSC delays, and zero-pixel dirty blits skip.
     - `scripts/gate-43.0.sh` verifies `current_clocksource == tsc`, sharply reduced idle `hv-trace stats` delta, `vm-xfce-desktop`/`xfce-desktop-test` green, zero leaked frames, and zero `TRACE_FAULT`.
+- **Post-43.0 Fix — Guest keyboard wakeup + relative `virtio-input` pointer** `[DONE]`
+  - **Status:** done — `dom0` hotkeys and focused-guest keystrokes/mouse now reach guests without
+    losing `tsc` clocksource/low idle exits. `vm-doom-test` (`HVOS_DOOM_TAB_OK`),
+    `vm-perf-bench` (`HVOS_PERF_SHIFT_OK`), `vm-gui-profile-test` (`HVOS_GUI_PTR_DEVICE_OK`,
+    `HVOS_GUI_PTR_OK bytes=24`), live Xorg cursor movement via QEMU monitor mouse deltas, and
+    `HVOS_INPUT_POINTER_OK dev=/dev/input/event1 kbd=/dev/input/event0` in Alpine/openbox/XFCE
+    guests verified. Gates `43.0`, `42.3`, `38.4` PASS; `cargo test -p hv-abi -p virtio-modern -p xtask`
+    pass; `cargo fmt --all --check` clean.
 - **43.1 — `sys-firewall` Egress Compartment** (`scripts/gate-43.1.sh`) `[TODO]`
   - Insert unprivileged `sys-firewall` domain between AppVMs and `sys-net` with declarative per-zone egress rules (`dom0> fw-rule list|add|del|reset`, e.g., `[WORK]` HTTPS/DNS only, `[DISP]` blocked from RFC1918 LAN, default-deny logged to `sec-audit`).
   - Gate: allowed egress succeeds, blocked port and RFC1918 probes drop and log to `sec-audit`, zero leaked frames.

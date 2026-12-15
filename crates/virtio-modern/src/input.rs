@@ -14,6 +14,7 @@ pub const CFG_ABS_INFO: u8 = 0x12;
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
+pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 pub const EV_LED: u16 = 0x11;
 pub const SYN_REPORT: u16 = 0;
@@ -25,6 +26,10 @@ pub const KEY_ENTER: u16 = 28;
 pub const KEY_SPACE: u16 = 57;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+pub const REL_X: u16 = 0x00;
+pub const REL_Y: u16 = 0x01;
+pub const REL_WHEEL: u16 = 0x08;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 /// Range of the absolute pointer axes: `0..=ABS_MAX` spans the whole domain viewport.
@@ -35,6 +40,8 @@ pub const BUS_VIRTUAL: u16 = 0x06;
 
 /// Device name reported through `CFG_ID_NAME`.
 pub const NAME: &[u8] = b"hvos virtio keyboard";
+/// Device name of the dedicated relative pointer virtio-input function.
+pub const POINTER_NAME: &[u8] = b"hvos virtio pointer";
 
 /// Size of `struct virtio_input_event` in bytes.
 pub const EVENT_LEN: usize = 8;
@@ -90,6 +97,38 @@ pub const PTR_MOVE: u64 = 0;
 pub const PTR_PRESS: u64 = 1;
 /// Pointer op: move + `BTN_LEFT` released (value 0) + `SYN_REPORT`.
 pub const PTR_RELEASE: u64 = 2;
+/// Pointer op (relative pointer function): `rdi = dx`, `rsi = dy` (two's complement i32).
+pub const PTR_REL: u64 = 5;
+/// Pointer op (relative pointer function): press button `rdi` (`BTN_LEFT/RIGHT/MIDDLE`).
+pub const PTR_BTN_PRESS: u64 = 6;
+/// Pointer op (relative pointer function): release button `rdi` (`BTN_LEFT/RIGHT/MIDDLE`).
+pub const PTR_BTN_RELEASE: u64 = 7;
+
+/// Events for a relative pointer move `(dx, dy)` (`REL_X`, `REL_Y`, `SYN_REPORT`).
+pub fn pointer_rel_events(dx: i32, dy: i32) -> ([InputEvent; 4], usize) {
+    let sync = InputEvent::new(EV_SYN, SYN_REPORT, 0);
+    (
+        [
+            InputEvent::new(EV_REL, REL_X, dx),
+            InputEvent::new(EV_REL, REL_Y, dy),
+            sync,
+            sync,
+        ],
+        3,
+    )
+}
+
+/// Events for a relative pointer button transition (`EV_KEY` + `SYN_REPORT`), or `None` when
+/// `code` is not one of the advertised buttons.
+pub fn pointer_button_events(code: u16, down: bool) -> Option<[InputEvent; 2]> {
+    if !matches!(code, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) {
+        return None;
+    }
+    Some([
+        InputEvent::new(EV_KEY, code, i32::from(down)),
+        InputEvent::new(EV_SYN, SYN_REPORT, 0),
+    ])
+}
 
 /// Event packet for one pointer op at normalized `(x, y)` (clamped to `0..=ABS_MAX`).
 /// Returns the events and how many of them are used, or `None` for an unknown op.
@@ -523,6 +562,38 @@ pub fn config_reply(select: u8, subsel: u8) -> CfgReply {
     r
 }
 
+/// Device-specific config reply for the dedicated relative pointer virtio-input function:
+/// `EV_SYN` + `EV_KEY` (`BTN_LEFT/RIGHT/MIDDLE`) + `EV_REL` (`REL_X/REL_Y/REL_WHEEL`).
+pub fn pointer_config_reply(select: u8, subsel: u8) -> CfgReply {
+    let mut r = CfgReply {
+        size: 0,
+        data: [0; CFG_DATA_LEN],
+    };
+    match select {
+        CFG_ID_NAME => {
+            r.data[..POINTER_NAME.len()].copy_from_slice(POINTER_NAME);
+            r.size = POINTER_NAME.len() as u8;
+        }
+        CFG_ID_DEVIDS => {
+            for (i, v) in [BUS_VIRTUAL, 0x1AF4, 0x0002, 0x0001]
+                .into_iter()
+                .enumerate()
+            {
+                r.data[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            r.size = 8;
+        }
+        CFG_EV_BITS => match subsel as u16 {
+            EV_SYN => return bitmap(&[EV_SYN, EV_KEY, EV_REL]),
+            EV_KEY => return bitmap(&[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]),
+            EV_REL => return bitmap(&[REL_X, REL_Y, REL_WHEEL]),
+            _ => {}
+        },
+        _ => {}
+    }
+    r
+}
+
 /// Byte `off` of the device-specific config region given the current selectors.
 pub fn config_byte(select: u8, subsel: u8, off: u32) -> u8 {
     match off {
@@ -532,6 +603,24 @@ pub fn config_byte(select: u8, subsel: u8, off: u32) -> u8 {
         CFG_DATA_OFF..=0xFF => {
             let i = (off - CFG_DATA_OFF) as usize;
             config_reply(select, subsel)
+                .data
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Byte `off` of the pointer function's device-specific config region.
+pub fn pointer_config_byte(select: u8, subsel: u8, off: u32) -> u8 {
+    match off {
+        0 => select,
+        1 => subsel,
+        2 => pointer_config_reply(select, subsel).size,
+        CFG_DATA_OFF..=0xFF => {
+            let i = (off - CFG_DATA_OFF) as usize;
+            pointer_config_reply(select, subsel)
                 .data
                 .get(i)
                 .copied()

@@ -172,6 +172,7 @@ Batch 16 summary (cards 16.0-16.3, details above): `Hc::DomSetViewport = 33` (`V
 ## Batch 17 (card 17.0): `Hc::DomSendInput = 35`
 - rdi = normalized x, rsi = normalized y (`0..=32767`, else `Inval`), rdx = op: `INPUT_PTR_MOVE` 0 (`ABS_X`, `ABS_Y`, `SYN_REPORT`), `INPUT_PTR_PRESS` 1 / `INPUT_PTR_RELEASE` 2 (`ABS_X`, `ABS_Y`, `BTN_LEFT` 1 / 0, `SYN_REPORT`). Dom0-only. Events go to the focused domain's virtio-input eventq only; returns the events delivered (3 or 4), `NoEnt` when no domain is focused, `Inval` for an unknown op. `vm-ptr-test` uses it (docs/VIRTIO.md).
 - Batch 17 key ops (card 17.1): `INPUT_KEY_PRESS` 3 / `INPUT_KEY_RELEASE` 4: rdi = Linux `KEY_*` code, rsi ignored; sends `EV_KEY` 1/0 + `SYN_REPORT` (2 events) to the focused domain. Pointer ops keep rdi/rsi = normalized x/y.
+- Post-43.0 input fix: `DomSendInput` ops `INPUT_PTR_REL` 5 (`rdi = dx`, `rsi = dy` two's-complement i32 -> `EV_REL REL_X`/`REL_Y` + `SYN_REPORT`), `INPUT_PTR_BTN_PRESS` 6 / `INPUT_PTR_BTN_RELEASE` 7 (`rdi = BTN_LEFT/RIGHT/MIDDLE` -> `EV_KEY` 1/0 + `SYN_REPORT`) target the focused domain's dedicated relative pointer `virtio-input` function at `00:0B.0` (`1af4:1052`, subsys `0x1101`, BAR4 `0xFE01_0004`, shared GSI 14, method-1 vector not used). The keyboard `00:05.0` device keeps `EV_ABS`/`BTN_LEFT` and the original ops 0..4. `FOCUS_QUERY` now returns the sum of keyboard + pointer events delivered to `dom_id`. `00:0B.0` advertises `EV_KEY` (`BTN_LEFT/RIGHT/MIDDLE`) + `EV_REL` (`REL_X/REL_Y/REL_WHEEL`) so Linux registers a second evdev node (`/dev/input/event1`) that Xorg binds as `hvOSPointer`. Both virtio-input devices resolve their interrupt through the IOAPIC redirection table (`Domain::raise_gsi`), and `hlt_wait_for_timer` wakes on `pending_virq`, `virq_backlog`, vLAPIC IRR or UART RX IRQs.
 - Batch 17 `Hc::DomSetFocus = 34` extra ops (dom0-only): `FOCUS_POLL_HID = 3` pops one host i8042 byte (`byte | 1<<8` for mouse/aux, `NoEnt` when empty; port init on first poll); `FOCUS_DRAW_BAR = 4` draws the status bar in rows 0..36 (rdi = left pane dom id, rdx = right pane dom id or `FOCUS_NONE`; returns non-zero pixels written, `NoEnt` without a host framebuffer); `FOCUS_FB_SUM = 5` returns a 32-bit checksum of host framebuffer rows `rdi..height`. No new hypercall numbers beyond 35.
 
 ## Batch 23: `Hc::DomSetFocus = 34` op `FOCUS_FB_INFO = 7`
@@ -904,3 +905,25 @@ closes out Batches 0–42.
   per-kind counters (`[trace] kinds: k1=...`).
 - `scripts/gate-43.0.sh` verifies `current=tsc`, idle CPU 0 trace delta, `xfce-desktop-test` +
   `vm-xfce-desktop` green, zero leaked frames, and zero `TRACE_FAULT`.
+
+## Post-43.0 input fix (guest wakeup + relative pointer function)
+- Guest wakeup: `dom_send_input`, `FOCUS_INJECT` and modifier release now raise `INPUT_GSI` through
+  `Domain::raise_gsi` (honoring the IOAPIC redirection vector/destination and multi-vCPU vCPU
+  targeting) and clear `d.halted`; `DomSmpRun` clears `child.halted` on submit. `hlt_wait_for_timer`
+  wakes on `pending_virq`, `virq_backlog`, any latched vLAPIC IRR word (IOAPIC/PIC/virtio-input),
+  or a UART RX IRQ.
+- Pointer: dedicated `virtio-input` pointer function `00:0B.0` (`1af4:1052`, subsys `0x1101`,
+  class `0x098000`, BAR4 `0xFE01_0004`, shared `INPUT_GSI = 14`) advertises `EV_REL`
+  (`REL_X/REL_Y/REL_WHEEL`) + `EV_KEY` (`BTN_LEFT/BTN_RIGHT/BTN_MIDDLE`) under name
+  `hvos virtio pointer`; Linux registers `/dev/input/event1` and Xorg's `hvOSPointer` evdev
+  binding works. `DomSendInput` gains ops 5/6/7 (`INPUT_PTR_REL`, `INPUT_PTR_BTN_PRESS`,
+  `INPUT_PTR_BTN_RELEASE`); `FOCUS_QUERY` sums keyboard + pointer delivered counts. The old ops
+  0..4 still target `00:05.0` so legacy absolute-pointer guest tests stay unchanged.
+- Dom0 `HidBridge::on_mouse` in tabbed mode forwards relative PS/2 deltas (`dy` inverted to Linux
+  `REL_Y` positive-down) and button transitions to the pointer function, keeping `y < 36` top-bar
+  clicks (launcher pill) local, suppressing presses over the top bar and forwarding releases so a
+  button cannot stick. Legacy split-pane `HidBridge::new` tests keep the absolute path.
+- Guest markers: Alpine/openbox/XFCE `TERM_INIT` prints `HVOS_INPUT_POINTER_OK dev=/dev/input/event1
+  kbd=/dev/input/event0` once `/proc/bus/input/devices` lists both `hvos virtio keyboard` and
+  `hvos virtio pointer`; `hvos_gui_profile=gui` prints `HVOS_GUI_PTR_DEVICE_OK` and reads
+  `/dev/input/event1` (`HVOS_GUI_PTR_OK bytes=24`).
