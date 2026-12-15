@@ -927,3 +927,27 @@ closes out Batches 0–42.
   kbd=/dev/input/event0` once `/proc/bus/input/devices` lists both `hvos virtio keyboard` and
   `hvos virtio pointer`; `hvos_gui_profile=gui` prints `HVOS_GUI_PTR_DEVICE_OK` and reads
   `/dev/input/event1` (`HVOS_GUI_PTR_OK bytes=24`).
+
+## Batch 43 (card 43.1): `sys-firewall` egress compartment
+
+- `Hc::DomSetCaps(CAPS_AUDIT_LOG = 4)` (`rdi=4`, `rsi=source dom_id`, `rdx=op_code`,
+  `r10=packed metadata`) appends a dom0-originated firewall denial to the kernel `SEC_AUDIT` ring.
+  `op_code = 0x4301` (`FW_AUDIT_DENY`); `missing_cap` packs
+  `(dst_ip << 32) | (zone << 24) | (proto << 16) | port`. `sec-audit` prints the existing
+  `seq/dom/op/cap/tsc` row plus a decoded
+  `  fw-deny dom=… zone=… dst=a.b.c.d proto=… port=…` line.
+- Unprivileged `sys-firewall` domain (`crates/dom0-rt/src/sys_firewall.rs`, `CAP_ALL` without
+  `CAP_NET_DRV`) is spawned by `TabSession` when `sys-net` is attached and by
+  `sys-firewall-restart`; `NetFabric::pump_sysnet` checks each AppVM egress frame against the
+  default-deny per-zone `FwPolicy` (45 shipped rules: gateway DNS/DHCP `10.0.2.2/31`, RFC1918
+  denies `10/8`/`172.16/12`/`192.168/16`, external DNS `53` + HTTP/HTTPS `80/443`, VAULT deny-all),
+  logs denials to `CAPS_AUDIT_LOG`, and relays allowed frames through the compartment to `sys-net`.
+- `dom0>` CLI: `fw-rule list`, `fw-rule add <zone|dom_id> <allow|deny> <tcp|udp|any> <dst_cidr|any>
+  <port|any>`, `fw-rule del <idx>`, `fw-rule reset`; `sys-firewall-restart`; `sys-firewall-test`
+  (end-to-end gate command printing `HVOS_FIREWALL_OK`). `vm-session-stop` stops a persistent
+  `sys-firewall` compartment; `TabSession::close_all` stops its own.
+- `xtask/src/qemu.rs`: `HVOS_SLIRP_EXT=1` selects SLIRP `net=203.0.113.0/24` with external
+  `guestfwd` responders at `203.0.113.10:{80,22,53}`; `xtask/src/iso.rs` adds
+  `hvos_fwtest=work|disp|vault` guest checks; `scripts/gate-43.1.sh` verifies allowed egress,
+  audited blocked-port/RFC1918 drops, `fw-rule add` permit, `fw-rule reset` deny, VAULT air-gap,
+  `mem: free=` unchanged, and zero `TRACE_FAULT`.

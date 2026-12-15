@@ -1683,6 +1683,10 @@ pub const CAPS_GET: u64 = 1;
 pub const CAPS_AUDIT_READ: u64 = 2;
 /// `Hc::DomSetCaps` (`rdi`) op: clear the kernel security audit ring buffer.
 pub const CAPS_AUDIT_CLEAR: u64 = 3;
+/// `Hc::DomSetCaps` (`rdi`) op (card 43.1): append a firewall egress denial to the kernel
+/// security audit ring. `rsi` = source domain id (recorded as `dom_id`), `rdx` = `op_code`
+/// (`FW_AUDIT_DENY`), `r10` = packed packet metadata (`dst_ip << 32 | zone << 24 | proto << 16 | port`).
+pub const CAPS_AUDIT_LOG: u64 = 4;
 
 /// Maximum number of entries retained in the kernel security audit ring buffer.
 pub const SEC_AUDIT_MAX: usize = 64;

@@ -1902,6 +1902,14 @@ fn dom_set_caps(hhdm: u64, dom: &mut Domain) -> HvResult {
             ring.count = 0;
             Ok(0)
         }
+        hv_abi::CAPS_AUDIT_LOG => {
+            // Card 43.1: dom0 logs a `sys-firewall` egress denial (`rdx` = op_code,
+            // `r10` = packed packet metadata, `rsi` = source zone domain id).
+            let id = domid_arg(id_raw)?;
+            let op_code = u32::try_from(arg).map_err(|_| Errno::Inval)?;
+            audit_deny(id, op_code, dom.vcpu.regs.r10);
+            Ok(0)
+        }
         _ => Err(Errno::Inval),
     }
 }

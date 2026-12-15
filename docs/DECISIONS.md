@@ -469,3 +469,35 @@
   existing `hvOSPointer` evdev section binds unchanged; it shares GSI 14 like blk2/snd share GSIs.
   `HidBridge` keeps old absolute `DomSendInput` ops for split-pane legacy tests and forwards
   relative/button events on the tabbed GUI path.
+
+## Batch 43 (card 43.1): `sys-firewall` egress compartment & default-deny zone policy
+- `sys-firewall` is an unprivileged flat relay domain (`crates/dom0-rt/src/sys_firewall.rs`,
+  `CAP_ALL` with no `CAP_NET_DRV`, grant-backed `hvchan` page mapped at dom0 `FW_GPA = 0x0200_1000`
+  so it coexists with `sys-net`'s `FOREIGN_GPA = 0x0200_0000`). The flat asm relay echoes frames
+  received on Ring B back on Ring A; `NetFabric::pump_sysnet` relays every policy-allowed AppVM
+  egress frame through it before `sys-net`, so the compartment is genuinely in the datapath.
+- The pure policy engine lives in `crates/virtio-modern/src/firewall.rs` (included by path in dom0
+  like `net_gw.rs`): 45 built-in rules are seeded by `FwPolicy::reset` — for WORK/GUI/DEV/DISP:
+  gateway DNS/DHCP `10.0.2.2/31` ports `53/67/68`, explicit denies for RFC1918 `10/8`, `172.16/12`,
+  `192.168/16`, then allows for external UDP/TCP `53` and TCP `80/443`; VAULT gets a catch-all
+  deny. Custom `fw-rule add` entries are matched newest-first before builtins (so an explicit
+  allow overrides the RFC1918/port defaults), builtins then match in list order, and unmatched
+  packets are default-denied. `fw-rule del <idx>` deletes the 1-based list index; `reset` clears
+  and reseeds the defaults.
+- Every denial calls `Hc::DomSetCaps` op `CAPS_AUDIT_LOG = 4` (no new hypercall number; `rdi=4`,
+  `rsi=src_dom_id`, `rdx=FW_AUDIT_DENY=0x4301`, `r10` packs `dst_ip << 32 | zone << 24 | proto << 16 | port`),
+  which appends to the kernel `SEC_AUDIT` ring; `sec-audit` decodes these as
+  `fw-deny dom=… zone=… dst=a.b.c.d proto=… port=…` lines.
+- `TabSession` owns a lazily-started `sys-firewall` session when attached to `sys-net` and stops it
+  in `close_all`; persistent CLI compartment (`sys-firewall-restart`) is torn down by
+  `vm-session-stop` (returns Ok with `vm-session-stop: stopped sys-firewall` when only the firewall
+  was active). `sys-firewall-test` obtains the upstream DHCP lease/ARP MAC via `DhcpClient` in
+  `sys-net` and configures `NetSwitch::configure_uplink_l3` for SNAT/DNAT.
+- Gate 43.1 uses `HVOS_SLIRP_EXT=1` in `xtask/src/qemu.rs` to run SLIRP on non-RFC1918
+  `203.0.113.0/24` with host `HttpResponder` listeners for `203.0.113.10:{80,22,53}` (QEMU
+  requires guestfwd guest addresses inside the SLIRP subnet and one unique host port per rule, so
+  `HttpResponder` now owns four loopback listeners). `xtask/src/iso.rs` adds `hvos_fwtest=work|disp|vault`
+  guest checks; DISP coordinates with dom0 via `hvos-filexfer` `PHASE1`/`PHASE2` exports and
+  `ALLOW_PORT`/`RESET_RULES` dom0 pushes. `term-rootfs.head` was refreshed in place with the new
+  `/sbin/init` because the full regenerated image exceeds the 4 MiB head check (same constraint as
+  the post-43.0 input fix).

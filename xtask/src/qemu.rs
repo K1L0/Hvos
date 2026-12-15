@@ -413,14 +413,22 @@ pub const HOST_HTTP_RESPONSE: &[u8] =
 /// Address inside QEMU's SLIRP network that the guest connects to (port 80) to reach the host
 /// responder through `guestfwd`.
 pub const GUESTFWD_ADDR: &str = "10.0.2.100";
+/// Non-RFC1918 TEST-NET-3 destination used by the card 43.1 `sys-firewall` policy tests: the
+/// host responder is reachable at this "external internet" address on ports 80, 22 (blocked by
+/// default, allowed by `fw-rule add`) and 53 (DNS over TCP).
+pub const GUESTFWD_EXT_ADDR: &str = "203.0.113.10";
 
 /// Deterministic local HTTP responder bound on `127.0.0.1:0` (an ephemeral port, so parallel
 /// `test-qemu` runs never collide). Every accepted connection is served on its own thread, so any
 /// number of sequential or concurrent connections get the same fixed response.
 struct HttpResponder {
     port: u16,
+    /// Four distinct loopback listeners for the SLIRP `guestfwd` rules (legacy 10.0.2.100:80
+    /// plus the card 43.1 external 203.0.113.10 ports 80/22/53); QEMU rejects duplicate
+    /// host:port backends across rules.
+    ports: [u16; 4],
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// Prebuilt deterministic local Alpine apk repository artifacts served by `HttpResponder`.
@@ -563,38 +571,49 @@ fn serve_conn(mut s: TcpStream, repo: Arc<ApkRepo>, stop: Arc<AtomicBool>) {
 
 impl HttpResponder {
     fn start() -> std::io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        eprintln!("HttpResponder bound to port {}", port);
-        listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
         let repo = Arc::new(ApkRepo::build());
-        let flag = stop.clone();
-        let thread = std::thread::spawn(move || {
-            eprintln!("HttpResponder thread started, listening on port {}", port);
-            while !flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((s, _)) => {
-                        eprintln!("HttpResponder accepted connection");
-                        let repo = repo.clone();
-                        let conn_stop = flag.clone();
-                        std::thread::spawn(move || serve_conn(s, repo, conn_stop));
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(e) => {
-                        eprintln!("HttpResponder accept error: {}", e);
-                        std::thread::sleep(Duration::from_millis(10));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut listeners = Vec::new();
+        let mut ports = [0u16; 4];
+        for slot in &mut ports {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            *slot = listener.local_addr()?.port();
+            listeners.push(listener);
+        }
+        let mut threads = Vec::new();
+        for listener in listeners {
+            let port = listener.local_addr()?.port();
+            let repo = repo.clone();
+            let flag = stop.clone();
+            let thread = std::thread::spawn(move || {
+                eprintln!("HttpResponder thread started, listening on port {}", port);
+                while !flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            eprintln!("HttpResponder accepted connection");
+                            let repo = repo.clone();
+                            let conn_stop = flag.clone();
+                            std::thread::spawn(move || serve_conn(s, repo, conn_stop));
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => {
+                            eprintln!("HttpResponder accept error: {}", e);
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                     }
                 }
-            }
-            eprintln!("HttpResponder thread exiting");
-        });
+                eprintln!("HttpResponder thread exiting");
+            });
+            threads.push(thread);
+        }
         Ok(Self {
-            port,
+            port: ports[0],
+            ports,
             stop,
-            thread: Some(thread),
+            threads,
         })
     }
 }
@@ -602,7 +621,7 @@ impl HttpResponder {
 impl Drop for HttpResponder {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
@@ -891,7 +910,7 @@ fn build_args(
     opts: &Opts,
     log_path: &str,
     in_path: Option<&str>,
-    http_port: u16,
+    http_ports: [u16; 4],
     persist_path: &str,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -941,10 +960,21 @@ fn build_args(
     // reaches the host HTTP responder at 10.0.2.100:80; the only host port involved is the
     // responder's ephemeral 127.0.0.1 listener, so `-P 3` runs cannot collide (no `hostfwd`).
     if !opts.extra.iter().any(|a| a == "-netdev") {
-        args.push("-netdev".into());
-        args.push(format!(
-            "user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:127.0.0.1:{http_port}"
-        ));
+        let ext_slirp = std::env::var("HVOS_SLIRP_EXT").is_ok_and(|v| v == "1");
+        let [p0, p1, p2, p3] = http_ports;
+        if ext_slirp {
+            // Card 43.1 gate: SLIRP network moved to non-RFC1918 TEST-NET-3 so the firewall's
+            // default RFC1918 block does not also block the external HTTP/DNS responders.
+            args.push("-netdev".into());
+            args.push(format!(
+                "user,id=net0,net=203.0.113.0/24,guestfwd=tcp:{GUESTFWD_EXT_ADDR}:80-tcp:127.0.0.1:{p0},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:22-tcp:127.0.0.1:{p1},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:53-tcp:127.0.0.1:{p2}"
+            ));
+        } else {
+            args.push("-netdev".into());
+            args.push(format!(
+                "user,id=net0,guestfwd=tcp:{GUESTFWD_ADDR}:80-tcp:127.0.0.1:{p0}"
+            ));
+        }
         args.push("-device".into());
         args.push("virtio-net-pci,netdev=net0,disable-modern=on".into());
     }
@@ -1350,7 +1380,7 @@ pub fn run(opts: &Opts) -> Result {
         opts,
         &log_path,
         in_path.as_deref(),
-        responder.port,
+        responder.ports,
         &persist_path,
     );
 
@@ -1749,7 +1779,14 @@ mod tests {
             name: "t".into(),
             input: None,
         };
-        let args = super::build_args(&opts, "t.log", None, 4242, "t-persist.img").join(" ");
+        let args = super::build_args(
+            &opts,
+            "t.log",
+            None,
+            [4242, 4243, 4244, 4245],
+            "t-persist.img",
+        )
+        .join(" ");
         assert!(args.contains(
             "-netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:4242 -device virtio-net-pci,netdev=net0,disable-modern=on"
         ));

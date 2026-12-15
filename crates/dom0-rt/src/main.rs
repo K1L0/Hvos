@@ -14,6 +14,8 @@ mod pkg_repo;
 #[cfg(feature = "shell")]
 mod shell;
 #[cfg(feature = "shell")]
+mod sys_firewall;
+#[cfg(feature = "shell")]
 mod sys_net;
 #[cfg(feature = "shell")]
 mod tabs;

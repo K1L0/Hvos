@@ -39,6 +39,10 @@ use hv_abi::{
     INPUT_PTR_BTN_PRESS, INPUT_PTR_BTN_RELEASE, INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_REL,
     INPUT_PTR_RELEASE,
 };
+/// The pure egress firewall policy table is shared with `virtio-modern` (card 43.1).
+#[path = "../../virtio-modern/src/firewall.rs"]
+#[allow(dead_code)]
+mod firewall;
 /// The user-space network gateway (ARP/DHCP/ICMP) is pure `no_std` without `alloc`, so dom0
 /// includes the file by path like `virtio_input`.
 #[path = "../../virtio-modern/src/net_gw.rs"]
@@ -602,6 +606,9 @@ static LINUX_CMDLINE_TABS_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=seria
 static LINUX_CMDLINE_TABS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=vault";
 static LINUX_CMDLINE_TABS_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=disp";
 static LINUX_CMDLINE_SYSNET_DHCP_URL: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_url=http://192.168.76.100/";
+static LINUX_CMDLINE_FWTEST_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fwtest=work";
+static LINUX_CMDLINE_FWTEST_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fwtest=disp";
+static LINUX_CMDLINE_FWTEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fwtest=vault";
 static LINUX_CMDLINE_SYSNET_TEST_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_sysnet_resilience=work";
 static LINUX_CMDLINE_SYSNET_TEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_sysnet_resilience=vault";
 static LINUX_CMDLINE_GUI_PROFILE_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui_profile=gui";
@@ -1847,6 +1854,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "hvpkg-demo",
             "policy-list",
             "policy-set",
+            "fw-rule",
             "clipboard",
             "sec-audit",
             "vm-copy",
@@ -1868,6 +1876,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "host-nvme-probe",
             "nvme-format-hvos",
             "sys-net-restart",
+            "sys-firewall-restart",
             "cpuid",
             "chan-ping",
             "irq-ping",
@@ -1932,6 +1941,21 @@ const COMMANDS: &[CmdSpec] = &[
         name: "policy-set",
         usage: "policy-set <src_dom> <dst_dom> <service> <allow|deny>",
         help: "add or update a qrexec-style RPC policy rule",
+    },
+    CmdSpec {
+        name: "fw-rule",
+        usage: "fw-rule <list|add <zone|dom_id> <allow|deny> <tcp|udp|any> <dst_cidr|any> <port|any>|del <idx>|reset>",
+        help: "manage the default-deny per-zone sys-firewall egress policy (WORK/GUI/DEV: DNS+HTTP(S) external, DISP: DNS+HTTP(S) external & no RFC1918, VAULT air-gapped)",
+    },
+    CmdSpec {
+        name: "sys-firewall-restart",
+        usage: "sys-firewall-restart",
+        help: "destroy and respawn the unprivileged sys-firewall egress compartment while preserving the active fw-rule policy",
+    },
+    CmdSpec {
+        name: "sys-firewall-test",
+        usage: "sys-firewall-test",
+        help: "end-to-end sys-firewall gate: WORK HTTP/DNS egress through sys-firewall->sys-net, DISP blocked port + RFC1918 probe audited to sec-audit, fw-rule add permits and reset re-denies, VAULT air-gapped, clean teardown (HVOS_FIREWALL_OK)",
     },
     CmdSpec {
         name: "vm-copy",
@@ -2651,6 +2675,8 @@ fn parse_id(s: &str) -> Result<u64, CmdError> {
 struct NetFabric {
     sw: net_gw::NetSwitch,
     ids: [i64; net_gw::SWITCH_PORTS],
+    /// Egress trust-zone code per switch port (card 43.1).
+    zones: [u8; net_gw::SWITCH_PORTS],
     /// Frames carrying `PONG_TEXT` delivered to each port.
     pongs: [u32; net_gw::SWITCH_PORTS],
     /// The `NetSwitch` uplink is enabled: `PORT_UPLINK` frames go to / come from `Hc::HostNetIo`.
@@ -2658,6 +2684,67 @@ struct NetFabric {
     /// Remaining `sys-net` poll slices armed by recent uplink TX/RX activity (avoids stalling
     /// SMP guest APIC calibration with idle `sys-net` `DomUnpause` slices).
     sysnet_budget: u8,
+}
+/// Egress outcome of one `sys-firewall` policy check/relay.
+enum FwEgress {
+    /// Frame passed policy, traversed the `sys-firewall` relay compartment, and is staged in
+    /// the caller's scratch buffer (`n` bytes) for forwarding to `sys-net`.
+    Forwarded(usize),
+    /// Default-deny or explicit deny rule; the denial was logged to the kernel audit ring.
+    Denied,
+    /// Allowed by policy but the unprivileged relay compartment did not echo the frame.
+    RelayFailed,
+}
+
+/// Declarative per-zone egress rule table (`fw-rule` CLI + `sys-firewall` boundary, card 43.1).
+static mut FW_POLICY: Option<firewall::FwPolicy> = None;
+
+/// Lazily initializes and returns `dom0`'s single-threaded firewall policy table.
+fn fw_policy() -> &'static mut firewall::FwPolicy {
+    // SAFETY: dom0 is single-threaded and exclusively owns `FW_POLICY`.
+    unsafe {
+        let slot = &mut *(&raw mut FW_POLICY);
+        if slot.is_none() {
+            *slot = Some(firewall::FwPolicy::new());
+        }
+        slot.as_mut().unwrap()
+    }
+}
+
+/// Applies the egress policy to one guest frame at the `sys-firewall` boundary:
+/// 1. parse `(dst_ip, proto, dst_port)` and evaluate the default-deny zone rule table;
+/// 2. on deny, append a `FW_AUDIT_DENY` record (packed zone/proto/ip/port) to the kernel
+///    security audit ring and drop the frame;
+/// 3. on allow, relay the frame through the unprivileged `sys-firewall` domain and return the
+///    relayed bytes staged in `scratch` for transmission via `sys-net`.
+fn fw_filter_egress(
+    fw: &super::sys_firewall::FirewallVmSession,
+    zone: u8,
+    src_dom: u32,
+    frame: &[u8],
+    scratch: &mut [u8; NET_FRAME_MAX],
+) -> Result<FwEgress, CmdError> {
+    let (decision, pkt) = fw_policy().check_frame(zone, src_dom, frame);
+    if !decision.allow {
+        let meta_pkt = pkt.unwrap_or(firewall::FwPacket {
+            proto: 0,
+            dst: [0; 4],
+            port: 0,
+        });
+        let meta = firewall::pack_audit_meta(zone, &meta_pkt);
+        let _ = hc4(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_AUDIT_LOG,
+            u64::from(src_dom),
+            u64::from(firewall::FW_AUDIT_DENY),
+            meta,
+        );
+        return Ok(FwEgress::Denied);
+    }
+    match fw.relay(frame, scratch)? {
+        Some(n) if n == frame.len() && scratch[..n] == *frame => Ok(FwEgress::Forwarded(n)),
+        _ => Ok(FwEgress::RelayFailed),
+    }
 }
 
 /// Payload `domB` serves on TCP 9000 (`vm-net-desktop --self-test`).
@@ -2668,6 +2755,7 @@ impl NetFabric {
         NetFabric {
             sw: net_gw::NetSwitch::new(),
             ids: [-1; net_gw::SWITCH_PORTS],
+            zones: [firewall::ZONE_WORK; net_gw::SWITCH_PORTS],
             pongs: [0; net_gw::SWITCH_PORTS],
             uplink: false,
             sysnet_budget: 0,
@@ -2775,7 +2863,15 @@ impl NetFabric {
             self.sw.set_port_caps(port, caps as u64);
         }
         self.ids[port] = id;
+        self.zones[port] = firewall::ZONE_WORK;
         Ok(())
+    }
+
+    /// Assigns the egress trust-zone code for `port` (card 43.1).
+    fn set_zone(&mut self, port: usize, zone: u8) {
+        if port < net_gw::SWITCH_PORTS {
+            self.zones[port] = zone;
+        }
     }
 
     /// Disconnects `port` from the virtual switch and forgets its domain id (card 28.1).
@@ -2783,6 +2879,7 @@ impl NetFabric {
         if port < net_gw::SWITCH_PORTS {
             self.sw.detach(port);
             self.ids[port] = -1;
+            self.zones[port] = firewall::ZONE_WORK;
             self.pongs[port] = 0;
         }
     }
@@ -2856,11 +2953,20 @@ impl NetFabric {
     }
 
     /// Pumps guest frames and `sys-net` `hvchan` rings (zero `HostNetIo` calls in `dom0`).
-    fn pump_sysnet(&mut self, sys_net: &super::sys_net::NetVmSession) -> Result<(), CmdError> {
+    /// When `firewall` is `Some`, every guest egress frame is checked by the default-deny
+    /// per-zone policy at the `sys-firewall` boundary and relayed through the unprivileged
+    /// `sys-firewall` domain before it may reach `sys-net` (card 43.1).
+    fn pump_sysnet(
+        &mut self,
+        sys_net: &super::sys_net::NetVmSession,
+        firewall: Option<&super::sys_firewall::FirewallVmSession>,
+    ) -> Result<(), CmdError> {
         let mut rx = [0u8; NET_FRAME_MAX];
+        let mut relay_buf = [0u8; NET_FRAME_MAX];
         let NetFabric {
             sw,
             ids,
+            zones,
             pongs,
             uplink,
             sysnet_budget,
@@ -2871,11 +2977,23 @@ impl NetFabric {
             if id < 0 || Dom0Backend::is_dying(id)? {
                 continue;
             }
+            let zone = zones[port];
             while let Some(n) = Dom0Backend::net_pop(id, &mut rx)? {
                 sw.ingress(port, &rx[..n], &mut |to, frame| {
                     if to == net_gw::PORT_UPLINK {
-                        let _ = sys_net.tx_frame(frame);
-                        activity = true;
+                        if let Some(fw) = firewall {
+                            match fw_filter_egress(fw, zone, id as u32, frame, &mut relay_buf)? {
+                                FwEgress::Forwarded(m) => {
+                                    if sys_net.tx_frame(&relay_buf[..m]) {
+                                        activity = true;
+                                    }
+                                }
+                                FwEgress::Denied | FwEgress::RelayFailed => {}
+                            }
+                        } else {
+                            let _ = sys_net.tx_frame(frame);
+                            activity = true;
+                        }
                         return Ok(());
                     }
                     if net_gw::find(frame, PONG_TEXT) {
@@ -8628,7 +8746,7 @@ impl Dom0Backend {
             let sn = slot.as_ref().unwrap();
             let mut reattached = 0usize;
             if let Some(sess) = (&mut *(&raw mut SHELL_TABS)).as_mut() {
-                sess.attach_sysnet(sn, &lease)?;
+                sess.attach_sysnet(sn, &lease, &mut self.next_ref)?;
                 reattached = sess.tm.count();
             }
             (old_id, sn.dom_id, lease, reattached)
@@ -8648,6 +8766,494 @@ impl Dom0Backend {
             lease.dns[1],
             lease.dns[2],
             lease.dns[3],
+        );
+        Ok(())
+    }
+
+    /// `fw-rule` CLI (card 43.1): `list`, `add <zone|dom_id> <allow|deny> <tcp|udp|any>
+    /// <dst_cidr|any> <port|any>`, `del <idx>`, `reset`.
+    fn cmd_fw_rule(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        Self::fw_rule_exec(args, out)
+    }
+
+    fn fw_rule_exec(args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        match args {
+            ["list"] => {
+                let policy = fw_policy();
+                let _ = writeln!(out, "fw-rule: {} rules (default-deny)", policy.len());
+                let rules = policy.rules();
+                for (i, r) in rules.iter().enumerate() {
+                    Self::fw_rule_write(out, i + 1, r);
+                }
+                Ok(())
+            }
+            ["reset"] => {
+                let policy = fw_policy();
+                policy.reset();
+                let _ = writeln!(
+                    out,
+                    "fw-rule: reset to default-deny zone policy ({} rules)",
+                    policy.len()
+                );
+                Ok(())
+            }
+            ["del", idx] => {
+                let n: usize = idx.parse().map_err(|_| CmdError::Usage)?;
+                fw_policy().del(n).map_err(CmdError::Msg)?;
+                let _ = writeln!(out, "fw-rule: deleted #{n}");
+                Ok(())
+            }
+            ["add", src, action, proto, cidr, port] => {
+                let src = if let Some(z) = firewall::parse_zone(src) {
+                    firewall::FwSrc::Zone(z)
+                } else {
+                    firewall::FwSrc::Dom(src.parse::<u32>().map_err(|_| CmdError::Usage)?)
+                };
+                let allow = match *action {
+                    "allow" => true,
+                    "deny" => false,
+                    _ => return Err(CmdError::Usage),
+                };
+                let proto = firewall::parse_proto(proto).ok_or(CmdError::Usage)?;
+                let (dst, prefix) = firewall::parse_cidr(cidr).ok_or(CmdError::Usage)?;
+                let port = if *port == "any" {
+                    0u16
+                } else {
+                    let p: u16 = port.parse().map_err(|_| CmdError::Usage)?;
+                    if p == 0 {
+                        return Err(CmdError::Usage);
+                    }
+                    p
+                };
+                let policy = fw_policy();
+                let idx = policy
+                    .add(src, allow, proto, dst, prefix, port)
+                    .map_err(CmdError::Msg)?;
+                let rule = policy.rules()[idx - 1];
+                let _ = writeln!(out, "fw-rule: added");
+                Self::fw_rule_write(out, idx, &rule);
+                Ok(())
+            }
+            _ => Err(CmdError::Usage),
+        }
+    }
+
+    fn fw_rule_write(out: &mut dyn Write, idx: usize, r: &firewall::FwRule) {
+        let act = if r.allow { "allow" } else { "deny" };
+        let kind = if r.builtin { "default" } else { "custom" };
+        let _ = write!(out, "  {idx}: ");
+        match r.src {
+            firewall::FwSrc::Zone(z) => {
+                let _ = write!(out, "zone {} ", firewall::zone_name(z));
+            }
+            firewall::FwSrc::Dom(d) => {
+                let _ = write!(out, "dom {d} ");
+            }
+        }
+        let _ = write!(out, "{} {} ", act, firewall::proto_name(r.proto));
+        if r.prefix == 0 {
+            let _ = write!(out, "any ");
+        } else {
+            let _ = write!(
+                out,
+                "{}.{}.{}.{}/{} ",
+                r.dst[0], r.dst[1], r.dst[2], r.dst[3], r.prefix
+            );
+        }
+        if r.port == 0 {
+            let _ = writeln!(out, "any [{kind}]");
+        } else {
+            let _ = writeln!(out, "{} [{kind}]", r.port);
+        }
+    }
+
+    /// `sys-firewall-restart` (card 43.1): destroys and respawns the unprivileged
+    /// `sys-firewall` compartment while preserving the active `fw-rule` policy.
+    fn cmd_sys_firewall_restart(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let grant_ref = self.next_ref;
+        self.next_ref += 1;
+        let rules = fw_policy().len();
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_FIREWALL`.
+        let (old_id, new_id) = unsafe {
+            let slot = &mut *(&raw mut SHELL_FIREWALL);
+            if let Some(fw) = slot.as_mut() {
+                let old = fw.restart(grant_ref)?;
+                (old, fw.dom_id)
+            } else {
+                let fw = super::sys_firewall::FirewallVmSession::start(grant_ref)?;
+                let id = fw.dom_id;
+                *slot = Some(fw);
+                (0, id)
+            }
+        };
+        let _ = writeln!(
+            out,
+            "sys-firewall-restart: old=d{old_id} new=d{new_id} rules={rules}"
+        );
+        Ok(())
+    }
+
+    /// Stops the persistent `sys-firewall` compartment started by `sys-firewall-restart`.
+    fn stop_shell_firewall() -> Result<bool, CmdError> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_FIREWALL`.
+        let fw = unsafe { (*(&raw mut SHELL_FIREWALL)).take() };
+        match fw {
+            Some(fw) => {
+                fw.stop()?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn fw_resolve_gw_mac(
+        sys_net: &super::sys_net::NetVmSession,
+    ) -> Result<super::dhcp_client::DhcpLease, CmdError> {
+        let dhcp = super::dhcp_client::DhcpClient::new(sys_net.mac, 0x4301_BEEF);
+        dhcp.acquire(sys_net)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fw_pump_guest(
+        sw: &mut net_gw::NetSwitch,
+        sys_net: &super::sys_net::NetVmSession,
+        fw: &super::sys_firewall::FirewallVmSession,
+        guest: i64,
+        port: usize,
+        zone: u8,
+        rx: &mut [u8; NET_FRAME_MAX],
+        relay: &mut [u8; NET_FRAME_MAX],
+        counts: &mut [u32; 4],
+    ) -> Result<bool, CmdError> {
+        let mut fwd_activity = false;
+        while let Some(n) = Self::net_pop(guest, rx)? {
+            sw.ingress(port, &rx[..n], &mut |to, frame| {
+                if to == net_gw::PORT_UPLINK {
+                    match fw_filter_egress(fw, zone, guest as u32, frame, relay)? {
+                        FwEgress::Forwarded(m) => {
+                            counts[0] += 1;
+                            counts[2] += 1;
+                            let _ = sys_net.tx_frame(&relay[..m]);
+                            fwd_activity = true;
+                        }
+                        FwEgress::Denied => counts[1] += 1,
+                        FwEgress::RelayFailed => {
+                            counts[0] += 1;
+                            counts[3] += 1;
+                        }
+                    }
+                    return Ok(());
+                }
+                if to == port {
+                    let _ = Self::net_push(guest, frame);
+                }
+                Ok(())
+            })?;
+        }
+        sys_net.step()?;
+        while let Some(n) = sys_net.rx_frame(rx) {
+            sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                if to == port {
+                    let _ = Self::net_push(guest, frame);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(fwd_activity)
+    }
+
+    fn fw_push_trigger(id: i64, msg: &[u8]) -> Result<(), CmdError> {
+        let mut buf = [0u8; 64];
+        let path = b"/tmp/fw-go\n";
+        let n = path.len() + msg.len();
+        if n > buf.len() {
+            return Err(CmdError::Msg("sys-firewall-test: trigger too long"));
+        }
+        buf[..path.len()].copy_from_slice(path);
+        buf[path.len()..n].copy_from_slice(msg);
+        // SAFETY: DIRTYMAP_GPA is identity-mapped dom0 staging RAM.
+        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), DIRTYMAP_GPA as *mut u8, n) };
+        let r = hc4(
+            Hc::DomFileXfer,
+            hv_abi::XFER_PUSH,
+            id as u64,
+            DIRTYMAP_GPA,
+            n as u64,
+        );
+        if r < 0 {
+            return Err(errmsg(r));
+        }
+        Ok(())
+    }
+
+    /// `sys-firewall-test` (card 43.1): end-to-end egress compartment verification through the
+    /// real `sys-firewall -> sys-net` path:
+    /// 1. WORK guest: HTTP + DNS (TCP/UDP 53) to an external non-RFC1918 destination succeeds.
+    /// 2. DISP guest: TCP/22 and RFC1918 (10.0.2.100) probes are dropped and recorded in the
+    ///    kernel `sec-audit` ring; `fw-rule add` permits the blocked destination; `fw-rule reset`
+    ///    restores default-deny.
+    /// 3. VAULT guest: strictly air-gapped.
+    /// Both unprivileged `sys-firewall` and `sys-net` domains are destroyed cleanly.
+    fn sys_firewall_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::sys_firewall::FirewallVmSession;
+        use super::sys_net::NetVmSession;
+
+        fw_policy().reset();
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        let grant_net = self.next_ref;
+        self.next_ref += 1;
+        let grant_fw = self.next_ref;
+        self.next_ref += 1;
+        let sys_net = NetVmSession::start(grant_net)?;
+        let firewall = match FirewallVmSession::start(grant_fw) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = sys_net.stop();
+                return Err(e);
+            }
+        };
+        let firewall_id = firewall.dom_id;
+        let sys_net_id = sys_net.dom_id;
+
+        let res = (|| -> Result<(u32, u32, u32, u32, u32), CmdError> {
+            let lease = Self::fw_resolve_gw_mac(&sys_net)?;
+            let mut sw = net_gw::NetSwitch::new();
+            if !sw.enable_uplink(sys_net.mac, Some(lease.gateway_mac)) {
+                return Err(CmdError::Msg(
+                    "sys-firewall-test: invalid uplink MAC from sys-net",
+                ));
+            }
+            sw.configure_uplink_l3(lease.ip, lease.dns);
+            let mut rx = [0u8; NET_FRAME_MAX];
+            let mut relay = [0u8; NET_FRAME_MAX];
+            let mut counts = [0u32; 4]; // allowed, denied, relayed, relay_failed
+
+            // Phase 1: WORK external HTTP + DNS (TCP/UDP 53) through sys-firewall -> sys-net.
+            let work_id = Self::spawn_linux_guest_sized(
+                b"work",
+                LINUX_DISK_TERM,
+                TERM_DISK_MIB,
+                LINUX_CMDLINE_FWTEST_WORK,
+                None,
+                None,
+                ALPINE_DESK_PAGES,
+            )?;
+            let work_mac = [0x52, 0x54, 0x00, 0x12, 0x34, work_id as u8];
+            if !sw.attach(0, work_mac) {
+                let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+                return Err(CmdError::Msg("sys-firewall-test: cannot attach WORK port"));
+            }
+            sw.set_port_caps(0, hv_abi::CAP_ALL);
+            let mut slices = 0u32;
+            while !Self::is_dying(work_id)? && slices < 2000 {
+                let r = hc(Hc::DomUnpause, work_id as u64, 0);
+                if r < 0 {
+                    let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+                    return Err(errmsg(r));
+                }
+                Self::fw_pump_guest(
+                    &mut sw,
+                    &sys_net,
+                    &firewall,
+                    work_id,
+                    0,
+                    firewall::ZONE_WORK,
+                    &mut rx,
+                    &mut relay,
+                    &mut counts,
+                )?;
+                slices += 1;
+            }
+            let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+            if slices >= 2000 {
+                return Err(CmdError::Msg("sys-firewall-test: WORK guest timed out"));
+            }
+            if counts[0] == 0 || counts[2] == 0 || counts[3] != 0 {
+                return Err(CmdError::Msg(
+                    "sys-firewall-test: WORK allowed frames did not traverse sys-firewall",
+                ));
+            }
+            sw.detach(0);
+
+            // Phase 2: DISP blocked port + RFC1918 probe, dynamic fw-rule add, then reset.
+            let disp_id = Self::spawn_linux_guest_sized(
+                b"disp",
+                LINUX_DISK_TERM,
+                TERM_DISK_MIB,
+                LINUX_CMDLINE_FWTEST_DISP,
+                None,
+                None,
+                ALPINE_DESK_PAGES,
+            )?;
+            let disp_mac = [0x52, 0x54, 0x00, 0x12, 0x34, disp_id as u8];
+            if !sw.attach(0, disp_mac) {
+                let _ = hc(Hc::DomDestroy, disp_id as u64, 0);
+                return Err(CmdError::Msg("sys-firewall-test: cannot attach DISP port"));
+            }
+            sw.set_port_caps(0, hv_abi::CAP_ALL);
+            let mut phase1 = false;
+            let mut phase2 = false;
+            let mut dslices = 0u32;
+            while !Self::is_dying(disp_id)? && dslices < 5000 {
+                let r = hc(Hc::DomUnpause, disp_id as u64, 0);
+                if r < 0 {
+                    let _ = hc(Hc::DomDestroy, disp_id as u64, 0);
+                    return Err(errmsg(r));
+                }
+                Self::fw_pump_guest(
+                    &mut sw,
+                    &sys_net,
+                    &firewall,
+                    disp_id,
+                    0,
+                    firewall::ZONE_DISP,
+                    &mut rx,
+                    &mut relay,
+                    &mut counts,
+                )?;
+                if !phase1 {
+                    let n = hc4(
+                        Hc::DomFileXfer,
+                        hv_abi::XFER_PULL,
+                        disp_id as u64,
+                        DIRTYMAP_GPA,
+                        hv_abi::FILE_XFER_MAX as u64,
+                    );
+                    if n > 0 {
+                        // SAFETY: DIRTYMAP_GPA holds `n` bytes staged by the vsock filexfer.
+                        let staged = unsafe {
+                            core::slice::from_raw_parts(DIRTYMAP_GPA as *const u8, n as usize)
+                        };
+                        if net_gw::find(staged, b"PHASE1") {
+                            phase1 = true;
+                            Self::fw_rule_exec(
+                                &["add", "DISP", "allow", "tcp", "203.0.113.10/32", "22"],
+                                out,
+                            )?;
+                            Self::fw_push_trigger(disp_id, b"ALLOW_PORT")?;
+                        }
+                    }
+                } else if !phase2 {
+                    let n = hc4(
+                        Hc::DomFileXfer,
+                        hv_abi::XFER_PULL,
+                        disp_id as u64,
+                        DIRTYMAP_GPA,
+                        hv_abi::FILE_XFER_MAX as u64,
+                    );
+                    if n > 0 {
+                        // SAFETY: DIRTYMAP_GPA holds `n` bytes staged by the vsock filexfer.
+                        let staged = unsafe {
+                            core::slice::from_raw_parts(DIRTYMAP_GPA as *const u8, n as usize)
+                        };
+                        if net_gw::find(staged, b"PHASE2") {
+                            phase2 = true;
+                            Self::fw_rule_exec(&["reset"], out)?;
+                            Self::fw_push_trigger(disp_id, b"RESET_RULES")?;
+                        }
+                    }
+                }
+                dslices += 1;
+            }
+            let _ = hc(Hc::DomDestroy, disp_id as u64, 0);
+            if dslices >= 5000 {
+                return Err(CmdError::Msg("sys-firewall-test: DISP guest timed out"));
+            }
+            if !phase1 || !phase2 {
+                return Err(CmdError::Msg(
+                    "sys-firewall-test: DISP dynamic rule phases did not complete",
+                ));
+            }
+            sw.detach(0);
+
+            // Phase 3: VAULT remains strictly air-gapped.
+            let vault_id = Self::spawn_linux_guest_sized(
+                b"vault",
+                LINUX_DISK_TERM,
+                TERM_DISK_MIB,
+                LINUX_CMDLINE_FWTEST_VAULT,
+                None,
+                None,
+                ALPINE_DESK_PAGES,
+            )?;
+            let vault_mac = [0x52, 0x54, 0x00, 0x12, 0x34, vault_id as u8];
+            if !sw.attach(0, vault_mac) {
+                let _ = hc(Hc::DomDestroy, vault_id as u64, 0);
+                return Err(CmdError::Msg("sys-firewall-test: cannot attach VAULT port"));
+            }
+            sw.set_port_caps(0, hv_abi::CAP_ALL);
+            let mut vslices = 0u32;
+            while !Self::is_dying(vault_id)? && vslices < 2000 {
+                let r = hc(Hc::DomUnpause, vault_id as u64, 0);
+                if r < 0 {
+                    let _ = hc(Hc::DomDestroy, vault_id as u64, 0);
+                    return Err(errmsg(r));
+                }
+                Self::fw_pump_guest(
+                    &mut sw,
+                    &sys_net,
+                    &firewall,
+                    vault_id,
+                    0,
+                    firewall::ZONE_VAULT,
+                    &mut rx,
+                    &mut relay,
+                    &mut counts,
+                )?;
+                vslices += 1;
+            }
+            let _ = hc(Hc::DomDestroy, vault_id as u64, 0);
+            if vslices >= 2000 {
+                return Err(CmdError::Msg("sys-firewall-test: VAULT guest timed out"));
+            }
+            sw.detach(0);
+
+            // Read the kernel security audit ring and count firewall egress denials.
+            let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+            let mut fw_audit = 0u32;
+            let mut fw_lan_deny = 0u32;
+            let mut fw_port_deny = 0u32;
+            if n > 0 {
+                let count = (n as usize).min(hv_abi::SEC_AUDIT_MAX);
+                for i in 0..count {
+                    // SAFETY: DIRTYMAP_GPA holds `count` `SecAuditEntry` structs.
+                    let e = unsafe {
+                        core::ptr::read_volatile(
+                            (DIRTYMAP_GPA as *const hv_abi::SecAuditEntry).add(i),
+                        )
+                    };
+                    if e.op_code == firewall::FW_AUDIT_DENY {
+                        fw_audit += 1;
+                        let (_, _, dst, _) = firewall::unpack_audit_meta(e.missing_cap);
+                        if firewall::in_cidr(dst, [10, 0, 0, 0], 8)
+                            || firewall::in_cidr(dst, [172, 16, 0, 0], 12)
+                            || firewall::in_cidr(dst, [192, 168, 0, 0], 16)
+                        {
+                            fw_lan_deny += 1;
+                        } else {
+                            fw_port_deny += 1;
+                        }
+                    }
+                }
+            }
+            if fw_audit == 0 || fw_lan_deny == 0 || fw_port_deny == 0 {
+                return Err(CmdError::Msg(
+                    "sys-firewall-test: expected audited DISP port + RFC1918 denials",
+                ));
+            }
+            Ok((counts[0], counts[1], counts[2], fw_audit, counts[3]))
+        })();
+
+        let stop_fw = firewall.stop();
+        let stop_net = sys_net.stop();
+        let (allowed, denied, relayed, fw_audit, relay_failed) = res?;
+        stop_fw?;
+        stop_net?;
+        fw_policy().reset();
+        let _ = writeln!(
+            out,
+            "HVOS_FIREWALL_OK sys_firewall=d{firewall_id} sys_net=d{sys_net_id} allowed={allowed} denied={denied} relayed={relayed} relay_failed={relay_failed} audit={fw_audit}"
         );
         Ok(())
     }
@@ -8702,7 +9308,9 @@ impl Dom0Backend {
                     "sysnet-test: unexpected initial DHCP lease",
                 ));
             }
-            sess.attach_sysnet(&sys_net, &lease1)?;
+            // Legacy card 29.3 hot-restart test exercises sys-net directly; the card 43.1
+            // firewall compartment is covered by `sys-firewall-test` / gate-43.1.
+            sess.net.attach_sysnet(&sys_net, &lease1)?;
 
             let (_i1, d_work, p1) = sess.tab_open_custom(
                 TrustZone::Work,
@@ -8785,7 +9393,7 @@ impl Dom0Backend {
                     "sysnet-test: unexpected post-restart DHCP lease",
                 ));
             }
-            sess.attach_sysnet(&sys_net, &lease2)?;
+            sess.net.attach_sysnet(&sys_net, &lease2)?;
             let _ = writeln!(
                 out,
                 "sysnet-test: hot-restarted sys-net d{old_id} -> d{new_id} (WORK d{d_work} and VAULT d{d_vault} uninterrupted)"
@@ -9294,12 +9902,18 @@ impl Dom0Backend {
 
     /// `dom0> vm-session-stop` (card 42.0): tears down a detached desktop session — flush dirty
     /// NVMe sectors, destroy every tab domain, release the persist slots, and return all frames.
+    /// Also stops the persistent `sys-firewall` compartment (card 43.1) if one is active.
     fn vm_session_stop(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let stopped_fw = Self::stop_shell_firewall()?;
         // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
         let prev = unsafe { (*(&raw mut DESKTOP_SESSION)).take() };
         let mut ds = match prev {
             Some(ds) => ds,
             None => {
+                if stopped_fw {
+                    let _ = writeln!(out, "vm-session-stop: stopped sys-firewall");
+                    return Ok(());
+                }
                 return Err(CmdError::Msg(
                     "vm-session-stop: no detached desktop session",
                 ));
@@ -20016,6 +20630,9 @@ impl DispVmPool {
 struct TabSession {
     tm: super::tabs::TabManager,
     net: NetFabric,
+    /// Unprivileged `sys-firewall` compartment owned by this session (started lazily when the
+    /// session is attached to `sys-net`, torn down by `close_all`, card 43.1).
+    firewall: Option<super::sys_firewall::FirewallVmSession>,
     persist: [Option<PersistDisk>; super::tabs::MAX_TABS],
     disp_pool: DispVmPool,
     nvme_flushes: u32,
@@ -20058,17 +20675,31 @@ static mut DESKTOP_SESSION: Option<DesktopSession> = None;
 /// Interactive `dom0>` shell `sys-net` driver domain backing `sys-net-restart`.
 static mut SHELL_SYSNET: Option<super::sys_net::NetVmSession> = None;
 static mut SHELL_SYSNET_XID: u32 = 0x2903_1000;
+/// Interactive `dom0>` shell `sys-firewall` compartment backing `sys-firewall-restart`.
+static mut SHELL_FIREWALL: Option<super::sys_firewall::FirewallVmSession> = None;
 
 impl TabSession {
     fn new(fb_w: u32, fb_h: u32, mode: super::tabs::ViewMode, lightweight_disk: bool) -> Self {
         Self {
             tm: super::tabs::TabManager::new(fb_w, fb_h, mode),
             net: NetFabric::new(),
+            firewall: None,
             persist: [None, None, None, None],
             disp_pool: DispVmPool::new(),
             nvme_flushes: 0,
             last_disp_prewarmed: false,
             lightweight_disk,
+        }
+    }
+
+    /// Maps a compositor trust zone to the firewall egress zone code (card 43.1).
+    const fn fw_zone(zone: super::tabs::TrustZone) -> u8 {
+        match zone {
+            super::tabs::TrustZone::Work => firewall::ZONE_WORK,
+            super::tabs::TrustZone::Vault => firewall::ZONE_VAULT,
+            super::tabs::TrustZone::Dev => firewall::ZONE_DEV,
+            super::tabs::TrustZone::Disposable => firewall::ZONE_DISP,
+            super::tabs::TrustZone::GuiWork => firewall::ZONE_GUI,
         }
     }
 
@@ -20145,6 +20776,7 @@ impl TabSession {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(e);
         }
+        self.net.set_zone(port as usize, firewall::ZONE_DISP);
         let Some(idx) = self.tm.add_tab_with_port(
             id as u32,
             TrustZone::Disposable.label(),
@@ -20322,6 +20954,7 @@ impl TabSession {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(e);
         }
+        self.net.set_zone(port as usize, Self::fw_zone(zone));
         let slot_opt = if persist { Some(port) } else { None };
         let Some(idx) =
             self.tm
@@ -20416,6 +21049,12 @@ impl TabSession {
         {
             first_err = Some(e);
         }
+        if let Some(fw) = self.firewall.take()
+            && let Err(e) = fw.stop()
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -20426,16 +21065,29 @@ impl TabSession {
         self.net.pump()
     }
 
+    /// Starts the session's unprivileged `sys-firewall` compartment if not already running,
+    /// consuming the next grant reference from `next_ref`.
+    fn ensure_firewall(&mut self, next_ref: &mut u32) -> Result<(), CmdError> {
+        if self.firewall.is_none() {
+            let grant_ref = *next_ref;
+            *next_ref = next_ref.wrapping_add(1);
+            self.firewall = Some(super::sys_firewall::FirewallVmSession::start(grant_ref)?);
+        }
+        Ok(())
+    }
+
     fn attach_sysnet(
         &mut self,
         sys_net: &super::sys_net::NetVmSession,
         lease: &super::dhcp_client::DhcpLease,
+        next_ref: &mut u32,
     ) -> Result<(), CmdError> {
+        self.ensure_firewall(next_ref)?;
         self.net.attach_sysnet(sys_net, lease)
     }
 
     fn pump_net_sysnet(&mut self, sys_net: &super::sys_net::NetVmSession) -> Result<(), CmdError> {
-        self.net.pump_sysnet(sys_net)
+        self.net.pump_sysnet(sys_net, self.firewall.as_ref())
     }
 }
 
@@ -21815,6 +22467,8 @@ impl Backend for Dom0Backend {
             "host-e1000e-probe" => self.host_e1000e_probe(out),
             "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),
             "sys-net-restart" => self.cmd_sys_net_restart(out),
+            "sys-firewall-restart" => self.cmd_sys_firewall_restart(out),
+            "sys-firewall-test" => self.sys_firewall_test(out),
             "vm-gui-profile-test" => self.vm_gui_profile_test(out),
             "vm-alpine-xorg-test" => self.vm_alpine_xorg_test(out),
             "vm-gui-disk-test" => self.vm_gui_disk_test(out),
@@ -21914,6 +22568,7 @@ impl Backend for Dom0Backend {
                 }
                 Ok(())
             }
+            "fw-rule" => self.cmd_fw_rule(args, out),
             "vm-copy" => {
                 if args.len() != 3 && args.len() != 4 {
                     return Err(CmdError::Usage);
@@ -21958,6 +22613,22 @@ impl Backend for Dom0Backend {
                             "  seq={} dom={} op={} cap={:#x} tsc={}",
                             e.seq, e.dom_id, e.op_code, e.missing_cap, e.tsc
                         );
+                        if e.op_code == firewall::FW_AUDIT_DENY {
+                            let (zone, proto, dst, port) =
+                                firewall::unpack_audit_meta(e.missing_cap);
+                            let _ = writeln!(
+                                out,
+                                "  fw-deny dom={} zone={} dst={}.{}.{}.{} proto={} port={}",
+                                e.dom_id,
+                                firewall::zone_name(zone),
+                                dst[0],
+                                dst[1],
+                                dst[2],
+                                dst[3],
+                                firewall::proto_name(proto),
+                                port
+                            );
+                        }
                     }
                 }
                 Ok(())

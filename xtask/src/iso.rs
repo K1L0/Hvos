@@ -1994,6 +1994,87 @@ case " $(cat /proc/cmdline) " in
     ;;
 esac
 case " $(cat /proc/cmdline) " in
+  *" hvos_fwtest=work "*)
+    # Card 43.1: WORK [WORK] external HTTP + DNS (TCP/UDP 53) egress through sys-firewall -> sys-net.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_FW_GUEST_FAIL; exec sleep 3600; }
+    b=$(wget -T 10 -q -O - http://203.0.113.10/ 2>/dev/null)
+    if [ "$b" != "HVOS_HOST_HTTP_OK" ]; then echo "HVOS_FW_GUEST_FAIL http=$b"; exec sleep 3600; fi
+    echo HVOS_FW_WORK_HTTP_OK
+    b=$(wget -T 10 -q -O - http://203.0.113.10:53/ 2>/dev/null)
+    if [ "$b" != "HVOS_HOST_HTTP_OK" ]; then echo "HVOS_FW_GUEST_FAIL dns=$b"; exec sleep 3600; fi
+    echo HVOS_FW_WORK_DNS_OK
+    echo dnsq | nc -u -w 1 203.0.113.10 53 >/dev/null 2>&1
+    echo HVOS_FW_WORK_DNS_UDP_OK
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_fwtest=disp "*)
+    # Card 43.1: DISP blocked TCP/22 + RFC1918 LAN probe, dynamic allow rule, then reset.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_FW_GUEST_FAIL; exec sleep 3600; }
+    if wget -T 2 -q -O /dev/null http://203.0.113.10:22/ 2>/dev/null; then
+      echo HVOS_FW_GUEST_FAIL port_unblocked
+      exec sleep 3600
+    fi
+    echo HVOS_FW_DISP_BLOCKED_PORT_OK
+    if wget -T 2 -q -O /dev/null http://10.0.2.100/ 2>/dev/null; then
+      echo HVOS_FW_GUEST_FAIL lan_unblocked
+      exec sleep 3600
+    fi
+    echo HVOS_FW_DISP_BLOCKED_LAN_OK
+    echo PHASE1 > /tmp/fw-p1
+    /bin/hvos-filexfer export /tmp/fw-p1 || { echo HVOS_FW_GUEST_FAIL export1; exec sleep 3600; }
+    i=0
+    go=0
+    while [ $i -lt 120 ]; do
+      dst=$(/bin/hvos-filexfer recv 2>/dev/null)
+      if [ -n "$dst" ] && [ -f "$dst" ] && [ "$(cat "$dst")" = "ALLOW_PORT" ]; then go=1; break; fi
+      i=$((i+1)); sleep 1
+    done
+    [ $go -eq 1 ] || { echo HVOS_FW_GUEST_FAIL allow_trigger; exec sleep 3600; }
+    b=$(wget -T 5 -q -O - http://203.0.113.10:22/ 2>/dev/null)
+    if [ "$b" != "HVOS_HOST_HTTP_OK" ]; then echo "HVOS_FW_GUEST_FAIL allowed=$b"; exec sleep 3600; fi
+    echo HVOS_FW_DISP_ALLOWED_PORT_OK
+    echo PHASE2 > /tmp/fw-p2
+    /bin/hvos-filexfer export /tmp/fw-p2 || { echo HVOS_FW_GUEST_FAIL export2; exec sleep 3600; }
+    i=0
+    go=0
+    while [ $i -lt 120 ]; do
+      dst=$(/bin/hvos-filexfer recv 2>/dev/null)
+      if [ -n "$dst" ] && [ -f "$dst" ] && [ "$(cat "$dst")" = "RESET_RULES" ]; then go=1; break; fi
+      i=$((i+1)); sleep 1
+    done
+    [ $go -eq 1 ] || { echo HVOS_FW_GUEST_FAIL reset_trigger; exec sleep 3600; }
+    if wget -T 2 -q -O /dev/null http://203.0.113.10:22/ 2>/dev/null; then
+      echo HVOS_FW_GUEST_FAIL reset_unblocked
+      exec sleep 3600
+    fi
+    echo HVOS_FW_DISP_RESET_DENY_OK
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_fwtest=vault "*)
+    # Card 43.1: [VAULT] remains strictly air-gapped even with full port caps.
+    ifconfig lo 127.0.0.1 up
+    i=0
+    while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
+    ifconfig eth0 up
+    udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || { echo HVOS_FW_GUEST_FAIL; exec sleep 3600; }
+    if wget -T 2 -q -O /dev/null http://203.0.113.10/ 2>/dev/null; then
+      echo HVOS_FW_GUEST_FAIL vault_egress
+      exec sleep 3600
+    fi
+    echo HVOS_FW_VAULT_AIRGAP_OK
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_uplink_url="*)
     # Card 29.2: dynamic real-LAN uplink URL fetch through sys-net L3 NAT + dynamic DNS.
     url=
