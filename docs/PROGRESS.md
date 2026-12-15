@@ -481,3 +481,26 @@ Upgrade `hvOS` from a bare Openbox + `xterm` terminal environment into a respons
     - Single-session KVM integration gate (`scripts/gate-42.3.sh`) exercising `desktop-detach-test` -> `gpu-dirty-rect-test` -> `xfce-desktop-test` with `mem: free=` before == after and zero `TRACE_FAULT`.
     - Full regression pass across `gate-42.0`..`42.3`, `gate-41.3`, `gate-40.3`, `gate-39.3`, `gate-38.4`, `gate-35.3`, `gate-33.4`, `cargo test` suites, `cargo fmt --all --check`, and `bash scripts/guard.sh --clean`.
     - Documentation synced, `handoff-baseline` refreshed, and annotated tag `v3.3.0` created on a clean working tree.
+
+---
+
+## Batch 43 (v3.4.0) — Performance Fast Path & Network Compartments
+
+- **43.0 — Stable Guest TSC Clocksource & Low-Latency Compositor Scheduling** (`scripts/gate-43.0.sh`) `[TODO]`
+  - Calibrate host TSC at `hvOS` boot, expose `Invariant TSC` (`CPUID 0x80000007` EDX bit 8) + calibrated `tsc_khz` (`CPUID 0x40000010` / `0x15`) and RDTSC-derived zero-drift `acpi_pm` (`0x608`), and pass `tsc=reliable clocksource=tsc` on Linux guest cmdlines so `clock_gettime()` runs via vDSO with zero port-I/O VM-exits.
+  - Eliminate CPU 0 serialization and tight poll spin in `run_desktop_live` (skip redundant blits when `dirty_w == 0`, prioritize focused `[1: GUI]` vCPU quanta, throttle idle unfocused domains, utilize APs).
+  - Gate: guest `/sys/devices/system/clocksource/clocksource0/current_clocksource` == `tsc`, sharp reduction in idle `hv-trace stats` exit rate, `vm-xfce-desktop` / `xfce-desktop-test` green, zero leaked frames.
+- **43.1 — `sys-firewall` Egress Compartment** (`scripts/gate-43.1.sh`) `[TODO]`
+  - Insert unprivileged `sys-firewall` domain between AppVMs and `sys-net` with declarative per-zone egress rules (`dom0> fw-rule list|add|del|reset`, e.g., `[WORK]` HTTPS/DNS only, `[DISP]` blocked from RFC1918 LAN, default-deny logged to `sec-audit`).
+  - Gate: allowed egress succeeds, blocked port and RFC1918 probes drop and log to `sec-audit`, zero leaked frames.
+- **43.2 — `sys-vpn` WireGuard ProxyVM & Kill-Switch** (`scripts/gate-43.2.sh`) `[TODO]`
+  - Chain `AppVM -> sys-vpn -> sys-firewall -> sys-net` with explicit tunnel lifecycle and fail-closed kill-switch (`dom0> vpn-status|vpn-up|vpn-down`).
+  - Gate: traffic transits tunnel when up, zero cleartext egress when tunnel is down, zero leaked frames.
+- **43.3 — Batch 43 Integration Gate, Book Ch. 29 & `v3.4.0` Release** (`scripts/gate-43.3.sh`) `[TODO]`
+  - End-to-end gate combining `tsc` + responsive XFCE4 + `sys-firewall` + `sys-vpn` kill-switch, full regression across `38.4`/`40.3`/`41.3`/`42.3`, `docs/BOOK.md` Chapter 29, and annotated `v3.4.0` + `handoff-baseline` tag.
+
+### Roadmap Preview — Batch 44 (v3.5.0)
+- **44.0:** `debian-13` (`trixie`) `glibc` template (`vm-template`)
+- **44.1:** `sys-usb` isolated USB passthrough (`usb-ls`, `usb-attach`, `usb-detach`)
+- **44.2:** At-rest storage encryption (`persist0`/NVMe) & bare-metal UEFI/ACPI shutdown polish
+- **44.3:** Batch 44 integration gate, Book Ch. 30 & `v3.5.0` release
