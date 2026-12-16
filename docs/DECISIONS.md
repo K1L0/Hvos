@@ -652,3 +652,34 @@
   `initramfs-real.cpio`. Known limits: `poweroff` best-effort destroys leftover domains from
   `DomList`; `CRYPT_FORMAT_SLICE` seals sectors one at a time (~12k host reads/writes for slot 0,
   ~25 s total gate session).
+
+- 45.0: `Hc::NetAttach = 53` (dom0-only) is accepted (sets `PciBus::net_present`), but slot 6
+  (`virtio-net` `00:06.0`) stays always present on the virtual PCI bus as before — existing
+  net gates (`sys-firewall-test`, `sys-net-test`, `sys-vpn-test`) boot guests that expect
+  `eth0` without calling `NetAttach`; gating the slot off broke `gate-43.3`. `[VAULT]`
+  air-gap is enforced by the `sys-firewall` `ZONE_VAULT` deny-all rule, not by removing the NIC. Guest IPs: `NetSwitch::attach(port, mac)` leases `10.0.2.<15+port>` (port 0 =
+  GUI `10.0.2.15`, port 1 = WORK `10.0.2.16`, port 2 = VAULT `10.0.2.17`).
+- 45.0: CMOS RTC decoding moved to the pure, host-tested `hv_abi::rtc` (`decode_cmos_epoch` +
+  `days_from_civil`; 5 tests: BCD/binary, 12h AM/PM, pre-2026/invalid rejection, century
+  fallback). `dom0` still reads ports `0x70`/`0x71` (kernel forwards them for dom0) and injects
+  both `hvos_rtc=<epoch>` and the legacy `hvos_epoch=<epoch>`; the guest `/init` applies
+  `date -u -s @<epoch>` (busybox `date -D %s -s` fallback) before any app.
+- 45.0: `hvos_live_net=1 hvos_net_ip=<octet>` guest auto-net configures `eth0` statically
+  (`10.0.2.<octet>/24`, gw `10.0.2.2`, `/etc/resolv.conf` `10.0.2.3`) and prints
+  `HVOS_LIVE_NET_OK`. The `hvos_gui=xfce` path bind-mounts the read-only template `/etc` over
+  `/etc`, so the template `xfce-rootfs.ext4` now carries `/etc/resolv.conf` (also injected into
+  the cached image in place) and the guest rebinds `/tmp/resolv.conf.hvos` onto it
+  (`HVOS_LIVE_NET_DESK_OK`).
+- 45.0: `TabSession` owns the live `NetVmSession` + DHCP lease (`ensure_live_net`, `sys_net`,
+  `live_lease`, `live_net_active`); `pump_net()` routes through `pump_sysnet(sys_net, vpn,
+  firewall)` once wired and `close_all()` stops the session `sys-net` + `sys-firewall`.
+  `vm-xfce-desktop` enables it for `[1: GUI]` (`hvos_gui=xfce hvos_gui_live=1 hvos_live_net=1
+  hvos_net_ip=15`) and `[2: WORK]` (`hvos_term_net=1 ... hvos_live_net=1 hvos_net_ip=16`),
+  falling back to the host uplink when no `sys-net` can be acquired. Guest markers:
+  `HVOS_LIVE_NET_OK`, `HVOS_LIVE_NET_DESK_OK`, `HVOS_LIVETEST_{GUI,WORK}_HTTP_OK`,
+  `HVOS_LIVETEST_WORK_BLOCKED_{PORT,LAN}_OK`, `HVOS_LIVETEST_VAULT_AIRGAP_OK`,
+  `HVOS_LIVETEST_RTC_OK now=<epoch>`, dom0 `HVOS_LIVENET_OK sys_firewall=.. sys_net=..
+  allowed=.. denied=.. relayed=.. relay_failed=0 audit=..`.
+- 45.0: gate `scripts/gate-45.0.sh` runs one KVM q35 session with `HVOS_GUI_TEMPLATE=xfce
+  HVOS_SLIRP_EXT=1`: `vm-live-net-test` -> `sec-audit` -> `vm-xfce-desktop --ticks 1500` ->
+  `vm-session-stop` -> `mem` (before == after), zero `kind=7`.

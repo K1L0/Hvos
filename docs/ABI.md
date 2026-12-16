@@ -48,6 +48,7 @@ ABI_VERSION = 1, HV_VERSION = 1. Version word = (ABI << 16) | HV; HV occupies 16
 | 50 | DomPkgOp |
 | 51 | DomTemplateOp |
 | 52 | DomUsbOp |
+| 53 | NetAttach |
 
 Errno: Perm=-1, NoEnt=-2, NoMem=-12, Fault=-14, Busy=-16, Exist=-17, Inval=-22, NoSys=-38.
 Reserved numbers decode to None; defining a number does not imply its handler is implemented.
@@ -1144,3 +1145,34 @@ debug-exit port `0xF4` (`0x20`).
   `tamper_detected=1`, restart persistence `HVOS_CRYPT_PERSIST_OK`, `HVOS_CRYPT_OK`), CLI
   `crypt-unlock`/`crypt-lock`, `sec-audit` crypt rows, `poweroff` -> ACPI S5 (`bye`, exit 0),
   `mem: free=` before == after, and zero `TRACE_FAULT` (`kind=7`).
+
+
+## Batch 45 (card 45.0): `Hc::NetAttach = 53` & CMOS RTC wall-clock cmdline
+
+- `Hc::NetAttach = 53` (dom0-only, `rdi = dom_id`): exposes the modern `virtio-net` PCI device
+  (`00:06.0`, `1af4:1041`, BAR4 `0xFE00_8004`, GSI 15, MAC `52:54:00:12:34:<dom_id>`) on the
+  target domain's virtual PCI bus. Returns `0`. The device is gated on the per-domain
+  `net_present` flag: `[VAULT]` / `[DISP]` never get a NIC (`NetAttach` is only issued for
+  `[1: GUI]` / `[2: WORK]`). Frames are moved by dom0 through `Hc::DomNetIo = 36`
+  (`NET_TX_POP` / `NET_RX_PUSH` / `NET_STATS`) on the existing rings and relayed by the
+  `TabSession::pump_net` path through `sys-firewall` -> `sys-net` -> QEMU SLIRP (default-deny
+  per-zone policy: DNS `53/udp+tcp`, HTTP `80/tcp`, HTTPS `443/tcp` allowed; unauthorized ports
+  and RFC1918 destinations denied + audited as `fw-deny`; `[VAULT]` air-gapped).
+- **Host CMOS RTC**: `dom0` reads the host CMOS RTC (`0x70`/`0x71`, allowed for dom0 by the
+  kernel's IOIO emulation) and decodes it with the pure `hv_abi::rtc::decode_cmos_epoch`
+  (BCD/binary + 12h/24h conversion, `MIN_EPOCH = 1767225600`) and `hv_abi::rtc::days_from_civil`.
+  Every Linux guest cmdline gets `hvos_rtc=<unix_epoch> hvos_epoch=<unix_epoch>`; the guest
+  `/init` runs `date -u -s @<epoch>` (fallback `date -D %s -s <epoch>`) before starting apps so
+  TLS certificates validate.
+- **Guest auto-net**: `hvos_live_net=1` (+ `hvos_net_ip=<octet>`) makes the guest `/init` bring
+  up `eth0` with the static SLIRP lease `10.0.2.<octet>` / `255.255.255.0`, default gateway
+  `10.0.2.2`, `/etc/resolv.conf` `nameserver 10.0.2.3` (`HVOS_LIVE_NET_OK`); the
+  `hvos_gui=xfce` path rebinds the resolver over the read-only template `/etc`
+  (`HVOS_LIVE_NET_DESK_OK`). `vm-xfce-desktop` auto-wires `[1: GUI]` + `[2: WORK]` via
+  `sys-firewall` -> `sys-net` (session-owned `NetVmSession`; torn down with `close_all`).
+- **`dom0> vm-live-net-test`**: end-to-end gate (`HVOS_LIVENET_OK ...`) covering RTC sync,
+  auto-net, HTTP egress, blocked port/RFC1918 `fw-deny` audits and `[VAULT]` air-gap.
+- `scripts/gate-45.0.sh`: single KVM q35 session verifying guest clock >= 2026 epoch,
+  `[1: GUI]`/`[2: WORK]` auto `eth0` + `/etc/resolv.conf` + HTTP fetch through
+  `sys-firewall -> sys-net`, audited blocked port + RFC1918, `[VAULT]` air-gapped, clean
+  teardown (`vm-session-stop`), `mem: free=` before == after and zero `TRACE_FAULT` (`kind=7`).

@@ -1615,6 +1615,13 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         .map_err(|e| format!("failed to write xorg-hvos.conf: {e}"))?;
     fs::write(format!("{stage_dir}/etc/asound.conf"), ASOUND_CONF)
         .map_err(|e| format!("failed to write asound.conf: {e}"))?;
+    // Card 45.0: default SLIRP resolver so `hvos_live_net=1` guests can bind a live
+    // `/etc/resolv.conf` over the read-only template `/etc` (Firefox ESR / curl DNS).
+    fs::write(
+        format!("{stage_dir}/etc/resolv.conf"),
+        "nameserver 10.0.2.3\n",
+    )
+    .map_err(|e| format!("failed to write resolv.conf: {e}"))?;
     stage_xfce_skel(&format!("{stage_dir}{XFCE_SKEL_DIR}"))?;
     fs::write(
         format!("{stage_dir}/etc/hvos-xfce-packages.txt"),

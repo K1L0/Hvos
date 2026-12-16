@@ -98,6 +98,7 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         Some(Hc::DomPkgOp) => dom_pkg_op(hhdm, dom),
         Some(Hc::DomTemplateOp) => dom_template_op(hhdm, dom),
         Some(Hc::DomUsbOp) => dom_usb_op(hhdm, dom),
+        Some(Hc::NetAttach) => net_attach(dom),
         Some(Hc::DomFileXfer) => dom_file_xfer(hhdm, dom),
         Some(Hc::DomSetVcpus) => dom_set_vcpus(hhdm, dom),
         Some(Hc::DomSetFocus) => dom_set_focus(hhdm, dom),
@@ -301,6 +302,7 @@ fn needs_privilege(hc: &Hc) -> bool {
             | Hc::DomPkgOp
             | Hc::DomFileXfer
             | Hc::DomSetVcpus
+            | Hc::NetAttach
     )
 }
 
@@ -392,6 +394,25 @@ fn crypt_op(hhdm: u64, dom: &mut Domain, op: u64, arg: u64, extra: u64) -> HvRes
         }
         _ => Err(Errno::Inval),
     }
+}
+
+/// `NetAttach` (card 45.0): rdi = dom_id. Exposes the modern `virtio-net` NIC (`00:06.0`, BAR4
+/// `0xFE00_8004`, GSI 15) on the target domain's virtual PCI bus. The NIC's RX/TX queues are
+/// driven by `dom0` through `Hc::DomNetIo` (same rings as the existing net tests); `dom0`
+/// relays frames through `sys-firewall` -> `sys-net` -> SLIRP. Dom0-only.
+fn net_attach(dom: &mut Domain) -> HvResult {
+    let target = domid_arg(dom.vcpu.regs.rdi)?;
+    if target == dom.id {
+        return Err(Errno::Inval);
+    }
+    let mut t = TABLE.lock();
+    let d = t
+        .doms
+        .iter_mut()
+        .find(|d| d.id == target)
+        .ok_or(Errno::NoEnt)?;
+    d.pci.enable_net();
+    Ok(0)
 }
 
 /// `DomSetDisk` (card 22.0): rdi = dom_id, rsi = op (`DISK_*`), rdx = argument. Sets the target

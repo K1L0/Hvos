@@ -118,6 +118,14 @@ phase=
 for a in $(cat /proc/cmdline); do
   case "$a" in hvos_deb_phase=*) phase=${a#hvos_deb_phase=} ;; hvos_cow_phase=*) phase=${a#hvos_cow_phase=} ;; esac
 done
+# Card 45.0: sync the UTC wall clock from `hvos_rtc=<unix_epoch>` (host CMOS RTC) so TLS
+# certificates validate cleanly in `curl`/`apt`.
+for a in $(cat /proc/cmdline); do
+  case "$a" in
+    hvos_rtc=*) date -u -s "@${a#hvos_rtc=}" >/dev/null 2>&1 || true ;;
+    hvos_epoch=*) date -u -s "@${a#hvos_epoch=}" >/dev/null 2>&1 || true ;;
+  esac
+done
 cs=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)
 if [ "$cs" = "tsc" ]; then
   echo "HVOS_GUEST_CLOCKSOURCE_OK current=tsc"

@@ -232,6 +232,8 @@ pub struct PciBus {
     /// BAR4 of `00:06.0` (virtio-net).
     net_bar4: u32,
     net_bar5: u32,
+    /// Whether `00:06.0` (`virtio-net`) is exposed on this domain's bus (`NetAttach`, card 45.0).
+    net_present: bool,
     /// BAR4 of `00:08.0` (virtio-snd).
     snd_bar4: u32,
     snd_bar5: u32,
@@ -265,6 +267,7 @@ impl PciBus {
             input_ptr_bar5: 0,
             net_bar4: NET_BAR4_RESET,
             net_bar5: 0,
+            net_present: false,
             snd_bar4: SND_BAR4_RESET,
             snd_bar5: 0,
             command: [0; 12],
@@ -290,6 +293,11 @@ impl PciBus {
     /// Expose slot `00:0A.0` (writable `/home` slice `/dev/vdd`, card 41.1).
     pub fn enable_blk4(&mut self) {
         self.blk4_present = true;
+    }
+
+    /// Expose slot `00:06.0` (modern `virtio-net`, card 45.0).
+    pub fn enable_net(&mut self) {
+        self.net_present = true;
     }
 
     /// Report GSI numbers in the Interrupt Line register (used by `DomLoadLinux` domains).

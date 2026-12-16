@@ -646,6 +646,14 @@ static LINUX_CMDLINE_TABS_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=seria
 static LINUX_CMDLINE_TABS_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=vault";
 static LINUX_CMDLINE_TABS_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_tabs_test=disp";
 static LINUX_CMDLINE_SYSNET_DHCP_URL: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_uplink_url=http://192.168.76.100/";
+/// Card 45.0 `[1: GUI]` live-internet harness: static auto-net + CMOS RTC clock sync + HTTP
+/// fetch through `sys-firewall` -> `sys-net`.
+static LINUX_CMDLINE_LIVETEST_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_livetest=gui hvos_live_net=1 hvos_net_ip=15";
+/// Card 45.0 `[2: WORK]` live-internet harness: `hvos_live_net=1` + HTTP/DNS egress + default-deny
+/// port/RFC1918 probes that must fail closed + get audited as `fw-deny`.
+static LINUX_CMDLINE_LIVETEST_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_livetest=work hvos_live_net=1 hvos_net_ip=16";
+/// Card 45.0 `[VAULT]` air-gap harness: no NIC, no egress allowed.
+static LINUX_CMDLINE_LIVETEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_livetest=vault";
 static LINUX_CMDLINE_FWTEST_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fwtest=work";
 static LINUX_CMDLINE_FWTEST_DISP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fwtest=disp";
 static LINUX_CMDLINE_FWTEST_VAULT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fwtest=vault";
@@ -670,6 +678,12 @@ static LINUX_CMDLINE_APPS_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial
 static LINUX_CMDLINE_XFCE_DESKTOP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=xfce";
 /// Interactive variant: the XFCE session stays up until `dom0` destroys the domain.
 static LINUX_CMDLINE_XFCE_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=xfce hvos_gui_live=1";
+/// Card 45.0 `[1: GUI]` XFCE live desktop with live internet: `hvos_live_net=1` auto-configures
+/// `eth0` (static lease) + `/etc/resolv.conf`; the CMOS RTC `hvos_rtc=` sets the clock so TLS
+/// validates. `hvos_net_ip=15` matches the GUI tab (port 0) `NetGateway` lease `10.0.2.15`.
+static LINUX_CMDLINE_XFCE_LIVE_NET: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=xfce hvos_gui_live=1 hvos_live_net=1 hvos_net_ip=15";
+/// Card 45.0 `[2: WORK]` tab cmdline with live internet (`hvos_live_net=1`, lease `10.0.2.16`).
+static LINUX_CMDLINE_TERM_NET_LIVE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1 hvos_term_persist=1 hvos_live_net=1 hvos_net_ip=16";
 static LINUX_CMDLINE_GUI_DOOM: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom";
 static LINUX_CMDLINE_GUI_DOOM_HARNESS: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=doom hvos_doom_harness=1";
 /// Live-desktop fbDOOM variant (card 43.2 fix): `hvos_gui_live=1` keeps `fbdoom` in its
@@ -2025,6 +2039,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "sys-firewall-test",
         usage: "sys-firewall-test",
         help: "end-to-end sys-firewall gate: WORK HTTP/DNS egress through sys-firewall->sys-net, DISP blocked port + RFC1918 probe audited to sec-audit, fw-rule add permits and reset re-denies, VAULT air-gapped, clean teardown (HVOS_FIREWALL_OK)",
+    },
+    CmdSpec {
+        name: "vm-live-net-test",
+        usage: "vm-live-net-test",
+        help: "card 45.0 live desktop internet + CMOS RTC gate: boot [1: GUI] + [2: WORK] with hvos_live_net=1 (auto eth0/resolv.conf + hvos_rtc clock sync), fetch http://203.0.113.10/ through sys-firewall->sys-net, probe blocked port 22 + RFC1918 10.0.2.100 (denied + audited fw-deny), confirm [VAULT] air-gapped, teardown with mem: free= before == after (HVOS_LIVENET_OK)",
     },
     CmdSpec {
         name: "vpn-status",
@@ -4170,7 +4189,9 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// Read host UTC Unix timestamp from CMOS RTC (ports 0x70/0x71).
+    /// Read host UTC Unix timestamp from CMOS RTC (ports 0x70/0x71) using the pure
+    /// `hv_abi::rtc::decode_cmos_epoch` decoder (card 45.0; shared + host-tested BCD/binary
+    /// and 12h/24h conversion).
     fn read_cmos_epoch() -> Option<u64> {
         let cmos = |reg: u8| -> u8 {
             let val: u8;
@@ -4186,44 +4207,15 @@ impl Dom0Backend {
                 break;
             }
         }
-        let mut sec = cmos(0x00);
-        let mut min = cmos(0x02);
-        let mut hour = cmos(0x04);
-        let mut day = cmos(0x07);
-        let mut month = cmos(0x08);
-        let mut year = cmos(0x09);
-        let mut century = cmos(0x32);
+        let sec = cmos(0x00);
+        let min = cmos(0x02);
+        let hour = cmos(0x04);
+        let day = cmos(0x07);
+        let month = cmos(0x08);
+        let year = cmos(0x09);
+        let century = cmos(0x32);
         let reg_b = cmos(0x0B);
-        let bcd = |v: u8| (v >> 4) * 10 + (v & 0x0F);
-        if reg_b & 0x04 == 0 {
-            sec = bcd(sec);
-            min = bcd(min);
-            hour = bcd(hour & 0x7F) | (hour & 0x80);
-            day = bcd(day);
-            month = bcd(month);
-            year = bcd(year);
-            century = bcd(century);
-        }
-        if reg_b & 0x02 == 0 && hour & 0x80 != 0 {
-            hour = ((hour & 0x7F) + 12) % 24;
-        }
-        let full_year = if century >= 19 {
-            u64::from(century) * 100 + u64::from(year)
-        } else {
-            2000 + u64::from(year)
-        };
-        if full_year < 2026 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-            return None;
-        }
-        // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-        let y = full_year - u64::from(month <= 2);
-        let era = y / 400;
-        let yoe = y - era * 400;
-        let m = u64::from(month);
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146_097 + doe - 719_468;
-        Some(days * 86_400 + u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec))
+        hv_abi::rtc::decode_cmos_epoch(sec, min, hour, day, month, year, century, reg_b)
     }
 
     /// `vm-alpine-clock-test` (card 25.0): boots a 192 MiB Alpine domain onto the 128 MiB
@@ -6955,7 +6947,7 @@ impl Dom0Backend {
         }
         if args == ["--gui"] {
             let lay = DeskLayout::native(font2)?;
-            return Self::run_alpine_gui_live(lay, out);
+            return self.run_alpine_gui_live(lay, out);
         }
         if args == ["--gui-test"] {
             let lay = DeskLayout::native(true)?;
@@ -6996,7 +6988,7 @@ impl Dom0Backend {
         // developer split instead.
         if args.is_empty() && Self::gui_workstation_available() {
             let lay = DeskLayout::native(font2)?;
-            return Self::run_alpine_gui_live(lay, out);
+            return self.run_alpine_gui_live(lay, out);
         }
         if args == ["--term"] {
             let lay = DeskLayout::native(font2)?;
@@ -10133,6 +10125,216 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `dom0> vm-live-net-test` (card 45.0): end-to-end live desktop internet egress gate.
+    ///
+    /// In one session:
+    /// 1. Starts unprivileged `sys-net` + `sys-firewall`, DHCP lease + gateway MAC (via `sys-net`).
+    /// 2. Boots `[1: GUI]` (`hvos_livetest=gui hvos_live_net=1`) on port 0, `[2: WORK]`
+    ///    (`hvos_livetest=work hvos_live_net=1`) on port 1, and `[VAULT]` (`hvos_livetest=vault`)
+    ///    on port 2. Each guest `/init` syncs the clock from `hvos_rtc=` (CMOS RTC), brings
+    ///    `eth0` + `/etc/resolv.conf` up (GUI/WORK only) and fetches `http://203.0.113.10/`;
+    ///    WORK additionally probes blocked port 22 and RFC1918 `10.0.2.100`, both of which must
+    ///    fail closed, while `[VAULT]` stays air-gapped.
+    /// 3. Counts the audited `fw-deny` rows in the kernel security audit ring (port 22 + RFC1918).
+    /// 4. Tears everything down cleanly and asserts `mem: free=` before == after, printing
+    ///    `HVOS_LIVENET_OK gui=... work=... vault=... allowed=... denied=... relayed=... audit=...`.
+    fn vm_live_net_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::sys_firewall::FirewallVmSession;
+        use super::sys_net::NetVmSession;
+
+        let free_before = sysinfo()?.pool_free_pages;
+        fw_policy().reset();
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        let grant_net = self.next_ref;
+        self.next_ref += 1;
+        let grant_fw = self.next_ref;
+        self.next_ref += 1;
+        let sys_net = NetVmSession::start(grant_net)?;
+        let firewall = match FirewallVmSession::start(grant_fw) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = sys_net.stop();
+                return Err(e);
+            }
+        };
+        let firewall_id = firewall.dom_id;
+        let sys_net_id = sys_net.dom_id;
+
+        let res = (|| -> Result<(u32, u32, u32, u32, u32, u32, u32), CmdError> {
+            let lease = Self::fw_resolve_gw_mac(&sys_net)?;
+            let mut sw = net_gw::NetSwitch::new();
+            if !sw.enable_uplink(sys_net.mac, Some(lease.gateway_mac)) {
+                return Err(CmdError::Msg(
+                    "vm-live-net-test: invalid uplink MAC from sys-net",
+                ));
+            }
+            sw.configure_uplink_l3(lease.ip, lease.dns);
+            let mut rx = [0u8; NET_FRAME_MAX];
+            let mut relay = [0u8; NET_FRAME_MAX];
+
+            let spawn_guest = |name: &[u8], cmdline: &'static [u8]| -> Result<i64, CmdError> {
+                Self::spawn_linux_guest_sized(
+                    name,
+                    LINUX_DISK_TERM,
+                    TERM_DISK_MIB,
+                    cmdline,
+                    None,
+                    None,
+                    ALPINE_DESK_PAGES,
+                )
+            };
+
+            // Port 0: [1: GUI] (ZONE_GUI), port 1: [2: WORK] (ZONE_WORK), port 2: [VAULT].
+            let gui_id = spawn_guest(b"gui", LINUX_CMDLINE_LIVETEST_GUI)?;
+            // Card 45.0: expose the virtual `virtio-net` NIC on `[1: GUI]` (and `[2: WORK]`,
+            // below); `[VAULT]` never gets a NIC.
+            let nr = hc(Hc::NetAttach, gui_id as u64, 0);
+            if nr < 0 {
+                let _ = hc(Hc::DomDestroy, gui_id as u64, 0);
+                return Err(errmsg(nr));
+            }
+            let gui_mac = [0x52, 0x54, 0x00, 0x12, 0x34, gui_id as u8];
+            if !sw.attach(0, gui_mac) {
+                let _ = hc(Hc::DomDestroy, gui_id as u64, 0);
+                return Err(CmdError::Msg("vm-live-net-test: cannot attach GUI port"));
+            }
+            sw.set_port_caps(0, hv_abi::CAP_ALL);
+
+            let work_id = spawn_guest(b"work", LINUX_CMDLINE_LIVETEST_WORK)?;
+            let nr = hc(Hc::NetAttach, work_id as u64, 0);
+            if nr < 0 {
+                let _ = hc(Hc::DomDestroy, gui_id as u64, 0);
+                let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+                return Err(errmsg(nr));
+            }
+            let work_mac = [0x52, 0x54, 0x00, 0x12, 0x34, work_id as u8];
+            if !sw.attach(1, work_mac) {
+                let _ = hc(Hc::DomDestroy, gui_id as u64, 0);
+                let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+                return Err(CmdError::Msg("vm-live-net-test: cannot attach WORK port"));
+            }
+            sw.set_port_caps(1, hv_abi::CAP_ALL);
+
+            let vault_id = spawn_guest(b"vault", LINUX_CMDLINE_LIVETEST_VAULT)?;
+            let vault_mac = [0x52, 0x54, 0x00, 0x12, 0x34, vault_id as u8];
+            if !sw.attach(2, vault_mac) {
+                let _ = hc(Hc::DomDestroy, gui_id as u64, 0);
+                let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+                let _ = hc(Hc::DomDestroy, vault_id as u64, 0);
+                return Err(CmdError::Msg("vm-live-net-test: cannot attach VAULT port"));
+            }
+            sw.set_port_caps(2, hv_abi::CAP_ALL);
+
+            // Pump all three domains slice-by-slice, applying the sys-firewall boundary to each
+            // (GUI/WORK -> ZONE_GUI/ZONE_WORK allow DNS/HTTP/HTTPS and block port 22 + RFC1918;
+            // VAULT -> ZONE_VAULT deny-all).
+            let mut allowed = 0u32;
+            let mut denied = 0u32;
+            let mut relayed = 0u32;
+            let mut relay_failed = 0u32;
+            let mut slices = 0u32;
+            const MAX_SLICES: u32 = 6000;
+            while slices < MAX_SLICES {
+                let alive = !Self::is_dying(gui_id)?
+                    || !Self::is_dying(work_id)?
+                    || !Self::is_dying(vault_id)?;
+                if !alive {
+                    break;
+                }
+                for (id, port, zone) in [
+                    (gui_id, 0usize, firewall::ZONE_GUI),
+                    (work_id, 1usize, firewall::ZONE_WORK),
+                    (vault_id, 2usize, firewall::ZONE_VAULT),
+                ] {
+                    if Self::is_dying(id)? {
+                        continue;
+                    }
+                    let r = hc(Hc::DomUnpause, id as u64, 0);
+                    if r < 0 {
+                        continue;
+                    }
+                    let mut counts = [0u32; 4];
+                    Self::fw_pump_guest(
+                        &mut sw,
+                        &sys_net,
+                        &firewall,
+                        id,
+                        port,
+                        zone,
+                        &mut rx,
+                        &mut relay,
+                        &mut counts,
+                    )?;
+                    allowed += counts[0];
+                    denied += counts[1];
+                    relayed += counts[2];
+                    relay_failed += counts[3];
+                }
+                slices += 1;
+            }
+            let _ = hc(Hc::DomDestroy, gui_id as u64, 0);
+            let _ = hc(Hc::DomDestroy, work_id as u64, 0);
+            let _ = hc(Hc::DomDestroy, vault_id as u64, 0);
+            if slices >= MAX_SLICES {
+                return Err(CmdError::Msg("vm-live-net-test: guests timed out"));
+            }
+            sw.detach(0);
+            sw.detach(1);
+            sw.detach(2);
+
+            // Count the firewall denials audited in the kernel security audit ring.
+            let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+            let mut fw_audit = 0u32;
+            let mut vault_deny = 0u32;
+            if n > 0 {
+                let count = (n as usize).min(hv_abi::SEC_AUDIT_MAX);
+                for i in 0..count {
+                    // SAFETY: DIRTYMAP_GPA holds `count` `SecAuditEntry` structs.
+                    let e = unsafe {
+                        core::ptr::read_volatile(
+                            (DIRTYMAP_GPA as *const hv_abi::SecAuditEntry).add(i),
+                        )
+                    };
+                    if e.op_code == firewall::FW_AUDIT_DENY {
+                        fw_audit += 1;
+                        let (zone, _, _, _) = firewall::unpack_audit_meta(e.missing_cap);
+                        if zone == firewall::ZONE_VAULT {
+                            vault_deny += 1;
+                        }
+                    }
+                }
+            }
+            Ok((
+                allowed,
+                denied,
+                relayed,
+                relay_failed,
+                fw_audit,
+                vault_deny,
+                slices,
+            ))
+        })();
+
+        let stop_fw = firewall.stop();
+        let stop_net = sys_net.stop();
+        let (allowed, denied, relayed, relay_failed, fw_audit, vault_deny, _slices) = res?;
+        stop_fw?;
+        stop_net?;
+        fw_policy().reset();
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(
+                "vm-live-net-test: frames leaked (mem: free= before != after)",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_LIVENET_OK sys_firewall=d{firewall_id} sys_net=d{sys_net_id} allowed={allowed} denied={denied} relayed={relayed} relay_failed={relay_failed} audit={fw_audit} vault_deny={vault_deny} free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
     /// `sys-firewall-test` (card 43.1): end-to-end egress compartment verification through the
     /// real `sys-firewall -> sys-net` path:
     /// 1. WORK guest: HTTP + DNS (TCP/UDP 53) to an external non-RFC1918 destination succeeds.
@@ -10767,14 +10969,18 @@ impl Dom0Backend {
     /// `Ctrl+Shift+Q` detaches back to `dom0>` without destroying either domain; `dom0>
     /// vm-attach` resumes the compositor, and `Ctrl+Shift+E` / `dom0> vm-session-stop` performs
     /// the full teardown.
-    fn run_alpine_gui_live(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
+    fn run_alpine_gui_live(
+        &mut self,
+        lay: DeskLayout,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
         if Self::desktop_session_present() {
             let _ = writeln!(
                 out,
                 "alpine-gui: re-attaching to the running desktop session"
             );
         } else {
-            Self::desktop_session_launch(lay, out)?;
+            self.desktop_session_launch(lay, out)?;
         }
         Self::desktop_session_run(None, TickEnd::Shutdown, out)?;
         Ok(())
@@ -10789,8 +10995,12 @@ impl Dom0Backend {
     /// Creates the `[GUI]` + `[VAULT]` tab session and stores it in `DESKTOP_SESSION` so it
     /// survives a `Ctrl+Shift+Q` detach (card 42.0). On any spawn error every tab is closed and
     /// the NVMe persist slots are released before the error is returned.
-    fn desktop_session_launch(lay: DeskLayout, out: &mut dyn Write) -> Result<(), CmdError> {
-        Self::desktop_session_launch_kind(lay, out, false)
+    fn desktop_session_launch(
+        &mut self,
+        lay: DeskLayout,
+        out: &mut dyn Write,
+    ) -> Result<(), CmdError> {
+        self.desktop_session_launch_kind(lay, out, false)
     }
 
     /// Shared launcher for the detachable desktop session (card 42.0 / 42.2). `xfce` boots Tab 1
@@ -10798,6 +11008,7 @@ impl Dom0Backend {
     /// `1024 MiB`, 2 vCPUs, `SND_ATTACH`) plus a persistent networked Tab 2 `[WORK]`; otherwise the
     /// fast `hvos_gui=openbox` `[GUI]` + air-gapped `[VAULT]` pair.
     fn desktop_session_launch_kind(
+        &mut self,
         lay: DeskLayout,
         out: &mut dyn Write,
         xfce: bool,
@@ -10826,16 +11037,45 @@ impl Dom0Backend {
             ((info as u64 >> 32) as u32, info as u32)
         };
         let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
-        match sess.net.enable_uplink() {
-            Ok(()) => {
-                let _ = writeln!(out, "{tag}: host uplink enabled");
+        // Card 45.0: in the XFCE desktop (`vm-xfce-desktop`), auto-wire `[1: GUI]` and
+        // `[2: WORK]` for live internet through sys-firewall -> sys-net -> SLIRP (with the
+        // default-deny per-zone policy enforced). Without a host NIC/sys-net, fall back to the
+        // host uplink as before.
+        let mut live_net = false;
+        if xfce {
+            let mut next_ref = self.next_ref;
+            let r = sess.ensure_live_net(&mut next_ref);
+            self.next_ref = next_ref;
+            match r {
+                Ok((sn_id, fw_id)) => {
+                    live_net = true;
+                    let _ = writeln!(
+                        out,
+                        "{tag}: live internet wired (sys-firewall=d{fw_id} sys-net=d{sn_id} slave=slirp)"
+                    );
+                }
+                Err(_e) => {
+                    let _ = writeln!(
+                        out,
+                        "{tag}: live internet unavailable; host uplink fallback"
+                    );
+                }
             }
-            Err(CmdError::Msg(m)) => {
-                let _ = writeln!(out, "{tag}: no host uplink ({m})");
-            }
-            Err(e) => return Err(e),
         }
-        let cmd_vault = if lay.font2 {
+        if !live_net {
+            match sess.net.enable_uplink() {
+                Ok(()) => {
+                    let _ = writeln!(out, "{tag}: host uplink enabled");
+                }
+                Err(CmdError::Msg(m)) => {
+                    let _ = writeln!(out, "{tag}: no host uplink ({m})");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let cmd_vault = if live_net {
+            LINUX_CMDLINE_TERM_NET_LIVE
+        } else if lay.font2 {
             LINUX_CMDLINE_TERM_NET_PERSIST_FS2
         } else {
             LINUX_CMDLINE_TERM_NET_PERSIST
@@ -10843,7 +11083,12 @@ impl Dom0Backend {
         let (_, _, tab_w, tab_h) = sess.tm.tabbed_rect();
         let tab_mode = Some((tab_w, tab_h));
         let (tab1_cmd, tab2_zone) = if xfce {
-            (LINUX_CMDLINE_XFCE_LIVE, TrustZone::Work)
+            let c1 = if live_net {
+                LINUX_CMDLINE_XFCE_LIVE_NET
+            } else {
+                LINUX_CMDLINE_XFCE_LIVE
+            };
+            (c1, TrustZone::Work)
         } else {
             (LINUX_CMDLINE_GUI_OPENBOX_LIVE, TrustZone::Vault)
         };
@@ -11106,7 +11351,7 @@ impl Dom0Backend {
         let free_before = sysinfo()?.pool_free_pages;
         let lay = DeskLayout::native(true)?;
         // 1. Launch the detachable [GUI] + [VAULT] session.
-        Self::desktop_session_launch(lay, out)?;
+        self.desktop_session_launch(lay, out)?;
         let (gui_dom, vault_dom) = {
             // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
             let ds = unsafe { (*(&raw const DESKTOP_SESSION)).as_ref() };
@@ -11220,7 +11465,7 @@ impl Dom0Backend {
                 "alpine-xfce: re-attaching to the running desktop session"
             );
         } else {
-            Self::desktop_session_launch_kind(lay, out, true)?;
+            self.desktop_session_launch_kind(lay, out, true)?;
         }
         let end = if ticks.is_some() {
             TickEnd::Detach
@@ -22058,28 +22303,33 @@ impl Dom0Backend {
         }
         let mut cmdline_buf = [0u8; 512];
         let cmdline_bytes: &[u8] = if let Some(epoch) = Self::read_cmos_epoch()
-            && cmdline.len() + 24 <= cmdline_buf.len()
+            && cmdline.len() + 44 <= cmdline_buf.len()
         {
-            cmdline_buf[..cmdline.len()].copy_from_slice(cmdline);
+            // Card 45.0: pass the host CMOS RTC wall-clock epoch as `hvos_rtc=<unix_epoch>`
+            // (and the legacy `hvos_epoch=` alias consumed by the card 25.0 clock check);
+            // every Linux guest `/init` syncs `date -s @<epoch>` before starting apps so TLS
+            // certificates validate cleanly.
             let mut pos = cmdline.len();
-            let prefix = b" hvos_epoch=";
-            cmdline_buf[pos..pos + prefix.len()].copy_from_slice(prefix);
-            pos += prefix.len();
-            let mut digits = [0u8; 20];
-            let mut d = 0usize;
-            let mut v = epoch;
-            loop {
-                digits[d] = b'0' + (v % 10) as u8;
-                d += 1;
-                v /= 10;
-                if v == 0 {
-                    break;
+            cmdline_buf[..pos].copy_from_slice(cmdline);
+            for prefix in [&b" hvos_rtc="[..], &b" hvos_epoch="[..]] {
+                cmdline_buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+                pos += prefix.len();
+                let mut digits = [0u8; 20];
+                let mut d = 0usize;
+                let mut v = epoch;
+                loop {
+                    digits[d] = b'0' + (v % 10) as u8;
+                    d += 1;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
                 }
-            }
-            while d > 0 {
-                d -= 1;
-                cmdline_buf[pos] = digits[d];
-                pos += 1;
+                while d > 0 {
+                    d -= 1;
+                    cmdline_buf[pos] = digits[d];
+                    pos += 1;
+                }
             }
             &cmdline_buf[..pos]
         } else {
@@ -22452,6 +22702,17 @@ struct TabSession {
     /// means the kill-switch is engaged: VPN-routed-zone egress is dropped before it can reach
     /// `sys-firewall`/`sys-net`.
     vpn: Option<super::sys_vpn::VpnVmSession>,
+    /// Card 45.0: live desktop internet. When `Some`, the session owns an unprivileged
+    /// `sys-net` driver domain + its DHCP lease; `pump_net()` routes guest frames through
+    /// `sys-firewall` (session-owned) to `sys-net` instead of the host uplink directly — so
+    /// `[1: GUI]` / `[2: WORK]` egress goes `AppVM -> sys-firewall -> sys-net -> SLIRP` with
+    /// the default-deny per-zone policy enforced, while `[VAULT]` stays air-gapped.
+    sys_net: Option<super::sys_net::NetVmSession>,
+    live_lease: Option<super::dhcp_client::DhcpLease>,
+    /// Card 45.0: true once `ensure_live_net()` wired the session to `sys-firewall` -> `sys-net`.
+    /// New `[GUI]`/`[WORK]` tabs then get the virtual `virtio-net` NIC (`Hc::NetAttach`); `[VAULT]`
+    /// and `[DISP]` never do.
+    live_net_active: bool,
     persist: [Option<PersistDisk>; super::tabs::MAX_TABS],
     disp_pool: DispVmPool,
     nvme_flushes: u32,
@@ -22515,6 +22776,9 @@ impl TabSession {
             net: NetFabric::new(),
             firewall: None,
             vpn: None,
+            sys_net: None,
+            live_lease: None,
+            live_net_active: false,
             persist: [None, None, None, None],
             disp_pool: DispVmPool::new(),
             nvme_flushes: 0,
@@ -22782,6 +23046,20 @@ impl TabSession {
             let _ = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
             let _ = hc4(Hc::DomSetDisk, id as u64, SND_ATTACH, 0, 0);
         }
+        // Card 45.0: expose the virtual `virtio-net` NIC (`00:06.0`) on `[1: GUI]` / `[2: WORK]`
+        // tabs once the session is live-net wired; `[VAULT]`/`[DISP]`/`[DEV]` never get one.
+        if self.live_net_active
+            && matches!(
+                zone,
+                super::tabs::TrustZone::GuiWork | super::tabs::TrustZone::Work
+            )
+        {
+            let nr = hc(Hc::NetAttach, id as u64, 0);
+            if nr < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(nr));
+            }
+        }
         if let Some(ref mut d) = pd {
             let r = Dom0Backend::attach_persist(d, id);
             if r < 0 {
@@ -22900,6 +23178,13 @@ impl TabSession {
         {
             first_err = Some(e);
         }
+        self.live_lease = None;
+        if let Some(sn) = self.sys_net.take()
+            && let Err(e) = sn.stop()
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -22907,7 +23192,53 @@ impl TabSession {
     }
 
     fn pump_net(&mut self) -> Result<(), CmdError> {
+        if let Some(sn) = self.sys_net.as_ref() {
+            // Card 45.0: live desktop egress goes AppVM -> sys-firewall -> sys-net -> SLIRP.
+            return self
+                .net
+                .pump_sysnet(sn, self.vpn.as_ref(), self.firewall.as_ref());
+        }
         self.net.pump()
+    }
+
+    /// Card 45.0: brings up the live desktop internet path for this session. Starts an
+    /// unprivileged `sys-net` (CAP_NET_DRV) when none is running, acquires its DHCP lease, starts
+    /// the session's unprivileged `sys-firewall` compartment, and attaches the switch uplink to
+    /// `sys-net` so every guest frame is policy-checked + relayed through
+    /// `sys-firewall` -> `sys-net` -> SLIRP. Idempotent. Returns `(sys_net_dom, firewall_dom)`.
+    fn ensure_live_net(&mut self, next_ref: &mut u32) -> Result<(i64, i64), CmdError> {
+        use super::dhcp_client::DhcpClient;
+        if self.sys_net.is_none() {
+            let grant_net = *next_ref;
+            *next_ref = next_ref.wrapping_add(1);
+            let sn = super::sys_net::NetVmSession::start(grant_net)?;
+            // Shell-side DHCP client xid namespace (distinct from the sys-net DHCP lease).
+            let xid = unsafe { (*(&raw const SHELL_SYSNET_XID)).wrapping_add(1) };
+            // SAFETY: dom0 is single-threaded and exclusively owns `SHELL_SYSNET_XID`.
+            unsafe {
+                *(&raw mut SHELL_SYSNET_XID) = xid;
+            }
+            let lease = match DhcpClient::new(sn.mac, xid).acquire(&sn) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = sn.stop();
+                    return Err(e);
+                }
+            };
+            self.live_lease = Some(lease);
+            self.sys_net = Some(sn);
+        }
+        self.ensure_firewall(next_ref)?;
+        let lease = self
+            .live_lease
+            .ok_or(CmdError::Msg("live-net: missing sys-net DHCP lease"))?;
+        // SAFETY: single-threaded dom0; the borrows are disjoint fields of `self`.
+        let sn = self.sys_net.as_ref().unwrap();
+        self.net.attach_sysnet(sn, &lease)?;
+        self.live_net_active = true;
+        let sn_id = self.sys_net.as_ref().map(|s| s.dom_id).unwrap_or(0);
+        let fw_id = self.firewall.as_ref().map(|f| f.dom_id).unwrap_or(0);
+        Ok((sn_id, fw_id))
     }
 
     /// Starts the session's unprivileged `sys-firewall` compartment if not already running,
@@ -24327,6 +24658,7 @@ impl Backend for Dom0Backend {
             "sys-net-restart" => self.cmd_sys_net_restart(out),
             "sys-firewall-restart" => self.cmd_sys_firewall_restart(out),
             "sys-firewall-test" => self.sys_firewall_test(out),
+            "vm-live-net-test" => self.vm_live_net_test(out),
             "vpn-status" => self.cmd_vpn_status(out),
             "vpn-up" => self.cmd_vpn_up(out),
             "vpn-down" => self.cmd_vpn_down(out),

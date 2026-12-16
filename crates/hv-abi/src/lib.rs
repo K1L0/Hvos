@@ -1,5 +1,8 @@
 #![no_std]
 
+/// Pure CMOS RTC register decoding shared with `dom0-rt` (card 45.0).
+pub mod rtc;
+
 pub const ABI_VERSION: u32 = 1;
 pub const HV_VERSION: u32 = 1;
 
@@ -55,6 +58,8 @@ pub enum Hc {
     DomPkgOp = 50,
     DomTemplateOp = 51,
     DomUsbOp = 52,
+    /// dom0-only: expose a modern `virtio-net` (`00:06.0`, BAR4) on the target domain (card 45.0).
+    NetAttach = 53,
 }
 
 impl Hc {
@@ -101,6 +106,7 @@ impl Hc {
             50 => Self::DomPkgOp,
             51 => Self::DomTemplateOp,
             52 => Self::DomUsbOp,
+            53 => Self::NetAttach,
             _ => return None,
         })
     }
@@ -1598,6 +1604,9 @@ pub const HOST_NET_TX: u64 = 1;
 /// `Hc::HostNetIo` op: pop the oldest received Ethernet frame into the buffer at `rsi`, which must
 /// hold `NET_FRAME_MAX` bytes. Returns the frame length, or `NoEnt` when none is pending.
 pub const HOST_NET_RX: u64 = 2;
+/// `Hc::NetAttach` (rdi = dom_id): expose the virtual `virtio-net` NIC (`00:06.0`, BAR4
+/// `0xFE00_8004`, GSI 15) on the target domain (card 45.0). Returns `0`; the guest reads the
+/// MAC (`52:54:00:12:34:<dom_id>`) from device configuration space.
 /// `Hc::HostBlkIo` op (card 22.2, dom0-only; rdi = op, rsi = GPA of a dom0 buffer, rdx = first
 /// sector, r10 = sector count): write the host disk's capacity in 512-byte sectors as a
 /// little-endian u64 to the buffer and return it. Every op returns `NoSys` when no host
@@ -2114,7 +2123,9 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(50), Some(Hc::DomPkgOp));
         assert_eq!(Hc::from_u64(51), Some(Hc::DomTemplateOp));
         assert_eq!(Hc::from_u64(52), Some(Hc::DomUsbOp));
-        assert_eq!(Hc::from_u64(53), None);
+        assert_eq!(Hc::from_u64(53), Some(Hc::NetAttach));
+        assert_eq!(Hc::NetAttach as u64, 53);
+        assert_eq!(Hc::from_u64(54), None);
         assert_eq!(SND_ATTACH, 10);
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
@@ -2177,7 +2188,8 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(49), Some(Hc::DomSnapshotOp));
         assert_eq!(Hc::DomSnapshotOp as u64, 49);
         assert_eq!(Hc::from_u64(52), Some(Hc::DomUsbOp));
-        assert_eq!(Hc::from_u64(53), None);
+        assert_eq!(Hc::from_u64(53), Some(Hc::NetAttach));
+        assert_eq!(Hc::from_u64(54), None);
     }
 
     #[test]
@@ -2525,7 +2537,8 @@ mod linux_abi_tests {
         assert_eq!(Hc::from_u64(51), Some(Hc::DomTemplateOp));
         assert_eq!(Hc::from_u64(52), Some(Hc::DomUsbOp));
         assert_eq!(Hc::DomUsbOp as u64, 52);
-        assert_eq!(Hc::from_u64(53), None);
+        assert_eq!(Hc::from_u64(53), Some(Hc::NetAttach));
+        assert_eq!(Hc::from_u64(54), None);
         assert_eq!(TRACE_TEMPLATE, 12);
         // A dedicated management capability that stays out of the default `CAP_ALL` mask.
         assert_eq!(CAP_DOM_MANAGE, 1 << 7);

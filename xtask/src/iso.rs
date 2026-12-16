@@ -1847,16 +1847,70 @@ __asm__(".globl _start\n_start:\n mov %rsp,%rdi\n xor %ebp,%ebp\n and $-16,%rsp\
 const TERM_INIT: &str = r#"#!/bin/sh
 export PATH=/bin:/sbin
 echo HVOS_BLK_SWITCH_OK
-# Card 23.1 / 25.0: hvos_font_scale=2 selects 16x32; hvos_epoch=<unix> syncs UTC clock.
+# Card 23.1 / 25.0: hvos_font_scale=2 selects 16x32; hvos_rtc=<unix> (card 45.0, with the
+# legacy hvos_epoch= alias) syncs the UTC wall clock from the host CMOS RTC before apps start.
 fscale=
+rtc_epoch=
+live_net_oct=
 for t in $(cat /proc/cmdline); do
   case "$t" in
     hvos_font_scale=*) fscale=${t#hvos_font_scale=} ;;
-    hvos_epoch=*) date -u -s "@${t#hvos_epoch=}" >/dev/null 2>&1 || true ;;
+    hvos_rtc=*) rtc_epoch=${t#hvos_rtc=} ;;
+    hvos_epoch=*) [ -n "$rtc_epoch" ] || rtc_epoch=${t#hvos_epoch=} ;;
+    hvos_net_ip=*) live_net_oct=${t#hvos_net_ip=} ;;
   esac
 done
+# Card 45.0: set the UTC wall clock from the host CMOS RTC epoch before anything starts, so
+# TLS certificates validate cleanly in Firefox ESR, curl, wget and apk.
+if [ -n "$rtc_epoch" ]; then
+  date -u -s "@$rtc_epoch" >/dev/null 2>&1 \
+    || date -D %s -s "$rtc_epoch" >/dev/null 2>&1 \
+    || /bin/busybox date -u -s "@$rtc_epoch" >/dev/null 2>&1 \
+    || /bin/busybox date -D %s -s "$rtc_epoch" >/dev/null 2>&1 \
+    || true
+fi
 case "$fscale" in 2) fscale="--scale 2" ;; *) fscale= ;; esac
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+# Card 45.0: when the guest boots with `hvos_live_net=1`, bring up `eth0` with the static
+# SLIRP lease (10.0.2.<14+port>), default gateway 10.0.2.2 and DNS 10.0.2.3 so `[1: GUI]`
+# (Firefox ESR) and `[2: WORK]` (curl/wget) have live internet immediately. Serial output is
+# the standard `[linux-ttyS0]` stream dom0 gates watch.
+case " $(cat /proc/cmdline) " in
+  *" hvos_live_net=1 "*)
+    if [ -z "$rtc_epoch" ]; then
+      echo HVOS_RTC_MISSING
+    else
+      now=$(date -u +%s 2>/dev/null || /bin/busybox date -u +%s 2>/dev/null || echo 0)
+      echo "HVOS_RTC_OK epoch=$rtc_epoch now=$now"
+    fi
+    ;;
+esac
+# Card 45.0: bring up `eth0` with the static SLIRP lease (10.0.2.<14+port>, gw 10.0.2.2,
+# nameserver 10.0.2.3) for `hvos_live_net=1` guests; falls back to `udhcpc` if `ip`/`ifconfig`
+# rejects the static config. `$1` is the guest's last octet (`` = default 14).
+hvos_live_net_up() {
+  oct="${1:-14}"
+  ifconfig lo 127.0.0.1 up 2>/dev/null || ip link set lo up 2>/dev/null || true
+  i=0
+  while [ $i -lt 60 ] && ! (ifconfig eth0 >/dev/null 2>&1 || ip link show eth0 >/dev/null 2>&1); do
+    i=$((i+1)); sleep 1
+  done
+  ifconfig eth0 "10.0.2.$oct" netmask 255.255.255.0 up 2>/dev/null \
+    || ip addr add "10.0.2.$oct/24" dev eth0 2>/dev/null
+  ip link set eth0 up 2>/dev/null || true
+  route add default gw 10.0.2.2 dev eth0 2>/dev/null \
+    || ip route replace default via 10.0.2.2 dev eth0 2>/dev/null
+  echo "nameserver 10.0.2.3" > /etc/resolv.conf
+  # Also keep a tmpfs copy: the XFCE desktop bind-mounts the read-only template `/etc` over
+  # the guest `/etc`, so the live-net path rebinds this file onto `/etc/resolv.conf`.
+  cp /etc/resolv.conf /tmp/resolv.conf.hvos 2>/dev/null || true
+  if ip addr show eth0 2>/dev/null | grep -q "inet 10\.0\.2\.$oct" || ifconfig eth0 2>/dev/null | grep -q "addr:10\.0\.2\.$oct"; then
+    echo "HVOS_LIVE_NET_OK dev=eth0 ip=10.0.2.$oct gw=10.0.2.2 dns=10.0.2.3"
+  else
+    udhcpc -i eth0 -b -q 2>/dev/null || true
+    echo "HVOS_LIVE_NET_FALLBACK"
+  fi
+}
 # Card 32.0 / 38.4: locate the read-only `gui-rootfs.ext4` volume and mount it at `/mnt/gui`,
 # then expose Xorg binaries, libraries, `/usr/lib/xorg/modules`, `/usr/share`, and `/etc` entries
 # seamlessly inside the guest. Instead of assuming a hardcoded block device node (`/dev/vdb`),
@@ -1945,12 +1999,19 @@ case " $(cat /proc/cmdline) " in
   *" hvos_fbterm=2 "*)
     case " $(cat /proc/cmdline) " in
       *" hvos_term_net=1 "*)
-        # Card 20.3: networked terminal; lease from dom0's virtual switch before the shell.
+        # Card 20.3 / 45.0: networked terminal; lease from dom0's virtual switch before the shell.
         ifconfig lo 127.0.0.1 up
         i=0
         while [ $i -lt 60 ] && ! ifconfig eth0 >/dev/null 2>&1; do i=$((i+1)); sleep 1; done
         ifconfig eth0 up
-        udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || echo HVOS_NET_GUEST_FAIL
+        case " $(cat /proc/cmdline) " in
+          *" hvos_live_net=1 "*)
+            hvos_live_net_up "$live_net_oct"
+            ;;
+          *)
+            udhcpc -i eth0 -n -q -t 8 -T 3 -s /usr/share/udhcpc/default.script || echo HVOS_NET_GUEST_FAIL
+            ;;
+        esac
         ;;
     esac
     case " $(cat /proc/cmdline) " in
@@ -2003,6 +2064,71 @@ case " $(cat /proc/cmdline) " in
     ;;
 esac
 case " $(cat /proc/cmdline) " in
+  *" hvos_livetest=work "*)
+    # Card 45.0: [WORK] live internet egress. RTC set, eth0+resolv.conf auto-configured, then
+    # a real HTTP fetch through sys-firewall -> sys-net and a blocked port (22) + RFC1918
+    # probe that must fail closed (denied + audited `fw-deny`).
+    hvos_live_net_up "$live_net_oct"
+    now=$(date -u +%s 2>/dev/null || echo 0)
+    if [ "$now" -ge 1767225600 ]; then
+      echo "HVOS_LIVETEST_RTC_OK now=$now"
+    else
+      echo "HVOS_LIVETEST_RTC_FAIL now=$now"
+    fi
+    b=$(wget -T 10 -q -O - http://203.0.113.10/ 2>/dev/null)
+    if [ "$b" = "HVOS_HOST_HTTP_OK" ]; then
+      echo "HVOS_LIVETEST_WORK_HTTP_OK"
+    else
+      echo "HVOS_LIVETEST_WORK_HTTP_FAIL body=$b"
+    fi
+    if wget -T 2 -q -O /dev/null http://203.0.113.10:22/ 2>/dev/null; then
+      echo "HVOS_LIVETEST_WORK_BLOCKED_PORT_FAIL"
+    else
+      echo "HVOS_LIVETEST_WORK_BLOCKED_PORT_OK"
+    fi
+    if wget -T 2 -q -O /dev/null http://10.0.2.100/ 2>/dev/null; then
+      echo "HVOS_LIVETEST_WORK_BLOCKED_LAN_FAIL"
+    else
+      echo "HVOS_LIVETEST_WORK_BLOCKED_LAN_OK"
+    fi
+    echo "HVOS_LIVETEST_WORK_DONE"
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_livetest=vault "*)
+    # Card 45.0: [VAULT] stays strictly air-gapped.
+    ifconfig lo 127.0.0.1 up 2>/dev/null || true
+    if ifconfig eth0 >/dev/null 2>&1; then
+      ifconfig eth0 "10.0.2.30" netmask 255.255.255.0 up 2>/dev/null || true
+      route add default gw 10.0.2.2 dev eth0 2>/dev/null || true
+      if wget -T 2 -q -O /dev/null http://203.0.113.10/ 2>/dev/null; then
+        echo "HVOS_LIVETEST_VAULT_AIRGAP_FAIL"
+        exec sleep 3600
+      fi
+    fi
+    echo "HVOS_LIVETEST_VAULT_AIRGAP_OK"
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_livetest=gui "*)
+    # Card 45.0: [1: GUI] live internet + RTC.
+    hvos_live_net_up "$live_net_oct"
+    now=$(date -u +%s 2>/dev/null || echo 0)
+    if [ "$now" -ge 1767225600 ]; then
+      echo "HVOS_LIVETEST_RTC_OK now=$now"
+    else
+      echo "HVOS_LIVETEST_RTC_FAIL now=$now"
+    fi
+    b=$(wget -T 10 -q -O - http://203.0.113.10/ 2>/dev/null)
+    if [ "$b" = "HVOS_HOST_HTTP_OK" ]; then
+      echo "HVOS_LIVETEST_GUI_HTTP_OK"
+    else
+      echo "HVOS_LIVETEST_GUI_HTTP_FAIL body=$b"
+    fi
+    echo "HVOS_LIVETEST_GUI_DONE"
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_fwtest=work "*)
     # Card 43.1: WORK [WORK] external HTTP + DNS (TCP/UDP 53) egress through sys-firewall -> sys-net.
     ifconfig lo 127.0.0.1 up
@@ -2278,7 +2404,10 @@ case " $(cat /proc/cmdline) " in
     # devtmpfs/proc/sys bound and tmpfs over the writable bits: everything (dbus, xfwm4,
     # xfce4-panel, xfdesktop, thunar) then sees one coherent `/usr`, `/etc` and `/usr/share`.
     ip link set lo up 2>/dev/null || true
-    ( ip link set eth0 up 2>/dev/null && udhcpc -i eth0 -b -q 2>/dev/null ) &
+    case " $(cat /proc/cmdline) " in
+      *" hvos_live_net=1 "*) hvos_live_net_up "$live_net_oct" & ;;
+      *) ( ip link set eth0 up 2>/dev/null && udhcpc -i eth0 -b -q 2>/dev/null ) & ;;
+    esac
     xfce_live=0
     case " $(cat /proc/cmdline) " in
       *" hvos_gui_live=1 "*) xfce_live=1 ;;
@@ -2317,6 +2446,17 @@ case " $(cat /proc/cmdline) " in
       [ $xfce_live -eq 1 ] && exec sleep 3600
       exec poweroff -f
     }
+    # Card 45.0: the XFCE template's `/etc` is now bound over the guest `/etc` (and has no
+    # `resolv.conf`). Re-write the SLIRP DNS nameserver for `hvos_live_net=1` guests and wait
+    # for `eth0` (brought up in background above) so Firefox ESR / curl resolve DNS.
+    case " $(cat /proc/cmdline) " in
+      *" hvos_live_net=1 "*)
+        mount --bind /tmp/resolv.conf.hvos /etc/resolv.conf 2>/dev/null \
+          || echo "nameserver 10.0.2.3" > /etc/resolv.conf 2>/dev/null || true
+        wait
+        echo "HVOS_LIVE_NET_DESK_OK dns=$(cat /etc/resolv.conf 2>/dev/null | tr -d '\n')"
+        ;;
+    esac
     export HOME=/root
     export DISPLAY=:0
     export XDG_CONFIG_HOME=/root/.config
