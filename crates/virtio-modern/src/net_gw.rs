@@ -649,6 +649,21 @@ pub const PORT_CAP_NET_WAN: u64 = 1 << 0;
 pub const PORT_CAP_NET_PEER: u64 = 1 << 1;
 pub const PORT_CAP_DEFAULT: u64 = PORT_CAP_NET_WAN | PORT_CAP_NET_PEER;
 
+/// Number of concurrent L4 SNAT/DNAT flows tracked across guest tabs (`10.0.2.15..18`).
+const SNAT_FLOWS: usize = 32;
+
+#[derive(Clone, Copy, Debug)]
+struct SnatFlow {
+    proto: u8,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    local_port: u16,
+    guest_ip: [u8; 4],
+    guest_dst_ip: [u8; 4],
+    port: u8,
+    mac: [u8; 6],
+}
+
 #[derive(Clone, Debug)]
 pub struct NetSwitch {
     ports: [Option<SwitchPort>; SWITCH_PORTS],
@@ -665,8 +680,13 @@ pub struct NetSwitch {
     pub uplink_ip: Option<[u8; 4]>,
     /// Upstream DNS IPv4 propagated to downstream guests in DHCP Option 6 (default `DNS_IP`).
     pub uplink_dns: [u8; 4],
-    /// Most recent `(guest_ip, port, guest_mac)` SNAT'd through `uplink_ip`.
+    /// Most recent `(guest_ip, port, guest_mac)` SNAT'd through `uplink_ip` (fallback when a frame
+    /// has no L4 port tuple).
     last_snat: Option<([u8; 4], usize, [u8; 6])>,
+    /// Per-flow SNAT/DNAT table so concurrent guest tabs (`10.0.2.15` / `.16` / `.17`) sharing
+    /// `uplink_ip` demux DNS and TCP/UDP/ICMP replies back to the originating tab.
+    snat_flows: [Option<SnatFlow>; SNAT_FLOWS],
+    next_snat: usize,
     nat: [Option<([u8; 4], u8, [u8; 6])>; NAT_TABLE],
     next_nat: usize,
     stats: SwitchStats,
@@ -691,6 +711,8 @@ impl NetSwitch {
             uplink_ip: None,
             uplink_dns: DNS_IP,
             last_snat: None,
+            snat_flows: [None; SNAT_FLOWS],
+            next_snat: 0,
             nat: [None; NAT_TABLE],
             next_nat: 0,
             stats: SwitchStats {
@@ -749,6 +771,11 @@ impl NetSwitch {
                 *e = None;
             }
         }
+        for e in self.snat_flows.iter_mut() {
+            if matches!(e, Some(f) if usize::from(f.port) == port) {
+                *e = None;
+            }
+        }
     }
 
     /// Attaches the host uplink NIC (`mac`, a unicast address) and, when already known, the
@@ -769,6 +796,8 @@ impl NetSwitch {
         self.uplink_ip = None;
         self.uplink_dns = DNS_IP;
         self.last_snat = None;
+        self.snat_flows = [None; SNAT_FLOWS];
+        self.next_snat = 0;
         self.nat = [None; NAT_TABLE];
     }
 
@@ -812,6 +841,45 @@ impl NetSwitch {
 
     fn is_lease(&self, ip: [u8; 4]) -> bool {
         self.ports.iter().flatten().any(|e| e.gw.lease_ip() == ip)
+    }
+
+    fn snat_learn(&mut self, flow: SnatFlow) {
+        let slot = match self.snat_flows.iter().position(|e| {
+            matches!(
+                e,
+                Some(f)
+                    if f.proto == flow.proto
+                        && f.remote_ip == flow.remote_ip
+                        && f.remote_port == flow.remote_port
+                        && f.local_port == flow.local_port
+            )
+        }) {
+            Some(s) => s,
+            None => match self.snat_flows.iter().position(Option::is_none) {
+                Some(s) => s,
+                None => {
+                    let s = self.next_snat;
+                    self.next_snat = (s + 1) % SNAT_FLOWS;
+                    s
+                }
+            },
+        };
+        self.snat_flows[slot] = Some(flow);
+    }
+
+    fn snat_lookup(
+        &self,
+        proto: u8,
+        remote_ip: [u8; 4],
+        remote_port: u16,
+        local_port: u16,
+    ) -> Option<SnatFlow> {
+        self.snat_flows.iter().flatten().copied().find(|f| {
+            f.proto == proto
+                && f.remote_ip == remote_ip
+                && f.remote_port == remote_port
+                && f.local_port == local_port
+        })
     }
 
     /// Uplink handling of a frame from guest `port` (card 21.1). `None` = not for the uplink,
@@ -906,9 +974,38 @@ impl NetSwitch {
         self.scratch[..n].copy_from_slice(frame);
         self.scratch[0..6].copy_from_slice(&gw);
         self.scratch[6..12].copy_from_slice(&uplink);
+        let is_dns_dst = dst == DNS_IP
+            && (p[9] == PROTO_UDP || p[9] == PROTO_TCP)
+            && p.len() >= ihl + 4
+            && u16::from_be_bytes([p[ihl + 2], p[ihl + 3]]) == 53;
+        let eff_dst = if is_dns_dst && self.uplink_dns != DNS_IP {
+            rewrite_ipv4_addr(&mut self.scratch[..n], false, self.uplink_dns);
+            self.uplink_dns
+        } else {
+            dst
+        };
         if let Some(up_ip) = self.uplink_ip {
             self.last_snat = Some((src, port, mymac));
             rewrite_ipv4_addr(&mut self.scratch[..n], true, up_ip);
+        }
+        if (self.uplink_ip.is_some() || eff_dst != dst)
+            && let Some((proto, lport, rport)) = l4_flow_ports(p)
+        {
+            let (remote_port, local_port) = if proto == PROTO_ICMP {
+                (lport, 0)
+            } else {
+                (rport, lport)
+            };
+            self.snat_learn(SnatFlow {
+                proto,
+                remote_ip: eff_dst,
+                remote_port,
+                local_port,
+                guest_ip: src,
+                guest_dst_ip: dst,
+                port: port as u8,
+                mac: mymac,
+            });
         }
         self.stats.uplink_tx += 1;
         Some(deliver(PORT_UPLINK, &self.scratch[..n]))
@@ -957,7 +1054,35 @@ impl NetSwitch {
             return deliver(PORT_UPLINK, &self.scratch[..ETH_MIN]);
         }
         if ty == ETHERTYPE_IPV4 && p.len() >= IP_HLEN && p[0] >> 4 == 4 {
+            let src_ip = [p[12], p[13], p[14], p[15]];
             let dst = [p[16], p[17], p[18], p[19]];
+            if let Some((proto, sp, dp)) = l4_flow_ports(p) {
+                let (remote_port, local_port) = if proto == PROTO_ICMP {
+                    (sp, 0)
+                } else {
+                    (sp, dp)
+                };
+                if let Some(flow) = self.snat_lookup(proto, src_ip, remote_port, local_port) {
+                    let port = usize::from(flow.port);
+                    if (self.uplink_ip == Some(dst) || flow.guest_ip == dst)
+                        && self.ports[port].is_some()
+                        && self.port_caps[port] & PORT_CAP_NET_WAN != 0
+                    {
+                        let n = frame.len();
+                        self.scratch[..n].copy_from_slice(frame);
+                        self.scratch[0..6].copy_from_slice(&flow.mac);
+                        self.scratch[6..12].copy_from_slice(&GW_MAC);
+                        if dst != flow.guest_ip {
+                            rewrite_ipv4_addr(&mut self.scratch[..n], false, flow.guest_ip);
+                        }
+                        if flow.guest_dst_ip != flow.remote_ip {
+                            rewrite_ipv4_addr(&mut self.scratch[..n], true, flow.guest_dst_ip);
+                        }
+                        self.stats.uplink_rx += 1;
+                        return deliver(port, &self.scratch[..n]);
+                    }
+                }
+            }
             if self.uplink_ip == Some(dst)
                 && let Some((guest_ip, port, mac)) = self.last_snat
                 && self.ports[port].is_some()
@@ -2347,6 +2472,132 @@ mod switch_tests {
         assert_eq!(back[0].0, 0);
         assert_eq!(&back[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &IPA);
         assert_eq!(checksum(&back[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
+    }
+
+    #[test]
+    fn uplink_forwards_dns_and_public_tcp_and_demuxes_multitab_replies() {
+        let mut sw = NetSwitch::new();
+        assert!(sw.enable_uplink(UP, Some(SLIRP)));
+        let up_ip = [203, 0, 113, 15];
+        let up_dns = [203, 0, 113, 3];
+        sw.configure_uplink_l3(up_ip, up_dns);
+        assert!(sw.attach(0, MA)); // 10.0.2.15
+        assert!(sw.attach(1, MB)); // 10.0.2.16
+        assert!(sw.attach(2, MC)); // 10.0.2.17
+        let ipc = [10, 0, 2, 17];
+
+        // 1. Port 0 (10.0.2.15) sends UDP DNS query to 10.0.2.3:53.
+        let mut dns_q = [0u8; 20];
+        dns_q[0..2].copy_from_slice(&51000u16.to_be_bytes());
+        dns_q[2..4].copy_from_slice(&53u16.to_be_bytes());
+        dns_q[4..6].copy_from_slice(&20u16.to_be_bytes());
+        let q_frame = ip_frame(GW_MAC, MA, PROTO_UDP, IPA, DNS_IP, &dns_q);
+        let out_dns = run(&mut sw, 0, &q_frame);
+        assert_eq!(out_dns.len(), 1);
+        assert_eq!(out_dns[0].0, PORT_UPLINK);
+        assert_eq!(out_dns[0].1[0..6], SLIRP);
+        assert_eq!(out_dns[0].1[6..12], UP);
+        assert_eq!(&out_dns[0].1[ETH_HLEN + 12..ETH_HLEN + 16], &up_ip);
+        assert_eq!(&out_dns[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &up_dns);
+        assert_eq!(checksum(&out_dns[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
+
+        // 2. Port 0 (10.0.2.15) sends TCP SYN to 1.1.1.1:443.
+        let cf = [1, 1, 1, 1];
+        let mut syn_a = [0u8; 20];
+        syn_a[0..2].copy_from_slice(&44001u16.to_be_bytes());
+        syn_a[2..4].copy_from_slice(&443u16.to_be_bytes());
+        syn_a[12] = 0x50;
+        syn_a[13] = 0x02;
+        let syn_a_frame = ip_frame(GW_MAC, MA, PROTO_TCP, IPA, cf, &syn_a);
+        let out_syn_a = run(&mut sw, 0, &syn_a_frame);
+        assert_eq!(out_syn_a.len(), 1);
+        assert_eq!(out_syn_a[0].0, PORT_UPLINK);
+        assert_eq!(out_syn_a[0].1[0..6], SLIRP);
+        assert_eq!(out_syn_a[0].1[6..12], UP);
+        assert_eq!(&out_syn_a[0].1[ETH_HLEN + 12..ETH_HLEN + 16], &up_ip);
+        assert_eq!(&out_syn_a[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &cf);
+
+        // 3. Concurrently, Port 1 (10.0.2.16) and Port 2 (10.0.2.17) also send TCP SYN to 1.1.1.1:443.
+        let mut syn_b = syn_a;
+        syn_b[0..2].copy_from_slice(&44002u16.to_be_bytes());
+        let out_syn_b = run(
+            &mut sw,
+            1,
+            &ip_frame(GW_MAC, MB, PROTO_TCP, IPB, cf, &syn_b),
+        );
+        assert_eq!(ports(&out_syn_b), [PORT_UPLINK]);
+        let mut syn_c = syn_a;
+        syn_c[0..2].copy_from_slice(&44003u16.to_be_bytes());
+        let out_syn_c = run(
+            &mut sw,
+            2,
+            &ip_frame(GW_MAC, MC, PROTO_TCP, ipc, cf, &syn_c),
+        );
+        assert_eq!(ports(&out_syn_c), [PORT_UPLINK]);
+
+        // 4. Replies arrive out of order from SLIRP and must demux to each originating guest tab.
+        let mut dns_r = [0u8; 20];
+        dns_r[0..2].copy_from_slice(&53u16.to_be_bytes());
+        dns_r[2..4].copy_from_slice(&51000u16.to_be_bytes());
+        dns_r[4..6].copy_from_slice(&20u16.to_be_bytes());
+        let back_dns = run(
+            &mut sw,
+            PORT_UPLINK,
+            &ip_frame(UP, SLIRP, PROTO_UDP, up_dns, up_ip, &dns_r),
+        );
+        assert_eq!(ports(&back_dns), [0]);
+        assert_eq!(back_dns[0].1[0..6], MA);
+        assert_eq!(back_dns[0].1[6..12], GW_MAC);
+        assert_eq!(&back_dns[0].1[ETH_HLEN + 12..ETH_HLEN + 16], &DNS_IP);
+        assert_eq!(&back_dns[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &IPA);
+        assert_eq!(checksum(&back_dns[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
+
+        for (port, mac, ip, lport) in [
+            (0, MA, IPA, 44001u16),
+            (1, MB, IPB, 44002),
+            (2, MC, ipc, 44003),
+        ] {
+            let mut synack = [0u8; 20];
+            synack[0..2].copy_from_slice(&443u16.to_be_bytes());
+            synack[2..4].copy_from_slice(&lport.to_be_bytes());
+            synack[12] = 0x50;
+            synack[13] = 0x12;
+            let back = run(
+                &mut sw,
+                PORT_UPLINK,
+                &ip_frame(UP, SLIRP, PROTO_TCP, cf, up_ip, &synack),
+            );
+            assert_eq!(ports(&back), [port]);
+            assert_eq!(back[0].1[0..6], mac);
+            assert_eq!(back[0].1[6..12], GW_MAC);
+            assert_eq!(&back[0].1[ETH_HLEN + 12..ETH_HLEN + 16], &cf);
+            assert_eq!(&back[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &ip);
+            assert_eq!(checksum(&back[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
+        }
+    }
+}
+
+/// Extracts `(proto, src_port_or_icmp_id, dst_port)` from an IPv4 packet for per-flow SNAT/DNAT.
+fn l4_flow_ports(p: &[u8]) -> Option<(u8, u16, u16)> {
+    if p.len() < IP_HLEN || p[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = usize::from(p[0] & 0x0F) * 4;
+    if ihl < IP_HLEN || p.len() < ihl {
+        return None;
+    }
+    let proto = p[9];
+    match proto {
+        PROTO_TCP | PROTO_UDP if p.len() >= ihl + 4 => {
+            let sp = u16::from_be_bytes([p[ihl], p[ihl + 1]]);
+            let dp = u16::from_be_bytes([p[ihl + 2], p[ihl + 3]]);
+            Some((proto, sp, dp))
+        }
+        PROTO_ICMP if p.len() >= ihl + 8 => {
+            let id = u16::from_be_bytes([p[ihl + 4], p[ihl + 5]]);
+            Some((proto, id, 0))
+        }
+        _ => None,
     }
 }
 

@@ -2986,6 +2986,10 @@ struct NetFabric {
     sysnet_budget: u8,
     /// WireGuard ChaCha20-Poly1305 UDP peer tunnel state & anti-replay filter (card 45.3).
     vpn_state: vpn::VpnTunnelState,
+    /// When true, `pump_sysnet` enforces the fail-closed WireGuard kill-switch (all VPN-routed
+    /// traffic must traverse `sys-vpn`). When false (default `vm-xfce-desktop` live internet),
+    /// `pump_sysnet` forwards egress directly through `sys-firewall -> sys-net -> SLIRP`.
+    vpn_killswitch: bool,
     /// Total frames handed to `sys_net.tx_frame` by `pump_sysnet` (used to prove zero leaks
     /// while `vpn-down` kill-switch is engaged).
     vpn_net_tx: u64,
@@ -3138,17 +3142,20 @@ impl NetFabric {
             uplink: false,
             sysnet_budget: 0,
             vpn_state: vpn::VpnTunnelState::new(),
+            vpn_killswitch: false,
             vpn_net_tx: 0,
         }
     }
 
     /// Configures a real WireGuard UDP peer endpoint and brings the tunnel up (card 45.3).
     fn configure_vpn_peer(&mut self, peer: vpn::VpnPeerEndpoint) {
+        self.vpn_killswitch = true;
         self.vpn_state.bring_up(peer);
     }
 
     /// Tears down the WireGuard UDP peer endpoint (fail-closed kill-switch engaged).
     fn clear_vpn_peer(&mut self) {
+        self.vpn_killswitch = true;
         self.vpn_state.bring_down();
     }
 
@@ -3385,6 +3392,7 @@ impl NetFabric {
             uplink,
             sysnet_budget,
             vpn_state,
+            vpn_killswitch,
             vpn_net_tx,
         } = self;
         let mut activity = false;
@@ -3397,6 +3405,25 @@ impl NetFabric {
             while let Some(n) = Dom0Backend::net_pop(id, &mut rx)? {
                 sw.ingress(port, &rx[..n], &mut |to, frame| {
                     if to == net_gw::PORT_UPLINK {
+                        if !*vpn_killswitch && vpn.is_none() {
+                            // Direct live-internet path (`vm-xfce-desktop`, card 45.0):
+                            // AppVM -> sys-firewall -> sys-net -> SLIRP (same pump as
+                            // `vm-live-net-test`).
+                            if let Some(fw) = firewall {
+                                match fw_filter_egress(fw, zone, id as u32, frame, &mut relay_buf)?
+                                {
+                                    FwEgress::Forwarded(m) => {
+                                        if sys_net.tx_frame(&relay_buf[..m]) {
+                                            activity = true;
+                                        }
+                                    }
+                                    FwEgress::Denied | FwEgress::RelayFailed => {}
+                                }
+                            } else if sys_net.tx_frame(frame) {
+                                activity = true;
+                            }
+                            return Ok(());
+                        }
                         // Fail-closed kill-switch when tunnel is down or peer is unconfigured.
                         let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) else {
                             if vpn_routed_zone(zone) {
@@ -3470,7 +3497,7 @@ impl NetFabric {
             }
         }
         if activity {
-            *sysnet_budget = 64;
+            *sysnet_budget = 255;
         }
         if *uplink && *sysnet_budget > 0 {
             *sysnet_budget -= 1;
@@ -3479,7 +3506,7 @@ impl NetFabric {
                 let Some(n) = sys_net.rx_frame(&mut rx) else {
                     break;
                 };
-                *sysnet_budget = 64;
+                *sysnet_budget = 255;
                 if let (Some(vpn_sess), Some(peer)) =
                     (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
                 {

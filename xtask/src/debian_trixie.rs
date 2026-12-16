@@ -110,7 +110,10 @@ pub const DEBIAN_INIT: &str = r#"#!/bin/sh
 # hvOS guest init for the Debian 13 (`trixie`, glibc) template (card 44.0).
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
+export USER=root
+export HOSTNAME=hvos-debian
 mount -t proc proc /proc 2>/dev/null || true
+echo hvos-debian > /proc/sys/kernel/hostname 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mkdir -p /dev/pts 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
@@ -660,6 +663,9 @@ fn build_debian_rootfs() -> Result<(), String> {
             .map_err(|e| format!("failed to create {d}: {e}"))?;
     }
     inject("etc/hvos-debian-release", DEBIAN_RELEASE.as_bytes(), 0o644)?;
+    inject("etc/passwd", b"root:x:0:0:root:/root:/bin/bash\n", 0o644)?;
+    inject("etc/group", b"root:x:0:\n", 0o644)?;
+    inject("etc/hostname", b"hvos-debian\n", 0o644)?;
     inject("sbin/init", DEBIAN_INIT.as_bytes(), 0o755)?;
     // Build the dynamic glibc probe against the host gcc (ELF interpreter `/lib64/ld-linux-x86-64.so.2`,
     // `NEEDED libc.so.6` — both resolved from the Debian rootfs at guest runtime).
@@ -878,6 +884,8 @@ mod tests {
         assert!(DEBIAN_INIT.contains("/dev/fb0"));
         assert!(DEBIAN_INIT.contains("/bin/bash -i"));
         assert!(DEBIAN_INIT.contains("HVOS_DEBIAN_SHELL_READY"));
+        assert!(DEBIAN_INIT.contains("export USER=root"));
+        assert!(DEBIAN_INIT.contains("export HOSTNAME=hvos-debian"));
         assert!(DEBIAN_INIT.contains("/usr/local/bin/hvos-wg-probe"));
         assert!(WG_PROBE_C.contains("SOCK_DGRAM"));
     }
