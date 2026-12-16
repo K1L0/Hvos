@@ -1172,6 +1172,22 @@ fn build_args(
         args.push("-device".into());
         args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
     }
+    // Optional second read-only template disk (`deb0`) so an `HVOS_GUI_TEMPLATE=xfce` integration
+    // session (card 45.4) can also boot `debian-13` AppVMs when `HVOS_ATTACH_DEBIAN=1` is set.
+    if gui_template_is_xfce()
+        && std::env::var("HVOS_ATTACH_DEBIAN")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        && std::path::Path::new(crate::debian_trixie::DEBIAN_ROOTFS_OUT).exists()
+    {
+        args.push("-drive".into());
+        args.push(format!(
+            "file={},if=none,id=deb0,format=raw,readonly=on",
+            crate::debian_trixie::DEBIAN_ROOTFS_OUT
+        ));
+        args.push("-device".into());
+        args.push("virtio-blk-pci,drive=deb0,disable-modern=on".into());
+    }
 
     // Host audio controller (card 33.2 / 42.2): Intel 82801AA AC97 (`8086:2415`). Headless CI gates
     // (scripted `-display none` runs) keep `-audiodev none` so they stay deterministic and free of
@@ -1398,6 +1414,22 @@ fn live_gui_qemu_args(opts: &LiveGuiOpts, http_port: u16, persist_path: &str) ->
         ));
         args.push("-device".into());
         args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
+    }
+    // Optional second read-only template disk (`deb0`) so an `HVOS_GUI_TEMPLATE=xfce` integration
+    // session (card 45.4) can also boot `debian-13` AppVMs when `HVOS_ATTACH_DEBIAN=1` is set.
+    if gui_template_is_xfce()
+        && std::env::var("HVOS_ATTACH_DEBIAN")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        && std::path::Path::new(crate::debian_trixie::DEBIAN_ROOTFS_OUT).exists()
+    {
+        args.push("-drive".into());
+        args.push(format!(
+            "file={},if=none,id=deb0,format=raw,readonly=on",
+            crate::debian_trixie::DEBIAN_ROOTFS_OUT
+        ));
+        args.push("-device".into());
+        args.push("virtio-blk-pci,drive=deb0,disable-modern=on".into());
     }
     // Host audio output for interactive runs (cards 33.2 / 42.2): probe `pa`, `pipewire`, `sdl`,
     // `alsa` and fall back to `none` only when no audio daemon is reachable.
@@ -1727,6 +1759,22 @@ pub fn run_uefi_q35(
         ));
         args.push("-device".into());
         args.push("virtio-blk-pci,drive=gui0,disable-modern=on".into());
+    }
+    // Optional second read-only template disk (`deb0`) so an `HVOS_GUI_TEMPLATE=xfce` integration
+    // session (card 45.4) can also boot `debian-13` AppVMs when `HVOS_ATTACH_DEBIAN=1` is set.
+    if gui_template_is_xfce()
+        && std::env::var("HVOS_ATTACH_DEBIAN")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        && std::path::Path::new(crate::debian_trixie::DEBIAN_ROOTFS_OUT).exists()
+    {
+        args.push("-drive".into());
+        args.push(format!(
+            "file={},if=none,id=deb0,format=raw,readonly=on",
+            crate::debian_trixie::DEBIAN_ROOTFS_OUT
+        ));
+        args.push("-device".into());
+        args.push("virtio-blk-pci,drive=deb0,disable-modern=on".into());
     }
 
     // Audio (interactive runs probe a host backend, headless UEFI gates stay on `none`)

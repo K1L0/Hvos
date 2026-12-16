@@ -17210,7 +17210,7 @@ impl Dom0Backend {
         // Card 44.0: `debian-13` AppVMs overlay the read-only Debian rootfs image (the `gui0`
         // drive, attached via `DISK_ATTACH_GUI_RO` when the host runs `HVOS_GUI_TEMPLATE=debian`).
         if template_name == "debian-13" {
-            let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
+            let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 1, 0);
             if r < 0 {
                 let _ = hc(Hc::DomDestroy, id as u64, 0);
                 return Err(errmsg(r));
@@ -21835,12 +21835,12 @@ impl Dom0Backend {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(bind));
         }
-        for op in [
-            DISK_ATTACH_GUI_RO,
-            DISK_ATTACH_COW_SLICE,
-            DISK_ATTACH_HOME_SLICE,
+        for (op, arg) in [
+            (DISK_ATTACH_GUI_RO, 1),
+            (DISK_ATTACH_COW_SLICE, 0),
+            (DISK_ATTACH_HOME_SLICE, 0),
         ] {
-            let r = hc4(Hc::DomSetDisk, id as u64, op, 0, 0);
+            let r = hc4(Hc::DomSetDisk, id as u64, op, arg, 0);
             if r < 0 {
                 let _ = hc(Hc::DomDestroy, id as u64, 0);
                 return Err(errmsg(r));
@@ -24216,7 +24216,7 @@ impl TabSession {
         // Attach the read-only WAD disk so the real fbDOOM binary + freedoom1.wad are present;
         // the fallback `/bin/hvos-doom` harness would need a synthetic key injected, which the
         // live loop cannot supply (`HVOS_FBDOOM_FAIL no_key`).
-        let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
+        let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 1, 0);
         Ok((idx, id, port))
     }
 
@@ -24232,7 +24232,7 @@ impl TabSession {
             Some(128),
             Some(1),
         )?;
-        let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
+        let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 1, 0);
         self.tm.set_tab_label(idx, b"DEBIAN");
         let _ = self.tm.select_tab((idx + 1) as u8);
         Ok((idx, id, port))
@@ -24359,7 +24359,7 @@ impl TabSession {
         };
         let (idx, id, port) = self.tab_open_custom(zone, persist, cmdline, None)?;
         if profile.needs_gui_disk() {
-            let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
+            let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 1, 0);
             let _ = hc4(Hc::DomSetDisk, u64::from(id), SND_ATTACH, 0, 0);
             self.tm.set_tab_audio(idx, true);
         }

@@ -87,6 +87,9 @@ static DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
 /// Secondary read-only host `virtio-blk` backing `gui-rootfs.ext4` (`/dev/vdb` in GUI/DISP guests,
 /// card 32.0).
 static GUI_DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
+/// Optional second read-only host `virtio-blk` backing `trixie-rootfs.ext4` when both XFCE and
+/// Debian templates are attached in the same session (`HVOS_ATTACH_DEBIAN=1`).
+static DEBIAN_DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
 
 /// Whether the secondary read-only GUI rootfs disk (`gui-rootfs.ext4`) was detected.
 #[allow(dead_code)]
@@ -99,23 +102,42 @@ pub fn gui_sectors() -> Option<u64> {
     GUI_DISK.lock().as_ref().map(|d| d.sectors)
 }
 
-/// Read `buf.len() / 512` sectors from the secondary read-only GUI rootfs disk starting at
-/// `sector`. Splits transfers larger than one page (`4096` bytes) into page-sized requests.
-pub fn gui_read(mut sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
+/// Capacity in 512-byte sectors of the optional read-only Debian rootfs disk, if present.
+pub fn debian_sectors() -> Option<u64> {
+    DEBIAN_DISK.lock().as_ref().map(|d| d.sectors)
+}
+
+fn ro_read(
+    disk: &IrqSpinLock<Option<HostBlk>>,
+    mut sector: u64,
+    buf: &mut [u8],
+) -> Result<(), Errno> {
     if buf.is_empty() || buf.len() % SECTOR != 0 {
         return Err(Errno::Inval);
     }
-    let mut g = GUI_DISK.lock();
+    let mut g = disk.lock();
     let d = g.as_mut().ok_or(Errno::NoEnt)?;
     for chunk in buf.chunks_mut(PAGE as usize) {
         d.check(sector, chunk.len())?;
         d.request(T_IN, sector, chunk.len())?;
-        // SAFETY: `d.data` is a 4 KiB buffer owned by `GUI_DISK`, `chunk.len() <= PAGE`, and
+        // SAFETY: `d.data` is a 4 KiB buffer owned by `disk`, `chunk.len() <= PAGE`, and
         // `request` completed successfully before returning.
         unsafe { core::ptr::copy_nonoverlapping(d.data, chunk.as_mut_ptr(), chunk.len()) };
         sector += (chunk.len() / SECTOR) as u64;
     }
     Ok(())
+}
+
+/// Read `buf.len() / 512` sectors from the secondary read-only GUI rootfs disk starting at
+/// `sector`. Splits transfers larger than one page (`4096` bytes) into page-sized requests.
+pub fn gui_read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
+    ro_read(&GUI_DISK, sector, buf)
+}
+
+/// Read `buf.len() / 512` sectors from the optional read-only Debian rootfs disk starting at
+/// `sector`.
+pub fn debian_read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
+    ro_read(&DEBIAN_DISK, sector, buf)
 }
 
 /// Whether a host block backend (NVMe or `virtio-blk`) was found and initialised.
@@ -294,7 +316,7 @@ pub fn init(hhdm: u64) {
             );
         }
     } else {
-        match probe(hhdm, false) {
+        match probe(hhdm, false, 0) {
             Some(d) => {
                 arch_x86_64::serial_println!(
                     "[host-blk] virtio-blk io=0x{:x} sectors={} flush={} queue={}",
@@ -308,7 +330,7 @@ pub fn init(hhdm: u64) {
             None => arch_x86_64::serial_println!("[host-blk] no host virtio-blk"),
         }
     }
-    if let Some(g) = probe(hhdm, true) {
+    if let Some(g) = probe(hhdm, true, 0) {
         arch_x86_64::serial_println!(
             "[host-blk] gui-rootfs ro io=0x{:x} sectors={} queue={}",
             g.io,
@@ -317,9 +339,18 @@ pub fn init(hhdm: u64) {
         );
         *GUI_DISK.lock() = Some(g);
     }
+    if let Some(d) = probe(hhdm, true, 1) {
+        arch_x86_64::serial_println!(
+            "[host-blk] debian-rootfs ro io=0x{:x} sectors={} queue={}",
+            d.io,
+            d.sectors,
+            d.queue_size
+        );
+        *DEBIAN_DISK.lock() = Some(d);
+    }
 }
 
-fn probe(hhdm: u64, want_ro: bool) -> Option<HostBlk> {
+fn probe(hhdm: u64, want_ro: bool, mut skip: usize) -> Option<HostBlk> {
     let dev = (0u32..32).find(|&d| {
         let id = pci_read(d, 0);
         if id & 0xFFFF != VIRTIO_VENDOR || id >> 16 != VIRTIO_BLK_DEVICE {
@@ -333,7 +364,14 @@ fn probe(hhdm: u64, want_ro: bool) -> Option<HostBlk> {
         pci_write(d, 0x04, (cmd & 0xFFFF) | 0x5);
         let io = (bar0 & 0xFFFC) as u16;
         let is_ro = (inl(io + REG_DEVICE_FEATURES) & VIRTIO_BLK_F_RO) != 0;
-        is_ro == want_ro
+        if is_ro != want_ro {
+            return false;
+        }
+        if skip > 0 {
+            skip -= 1;
+            return false;
+        }
+        true
     })?;
     // Enable I/O space + bus mastering.
     let cmd = pci_read(dev, 0x04);

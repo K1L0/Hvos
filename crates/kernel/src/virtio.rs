@@ -1426,6 +1426,7 @@ pub struct VirtioBlkRo {
     regs: Regs<1>,
     sectors: u64,
     enabled: bool,
+    use_debian: bool,
 }
 
 impl VirtioBlkRo {
@@ -1434,12 +1435,18 @@ impl VirtioBlkRo {
             regs: Regs::new(),
             sectors: 0,
             enabled: false,
+            use_debian: false,
         }
     }
 
     pub fn enable(&mut self, sectors: u64) {
+        self.enable_with_source(sectors, false);
+    }
+
+    pub fn enable_with_source(&mut self, sectors: u64, use_debian: bool) {
         self.sectors = sectors;
         self.enabled = true;
+        self.use_debian = use_debian;
     }
 
     /// True while the legacy PCI INTx line is asserted (guest has not yet read `ISR`).
@@ -1483,8 +1490,10 @@ impl VirtioBlkRo {
         let vq = self.regs.queues[0].as_mut()?;
         let mut done = false;
         let mut tmp = [0u8; 4096];
+        let use_debian = self.use_debian;
         while let Some(chain) = next_chain(vq, ram) {
-            let (status, written) = Self::serve_chain(sectors, ram, &chain.segs, &mut tmp);
+            let (status, written) =
+                Self::serve_chain(sectors, use_debian, ram, &chain.segs, &mut tmp);
             let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
                 writable && len >= 1 && ram.write(addr, &[status]).is_some()
             });
@@ -1503,6 +1512,7 @@ impl VirtioBlkRo {
 
     fn serve_chain(
         sectors: u64,
+        use_debian: bool,
         ram: &GuestRam,
         segs: &[(u64, u32, bool)],
         tmp: &mut [u8; 4096],
@@ -1541,7 +1551,12 @@ impl VirtioBlkRo {
                         if sector.checked_add(n_sec).is_none_or(|end| end > sectors) {
                             return (S_IOERR, written);
                         }
-                        if crate::host_blk::gui_read(sector, &mut tmp[..chunk]).is_err() {
+                        let res = if use_debian {
+                            crate::host_blk::debian_read(sector, &mut tmp[..chunk])
+                        } else {
+                            crate::host_blk::gui_read(sector, &mut tmp[..chunk])
+                        };
+                        if res.is_err() {
                             return (S_IOERR, written);
                         }
                         if ram.write(addr + off as u64, &tmp[..chunk]).is_none() {

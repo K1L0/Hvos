@@ -548,9 +548,14 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             Ok(n)
         }
         hv_abi::DISK_ATTACH_GUI_RO => {
-            let sectors = crate::host_blk::gui_sectors().ok_or(Errno::NoEnt)?;
+            let use_debian = arg == 1 && crate::host_blk::debian_sectors().is_some();
+            let sectors = if use_debian {
+                crate::host_blk::debian_sectors().ok_or(Errno::NoEnt)?
+            } else {
+                crate::host_blk::gui_sectors().ok_or(Errno::NoEnt)?
+            };
             d.pci.enable_blk2();
-            d.virtio.blk2.enable(sectors);
+            d.virtio.blk2.enable_with_source(sectors, use_debian);
             Ok(sectors)
         }
         hv_abi::DISK_ATTACH_COW_SLICE => {
