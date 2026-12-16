@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::verdict;
 
+#[path = "../../crates/virtio-modern/src/vpn.rs"]
+mod vpn;
+
 /// Standard OVMF UEFI firmware paths to search.
 const OVMF_CODE_PATHS: &[&str] = &[
     "/usr/share/OVMF/OVMF_CODE_4M.fd",
@@ -636,50 +639,135 @@ impl Drop for HttpResponder {
 /// tunneled UDP datagram actually transits `sys-net` and is delivered to the host — and, when
 /// the kill-switch is engaged, that *zero* datagrams arrive.
 pub struct UdpTunnelTerminator {
-    port: u16,
+    pub port: u16,
     received: Arc<AtomicU64>,
+    wg_decapped: Arc<AtomicU64>,
+    wg_rejected: Arc<AtomicU64>,
+    wg_replayed: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl UdpTunnelTerminator {
-    /// Binds a `UdpSocket` on `127.0.0.1:0` and spawns a background thread that counts (and
-    /// echoes) every datagram it receives. The bound port is minted into the SLIRP `hostfwd`
-    /// rule under `HVOS_SLIRP_EXT=1`.
+    /// Binds a `UdpSocket` on `127.0.0.1:0` and spawns a background WireGuard UDP peer responder
+    /// thread (card 43.2 / 45.3).
+    ///
+    /// - Valid WireGuard `WG_TYPE_DATA` (`type = 4`) ChaCha20-Poly1305 datagrams are checked
+    ///   against a 64-packet anti-replay window and authenticated with `vpn::TUNNEL_KEY`:
+    ///   tampered or replayed datagrams are dropped silently (fail-closed); authenticated inner
+    ///   Ethernet+IPv4+UDP frames receive an authenticated ChaCha20-Poly1305 inner reply carrying
+    ///   `HVOS_WG_PEER_OK seq=<n> peer=203.0.113.2:<port>`.
+    /// - Non-WireGuard datagrams (e.g. raw `wg-handshake` loopback smoke tests) are echoed as-is.
+    ///
+    /// Under `HVOS_SLIRP_EXT=1`, the bound port is advertised to `sys-net`'s DHCP client via
+    /// SLIRP `bootfile=wg:<port>` so guests reach it over `203.0.113.2:<port>` -> `127.0.0.1:<port>`
+    /// without colliding across parallel `-P 3` runs.
     pub fn start() -> std::io::Result<Self> {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         socket.set_nonblocking(true)?;
         let port = socket.local_addr()?.port();
         let received = Arc::new(AtomicU64::new(0));
+        let wg_decapped = Arc::new(AtomicU64::new(0));
+        let wg_rejected = Arc::new(AtomicU64::new(0));
+        let wg_replayed = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let recv = received.clone();
+        let decapped = wg_decapped.clone();
+        let rejected = wg_rejected.clone();
+        let replayed = wg_replayed.clone();
         let flag = stop.clone();
         let mut buf = [0u8; 2048];
+        let mut inner = [0u8; vpn::TUNNEL_MAX];
+        let mut reply_inner = [0u8; vpn::TUNNEL_MAX];
+        let mut sealed_reply = [0u8; vpn::TUNNEL_MAX];
+        let mut replay = vpn::ReplayWindow::new();
+        let mut reply_counter = 1u64;
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match socket.recv_from(&mut buf) {
                     Ok((n, peer)) => {
                         recv.fetch_add(1, Ordering::Relaxed);
-                        // Echo back so a tunnel test can observe a datagram round-trip.
-                        let _ = socket.send_to(&buf[..n], peer);
+                        if n >= vpn::TUNNEL_HEADER_LEN + vpn::TUNNEL_TAG_LEN
+                            && u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
+                                == vpn::WG_TYPE_DATA
+                        {
+                            let counter = u64::from_le_bytes(buf[4..12].try_into().unwrap());
+                            if !replay.would_accept(counter) {
+                                replayed.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            let Some(inner_len) =
+                                vpn::tunnel_decap(&vpn::TUNNEL_KEY, &buf[..n], &mut inner)
+                            else {
+                                rejected.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            replay.accept(counter);
+                            let seq = decapped.fetch_add(1, Ordering::Relaxed) + 1;
+                            let reply_text =
+                                format!("HVOS_WG_PEER_OK seq={seq} peer=203.0.113.2:{port}\n");
+                            let sealed_len = if let Some(rlen) = vpn::build_inner_udp_reply(
+                                &inner[..inner_len],
+                                reply_text.as_bytes(),
+                                &mut reply_inner,
+                            ) {
+                                vpn::tunnel_encap(
+                                    &vpn::TUNNEL_KEY,
+                                    reply_counter,
+                                    &reply_inner[..rlen],
+                                    &mut sealed_reply,
+                                )
+                            } else {
+                                vpn::tunnel_encap(
+                                    &vpn::TUNNEL_KEY,
+                                    reply_counter,
+                                    reply_text.as_bytes(),
+                                    &mut sealed_reply,
+                                )
+                            };
+                            reply_counter = reply_counter.wrapping_add(1);
+                            let _ = socket.send_to(&sealed_reply[..sealed_len], peer);
+                        } else {
+                            // Legacy non-WG echo path for loopback smoke tests.
+                            let _ = socket.send_to(&buf[..n], peer);
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
+                        std::thread::sleep(Duration::from_millis(2));
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
                 }
             }
         });
         Ok(Self {
             port,
             received,
+            wg_decapped,
+            wg_rejected,
+            wg_replayed,
             stop,
             thread: Some(thread),
         })
     }
 
+    #[allow(dead_code)]
     pub fn received(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn wg_decapped(&self) -> u64 {
+        self.wg_decapped.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn wg_rejected(&self) -> u64 {
+        self.wg_rejected.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn wg_replayed(&self) -> u64 {
+        self.wg_replayed.load(Ordering::Relaxed)
     }
 }
 
@@ -987,6 +1075,7 @@ fn build_args(
     log_path: &str,
     in_path: Option<&str>,
     http_ports: [u16; 4],
+    udp_port: u16,
     persist_path: &str,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -1037,16 +1126,21 @@ fn build_args(
     // responder's ephemeral 127.0.0.1 listener, so `-P 3` runs cannot collide (no `hostfwd`).
     if !opts.extra.iter().any(|a| a == "-netdev") {
         let ext_slirp = std::env::var("HVOS_SLIRP_EXT").is_ok_and(|v| v == "1");
-        let [p0, p1, p2, p3] = http_ports;
+        let [p0, p1, p2, _p3] = http_ports;
         if ext_slirp {
             // Card 43.1 gate: SLIRP network moved to non-RFC1918 TEST-NET-3 so the firewall's
             // default RFC1918 block does not also block the external HTTP/DNS responders.
-            // Card 43.2 adds a `hostfwd=udp` rule so a WireGuard-style tunnel datagram
-            // (sent to 203.0.113.10:51820) reaches the host `UdpTunnelTerminator`, letting a
-            // gate deterministically assert tunneled UDP transit through `sys-net`.
+            // Card 45.3 advertises the live host `UdpTunnelTerminator` ephemeral loopback port in
+            // SLIRP's BOOTP `bootfile=wg:<port>` so `sys-net` DHCP discovers it cleanly and guest
+            // WireGuard UDP datagrams sent to `203.0.113.2:<port>` transit SLIRP -> `127.0.0.1:<port>`.
+            let bootfile = if udp_port != 0 {
+                format!(",bootfile=wg:{udp_port}")
+            } else {
+                String::new()
+            };
             args.push("-netdev".into());
             args.push(format!(
-                "user,id=net0,net=203.0.113.0/24,guestfwd=tcp:{GUESTFWD_EXT_ADDR}:80-tcp:127.0.0.1:{p0},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:22-tcp:127.0.0.1:{p1},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:53-tcp:127.0.0.1:{p2}"
+                "user,id=net0,net=203.0.113.0/24{bootfile},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:80-tcp:127.0.0.1:{p0},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:22-tcp:127.0.0.1:{p1},guestfwd=tcp:{GUESTFWD_EXT_ADDR}:53-tcp:127.0.0.1:{p2}"
             ));
         } else {
             args.push("-netdev".into());
@@ -1457,16 +1551,16 @@ pub fn run(opts: &Opts) -> Result {
     // responders. (A SLIRP `hostfwd=udp` rule is intentionally NOT added to the `-netdev`
     // string: QEMU would bind the host endpoint itself and collide with the terminator's
     // socket. The gate exercises tunnel framing deterministically within `dom0` instead.)
-    let _udp_tunnel =
+    let udp_tunnel =
         UdpTunnelTerminator::start().expect("failed to bind host UDP tunnel terminator");
-    // Small delay to ensure the HTTP responder thread is ready to accept connections
-    // before QEMU attempts to connect via guestfwd.
+    // Small delay to ensure the HTTP/UDP responder threads are ready before QEMU connects.
     std::thread::sleep(Duration::from_millis(100));
     let args = build_args(
         opts,
         &log_path,
         in_path.as_deref(),
         responder.ports,
+        udp_tunnel.port,
         &persist_path,
     );
 
@@ -1870,6 +1964,7 @@ mod tests {
             "t.log",
             None,
             [4242, 4243, 4244, 4245],
+            51821,
             "t-persist.img",
         )
         .join(" ");
@@ -1895,6 +1990,56 @@ mod tests {
         let (n, _) = sock.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"wg-handshake");
         assert_eq!(t.received(), 1);
+    }
+
+    #[test]
+    fn udp_tunnel_terminator_verifies_wg_aead_and_replay() {
+        use super::vpn;
+        use std::net::UdpSocket;
+        let t = super::UdpTunnelTerminator::start().unwrap();
+        let port = t.port;
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+
+        // Build an inner Ethernet+IPv4+UDP probe frame and seal it with ChaCha20-Poly1305.
+        let inner_ep = vpn::VpnPeerEndpoint {
+            local_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x02],
+            peer_mac: [0x52, 0x55, 0xcb, 0x00, 0x71, 0x02],
+            local_ip: [203, 0, 113, 15],
+            peer_ip: [203, 0, 113, 10],
+            local_port: 44444,
+            peer_port: vpn::WG_DEFAULT_PORT,
+            key: vpn::TUNNEL_KEY,
+        };
+        let mut inner = [0u8; 128];
+        let inner_len = vpn::wrap_wg_udp_frame(&inner_ep, b"HVOS_WG_PING", &mut inner).unwrap();
+        let mut wg_pkt = [0u8; vpn::TUNNEL_MAX];
+        let wg_len = vpn::tunnel_encap(&vpn::TUNNEL_KEY, 1, &inner[..inner_len], &mut wg_pkt);
+
+        // 1. Tampered datagram must be rejected silently.
+        let mut bad = wg_pkt;
+        bad[vpn::TUNNEL_HEADER_LEN + 2] ^= 0x40;
+        sock.send_to(&bad[..wg_len], ("127.0.0.1", port)).unwrap();
+        let mut rx = [0u8; vpn::TUNNEL_MAX];
+        assert!(sock.recv_from(&mut rx).is_err());
+        assert_eq!(t.wg_rejected(), 1);
+
+        // 2. Valid authenticated datagram returns a sealed inner UDP reply carrying HVOS_WG_PEER_OK.
+        sock.send_to(&wg_pkt[..wg_len], ("127.0.0.1", port))
+            .unwrap();
+        let (n, _) = sock.recv_from(&mut rx).unwrap();
+        let mut dec = [0u8; vpn::TUNNEL_MAX];
+        let dec_len = vpn::tunnel_decap(&vpn::TUNNEL_KEY, &rx[..n], &mut dec).unwrap();
+        let reply_str = std::str::from_utf8(&dec[vpn::WG_OUTER_HLEN..dec_len]).unwrap();
+        assert!(reply_str.contains("HVOS_WG_PEER_OK seq=1"));
+        assert_eq!(t.wg_decapped(), 1);
+
+        // 3. Replaying counter=1 must be dropped silently.
+        sock.send_to(&wg_pkt[..wg_len], ("127.0.0.1", port))
+            .unwrap();
+        assert!(sock.recv_from(&mut rx).is_err());
+        assert_eq!(t.wg_replayed(), 1);
     }
 
     #[test]

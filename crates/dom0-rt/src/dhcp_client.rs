@@ -32,6 +32,8 @@ pub struct DhcpLease {
     pub server_id: [u8; 4],
     pub lease_secs: u32,
     pub gateway_mac: [u8; 6],
+    /// Optional WireGuard UDP peer port advertised via SLIRP BOOTP `bootfile=wg:<port>` (card 45.3).
+    pub wg_peer_port: Option<u16>,
 }
 
 /// Stateless/bounded RFC 2131 DHCPv4 client for `sys-net`.
@@ -107,6 +109,9 @@ impl DhcpClient {
         }
         if lease.lease_secs == 0 {
             lease.lease_secs = offer.lease_secs;
+        }
+        if lease.wg_peer_port.is_none() {
+            lease.wg_peer_port = offer.wg_peer_port;
         }
 
         // 3. Dynamically resolve upstream router MAC via ARP.
@@ -248,6 +253,7 @@ impl DhcpClient {
         }
         let yiaddr = [b[16], b[17], b[18], b[19]];
         let siaddr = [b[20], b[21], b[22], b[23]];
+        let wg_peer_port = parse_wg_bootfile_port(&b[108..236]);
         let mut msg_type = 0u8;
         let mut mask = [0u8; 4];
         let mut gateway = [0u8; 4];
@@ -296,6 +302,7 @@ impl DhcpClient {
             server_id,
             lease_secs,
             gateway_mac: [0; 6],
+            wg_peer_port,
         })
     }
 
@@ -324,6 +331,31 @@ impl DhcpClient {
             None
         }
     }
+}
+
+fn parse_wg_bootfile_port(bp_file: &[u8]) -> Option<u16> {
+    if bp_file.len() < 4 || &bp_file[..3] != b"wg:" {
+        return None;
+    }
+    let mut port: u32 = 0;
+    let mut digits = 0usize;
+    for &b in &bp_file[3..] {
+        if b == 0 || b == b' ' || b == b'\n' || b == b'\r' {
+            break;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        port = port * 10 + u32::from(b - b'0');
+        if port > u32::from(u16::MAX) {
+            return None;
+        }
+        digits += 1;
+    }
+    if digits == 0 || port == 0 {
+        return None;
+    }
+    Some(port as u16)
 }
 
 fn ipv4_checksum(hdr: &[u8]) -> u16 {

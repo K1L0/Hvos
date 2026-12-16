@@ -598,6 +598,16 @@ static LINUX_CMDLINE_COW_TPL_WRITE_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyp
 static LINUX_CMDLINE_COW_TPL_CHECK_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=check hvos_tpl=debian";
 /// Ephemeral volatile CoW `debian-13` (`glibc`) AppVM tab cmdline (card 45.2).
 static LINUX_CMDLINE_DEBIAN_TAB: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile hvos_cow_phase=boot hvos_tpl=debian";
+/// Card 45.3 `vm-wg-debian-test` phase 1 (`vpn-down` kill-switch + encrypted `persist0` write):
+/// boots `debian-13` over unlocked encrypted `persist0` with `eth0` up while `sys-vpn` is down,
+/// verifies UDP egress fails closed (`HVOS_WG_KILLSWITCH_GUEST_OK`), and persists `/home` +
+/// `/var/cache/apt/archives` + `dpkg` status (`HVOS_DEBIAN_WRITE_OK`).
+static LINUX_CMDLINE_WG_DEBIAN_DOWN_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_tpl=debian hvos_live_net=1 hvos_net_ip=15 hvos_wg_phase=down_write";
+/// Card 45.3 `vm-wg-debian-test` phase 2 (`vpn-up` UDP peer + encrypted `persist0` restart check):
+/// restarts `debian-13` after `crypt-lock` -> `crypt-unlock`, verifies persisted `/home` + `dpkg` +
+/// `apt` cache + `glibc` (`HVOS_DEBIAN_PERSIST_OK`), and round-trips authenticated ChaCha20-Poly1305
+/// WireGuard UDP peer datagrams over `sys-vpn -> sys-firewall -> sys-net -> SLIRP` (`HVOS_WG_PEER_OK`).
+static LINUX_CMDLINE_WG_DEBIAN_UP_CHECK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_tpl=debian hvos_live_net=1 hvos_net_ip=15 hvos_wg_phase=up_check";
 /// `hvos_cow=persist hvos_cow_phase=twrite` (card 41.2 `vm-template-test`): stamps
 /// `/home/keep-me.txt` (persistent) + `/etc/wipe-me.txt` (root-delta) and powers off.
 static LINUX_CMDLINE_COW_TPL_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=twrite";
@@ -2251,6 +2261,11 @@ const COMMANDS: &[CmdSpec] = &[
         help: "exercise live top-bar status badges (NET/FW/VPN/USB/CRYPT/SND) and interactive hotkeys/click hitboxes (Ctrl+Shift+N VPN toggle, Ctrl+Shift+M audio mute, Ctrl+Shift+U USB attach/deny policy, Ctrl+Shift+B debian-13 AppVM tab spawn) with sec-audit verification and zero leaked frames",
     },
     CmdSpec {
+        name: "vm-wg-debian-test",
+        usage: "vm-wg-debian-test",
+        help: "end-to-end WireGuard UDP peer egress + encrypted persist0 debian-13 apt/dpkg workflow gate: vpn-down kill-switch (zero leak + vpn-deny audit), crypt-lock/unlock persistence across AppVM restart (HVOS_DEBIAN_PERSIST_OK), vpn-up ChaCha20-Poly1305 UDP peer round-trip over sys-vpn->sys-firewall->sys-net->SLIRP (HVOS_WG_PEER_OK), and leak-free teardown (HVOS_WG_DEBIAN_OK)",
+    },
+    CmdSpec {
         name: "snapshot-abi-test",
         usage: "snapshot-abi-test",
         help: "exercise the Hc::DomSnapshotOp ABI (SnapQuiesce/SnapResume pause-state toggling + SnapDirtyArm/SnapDirtySync -ENOSYS stubs) on a flat 1 MiB domain, verify zero leaked frames (HVOS_SNAPSHOT_ABI_OK)",
@@ -2969,6 +2984,11 @@ struct NetFabric {
     /// Remaining `sys-net` poll slices armed by recent uplink TX/RX activity (avoids stalling
     /// SMP guest APIC calibration with idle `sys-net` `DomUnpause` slices).
     sysnet_budget: u8,
+    /// WireGuard ChaCha20-Poly1305 UDP peer tunnel state & anti-replay filter (card 45.3).
+    vpn_state: vpn::VpnTunnelState,
+    /// Total frames handed to `sys_net.tx_frame` by `pump_sysnet` (used to prove zero leaks
+    /// while `vpn-down` kill-switch is engaged).
+    vpn_net_tx: u64,
 }
 /// Egress outcome of one `sys-firewall` policy check/relay.
 enum FwEgress {
@@ -3117,7 +3137,31 @@ impl NetFabric {
             pongs: [0; net_gw::SWITCH_PORTS],
             uplink: false,
             sysnet_budget: 0,
+            vpn_state: vpn::VpnTunnelState::new(),
+            vpn_net_tx: 0,
         }
+    }
+
+    /// Configures a real WireGuard UDP peer endpoint and brings the tunnel up (card 45.3).
+    fn configure_vpn_peer(&mut self, peer: vpn::VpnPeerEndpoint) {
+        self.vpn_state.bring_up(peer);
+    }
+
+    /// Tears down the WireGuard UDP peer endpoint (fail-closed kill-switch engaged).
+    fn clear_vpn_peer(&mut self) {
+        self.vpn_state.bring_down();
+    }
+
+    /// Returns `(tx_encap, rx_decap, dropped_killswitch, dropped_auth, dropped_replay, net_tx)`.
+    fn vpn_stats(&self) -> (u64, u64, u64, u64, u64, u64) {
+        (
+            self.vpn_state.tx_encap,
+            self.vpn_state.rx_decap,
+            self.vpn_state.dropped_killswitch,
+            self.vpn_state.dropped_auth,
+            self.vpn_state.dropped_replay,
+            self.vpn_net_tx,
+        )
     }
 
     /// Enables the switch's uplink port on the host NIC (card 21.1): reads its MAC with
@@ -3311,11 +3355,17 @@ impl NetFabric {
     }
 
     /// Pumps guest frames and `sys-net` `hvchan` rings (zero `HostNetIo` calls in `dom0`).
-    /// Egress chain (card 43.2): `AppVM -> sys-vpn -> sys-firewall -> sys-net`. When `vpn` is
-    /// `Some`, VPN-routed-zone frames are tunnel-encapsulated (WireGuard-style framing +
-    /// ChaCha20-Poly1305) and relayed through the unprivileged `sys-vpn` compartment before the
-    /// `sys-firewall` policy check; when `vpn` is `None` the fail-closed kill-switch drops and
-    /// audits VPN-routed egress before it can reach `sys-firewall`/`sys-net`.
+    /// Egress chain (card 43.2 / 45.3): `AppVM -> sys-vpn -> sys-firewall -> sys-net -> SLIRP`.
+    /// - When `vpn` is `None` (`vpn-down`) or no valid UDP peer endpoint is configured on
+    ///   `self.vpn_state`, the fail-closed kill-switch drops VPN-routed-zone frames immediately
+    ///   before they can reach `sys-firewall`/`sys-net` and appends a `VPN_AUDIT_DENY` record.
+    /// - When `vpn` is `Some` and `self.vpn_state.is_active()`, outbound AppVM frames are sealed
+    ///   into authenticated ChaCha20-Poly1305 WireGuard `WG_TYPE_DATA` payloads, relayed through
+    ///   the unprivileged `sys-vpn` compartment, wrapped in an outer Ethernet+IPv4+UDP frame to
+    ///   the peer endpoint, policy-checked/relayed through `sys-firewall`, and transmitted via
+    ///   `sys-net` -> SLIRP. Inbound UDP replies from the peer are relayed through `sys-vpn`,
+    ///   checked against the 64-packet anti-replay window + Poly1305 tag, and decapsulated back
+    ///   to the AppVM through `NetSwitch`.
     fn pump_sysnet(
         &mut self,
         sys_net: &super::sys_net::NetVmSession,
@@ -3324,8 +3374,9 @@ impl NetFabric {
     ) -> Result<(), CmdError> {
         let mut rx = [0u8; NET_FRAME_MAX];
         let mut relay_buf = [0u8; NET_FRAME_MAX];
+        let mut outer_buf = [0u8; NET_FRAME_MAX];
         let mut vpn_buf = [0u8; vpn::TUNNEL_MAX];
-        let mut vpn_counter = 0u64;
+        let mut wg_pkt = [0u8; vpn::TUNNEL_MAX];
         let NetFabric {
             sw,
             ids,
@@ -3333,6 +3384,8 @@ impl NetFabric {
             pongs,
             uplink,
             sysnet_budget,
+            vpn_state,
+            vpn_net_tx,
         } = self;
         let mut activity = false;
         for port in 0..net_gw::SWITCH_PORTS {
@@ -3344,32 +3397,67 @@ impl NetFabric {
             while let Some(n) = Dom0Backend::net_pop(id, &mut rx)? {
                 sw.ingress(port, &rx[..n], &mut |to, frame| {
                     if to == net_gw::PORT_UPLINK {
-                        // sys-vpn tunnel boundary first (fail-closed kill-switch, card 43.2).
-                        match vpn_filter_egress(
-                            vpn,
-                            zone,
-                            id as u32,
-                            frame,
-                            &mut vpn_buf,
-                            vpn_counter,
-                        )? {
-                            VpnEgress::KillSwitched => return Ok(()),
-                            VpnEgress::TunnelFailed => return Ok(()),
-                            VpnEgress::Tunneled(_) => {
-                                vpn_counter = vpn_counter.wrapping_add(1);
+                        // Fail-closed kill-switch when tunnel is down or peer is unconfigured.
+                        let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) else {
+                            if vpn_routed_zone(zone) {
+                                let pkt = firewall::FwPacket::from_ethernet(frame).unwrap_or(
+                                    firewall::FwPacket {
+                                        proto: 0,
+                                        dst: [0; 4],
+                                        port: 0,
+                                    },
+                                );
+                                let meta = firewall::pack_audit_meta(zone, &pkt);
+                                let _ = hc4(
+                                    Hc::DomSetCaps,
+                                    hv_abi::CAPS_AUDIT_LOG,
+                                    id as u64,
+                                    u64::from(firewall::VPN_AUDIT_DENY),
+                                    meta,
+                                );
+                                vpn_state.dropped_killswitch += 1;
+                                return Ok(());
                             }
+                            return Ok(());
+                        };
+                        // Real WireGuard UDP peer egress: ChaCha20-Poly1305 encap -> sys-vpn
+                        // hvchan relay -> outer UDP frame -> sys-firewall -> sys-net -> SLIRP.
+                        let Ok(wg_len) = vpn_state.encap_wg_payload(frame, &mut wg_pkt) else {
+                            return Ok(());
+                        };
+                        let relayed_ok = matches!(
+                            vpn_sess.relay(&wg_pkt[..wg_len], &mut vpn_buf)?,
+                            Some(m) if m == wg_len && vpn_buf[..m] == wg_pkt[..wg_len]
+                        );
+                        if !relayed_ok {
+                            return Ok(());
                         }
+                        let Some(peer) = vpn_state.peer else {
+                            return Ok(());
+                        };
+                        let Some(outer_len) =
+                            vpn::wrap_wg_udp_frame(&peer, &vpn_buf[..wg_len], &mut outer_buf)
+                        else {
+                            return Ok(());
+                        };
                         if let Some(fw) = firewall {
-                            match fw_filter_egress(fw, zone, id as u32, frame, &mut relay_buf)? {
+                            match fw_filter_egress(
+                                fw,
+                                zone,
+                                id as u32,
+                                &outer_buf[..outer_len],
+                                &mut relay_buf,
+                            )? {
                                 FwEgress::Forwarded(m) => {
                                     if sys_net.tx_frame(&relay_buf[..m]) {
+                                        *vpn_net_tx += 1;
                                         activity = true;
                                     }
                                 }
                                 FwEgress::Denied | FwEgress::RelayFailed => {}
                             }
-                        } else {
-                            let _ = sys_net.tx_frame(frame);
+                        } else if sys_net.tx_frame(&outer_buf[..outer_len]) {
+                            *vpn_net_tx += 1;
                             activity = true;
                         }
                         return Ok(());
@@ -3382,7 +3470,7 @@ impl NetFabric {
             }
         }
         if activity {
-            *sysnet_budget = 8;
+            *sysnet_budget = 64;
         }
         if *uplink && *sysnet_budget > 0 {
             *sysnet_budget -= 1;
@@ -3391,7 +3479,48 @@ impl NetFabric {
                 let Some(n) = sys_net.rx_frame(&mut rx) else {
                     break;
                 };
-                *sysnet_budget = 8;
+                *sysnet_budget = 64;
+                if let (Some(vpn_sess), Some(peer)) =
+                    (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
+                {
+                    if let Some(in_wg) = vpn::unwrap_wg_udp_frame(&peer, &rx[..n]) {
+                        let relayed_ok = matches!(
+                            vpn_sess.relay(in_wg, &mut vpn_buf)?,
+                            Some(m) if m == in_wg.len() && vpn_buf[..m] == *in_wg
+                        );
+                        if !relayed_ok {
+                            continue;
+                        }
+                        let Ok(inner_len) =
+                            vpn_state.decap_wg_payload(&vpn_buf[..in_wg.len()], &mut relay_buf)
+                        else {
+                            continue;
+                        };
+                        sw.ingress(
+                            net_gw::PORT_UPLINK,
+                            &relay_buf[..inner_len],
+                            &mut |to, frame| {
+                                if to == net_gw::PORT_UPLINK {
+                                    let _ = sys_net.tx_frame(frame);
+                                    return Ok(());
+                                }
+                                Dom0Backend::net_push(ids[to], frame)
+                            },
+                        )?;
+                        continue;
+                    }
+                    // While the WireGuard peer tunnel is active, only permit L2 ARP on the raw
+                    // uplink so non-tunneled IPv4 can never bypass `sys-vpn` into an AppVM.
+                    if n >= 14 && rx[12] == 0x08 && rx[13] == 0x06 {
+                        sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                            if to == net_gw::PORT_UPLINK {
+                                let _ = sys_net.tx_frame(frame);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    continue;
+                }
                 sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
                     if to == net_gw::PORT_UPLINK {
                         let _ = sys_net.tx_frame(frame);
@@ -21661,6 +21790,376 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Spawns a `debian-13` (`glibc`) `[WORK]` AppVM bound to the encrypted `persist0` slot-0
+    /// slices (`CoW` + `/home`) with the read-only Debian rootfs (`DISK_ATTACH_GUI_RO`) and a
+    /// `virtio-net` NIC (`Hc::NetAttach`) (card 45.3).
+    fn spawn_debian_crypt_net_appvm(
+        &self,
+        name: &[u8],
+        cmdline: &'static [u8],
+    ) -> Result<u64, CmdError> {
+        let cap = self.host_disk_sectors()?;
+        let s = self.tpl_slot(0, cap)?;
+        let mut nm = [0u8; 32];
+        let n = name.len().min(31);
+        nm[..n].copy_from_slice(&name[..n]);
+        let info = hv_abi::TemplateInfo {
+            template_id: 4,
+            mode: hv_abi::TemplateMode::CowPersist as u32,
+            cow_start_lba: s.cow_lba,
+            cow_sectors: COW_SLICE_SECTORS,
+            home_start_lba: s.home_lba,
+            home_sectors: HOME_SLICE_SECTORS,
+            cow_generations: 0,
+            name: nm,
+        };
+        let mut dn = [0u8; 16];
+        let dn_len = name.len().min(15);
+        dn[..dn_len].copy_from_slice(&name[..dn_len]);
+        let id = Self::spawn_linux_guest_sized(
+            &dn,
+            LINUX_DISK_ALPINE,
+            ALPINE_DISK_MIB,
+            cmdline,
+            None,
+            None,
+            ALPINE_PAGES,
+        )?;
+        let caps = super::tabs::TrustZone::Work.default_caps();
+        if hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id as u64, caps) < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("vm-wg-debian-test: set AppVM caps failed"));
+        }
+        let bind = Self::tpl_bind(id as u64, hv_abi::TrustZone::Work as u8, &info);
+        if bind != 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(bind));
+        }
+        for op in [
+            DISK_ATTACH_GUI_RO,
+            DISK_ATTACH_COW_SLICE,
+            DISK_ATTACH_HOME_SLICE,
+        ] {
+            let r = hc4(Hc::DomSetDisk, id as u64, op, 0, 0);
+            if r < 0 {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+        }
+        let nr = hc(Hc::NetAttach, id as u64, 0);
+        if nr < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(nr));
+        }
+        Ok(id as u64)
+    }
+
+    /// `dom0> vm-wg-debian-test` (card 45.3): end-to-end gate combining real WireGuard UDP peer
+    /// egress over `sys-vpn -> sys-firewall -> sys-net -> SLIRP` and a `debian-13` (`glibc`)
+    /// persistent `/home` + `dpkg`/`apt` workflow over encrypted `persist0`.
+    ///
+    /// 1. Starts unprivileged `sys-net` + DHCP (discovering live host `UdpTunnelTerminator` port
+    ///    from SLIRP `bootfile=wg:<port>`) and `sys-firewall`.
+    /// 2. Encrypts & unlocks `persist0` slot-0 slices (`ChaCha20-Poly1305`).
+    /// 3. Boot 1 (`vpn-down` kill-switch active): boots `debian-13` with `eth0` up; UDP egress
+    ///    fails closed with zero frames reaching `sys-net` (`leak_tx == 0`) and `vpn-deny` logged
+    ///    in `sec-audit`; guest persists `/home/debian-wg-user.txt`, `/var/cache/apt/archives`
+    ///    package archive, and `dpkg` status (`HVOS_DEBIAN_WRITE_OK`) and powers off.
+    /// 4. `crypt-lock` (zeroize key + scan raw `persist0` ciphertext for zero plaintext leak) ->
+    ///    `crypt-unlock` (verify headers) -> `vpn-up` with configured WireGuard UDP peer endpoint
+    ///    (`203.0.113.2:<wg_port>`).
+    /// 5. Boot 2 (`debian-13` restart): re-verifies persisted `/home` + `dpkg` + `apt` cache +
+    ///    `glibc` (`HVOS_DEBIAN_PERSIST_OK`) and round-trips authenticated ChaCha20-Poly1305 UDP
+    ///    peer datagrams through `sys-vpn -> sys-firewall -> sys-net -> SLIRP -> host
+    ///    UdpTunnelTerminator` (`HVOS_WG_PEER_OK`).
+    /// 6. Clean teardown (`vpn-down`, stop compartments, `crypt-lock`, `mem` before == after).
+    fn vm_wg_debian_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::dhcp_client::DhcpClient;
+        use super::sys_firewall::FirewallVmSession;
+        use super::sys_net::NetVmSession;
+        use super::sys_vpn::VpnVmSession;
+
+        const PASSPHRASE: &str = "hvos-wg-debian-passphrase";
+        const USER_MARKER: &[u8] = b"HVOS_DEBIAN_PERSIST_USER_V1";
+        const MAX_SLICES: u32 = 8000;
+
+        let free_before = sysinfo()?.pool_free_pages;
+        let cap = self.host_disk_sectors()?;
+        if cap < HOME_START_LBA + HOME_SLICE_SECTORS {
+            return Err(CmdError::Msg(
+                "vm-wg-debian-test: persist0 too small for slices",
+            ));
+        }
+
+        fw_policy().reset();
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+
+        let grant_net = self.next_ref;
+        self.next_ref = self.next_ref.wrapping_add(1);
+        let grant_fw = self.next_ref;
+        self.next_ref = self.next_ref.wrapping_add(1);
+        let grant_vpn = self.next_ref;
+        self.next_ref = self.next_ref.wrapping_add(1);
+
+        let sys_net = NetVmSession::start(grant_net)?;
+        let firewall = match FirewallVmSession::start(grant_fw) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = sys_net.stop();
+                return Err(e);
+            }
+        };
+        let sn_id = sys_net.dom_id;
+        let fw_id = firewall.dom_id;
+        let mut vpn_slot: Option<VpnVmSession> = None;
+        let mut vpn_id = 0i64;
+        let mut id1 = 0u64;
+        let mut id2 = 0u64;
+
+        let res = (|| -> Result<([u8; 4], u16, u64, u64, u64, u64, u32), CmdError> {
+            // 1. Acquire DHCP lease over sys-net & discover host UdpTunnelTerminator port.
+            let lease = DhcpClient::new(sys_net.mac, 0x4530_BEEF).acquire(&sys_net)?;
+            let wg_port = lease.wg_peer_port.ok_or(CmdError::Msg(
+                "vm-wg-debian-test: SLIRP DHCP did not advertise bootfile=wg:<port>",
+            ))?;
+            let peer_ip = lease.gateway;
+            let _ = fw_policy().add(
+                firewall::FwSrc::Zone(firewall::ZONE_WORK),
+                true,
+                firewall::PROTO_UDP,
+                peer_ip,
+                32,
+                wg_port,
+            );
+
+            // 2. Provision ChaCha20-Poly1305 encrypted persist0 slot-0 slices and unlock.
+            let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+            Self::crypt_unlock_volume(PASSPHRASE)?;
+            for (lba, sectors, sel) in [
+                (COW_START_LBA, COW_SLICE_SECTORS, hv_abi::CRYPT_SLICE_COW),
+                (HOME_START_LBA, HOME_SLICE_SECTORS, hv_abi::CRYPT_SLICE_HOME),
+            ] {
+                let r = Self::crypt_ctl(CRYPT_FORMAT_SLICE, lba, sectors | (sel << 32));
+                if r < 0 {
+                    return Err(CmdError::Msg(
+                        "vm-wg-debian-test: failed to encrypt persist0 slices",
+                    ));
+                }
+            }
+            let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+            Self::crypt_unlock_volume(PASSPHRASE)?;
+            let _ = Self::crypt_enable_slices()?;
+            let st_open = Self::crypt_query_status()?;
+            if st_open.locked != 0 || st_open.key_present == 0 {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: crypt-unlock did not unlock persist0",
+                ));
+            }
+
+            // 3. Configure virtual switch on sys-net; leave sys-vpn DOWN (fail-closed kill-switch).
+            let mut net = NetFabric::new();
+            net.attach_sysnet(&sys_net, &lease)?;
+            net.clear_vpn_peer();
+
+            // 4. Boot 1 (vpn-down): egress must fail closed (zero packets to sys-net, vpn-deny
+            //    audited); guest writes persistent /home + /var/cache/apt + dpkg state.
+            id1 = self
+                .spawn_debian_crypt_net_appvm(b"deb-wg-down", LINUX_CMDLINE_WG_DEBIAN_DOWN_WRITE)?;
+            net.bind(0, id1 as i64)?;
+            net.set_zone(0, firewall::ZONE_WORK);
+            for _ in 0..MAX_SLICES {
+                if Self::is_dying(id1 as i64)? {
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, id1, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                net.pump_sysnet(&sys_net, None, Some(&firewall))?;
+            }
+            net.unbind(0);
+            let d1 = hc(Hc::DomDestroy, id1, 0);
+            id1 = 0;
+            if d1 < 0 {
+                return Err(errmsg(d1));
+            }
+
+            let (_, _, kill_switched, _, _, leak_tx) = net.vpn_stats();
+            if kill_switched == 0 {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: kill-switch did not drop egress while vpn-down",
+                ));
+            }
+            if leak_tx != 0 {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: plaintext packet leaked to sys-net while vpn-down",
+                ));
+            }
+
+            // Verify vpn-deny was logged in sec-audit.
+            let n_audit = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+            let mut vpn_deny_n = 0u32;
+            if n_audit > 0 {
+                let count = (n_audit as usize).min(hv_abi::SEC_AUDIT_MAX);
+                for i in 0..count {
+                    // SAFETY: DIRTYMAP_GPA holds `count` `SecAuditEntry` structs.
+                    let e = unsafe {
+                        core::ptr::read_volatile(
+                            (DIRTYMAP_GPA as *const hv_abi::SecAuditEntry).add(i),
+                        )
+                    };
+                    if e.op_code == firewall::VPN_AUDIT_DENY {
+                        vpn_deny_n += 1;
+                    }
+                }
+            }
+            if vpn_deny_n == 0 {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: vpn-deny missing from sec-audit",
+                ));
+            }
+
+            // 5. crypt-lock -> verify raw persist0 ciphertext has zero plaintext marker ->
+            //    crypt-unlock before restarting the debian-13 AppVM.
+            let lr = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+            if lr < 0 {
+                return Err(errmsg(lr));
+            }
+            let st_locked = Self::crypt_query_status()?;
+            if st_locked.locked == 0 || st_locked.key_present != 0 {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: crypt-lock did not zeroize key",
+                ));
+            }
+            let raw_leak =
+                self.crypt_scan_marker(HOME_START_LBA, HOME_SLICE_SECTORS, USER_MARKER)?;
+            if raw_leak {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: plaintext user artifact leaked on raw persist0",
+                ));
+            }
+            Self::crypt_unlock_volume(PASSPHRASE)?;
+            let _ = Self::crypt_enable_slices()?;
+
+            // 6. vpn-up: start sys-vpn and configure the real WireGuard UDP peer endpoint.
+            let vpn = VpnVmSession::start(grant_vpn)?;
+            vpn_id = vpn.dom_id;
+            let _ = hc4(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_AUDIT_LOG,
+                vpn_id as u64,
+                u64::from(hv_abi::VPN_AUDIT_UP),
+                0,
+            );
+            vpn_slot = Some(vpn);
+            net.configure_vpn_peer(vpn::VpnPeerEndpoint {
+                local_mac: sys_net.mac,
+                peer_mac: lease.gateway_mac,
+                local_ip: lease.ip,
+                peer_ip,
+                local_port: vpn::WG_DEFAULT_PORT,
+                peer_port: wg_port,
+                key: vpn::TUNNEL_KEY,
+            });
+
+            // 7. Boot 2 (debian-13 restart with vpn-up): re-verifies persisted /home + dpkg +
+            //    apt cache + glibc and round-trips real ChaCha20-Poly1305 UDP peer datagrams.
+            id2 =
+                self.spawn_debian_crypt_net_appvm(b"deb-wg-up", LINUX_CMDLINE_WG_DEBIAN_UP_CHECK)?;
+            net.bind(0, id2 as i64)?;
+            net.set_zone(0, firewall::ZONE_WORK);
+            for _ in 0..MAX_SLICES {
+                if Self::is_dying(id2 as i64)? {
+                    break;
+                }
+                let r = hc(Hc::DomUnpause, id2, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                net.pump_sysnet(&sys_net, vpn_slot.as_ref(), Some(&firewall))?;
+            }
+            net.unbind(0);
+            let d2 = hc(Hc::DomDestroy, id2, 0);
+            id2 = 0;
+            if d2 < 0 {
+                return Err(errmsg(d2));
+            }
+
+            let (tx_encap, rx_decap, kill_switched_all, dropped_auth, dropped_replay, _) =
+                net.vpn_stats();
+            if tx_encap == 0 || rx_decap == 0 {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: UDP peer tunnel did not complete round-trip",
+                ));
+            }
+            if dropped_auth != 0 || dropped_replay != 0 {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: unexpected WireGuard auth or replay failure",
+                ));
+            }
+
+            Ok((
+                peer_ip,
+                wg_port,
+                tx_encap,
+                rx_decap,
+                kill_switched_all,
+                leak_tx,
+                vpn_deny_n,
+            ))
+        })();
+
+        // Unconditional clean teardown.
+        if id1 != 0 {
+            let _ = hc(Hc::DomDestroy, id1, 0);
+        }
+        if id2 != 0 {
+            let _ = hc(Hc::DomDestroy, id2, 0);
+        }
+        let stop_vpn = if let Some(v) = vpn_slot.take() {
+            let vid = v.dom_id;
+            let r = v.stop();
+            let _ = hc4(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_AUDIT_LOG,
+                vid as u64,
+                u64::from(hv_abi::VPN_AUDIT_DOWN),
+                0,
+            );
+            r
+        } else {
+            Ok(())
+        };
+        let stop_fw = firewall.stop();
+        let stop_net = sys_net.stop();
+        fw_policy().reset();
+        let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+
+        let (peer_ip, wg_port, tx_encap, rx_decap, kill_switched, leak_tx, vpn_deny_n) = res?;
+        stop_vpn?;
+        stop_fw?;
+        stop_net?;
+
+        let st_final = Self::crypt_query_status()?;
+        if st_final.locked == 0 || st_final.key_present != 0 {
+            return Err(CmdError::Msg(
+                "vm-wg-debian-test: final crypt-lock did not zeroize key",
+            ));
+        }
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(
+                "vm-wg-debian-test: frames leaked (mem: free= before != after)",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_WG_DEBIAN_OK sys_vpn=d{vpn_id} sys_firewall=d{fw_id} sys_net=d{sn_id} peer={}.{}.{}.{}:{wg_port} wg_tx={tx_encap} wg_rx={rx_decap} kill_switched={kill_switched} leak_tx={leak_tx} audit_deny={vpn_deny_n} persist=ok crypt=lock_unlock_ok free={free_before}->{free_after}",
+            peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3],
+        );
+        Ok(())
+    }
+
     /// `vm-fbdoom-soak-test` (card 36.1): boots [DISP] running real fbDOOM (freedoom1.wad)
     /// with SND_ATTACH + DISK_ATTACH_GUI_RO, injects sustained movement/fire inputs for 25s
     /// while pumping SND_PUMP into host AC97, verifies fbDOOM stays alive (HVOS_FBDOOM_SOAK_OK)
@@ -24118,10 +24617,14 @@ impl TabSession {
 
     fn pump_net(&mut self) -> Result<(), CmdError> {
         if let Some(sn) = self.sys_net.as_ref() {
-            // Card 45.0: live desktop egress goes AppVM -> sys-firewall -> sys-net -> SLIRP.
-            return self
-                .net
-                .pump_sysnet(sn, self.vpn.as_ref(), self.firewall.as_ref());
+            // Card 45.0 / 45.3: live desktop egress goes AppVM -> sys-vpn -> sys-firewall ->
+            // sys-net -> SLIRP. Prefer session VPN, falling back to interactive SHELL_VPN.
+            // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+            let vpn_ref = self
+                .vpn
+                .as_ref()
+                .or_else(|| unsafe { (*(&raw const SHELL_VPN)).as_ref() });
+            return self.net.pump_sysnet(sn, vpn_ref, self.firewall.as_ref());
         }
         self.net.pump()
     }
@@ -24542,6 +25045,7 @@ impl HidBridge {
                 if let Some(v) = slot.take() {
                     let id = v.dom_id;
                     let _ = v.stop();
+                    sess.net.clear_vpn_peer();
                     let _ = hc4(
                         Hc::DomSetCaps,
                         hv_abi::CAPS_AUDIT_LOG,
@@ -24555,6 +25059,35 @@ impl HidBridge {
                     if let Ok(v) = super::sys_vpn::VpnVmSession::start(gref) {
                         let id = v.dom_id;
                         *slot = Some(v);
+                        if let (Some(sn), Some(lease)) = (sess.sys_net.as_ref(), sess.live_lease)
+                            && let Some(wg_port) = lease.wg_peer_port
+                        {
+                            let _ = fw_policy().add(
+                                firewall::FwSrc::Zone(firewall::ZONE_WORK),
+                                true,
+                                firewall::PROTO_UDP,
+                                lease.gateway,
+                                32,
+                                wg_port,
+                            );
+                            let _ = fw_policy().add(
+                                firewall::FwSrc::Zone(firewall::ZONE_GUI),
+                                true,
+                                firewall::PROTO_UDP,
+                                lease.gateway,
+                                32,
+                                wg_port,
+                            );
+                            sess.net.configure_vpn_peer(vpn::VpnPeerEndpoint {
+                                local_mac: sn.mac,
+                                peer_mac: lease.gateway_mac,
+                                local_ip: lease.ip,
+                                peer_ip: lease.gateway,
+                                local_port: vpn::WG_DEFAULT_PORT,
+                                peer_port: wg_port,
+                                key: vpn::TUNNEL_KEY,
+                            });
+                        }
                         let _ = hc4(
                             Hc::DomSetCaps,
                             hv_abi::CAPS_AUDIT_LOG,
@@ -25807,6 +26340,7 @@ impl Backend for Dom0Backend {
             "vm-audio-test" => self.vm_audio_test(out),
             "vm-audio-tabs-test" => self.vm_audio_tabs_test(out),
             "vm-topbar-test" => self.vm_topbar_test(out),
+            "vm-wg-debian-test" => self.vm_wg_debian_test(out),
             "snapshot-abi-test" => self.snapshot_abi_test(out),
             "pkg-abi-test" => self.pkg_abi_test(out),
             "template-abi-test" => self.template_abi_test(out),

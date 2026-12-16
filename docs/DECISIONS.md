@@ -722,3 +722,26 @@
 - 45.2: `TabSession::debian_tab_open` (`Ctrl+Shift+B` / `[+ DEB]`) boots `debian-13` with
   `hvos_cow=volatile hvos_cow_phase=boot hvos_tpl=debian` + `DISK_ATTACH_GUI_RO` (128 MiB, 1 vCPU),
   avoiding `persist0` CoW slice contention when spawned interactively alongside existing tabs.
+
+- 45.3: Real host WireGuard UDP peer discovery over QEMU SLIRP without host-port collisions:
+  QEMU SLIRP's `guestfwd` is TCP-only, while SLIRP routes UDP packets addressed to `vhost_addr`
+  (`203.0.113.2` under `HVOS_SLIRP_EXT=1` / `net=203.0.113.0/24`) directly to host `127.0.0.1`.
+  To avoid fixed-port collisions across parallel `-P 3` runs, `UdpTunnelTerminator` binds
+  `127.0.0.1:0` and `xtask` passes `,bootfile=wg:<port>` to `-netdev user,...`; `DhcpClient`
+  parses BOOTP `bp_file[108..236]` into `DhcpLease.wg_peer_port`, requiring zero ABI changes.
+- 45.3: Single source of truth for ChaCha20-Poly1305 WireGuard UDP peer framing: `xtask/src/qemu.rs`
+  includes `crates/virtio-modern/src/vpn.rs` by `#[path]` (zero `Cargo.toml` changes), so `dom0-rt`,
+  `virtio-modern` unit tests, and the host `UdpTunnelTerminator` share the exact same RFC 8439 AEAD,
+  64-packet `ReplayWindow`, outer Ethernet+IPv4+UDP checksum framing, and inner UDP reply builder.
+- 45.3: `NetFabric::pump_sysnet` enforces strict fail-closed kill-switch semantics when `vpn` is
+  `None` *or* `!vpn_state.is_active()` (unconfigured peer), recording `VPN_AUDIT_DENY` (`vpn-deny`)
+  before any frame can reach `sys-firewall`/`sys-net` (`vpn_net_tx == 0` verified by gate). On the
+  RX path while a WireGuard peer tunnel is active, only L2 ARP and authenticated/replay-checked
+  WireGuard UDP replies from the configured peer are admitted (`NetSwitch::uplink_ingress` DNATs
+  the decapsulated inner reply frame back to the AppVM).
+- 45.3: `debian-13` persistent `apt`/`dpkg` + UDP probe workflow: `xtask/src/debian_trixie.rs`
+  compiles a tiny dynamically-linked `glibc` UDP probe (`/usr/local/bin/hvos-wg-probe`) alongside
+  `hvos-glibc-probe` and adds `hvos_wg_phase=down_write|up_check` to `DEBIAN_INIT`. The guest
+  persists `/home/debian-wg-user.txt`, `/var/cache/apt/archives` (bind-mounted from
+  `/home/.hvos-apt/archives`), and `/var/lib/dpkg/status` across an AppVM restart separated by
+  `crypt-lock` (zeroize + raw ciphertext scan) -> `crypt-unlock` on ChaCha20-Poly1305 `persist0`.

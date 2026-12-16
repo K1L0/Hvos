@@ -1224,3 +1224,35 @@ debug-exit port `0xF4` (`0x20`).
   running `vm-topbar-test` + `sec-audit` + `hv-trace dump`, verifying `HVOS_TOPBAR_STATE_OK`,
   `HVOS_DEBIAN_GLIBC_OK`, `HVOS_TOPBAR_CTRL_OK`, all 5 `sec-audit` rows (`vpn-up`/`vpn-down`/
   `usb-deny`/`usb-attach`/`usb-detach`), `mem: free=` before == after, and zero `TRACE_FAULT`.
+
+## Batch 45 (card 45.3): Real WireGuard UDP Peer Egress & `debian-13` Persistent `apt` Workflow
+
+- **WireGuard UDP peer wire framing (`crates/virtio-modern/src/vpn.rs`)**: zero ABI hypercall
+  struct changes. Outbound VPN-routed AppVM Ethernet frames are sealed into RFC 8439
+  ChaCha20-Poly1305 WireGuard data packets (`WG_TYPE_DATA = 4`: `type: u32le || counter: u64le
+  || ciphertext || tag[16]`), relayed across the unprivileged `sys-vpn` `hvchan` page, wrapped
+  into outer Ethernet + IPv4 + UDP frames (`local_port = 51820` -> `peer_ip:peer_port`, RFC 1071
+  IPv4 + RFC 768 UDP checksums), policy-checked/relayed through `sys-firewall`, and transmitted
+  over `sys-net` -> QEMU SLIRP to the host `UdpTunnelTerminator`.
+- **Anti-replay & fail-closed kill-switch (`VpnTunnelState`, `ReplayWindow`)**: 64-packet
+  sliding-window replay filter (`would_accept` before AEAD open, `accept` only after Poly1305
+  verification). When `vpn-down` is active or no peer endpoint is configured (`peer_port == 0`
+  or `None`), `NetFabric::pump_sysnet` drops VPN-routed egress immediately before `sys-firewall`
+  / `sys-net` (`leak_tx == 0`) and records `VPN_AUDIT_DENY` (`0x4302`, `vpn-deny`) in `sec-audit`.
+  While the peer tunnel is active, inbound uplink IPv4 is accepted only when decapsulated from an
+  authenticated WireGuard UDP reply from the configured peer (raw L2 ARP still passes).
+- **SLIRP UDP peer discovery (`bootfile=wg:<port>`)**: under `HVOS_SLIRP_EXT=1`, `xtask`
+  advertises the ephemeral host `UdpTunnelTerminator` loopback port in SLIRP's BOOTP `bp_file`
+  field (`bootfile=wg:<port>`); `dom0-rt`'s `DhcpClient` parses `wg:<port>` into
+  `DhcpLease.wg_peer_port`, so `sys-net` reaches the host peer at `203.0.113.2:<port>` ->
+  `127.0.0.1:<port>` with zero port collisions across parallel test runs.
+- **`debian-13` persistent `apt`/`dpkg` + UDP probe**: `xtask/src/debian_trixie.rs` stages
+  dynamically-linked glibc `/usr/local/bin/hvos-wg-probe` and `DEBIAN_INIT` phases
+  `hvos_wg_phase=down_write` / `up_check` mounting encrypted `persist0` slices (`/home` +
+  bind-mounted `/var/cache/apt/archives` + `/var/lib/dpkg/status`).
+- **`dom0> vm-wg-debian-test` & `scripts/gate-45.3.sh`**: single KVM q35 `-smp 4 -m 1536M`
+  session (`HVOS_GUI_TEMPLATE=debian HVOS_SLIRP_EXT=1`) proving `vpn-down` fail-closed
+  (`HVOS_WG_KILLSWITCH_GUEST_OK leaked=0`, `leak_tx=0`, `vpn-deny`), `crypt-lock` -> raw
+  ciphertext check -> `crypt-unlock` -> restart persistence (`HVOS_DEBIAN_PERSIST_OK`), `vpn-up`
+  real UDP peer round-trip (`HVOS_WG_PEER_OK`), `HVOS_WG_DEBIAN_OK`, `mem: free=` before == after,
+  and zero `TRACE_FAULT` (`kind=7`).

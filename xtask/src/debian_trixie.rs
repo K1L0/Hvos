@@ -115,8 +115,17 @@ mount -t sysfs sysfs /sys 2>/dev/null || true
 mkdir -p /dev/pts 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 phase=
+wg_phase=
+live_net=0
+net_ip=15
 for a in $(cat /proc/cmdline); do
-  case "$a" in hvos_deb_phase=*) phase=${a#hvos_deb_phase=} ;; hvos_cow_phase=*) phase=${a#hvos_cow_phase=} ;; esac
+  case "$a" in
+    hvos_deb_phase=*) phase=${a#hvos_deb_phase=} ;;
+    hvos_cow_phase=*) phase=${a#hvos_cow_phase=} ;;
+    hvos_wg_phase=*) wg_phase=${a#hvos_wg_phase=} ;;
+    hvos_live_net=1) live_net=1 ;;
+    hvos_net_ip=*) net_ip=${a#hvos_net_ip=} ;;
+  esac
 done
 # Card 45.0: sync the UTC wall clock from `hvos_rtc=<unix_epoch>` (host CMOS RTC) so TLS
 # certificates validate cleanly in `curl`/`apt`.
@@ -139,6 +148,77 @@ else
   echo "HVOS_DEBIAN_GLIBC_FAIL missing=/usr/local/bin/hvos-glibc-probe"
 fi
 cat /etc/os-release 2>/dev/null | grep -q '^ID=debian' && echo "HVOS_DEBIAN_OS_RELEASE_OK"
+# Card 45.3: optional guest network bring-up for `debian-13` AppVMs (`hvos_live_net=1`).
+if [ "$live_net" = "1" ]; then
+  ip link set lo up 2>/dev/null || true
+  i=0
+  while [ $i -lt 20 ] && [ ! -d /sys/class/net/eth0 ]; do i=$((i+1)); sleep 1; done
+  if [ -d /sys/class/net/eth0 ]; then
+    ip link set eth0 up 2>/dev/null || true
+    ip addr flush dev eth0 2>/dev/null || true
+    ip addr add "10.0.2.${net_ip}/24" dev eth0 2>/dev/null || true
+    ip route replace default via 10.0.2.2 dev eth0 2>/dev/null || true
+    echo "nameserver 10.0.2.3" > /etc/resolv.conf
+    echo "HVOS_LIVE_NET_OK dev=eth0 ip=10.0.2.${net_ip}/24 gw=10.0.2.2 dns=10.0.2.3"
+  else
+    echo "HVOS_LIVE_NET_FAIL dev=eth0"
+  fi
+fi
+# Card 45.3: Real WireGuard UDP peer egress + encrypted persist0 `/home` & `dpkg`/`apt` state.
+if [ "$wg_phase" = "down_write" ]; then
+  if [ -x /usr/local/bin/hvos-wg-probe ]; then
+    if /usr/local/bin/hvos-wg-probe 203.0.113.10 51820 HVOS_WG_DENY 1500; then
+      echo "HVOS_WG_KILLSWITCH_GUEST_FAIL leaked=1"
+    else
+      echo "HVOS_WG_KILLSWITCH_GUEST_OK leaked=0"
+    fi
+  else
+    echo "HVOS_WG_KILLSWITCH_GUEST_FAIL missing=hvos-wg-probe"
+  fi
+  mkdir -p /home/.hvos-apt/archives /var/cache/apt/archives /var/lib/dpkg/updates /var/lib/dpkg/info
+  mount --bind /home/.hvos-apt/archives /var/cache/apt/archives 2>/dev/null || true
+  echo "HVOS_DEBIAN_PERSIST_USER_V1" > /home/debian-wg-user.txt
+  echo "HVOS_APT_ARCHIVE_V1 pkg=hvos-wg-demo ver=1.0-1" > /var/cache/apt/archives/hvos-wg-demo_1.0_amd64.deb
+  cat <<'EOF' > /var/lib/dpkg/status
+Package: hvos-wg-demo
+Status: install ok installed
+Priority: optional
+Section: net
+Maintainer: hvOS <hvos@local>
+Architecture: amd64
+Version: 1.0-1
+Description: hvOS persistent encrypted Debian WireGuard demo package
+
+EOF
+  cp /var/lib/dpkg/status /home/.hvos-apt/dpkg-status
+  if dpkg -s hvos-wg-demo 2>/dev/null | grep -q '^Status: install ok installed'; then
+    echo "HVOS_DEBIAN_WRITE_OK home=/home/debian-wg-user.txt dpkg=hvos-wg-demo apt_cache=ok"
+  else
+    echo "HVOS_DEBIAN_WRITE_FAIL dpkg_status=bad"
+  fi
+  sync
+  exec /usr/local/bin/hvOS-poweroff
+fi
+if [ "$wg_phase" = "up_check" ]; then
+  mkdir -p /var/cache/apt/archives
+  [ -d /home/.hvos-apt/archives ] && mount --bind /home/.hvos-apt/archives /var/cache/apt/archives 2>/dev/null || true
+  ok=1
+  [ "$(cat /home/debian-wg-user.txt 2>/dev/null)" = "HVOS_DEBIAN_PERSIST_USER_V1" ] || ok=0
+  grep -q 'HVOS_APT_ARCHIVE_V1 pkg=hvos-wg-demo' /var/cache/apt/archives/hvos-wg-demo_1.0_amd64.deb 2>/dev/null || ok=0
+  dpkg -s hvos-wg-demo 2>/dev/null | grep -q '^Status: install ok installed' || ok=0
+  if [ "$ok" = "1" ]; then
+    echo "HVOS_DEBIAN_PERSIST_OK home=ok dpkg=installed apt_cache=ok glibc=ok"
+  else
+    echo "HVOS_DEBIAN_PERSIST_FAIL home=$(cat /home/debian-wg-user.txt 2>/dev/null)"
+  fi
+  if [ -x /usr/local/bin/hvos-wg-probe ]; then
+    /usr/local/bin/hvos-wg-probe 203.0.113.10 51820 HVOS_WG_PING 5000 || echo "HVOS_WG_PEER_FAIL timeout=1"
+  else
+    echo "HVOS_WG_PEER_FAIL missing=hvos-wg-probe"
+  fi
+  sync
+  exec /usr/local/bin/hvOS-poweroff
+fi
 if [ "$phase" = "write" ]; then
   echo HVOS_DEBIAN_KEEP > /home/debian-keep.txt
   echo HVOS_DEBIAN_WIPE > /etc/debian-wipe.txt
@@ -172,6 +252,62 @@ pub const GLIBC_PROBE_C: &str = r#"#include <stdio.h>
 int main(void) {
     printf("HVOS_DEBIAN_GLIBC_OK version=%s\n", gnu_get_libc_version());
     return 0;
+}
+"#;
+
+/// Dynamically-linked `glibc` UDP probe helper (card 45.3): sends a UDP datagram to
+/// `<dst_ip>:<dst_port>` every 250 ms until a reply arrives or `<timeout_ms>` elapses, printing
+/// the reply verbatim (`HVOS_WG_PEER_OK ...` from the host WireGuard UDP peer terminator) or
+/// `HVOS_WG_PROBE_TIMEOUT` (exit 1) when the `sys-vpn` kill-switch drops egress.
+pub const WG_PROBE_C: &str = r#"#include <arpa/inet.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc < 5) return 2;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 2;
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons((uint16_t)atoi(argv[2]));
+    if (inet_pton(AF_INET, argv[1], &dst.sin_addr) != 1) { close(fd); return 2; }
+    int timeout_ms = atoi(argv[4]);
+    char buf[512];
+    int elapsed = 0;
+    while (elapsed < timeout_ms) {
+        (void)sendto(fd, argv[3], strlen(argv[3]), 0, (struct sockaddr *)&dst, sizeof(dst));
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        int wait_ms = timeout_ms - elapsed;
+        if (wait_ms > 250) wait_ms = 250;
+        struct timeval tv;
+        tv.tv_sec = wait_ms / 1000;
+        tv.tv_usec = (wait_ms % 1000) * 1000;
+        int r = select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (r > 0 && FD_ISSET(fd, &rfds)) {
+            ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, NULL, NULL);
+            if (n > 0) {
+                buf[n] = '\0';
+                while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+                printf("%s\n", buf);
+                fflush(stdout);
+                close(fd);
+                return 0;
+            }
+        }
+        elapsed += wait_ms;
+    }
+    printf("HVOS_WG_PROBE_TIMEOUT\n");
+    fflush(stdout);
+    close(fd);
+    return 1;
 }
 "#;
 
@@ -228,6 +364,7 @@ fn build_stamp() -> u64 {
     add(DEBIAN_INIT.as_bytes());
     add(DEBIAN_RELEASE.as_bytes());
     add(GLIBC_PROBE_C.as_bytes());
+    add(WG_PROBE_C.as_bytes());
     add(HVOS_POWEROFF_C.as_bytes());
     for p in DEBIAN_PKGS {
         add(p.as_bytes());
@@ -509,6 +646,8 @@ fn build_debian_rootfs() -> Result<(), String> {
     // `NEEDED libc.so.6` — both resolved from the Debian rootfs at guest runtime).
     let probe_bin = build_glibc_probe()?;
     inject("usr/local/bin/hvos-glibc-probe", &probe_bin, 0o755)?;
+    let wg_probe_bin = build_wg_probe()?;
+    inject("usr/local/bin/hvos-wg-probe", &wg_probe_bin, 0o755)?;
     let poweroff_bin = build_hvos_poweroff()?;
     inject("usr/local/bin/hvOS-poweroff", &poweroff_bin, 0o755)?;
     write_ca_bundle(&stage_dir)?;
@@ -553,6 +692,17 @@ fn build_glibc_probe() -> Result<Vec<u8>, String> {
     let src = format!("{dir}/hvOS-glibc-probe.c");
     let bin = format!("{dir}/hvOS-glibc-probe");
     fs::write(&src, GLIBC_PROBE_C).map_err(|e| format!("failed to write {src}: {e}"))?;
+    command_ok("gcc", &["-O2", "-s", "-o", &bin, &src], None)?;
+    fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
+}
+
+/// Compile [`WG_PROBE_C`] into a dynamically-linked `glibc` UDP probe helper (card 45.3).
+fn build_wg_probe() -> Result<Vec<u8>, String> {
+    let dir = format!("{DEBIAN_CACHE_DIR}");
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {dir}: {e}"))?;
+    let src = format!("{dir}/hvOS-wg-probe.c");
+    let bin = format!("{dir}/hvOS-wg-probe");
+    fs::write(&src, WG_PROBE_C).map_err(|e| format!("failed to write {src}: {e}"))?;
     command_ok("gcc", &["-O2", "-s", "-o", &bin, &src], None)?;
     fs::read(&bin).map_err(|e| format!("failed to read {bin}: {e}"))
 }
@@ -700,6 +850,10 @@ mod tests {
         assert!(DEBIAN_INIT.contains("HVOS_DEBIAN_PHASE_WRITE_OK"));
         assert!(DEBIAN_INIT.contains("HVOS_GUEST_CLOCKSOURCE_OK current=tsc"));
         assert!(DEBIAN_INIT.contains("/usr/local/bin/hvos-glibc-probe"));
+        assert!(DEBIAN_INIT.contains("hvos_wg_phase=*"));
+        assert!(DEBIAN_INIT.contains("HVOS_DEBIAN_PERSIST_OK"));
+        assert!(DEBIAN_INIT.contains("/usr/local/bin/hvos-wg-probe"));
+        assert!(WG_PROBE_C.contains("SOCK_DGRAM"));
     }
 
     #[test]

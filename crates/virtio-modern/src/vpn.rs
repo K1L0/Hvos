@@ -346,6 +346,479 @@ pub fn tunnel_decap(key: &Key, framed: &[u8], inner_out: &mut [u8]) -> Option<us
     Some(ct.len() - TUNNEL_TAG_LEN)
 }
 
+// ---------------------------------------------------------------------------
+// WireGuard UDP peer datagram framing, replay protection & kill-switch (card 45.3)
+// ---------------------------------------------------------------------------
+
+/// Default WireGuard UDP port (`51820`).
+pub const WG_DEFAULT_PORT: u16 = 51820;
+/// Ethernet header length (bytes).
+pub const WG_ETH_HLEN: usize = 14;
+/// IPv4 header length without options (bytes).
+pub const WG_IP_HLEN: usize = 20;
+/// UDP header length (bytes).
+pub const WG_UDP_HLEN: usize = 8;
+/// Outer Ethernet + IPv4 + UDP header overhead (42 bytes).
+pub const WG_OUTER_HLEN: usize = WG_ETH_HLEN + WG_IP_HLEN + WG_UDP_HLEN;
+/// Maximum inner frame size that still fits inside a standard 1514-byte outer Ethernet frame
+/// once wrapped in IPv4 + UDP + WireGuard header + Poly1305 tag (`1514 - 42 - 28 = 1444`).
+pub const WG_MAX_INNER_FOR_UDP: usize = 1444;
+
+/// Configured WireGuard UDP peer endpoint for real `sys-net` / SLIRP egress (card 45.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VpnPeerEndpoint {
+    pub local_mac: [u8; 6],
+    pub peer_mac: [u8; 6],
+    pub local_ip: [u8; 4],
+    pub peer_ip: [u8; 4],
+    pub local_port: u16,
+    pub peer_port: u16,
+    pub key: Key,
+}
+
+/// Reason a tunnel encap/decap operation dropped a packet (fail-closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VpnDropReason {
+    /// Tunnel is down (`vpn-down`) or no peer endpoint is configured.
+    KillSwitch,
+    /// Frame exceeds the UDP tunnel MTU or output buffer capacity.
+    Oversized,
+    /// Inbound Ethernet frame is not a UDP datagram from the configured peer endpoint.
+    NotTunnelPacket,
+    /// WireGuard header or ChaCha20-Poly1305 AEAD tag verification failed.
+    AuthFailed,
+    /// Packet counter is a duplicate or falls behind the 64-packet anti-replay window.
+    Replay,
+}
+
+/// 64-packet sliding-window anti-replay filter (RFC 6479 / WireGuard convention).
+///
+/// Callers MUST check [`ReplayWindow::would_accept`] before authenticating and call
+/// [`ReplayWindow::accept`] *only* after Poly1305 verification succeeds so forged packets cannot
+/// advance the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayWindow {
+    seen_any: bool,
+    highest: u64,
+    bitmap: u64,
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReplayWindow {
+    pub const fn new() -> Self {
+        Self {
+            seen_any: false,
+            highest: 0,
+            bitmap: 0,
+        }
+    }
+
+    pub const fn reset(&mut self) {
+        self.seen_any = false;
+        self.highest = 0;
+        self.bitmap = 0;
+    }
+
+    /// Returns `true` if `counter` has not yet been seen and lies within the active window.
+    pub const fn would_accept(&self, counter: u64) -> bool {
+        if !self.seen_any {
+            return true;
+        }
+        if counter > self.highest {
+            return true;
+        }
+        let diff = self.highest - counter;
+        if diff >= 64 {
+            return false;
+        }
+        (self.bitmap & (1u64 << diff)) == 0
+    }
+
+    /// Commits an authenticated `counter` into the sliding window.
+    pub fn accept(&mut self, counter: u64) {
+        if !self.seen_any {
+            self.seen_any = true;
+            self.highest = counter;
+            self.bitmap = 1;
+            return;
+        }
+        if counter > self.highest {
+            let diff = counter - self.highest;
+            if diff >= 64 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << diff) | 1;
+            }
+            self.highest = counter;
+        } else {
+            let diff = self.highest - counter;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
+            }
+        }
+    }
+}
+
+/// Pure, heap-free WireGuard UDP peer tunnel state machine (card 45.3).
+///
+/// Defaults to down/unconfigured (`up == false`, `peer == None`), so every outbound frame fails
+/// closed (`VpnDropReason::KillSwitch`) until [`VpnTunnelState::bring_up`] installs a peer.
+#[derive(Clone, Copy, Debug)]
+pub struct VpnTunnelState {
+    pub up: bool,
+    pub peer: Option<VpnPeerEndpoint>,
+    pub tx_counter: u64,
+    pub rx_replay: ReplayWindow,
+    pub tx_encap: u64,
+    pub rx_decap: u64,
+    pub dropped_killswitch: u64,
+    pub dropped_auth: u64,
+    pub dropped_replay: u64,
+}
+
+impl Default for VpnTunnelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VpnTunnelState {
+    pub const fn new() -> Self {
+        Self {
+            up: false,
+            peer: None,
+            tx_counter: 1,
+            rx_replay: ReplayWindow::new(),
+            tx_encap: 0,
+            rx_decap: 0,
+            dropped_killswitch: 0,
+            dropped_auth: 0,
+            dropped_replay: 0,
+        }
+    }
+
+    /// True only when `vpn-up` is active *and* a valid peer endpoint (`peer_port != 0`) is set.
+    pub const fn is_active(&self) -> bool {
+        match self.peer {
+            Some(p) => self.up && p.peer_port != 0 && p.local_port != 0,
+            None => false,
+        }
+    }
+
+    /// Bring the tunnel up against `peer`. Resets the inbound replay window for the new session.
+    pub fn bring_up(&mut self, peer: VpnPeerEndpoint) {
+        self.peer = Some(peer);
+        self.up = true;
+        self.rx_replay.reset();
+    }
+
+    /// Tear the tunnel down and clear peer key material (fail-closed kill-switch engaged).
+    pub fn bring_down(&mut self) {
+        self.up = false;
+        self.peer = None;
+        self.rx_replay.reset();
+    }
+
+    /// Encapsulates `inner_frame` into a WireGuard `WG_TYPE_DATA` ChaCha20-Poly1305 packet
+    /// (`wg_out`). Fails closed with [`VpnDropReason::KillSwitch`] when the tunnel is down or
+    /// unconfigured.
+    pub fn encap_wg_payload(
+        &mut self,
+        inner_frame: &[u8],
+        wg_out: &mut [u8],
+    ) -> Result<usize, VpnDropReason> {
+        let Some(peer) = self.peer.filter(|_| self.is_active()) else {
+            self.dropped_killswitch += 1;
+            return Err(VpnDropReason::KillSwitch);
+        };
+        if inner_frame.len() > WG_MAX_INNER_FOR_UDP {
+            return Err(VpnDropReason::Oversized);
+        }
+        let need = TUNNEL_HEADER_LEN + inner_frame.len() + TUNNEL_TAG_LEN;
+        if wg_out.len() < need {
+            return Err(VpnDropReason::Oversized);
+        }
+        let ctr = self.tx_counter;
+        self.tx_counter = self.tx_counter.wrapping_add(1);
+        let n = tunnel_encap(&peer.key, ctr, inner_frame, &mut wg_out[..need]);
+        self.tx_encap += 1;
+        Ok(n)
+    }
+
+    /// Encapsulates `inner_frame` and wraps the ChaCha20-Poly1305 payload in an outer
+    /// Ethernet + IPv4 + UDP frame addressed to the configured peer endpoint.
+    pub fn encap_udp_frame(
+        &mut self,
+        inner_frame: &[u8],
+        outer_eth_out: &mut [u8],
+    ) -> Result<usize, VpnDropReason> {
+        let Some(peer) = self.peer.filter(|_| self.is_active()) else {
+            self.dropped_killswitch += 1;
+            return Err(VpnDropReason::KillSwitch);
+        };
+        let mut wg_buf = [0u8; TUNNEL_MAX];
+        let wg_len = self.encap_wg_payload(inner_frame, &mut wg_buf)?;
+        wrap_wg_udp_frame(&peer, &wg_buf[..wg_len], outer_eth_out).ok_or(VpnDropReason::Oversized)
+    }
+
+    /// Verifies anti-replay and ChaCha20-Poly1305 AEAD on a raw WireGuard payload `wg_pkt`,
+    /// writing the recovered inner Ethernet frame to `inner_out`.
+    pub fn decap_wg_payload(
+        &mut self,
+        wg_pkt: &[u8],
+        inner_out: &mut [u8],
+    ) -> Result<usize, VpnDropReason> {
+        let Some(peer) = self.peer.filter(|_| self.is_active()) else {
+            self.dropped_killswitch += 1;
+            return Err(VpnDropReason::KillSwitch);
+        };
+        if wg_pkt.len() < TUNNEL_HEADER_LEN + TUNNEL_TAG_LEN {
+            self.dropped_auth += 1;
+            return Err(VpnDropReason::AuthFailed);
+        }
+        if u32::from_le_bytes(wg_pkt[0..4].try_into().unwrap()) != WG_TYPE_DATA {
+            self.dropped_auth += 1;
+            return Err(VpnDropReason::AuthFailed);
+        }
+        let counter = u64::from_le_bytes(wg_pkt[4..12].try_into().unwrap());
+        if !self.rx_replay.would_accept(counter) {
+            self.dropped_replay += 1;
+            return Err(VpnDropReason::Replay);
+        }
+        let Some(inner_len) = tunnel_decap(&peer.key, wg_pkt, inner_out) else {
+            self.dropped_auth += 1;
+            return Err(VpnDropReason::AuthFailed);
+        };
+        self.rx_replay.accept(counter);
+        self.rx_decap += 1;
+        Ok(inner_len)
+    }
+
+    /// Parses an inbound outer Ethernet + IPv4 + UDP frame from the configured peer endpoint,
+    /// verifies anti-replay + Poly1305 AEAD, and writes the inner frame to `inner_out`.
+    pub fn decap_udp_frame(
+        &mut self,
+        outer_eth: &[u8],
+        inner_out: &mut [u8],
+    ) -> Result<usize, VpnDropReason> {
+        let Some(peer) = self.peer.filter(|_| self.is_active()) else {
+            return Err(VpnDropReason::KillSwitch);
+        };
+        let Some(wg_pkt) = unwrap_wg_udp_frame(&peer, outer_eth) else {
+            return Err(VpnDropReason::NotTunnelPacket);
+        };
+        self.decap_wg_payload(wg_pkt, inner_out)
+    }
+}
+
+/// One's-complement checksum (RFC 1071) over `data` with an initial accumulator `init`.
+fn ones_checksum(data: &[u8], mut sum: u32) -> u16 {
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        i += 2;
+    }
+    if i < data.len() {
+        sum += u32::from(data[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Computes the RFC 768 UDP checksum over IPv4 pseudo-header + UDP header + payload.
+fn udp_ipv4_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_segment: &[u8]) -> u16 {
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src_ip);
+    pseudo[4..8].copy_from_slice(&dst_ip);
+    pseudo[9] = 17; // IPPROTO_UDP
+    pseudo[10..12].copy_from_slice(&(udp_segment.len() as u16).to_be_bytes());
+    let mut sum = 0u32;
+    for c in pseudo.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+    let c = ones_checksum(udp_segment, sum);
+    if c == 0 { 0xFFFF } else { c }
+}
+
+/// Wraps a sealed WireGuard `wg_payload` in an outer Ethernet + IPv4 + UDP frame addressed from
+/// `peer.local_ip:peer.local_port` to `peer.peer_ip:peer.peer_port`.
+pub fn wrap_wg_udp_frame(
+    peer: &VpnPeerEndpoint,
+    wg_payload: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let udp_len = WG_UDP_HLEN + wg_payload.len();
+    let ip_len = WG_IP_HLEN + udp_len;
+    let total = WG_ETH_HLEN + ip_len;
+    if total > out.len() || ip_len > u16::MAX as usize {
+        return None;
+    }
+    // Ethernet header
+    out[0..6].copy_from_slice(&peer.peer_mac);
+    out[6..12].copy_from_slice(&peer.local_mac);
+    out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+    // IPv4 header
+    let ip = &mut out[WG_ETH_HLEN..WG_ETH_HLEN + WG_IP_HLEN];
+    ip.fill(0);
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[6] = 0x40; // DF
+    ip[8] = 64; // TTL
+    ip[9] = 17; // UDP
+    ip[12..16].copy_from_slice(&peer.local_ip);
+    ip[16..20].copy_from_slice(&peer.peer_ip);
+    let ip_csum = ones_checksum(ip, 0);
+    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    // UDP header + payload
+    let udp_start = WG_ETH_HLEN + WG_IP_HLEN;
+    let udp = &mut out[udp_start..total];
+    udp[0..2].copy_from_slice(&peer.local_port.to_be_bytes());
+    udp[2..4].copy_from_slice(&peer.peer_port.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp[6..8].fill(0);
+    udp[WG_UDP_HLEN..].copy_from_slice(wg_payload);
+    let u_csum = udp_ipv4_checksum(peer.local_ip, peer.peer_ip, udp);
+    udp[6..8].copy_from_slice(&u_csum.to_be_bytes());
+
+    Some(total)
+}
+
+/// If `outer_eth` is an IPv4/UDP datagram from `peer.peer_ip:peer.peer_port` addressed to
+/// `peer.local_port`, returns the UDP payload slice (the raw WireGuard packet).
+pub fn unwrap_wg_udp_frame<'a>(peer: &VpnPeerEndpoint, outer_eth: &'a [u8]) -> Option<&'a [u8]> {
+    if outer_eth.len() < WG_OUTER_HLEN {
+        return None;
+    }
+    if u16::from_be_bytes([outer_eth[12], outer_eth[13]]) != 0x0800 {
+        return None;
+    }
+    let ip = &outer_eth[WG_ETH_HLEN..];
+    if ip[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = usize::from(ip[0] & 0x0F) * 4;
+    let ip_total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    if ihl < WG_IP_HLEN || ip_total < ihl + WG_UDP_HLEN || ip_total > ip.len() {
+        return None;
+    }
+    if ip[9] != 17 {
+        return None;
+    }
+    let src_ip = [ip[12], ip[13], ip[14], ip[15]];
+    if src_ip != peer.peer_ip {
+        return None;
+    }
+    let udp = &ip[ihl..ip_total];
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    let ulen = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+    if sport != peer.peer_port || dport != peer.local_port || ulen < WG_UDP_HLEN || ulen > udp.len()
+    {
+        return None;
+    }
+    Some(&udp[WG_UDP_HLEN..ulen])
+}
+
+/// Builds a valid inner Ethernet + IPv4 + UDP reply frame in `out_eth` by swapping MACs, IPv4
+/// addresses, and UDP ports from `req_inner_eth` and writing `reply_payload` with fresh IPv4 and
+/// UDP checksums. Used by the host-side WireGuard UDP peer terminator (`UdpTunnelTerminator`).
+pub fn build_inner_udp_reply(
+    req_inner_eth: &[u8],
+    reply_payload: &[u8],
+    out_eth: &mut [u8],
+) -> Option<usize> {
+    if req_inner_eth.len() < WG_OUTER_HLEN {
+        return None;
+    }
+    if u16::from_be_bytes([req_inner_eth[12], req_inner_eth[13]]) != 0x0800 {
+        return None;
+    }
+    let rip = &req_inner_eth[WG_ETH_HLEN..];
+    if rip[0] >> 4 != 4 || rip[9] != 17 {
+        return None;
+    }
+    let rihl = usize::from(rip[0] & 0x0F) * 4;
+    if rihl < WG_IP_HLEN || rip.len() < rihl + WG_UDP_HLEN {
+        return None;
+    }
+    let rudp = &rip[rihl..];
+    let req_sport = u16::from_be_bytes([rudp[0], rudp[1]]);
+    let req_dport = u16::from_be_bytes([rudp[2], rudp[3]]);
+    let req_src_ip = [rip[12], rip[13], rip[14], rip[15]];
+    let req_dst_ip = [rip[16], rip[17], rip[18], rip[19]];
+
+    let udp_len = WG_UDP_HLEN + reply_payload.len();
+    let ip_len = WG_IP_HLEN + udp_len;
+    let total = WG_ETH_HLEN + ip_len;
+    if total > out_eth.len() || ip_len > u16::MAX as usize {
+        return None;
+    }
+    // Swap Ethernet dst <-> src.
+    out_eth[0..6].copy_from_slice(&req_inner_eth[6..12]);
+    out_eth[6..12].copy_from_slice(&req_inner_eth[0..6]);
+    out_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+    // IPv4 header with swapped src <-> dst.
+    let ip = &mut out_eth[WG_ETH_HLEN..WG_ETH_HLEN + WG_IP_HLEN];
+    ip.fill(0);
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&req_dst_ip);
+    ip[16..20].copy_from_slice(&req_src_ip);
+    let ip_csum = ones_checksum(ip, 0);
+    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    // UDP header with swapped sport <-> dport + reply payload.
+    let udp_start = WG_ETH_HLEN + WG_IP_HLEN;
+    let udp = &mut out_eth[udp_start..total];
+    udp[0..2].copy_from_slice(&req_dport.to_be_bytes());
+    udp[2..4].copy_from_slice(&req_sport.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp[6..8].fill(0);
+    udp[WG_UDP_HLEN..].copy_from_slice(reply_payload);
+    let u_csum = udp_ipv4_checksum(req_dst_ip, req_src_ip, udp);
+    udp[6..8].copy_from_slice(&u_csum.to_be_bytes());
+
+    Some(total)
+}
+
+/// Parses a BOOTP `bp_file` tag of the form `b"wg:<port>\0..."` into the host UDP peer port.
+pub fn parse_wg_bootfile_port(bp_file: &[u8]) -> Option<u16> {
+    if bp_file.len() < 4 || &bp_file[..3] != b"wg:" {
+        return None;
+    }
+    let mut port: u32 = 0;
+    let mut digits = 0usize;
+    for &b in &bp_file[3..] {
+        if b == 0 || b == b' ' || b == b'\n' || b == b'\r' {
+            break;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        port = port * 10 + u32::from(b - b'0');
+        if port > u32::from(u16::MAX) {
+            return None;
+        }
+        digits += 1;
+    }
+    if digits == 0 || port == 0 {
+        return None;
+    }
+    Some(port as u16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +966,217 @@ mod tests {
         let mut bad = framed;
         bad[0] = 0x09;
         assert!(tunnel_decap(&TUNNEL_KEY, &bad[..n], &mut dec).is_none());
+    }
+
+    fn test_peer() -> VpnPeerEndpoint {
+        VpnPeerEndpoint {
+            local_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x02],
+            peer_mac: [0x52, 0x55, 0xcb, 0x00, 0x71, 0x02],
+            local_ip: [203, 0, 113, 15],
+            peer_ip: [203, 0, 113, 2],
+            local_port: WG_DEFAULT_PORT,
+            peer_port: 51821,
+            key: TUNNEL_KEY,
+        }
+    }
+
+    fn sample_inner_udp_eth(payload: &[u8]) -> [u8; 128] {
+        let mut eth = [0u8; 128];
+        let ep = VpnPeerEndpoint {
+            local_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x02],
+            peer_mac: [0x52, 0x55, 0xcb, 0x00, 0x71, 0x02],
+            local_ip: [203, 0, 113, 15],
+            peer_ip: [203, 0, 113, 10],
+            local_port: 44000,
+            peer_port: WG_DEFAULT_PORT,
+            key: TUNNEL_KEY,
+        };
+        let _ = wrap_wg_udp_frame(&ep, payload, &mut eth).unwrap();
+        eth
+    }
+
+    #[test]
+    fn udp_peer_encap_decap_round_trip() {
+        let client_peer = test_peer();
+        let server_peer = VpnPeerEndpoint {
+            local_mac: client_peer.peer_mac,
+            peer_mac: client_peer.local_mac,
+            local_ip: client_peer.peer_ip,
+            peer_ip: client_peer.local_ip,
+            local_port: client_peer.peer_port,
+            peer_port: client_peer.local_port,
+            key: TUNNEL_KEY,
+        };
+
+        let mut client = VpnTunnelState::new();
+        let mut server = VpnTunnelState::new();
+        client.bring_up(client_peer);
+        server.bring_up(server_peer);
+
+        let payload = b"HVOS_WG_PING_PAYLOAD";
+        let inner_buf = sample_inner_udp_eth(payload);
+        let inner_len = WG_OUTER_HLEN + payload.len();
+        let inner = &inner_buf[..inner_len];
+
+        let mut outer = [0u8; 1514];
+        let outer_len = client.encap_udp_frame(inner, &mut outer).unwrap();
+        assert_eq!(
+            outer_len,
+            WG_OUTER_HLEN + TUNNEL_HEADER_LEN + inner_len + TUNNEL_TAG_LEN
+        );
+        // Verify outer IPv4 header checksum validates to 0.
+        assert_eq!(
+            ones_checksum(&outer[WG_ETH_HLEN..WG_ETH_HLEN + WG_IP_HLEN], 0),
+            0
+        );
+        // Ciphertext must not leak plaintext payload.
+        assert!(
+            !outer[..outer_len]
+                .windows(payload.len())
+                .any(|w| w == payload)
+        );
+
+        let mut recovered = [0u8; 1514];
+        let rec_len = server
+            .decap_udp_frame(&outer[..outer_len], &mut recovered)
+            .unwrap();
+        assert_eq!(rec_len, inner_len);
+        assert_eq!(&recovered[..rec_len], inner);
+        assert_eq!(client.tx_encap, 1);
+        assert_eq!(server.rx_decap, 1);
+    }
+
+    #[test]
+    fn udp_peer_rejects_replay_and_tamper() {
+        let client_peer = test_peer();
+        let server_peer = VpnPeerEndpoint {
+            local_mac: client_peer.peer_mac,
+            peer_mac: client_peer.local_mac,
+            local_ip: client_peer.peer_ip,
+            peer_ip: client_peer.local_ip,
+            local_port: client_peer.peer_port,
+            peer_port: client_peer.local_port,
+            key: TUNNEL_KEY,
+        };
+
+        let mut client = VpnTunnelState::new();
+        let mut server = VpnTunnelState::new();
+        client.bring_up(client_peer);
+        server.bring_up(server_peer);
+
+        let inner = &sample_inner_udp_eth(b"packet-1")[..WG_OUTER_HLEN + 8];
+        let mut outer1 = [0u8; 1514];
+        let len1 = client.encap_udp_frame(inner, &mut outer1).unwrap();
+        let mut out = [0u8; 1514];
+
+        // Tampered packet with huge counter must fail auth AND NOT advance replay window.
+        let mut forged = outer1;
+        forged[WG_OUTER_HLEN + 4..WG_OUTER_HLEN + 12].copy_from_slice(&9999u64.to_le_bytes());
+        assert_eq!(
+            server.decap_udp_frame(&forged[..len1], &mut out),
+            Err(VpnDropReason::AuthFailed)
+        );
+        assert_eq!(server.dropped_auth, 1);
+
+        // Tampered ciphertext byte must fail auth.
+        let mut flipped = outer1;
+        flipped[WG_OUTER_HLEN + TUNNEL_HEADER_LEN + 3] ^= 0x80;
+        assert_eq!(
+            server.decap_udp_frame(&flipped[..len1], &mut out),
+            Err(VpnDropReason::AuthFailed)
+        );
+        assert_eq!(server.dropped_auth, 2);
+
+        // Original counter=1 still accepted (forged counter did not poison replay window).
+        assert_eq!(
+            server.decap_udp_frame(&outer1[..len1], &mut out),
+            Ok(inner.len())
+        );
+        // Immediate replay of counter=1 must be rejected.
+        assert_eq!(
+            server.decap_udp_frame(&outer1[..len1], &mut out),
+            Err(VpnDropReason::Replay)
+        );
+        assert_eq!(server.dropped_replay, 1);
+
+        // Advance beyond the 64-packet window and verify stale counters are rejected.
+        client.tx_counter = 2;
+        let mut outer2 = [0u8; 1514];
+        let len2 = client.encap_udp_frame(inner, &mut outer2).unwrap();
+        client.tx_counter = 100;
+        let mut outer100 = [0u8; 1514];
+        let len100 = client.encap_udp_frame(inner, &mut outer100).unwrap();
+        assert_eq!(
+            server.decap_udp_frame(&outer100[..len100], &mut out),
+            Ok(inner.len())
+        );
+        assert_eq!(
+            server.decap_udp_frame(&outer2[..len2], &mut out),
+            Err(VpnDropReason::Replay)
+        );
+        assert_eq!(server.dropped_replay, 2);
+    }
+
+    #[test]
+    fn kill_switch_drops_when_down_or_unconfigured() {
+        let mut st = VpnTunnelState::new();
+        let inner = &sample_inner_udp_eth(b"secret")[..WG_OUTER_HLEN + 6];
+        let mut out = [0u8; 1514];
+
+        // Default state is down/unconfigured -> fail closed.
+        assert!(!st.is_active());
+        assert_eq!(
+            st.encap_udp_frame(inner, &mut out),
+            Err(VpnDropReason::KillSwitch)
+        );
+        assert_eq!(st.dropped_killswitch, 1);
+
+        // Unconfigured peer (port == 0) must also fail closed even after bring_up.
+        let mut bad_peer = test_peer();
+        bad_peer.peer_port = 0;
+        st.bring_up(bad_peer);
+        assert!(!st.is_active());
+        assert_eq!(
+            st.encap_udp_frame(inner, &mut out),
+            Err(VpnDropReason::KillSwitch)
+        );
+        assert_eq!(st.dropped_killswitch, 2);
+
+        // Valid peer -> succeeds, then bring_down -> fails closed again.
+        st.bring_up(test_peer());
+        assert!(st.is_active());
+        assert!(st.encap_udp_frame(inner, &mut out).is_ok());
+        st.bring_down();
+        assert!(!st.is_active());
+        assert_eq!(
+            st.encap_udp_frame(inner, &mut out),
+            Err(VpnDropReason::KillSwitch)
+        );
+        assert_eq!(st.dropped_killswitch, 3);
+    }
+
+    #[test]
+    fn inner_udp_reply_and_bootfile_parser() {
+        let req = sample_inner_udp_eth(b"ping");
+        let mut rep = [0u8; 256];
+        let rep_len =
+            build_inner_udp_reply(&req[..WG_OUTER_HLEN + 4], b"HVOS_WG_PEER_OK", &mut rep).unwrap();
+        assert_eq!(rep_len, WG_OUTER_HLEN + 15);
+        // MACs, IPs, ports swapped and IPv4 checksum valid.
+        assert_eq!(&rep[0..6], &req[6..12]);
+        assert_eq!(&rep[6..12], &req[0..6]);
+        assert_eq!(&rep[26..30], &req[30..34]);
+        assert_eq!(&rep[30..34], &req[26..30]);
+        assert_eq!(
+            ones_checksum(&rep[WG_ETH_HLEN..WG_ETH_HLEN + WG_IP_HLEN], 0),
+            0
+        );
+        assert_eq!(&rep[WG_OUTER_HLEN..rep_len], b"HVOS_WG_PEER_OK");
+
+        assert_eq!(parse_wg_bootfile_port(b"wg:51820\0\0"), Some(51820));
+        assert_eq!(parse_wg_bootfile_port(b"wg:43210"), Some(43210));
+        assert_eq!(parse_wg_bootfile_port(b"wg:0\0"), None);
+        assert_eq!(parse_wg_bootfile_port(b"wg:99999\0"), None);
+        assert_eq!(parse_wg_bootfile_port(b"pxelinux.0\0"), None);
     }
 }
