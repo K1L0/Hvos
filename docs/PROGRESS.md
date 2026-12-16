@@ -559,3 +559,26 @@ Upgrade `hvOS` from a bare Openbox + `xterm` terminal environment into a respons
     - Single-session KVM integration gate (`scripts/gate-44.3.sh`) covering `debian-13` (`glibc`) listing + tsc + `HVOS_DEBIAN_GLIBC_OK` + `/home` CoW-reset persistence, `sys-usb` fixture enumeration + audited `[DISP]` deny (`usb-deny`) + `[VAULT]`/`[WORK]` attach/exposure + detach/restart, and locked-by-default ChaCha20-Poly1305 `persist0` encryption (fail-closed locked phase, unlock, zero plaintext leak, tamper reject, persistence, key zeroization) + `poweroff` ACPI `S5`, with `mem: free=` before == after and zero `TRACE_FAULT` (`kind=7`).
     - Full milestone regression (`gate-44.3`, `44.2`, `44.1`, `44.0`, `43.3`, `42.3`, `41.3`, `40.3`, `38.4`, `cargo test -p hv-abi -p virtio-modern -p hvsh -p xtask`, `cargo fmt --all --check`).
     - `docs/BOOK.md` Chapter 30, Batch 44 complete, annotated `v3.5.0` and `handoff-baseline` release tag on a clean committed tree.
+---
+
+## Batch 45 (v3.6.0) — Live Desktop Networking, Audio, Top-Bar Controls & Real WireGuard Egress
+
+- **45.0 — Live Internet Egress & RTC Wall-Clock Sync for Desktop AppVMs** (`scripts/gate-45.0.sh`) `[TODO]`
+  - Sync host/CMOS RTC wall-clock epoch into Linux guests at boot (`date -s @<epoch>` in guest init) so TLS certificates validate cleanly in Firefox ESR, `curl`, and `apt`.
+  - Auto-wire `[1: GUI]` and `[2: WORK]` in `vm-xfce-desktop` through `sys-firewall` -> `sys-net` -> QEMU SLIRP (`10.0.2.2` gateway, `10.0.2.3` DNS) with default `sys-firewall` allow rules for DNS (`53/udp+tcp`), HTTP (`80/tcp`), and HTTPS (`443/tcp`), while keeping `[VAULT]` air-gapped and RFC1918/unauthorized ports default-denied.
+  - Auto-configure guest `eth0`, default route, and `/etc/resolv.conf` inside `hvos_gui=xfce` and `[2: WORK]` init so Firefox ESR and CLI tools have live network access out of the box.
+  - Gate: guest clock >= 2026 epoch, `[1: GUI]`/`[2: WORK]` completes DNS + HTTP/HTTPS egress via `sys-firewall` -> `sys-net`, unauthorized port/RFC1918 is denied and logged (`fw-deny`), `[VAULT]` stays air-gapped, `mem` before == after, zero `TRACE_FAULT` (`kind=7`).
+- **45.1 — Desktop Audio Routing (`virtio-snd` -> ALSA/PulseAudio in XFCE4 & Doom)** (`scripts/gate-45.1.sh`) `[TODO]`
+  - Expose `virtio-snd` playback streams cleanly to `alpine-xfce` (`snd-virtio` / ALSA default PCM `/etc/asound.conf` + PulseAudio/PipeWire or ALSA sink for Firefox ESR) and `[3: DISP*]` (`fbdoom` audio output) with clean mute/unmute and zero underrun stalls.
+  - Ensure `dom0` audio mixer routes active-tab playback cleanly without blocking compositor frames when switching tabs (`Ctrl+1..3`).
+  - Gate: `aplay` / PCM probe inside `[1: GUI]` plays through `virtio-snd` to host sink counters, tab switching preserves zero-drop audio routing, `mem` before == after, zero `TRACE_FAULT`.
+- **45.2 — Interactive `dom0` Top-Bar Status & Compartment Controls** (`scripts/gate-45.2.sh`) `[TODO]`
+  - Upgrade the `hvOS` compositor top bar with live status badges (`NET`, `FW`, `VPN`, `USB`, `CRYPT`) reflecting real kernel/compartment state without dropping to `dom0>` serial.
+  - Add interactive hotkeys / clickable top-bar actions to toggle `sys-vpn` (`vpn-up`/`vpn-down`), open a `debian-13` AppVM tab, and view/toggle `sys-usb` attachment status with `sec-audit` logging.
+  - Gate: top-bar state reflects live `VPN`/`USB`/`CRYPT` transitions, hotkey triggers `vpn-up`/`vpn-down` and spawns a `debian-13` tab cleanly, `mem` before == after, zero `TRACE_FAULT`.
+- **45.3 — Real WireGuard UDP Peer Egress & `debian-13` Persistent `apt` Workflow** (`scripts/gate-45.3.sh`) `[TODO]`
+  - Extend `sys-vpn` to encapsulate and forward real UDP WireGuard peer packets over `sys-net` / SLIRP to a live host-side WireGuard/UDP peer terminator while preserving the fail-closed kill-switch when `vpn-down`.
+  - Verify a full `debian-13` AppVM workflow over encrypted `persist0` (`/home` + persistent package/state verification) through `sys-vpn` -> `sys-firewall` -> `sys-net`.
+  - Gate: tunneled UDP peer traffic succeeds when `vpn-up`, fails closed with `vpn-deny` when `vpn-down`, `debian-13` AppVM persists state on encrypted `persist0` across restart, `mem` before == after, zero `TRACE_FAULT`.
+- **45.4 — Batch 45 Integration Gate, Book Ch. 31 & `v3.6.0` Release** (`scripts/gate-45.4.sh`) `[TODO]`
+  - End-to-end gate combining live-networked desktop + RTC sync + `virtio-snd` audio + top-bar controls + `sys-vpn` UDP peer + encrypted `debian-13` AppVM, full milestone regression (`38.4`–`44.3`), `docs/BOOK.md` Chapter 31, and annotated `v3.6.0` + `handoff-baseline` release tag.
