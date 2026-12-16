@@ -156,6 +156,11 @@ impl VirtioSnd {
         self.enabled && self.state == PcmState::Running
     }
 
+    /// True when `virtio-snd` has been attached/enabled for this domain (`SND_ATTACH`).
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Negotiated period duration in host TSC ticks: `(period_frames * 1_000_000 / rate_hz)` us.
     /// Falls back to 15 ms if stream parameters have not been negotiated yet.
     fn period_gap_tsc(&self) -> u64 {

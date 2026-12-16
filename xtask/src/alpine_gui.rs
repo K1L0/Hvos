@@ -1472,10 +1472,61 @@ pub fn xfce_rootfs_present() -> bool {
     Path::new(XFCE_ROOTFS_OUT).exists()
 }
 
+/// True when `img_path` (ext4) contains `path` (checked via `debugfs stat`). Falls back to
+/// `true` when `debugfs` is unavailable so a host without e2fsprogs never breaks the build path.
+fn ext4_has_path(img_path: &str, path: &str) -> bool {
+    match Command::new("debugfs")
+        .args(["-R", &format!("stat {path}"), img_path])
+        .output()
+    {
+        Ok(o) => {
+            let out = String::from_utf8_lossy(&o.stdout);
+            out.contains("Inode:")
+        }
+        Err(_) => true,
+    }
+}
+
+/// Card 45.1: idempotently ensure the cached `xfce-rootfs.ext4` carries the desktop ALSA
+/// plumbing: `/etc/asound.conf` (default PCM -> `hw:0,0` virtio-snd) is patched in with `debugfs`
+/// when missing, and `alsa-utils` (`/usr/bin/aplay`) is verified present (else `--force` rebuild).
+pub fn ensure_xfce_alsa(img_path: &str) -> Result<(), String> {
+    if !Path::new(img_path).exists() {
+        return Ok(());
+    }
+    if !ext4_has_path(img_path, "/usr/bin/aplay") {
+        return Err(format!(
+            "{img_path} lacks alsa-utils (/usr/bin/aplay); rebuild with `cargo xtask build-alpine-xfce --force`"
+        ));
+    }
+    if ext4_has_path(img_path, "/etc/asound.conf") {
+        return Ok(());
+    }
+    let tmp = format!("{img_path}.asound.conf");
+    fs::write(&tmp, ASOUND_CONF).map_err(|e| format!("failed to write {tmp}: {e}"))?;
+    let out = Command::new("debugfs")
+        .args([
+            "-w",
+            "-R",
+            &format!("write {tmp} /etc/asound.conf"),
+            img_path,
+        ])
+        .output()
+        .map_err(|e| format!("failed to spawn debugfs: {e}"))?;
+    let _ = fs::remove_file(&tmp);
+    if !out.status.success() {
+        return Err(format!(
+            "debugfs failed to patch /etc/asound.conf into {img_path}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
 /// Ensure `target/alpine-xfce/xfce-rootfs.ext4` exists, building it if missing (card 42.2).
 pub fn ensure_xfce_rootfs() -> Result<(), String> {
     if xfce_rootfs_present() {
-        return Ok(());
+        return ensure_xfce_alsa(XFCE_ROOTFS_OUT);
     }
     eprintln!("build-alpine-xfce: {XFCE_ROOTFS_OUT} missing; building it now (one-time, slow)");
     let opts = AlpineGuiOpts {
@@ -1500,6 +1551,10 @@ pub fn run_xfce(args: &[String]) -> i32 {
         return 0;
     }
     if !opts.force && xfce_rootfs_present() {
+        if let Err(e) = ensure_xfce_alsa(XFCE_ROOTFS_OUT) {
+            eprintln!("error: build-alpine-xfce: {e}");
+            return 1;
+        }
         println!("build-alpine-xfce: {XFCE_ROOTFS_OUT} already exists (pass --force to rebuild)");
         return 0;
     }
@@ -1672,6 +1727,7 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
             "usr/bin/xfce4-terminal",
             "usr/bin/thunar",
             "usr/bin/firefox-esr",
+            "usr/bin/aplay",
         ]
         .into_iter()
         .filter(|p| !Path::new(&format!("{stage_dir}/{p}")).exists())
@@ -2166,7 +2222,10 @@ mod tests {
     fn alsa_packages_and_asound_conf_configured() {
         assert!(GUI_PKGS.contains(&"alsa-lib"));
         assert!(GUI_PKGS.contains(&"alsa-utils"));
+        assert!(XFCE_PKGS.contains(&"alsa-lib"));
+        assert!(XFCE_PKGS.contains(&"alsa-utils"));
         assert!(ASOUND_CONF.contains("defaults.pcm.card 0"));
         assert!(ASOUND_CONF.contains("defaults.ctl.card 0"));
+        assert!(ASOUND_CONF.contains("hw:0,0"));
     }
 }

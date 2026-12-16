@@ -1176,3 +1176,25 @@ debug-exit port `0xF4` (`0x20`).
   `[1: GUI]`/`[2: WORK]` auto `eth0` + `/etc/resolv.conf` + HTTP fetch through
   `sys-firewall -> sys-net`, audited blocked port + RFC1918, `[VAULT]` air-gapped, clean
   teardown (`vm-session-stop`), `mem: free=` before == after and zero `TRACE_FAULT` (`kind=7`).
+
+## Batch 45 (card 45.1): Desktop Audio Mixer (`AUDIO_MIX_OP = 16`) & `AudioMixerStats`
+
+- `Hc::DomSetDisk` (`DomDevCtrl`) op `AUDIO_MIX_OP = 16` (dom0-only; `rdi = FOCUS_NONE`,
+  `rdx` = optional GPA for `AudioMixerStats` (32 bytes), `r10` = mixer op):
+  - `AUDIO_MIX_OP_QUERY = 0`: copies `AudioMixerStats` to `rdx` (if non-zero), returns `0`.
+  - `AUDIO_MIX_OP_SET_MUTE = 1`: `r8 = 0` (unmute) or `1` (mute); returns the new mute state (`0`/`1`).
+  - `AUDIO_MIX_OP_TOGGLE_MUTE = 2`: flips the global mute bit; returns the new mute state (`0`/`1`).
+- `AudioMixerStats` (`#[repr(C)]`, 32 bytes):
+  `focused_dom 0:u32, muted 4:u32, active_tabs 8:u32, stream_active 12:u32, frames_played 16:u64, muted_bytes 24:u64`.
+- Focus-gated routing: `SND_PUMP` (`op = 13`) routes PCM from the focused domain (`focused_dom`)
+  to the host AC97 sink when unmuted (`frames_played` advances) and discards PCM from background
+  or muted tabs (`muted_bytes` / `HostAudioStats.muted_bg_bytes` advances) without blocking
+  compositor frames across `Ctrl+1..3` tab switches.
+- Guest ALSA routing: `alpine-xfce` template carries `/etc/asound.conf` (`pcm.!default` ->
+  `hw:0,0` "VirtIO SoundCard"); `[1: GUI]` probes `/dev/snd/pcmC0D0p` with `aplay -q -D default`
+  (`HVOS_DESKTOP_AUDIO_GUEST_OK`), and `[3: DISP*]` links `/etc/asound.conf` and launches
+  `/usr/bin/fbdoom` with ALSA audio (`HVOS_DOOM_ALSA_ROUTE_OK`).
+- `scripts/gate-45.1.sh`: single KVM q35 `-smp 4 -m 1536M` session running `vm-audio-tabs-test`
+  + `hv-trace dump`, asserting `HVOS_REAL_XFCE_SESSION_OK`, `HVOS_DESKTOP_AUDIO_GUEST_OK`,
+  `HVOS_DOOM_ALSA_ROUTE_OK`, `HVOS_AUDIO_TABS_OK`, `mem: free=` before == after, and zero
+  `TRACE_FAULT` (`kind=7`).

@@ -394,7 +394,13 @@ pub(crate) fn prepare_virq(hhdm: u64, d: &mut Domain) {
         && !(0..24u8).any(|gsi| d.ioapic.route_gsi(gsi) == Some(COM1_LEGACY_VECTOR));
     // COM1 IRQ 4 is level-like: once the guest clears IER (ttyS0 shutdown) or drains RX,
     // deassert the stale vector instead of injecting it into a guest with no handler.
-    let com1_routed = d.ioapic.route_gsi(COM1_GSI) == Some(vec);
+    // Card 45.1: Linux's x86 vector-sharing assigns the *same* vector number to different IRQs
+    // on different CPUs (e.g. GSI 4 `ttyS0` on CPU1 and GSI 12 `virtio-snd` on CPU0 both at
+    // 0x23 when a 2-vCPU guest allocates vectors). Only treat `vec` as COM1 when no other GSI
+    // routes to it; otherwise the focused/other device's interrupt would be silently dropped.
+    let other_gsi_on_vec =
+        (0..24u8).any(|gsi| gsi != COM1_GSI && d.ioapic.route_gsi(gsi) == Some(vec));
+    let com1_routed = d.ioapic.route_gsi(COM1_GSI) == Some(vec) && !other_gsi_on_vec;
     if (com1_sentinel || com1_routed) && !d.uart.irq_pending() {
         d.pending_virq = None;
         disarm_vintr(d);
@@ -809,14 +815,6 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
             }
             svm_defs::EXIT_NPF => {
                 let n = svm_defs::NpfInfo::decode(info1, info2);
-                // Record page fault for flight recorder (card 36.0).
-                crate::trace::record_fault(
-                    d.id as u16,
-                    d.active_vcpu as u8,
-                    0x0E, // #PF vector
-                    info1,
-                    d.vcpu.view().u64_at(svm_defs::OFF_RIP),
-                );
                 // Dirty-page tracking (card 38.2): a write fault on an NPT page whose RW bit was
                 // cleared by `SnapDirtyArm` marks the page dirty and restores write access, then
                 // re-executes the store.
@@ -902,6 +900,14 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 {
                     continue;
                 }
+                // Record unhandled/fatal page fault for flight recorder (card 36.0).
+                crate::trace::record_fault(
+                    d.id as u16,
+                    d.active_vcpu as u8,
+                    0x0E, // #PF vector
+                    info1,
+                    d.vcpu.view().u64_at(svm_defs::OFF_RIP),
+                );
                 arch_x86_64::serial_println!(
                     "[npf] gpa={:#x} present={} write={} fetch={}",
                     n.gpa,

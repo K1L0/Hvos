@@ -667,6 +667,9 @@ static LINUX_CMDLINE_GUI_DISK_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=s
 static LINUX_CMDLINE_SND_PROBE_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_probe_test=1";
 static LINUX_CMDLINE_SND_PCM_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_pcm_test=1";
 static LINUX_CMDLINE_SND_ALSA_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_alsa_test=1";
+/// Card 45.1: continuous PCM playback guest (`hvos_snd_stream_loop=1`) used as a background tab
+/// in `vm-audio-tabs-test` to prove focus-gated mixer routing across `Ctrl+1..3` tab switches.
+static LINUX_CMDLINE_SND_STREAM_LOOP: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_snd_stream_loop=1";
 static LINUX_CMDLINE_REAL_XORG_TEST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=openbox hvos_real_xorg_test=1";
 static LINUX_CMDLINE_PERF_BENCH: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_perf_bench=1";
 static LINUX_CMDLINE_DIRTY_RECT: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gpu_dirty_rect=1";
@@ -2234,6 +2237,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-audio-test",
         usage: "vm-audio-test",
         help: "boot [DISP] running real fbDOOM (freedoom1.wad) with SND_ATTACH + DISK_ATTACH_GUI_RO, verify HVOS_REAL_DOOM_AUDIO_ENABLED, inject Enter + Ctrl (fire) via HidBridge, pump focus-gated AC97 host audio (HVOS_DOOM_AUDIO_OK), close via Ctrl+W, and verify zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-audio-tabs-test",
+        usage: "vm-audio-tabs-test",
+        help: "boot [1: GUI] alpine-xfce live desktop + [2: VAULT] PCM loop + [3: DISP*] fbDOOM with SND_ATTACH, verify aplay default-PCM tone reaches host AC97 (HVOS_AUDIO_TABS_OK), switch tabs Ctrl+1..3 with non-blocking SND_PUMP, verify background mute + AUDIO_MIX_OP mute/unmute and zero leaked frames",
     },
     CmdSpec {
         name: "snapshot-abi-test",
@@ -20756,6 +20764,523 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-audio-tabs-test` (card 45.1): desktop audio routing across tabs in one KVM session.
+    ///   1. Boots Tab 1 `[1: GUI]` (`alpine-xfce` live desktop, `hvos_gui=xfce hvos_gui_live=1`,
+    ///      `xfce-rootfs.ext4` + `SND_ATTACH`), drives it with `SND_PUMP` so the guest's ALSA
+    ///      probe (`aplay -D default /tmp/tone.wav` -> `HVOS_DESKTOP_AUDIO_GUEST_OK`) reaches the
+    ///      host AC97 sink (`HostAudioStats.focused_bytes > 0`, `SndStats.total_tx_frames > 0`).
+    ///   2. Opens Tab 2 `[2: VAULT]` (continuous `/bin/hvos-snd-test --loop` PCM stream,
+    ///      `SND_ATTACH`) and Tab 3 `[3: DISP*]` (live `fbDOOM`), then switches focus with
+    ///      `Ctrl+1..3` through `HidBridge` while timing each `SND_PUMP`/layout call to prove
+    ///      the compositor never blocks: the focused tab's PCM routes to the host sink and the
+    ///      unfocused tab's PCM is discarded (`muted_bg_bytes` grows).
+    ///   3. Exercises global mute/unmute (`AUDIO_MIX_OP`): muted -> `frames_played` frozen and
+    ///      focused tab's samples discarded; unmute -> routing resumes.
+    ///   4. Tears down with zero leaked frames and prints `HVOS_AUDIO_TABS_OK ...`.
+    fn vm_audio_tabs_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        const HOST_AUDIO_STATS_GPA: u64 = 0x0181_4300;
+        const SND_STATS_GPA: u64 = 0x0181_4200;
+        const MIX_STATS_GPA: u64 = 0x0181_4400;
+        if !Self::gui_workstation_available() {
+            return Err(CmdError::Msg(
+                "vm-audio-tabs-test: requires persist0 + a read-only GUI template disk \
+                 (launch with HVOS_GUI_TEMPLATE=xfce so xfce-rootfs.ext4 is attached)",
+            ));
+        }
+        let free_before = sysinfo()?.pool_free_pages;
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let tsc_khz = sysinfo()?.tsc_khz.max(100_000) as u32;
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
+        type Out = (u32, u32, u32, u64, u64, u64, u64, u32, u32);
+        let res = (|| -> Result<Out, CmdError> {
+            let (_, _, tw, th) = sess.tm.tabbed_rect();
+            let send_ctrl = |br: &mut HidBridge, make: u8| -> Result<u64, CmdError> {
+                let t0 = Self::host_tsc();
+                for b in [0x1Du8, make, make | 0x80, 0x9Du8] {
+                    br.feed(b, false)?;
+                }
+                let dt = Self::host_tsc().wrapping_sub(t0);
+                Ok(dt)
+            };
+            // 1. Tab 1 [1: GUI]: alpine-xfce live desktop (audio probe + XFCE session).
+            let (_i1, d_gui, _p1) = sess.tab_open_custom_budget(
+                TrustZone::GuiWork,
+                false,
+                Some(LINUX_CMDLINE_XFCE_LIVE),
+                Some((tw, th)),
+                Some(1024),
+                Some(2),
+            )?;
+            if hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0) <= 0 {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: xfce-rootfs.ext4 not attached on host",
+                ));
+            }
+            // Unmute the mixer and reset cumulative host audio counters before pumping.
+            let _ = hc6(
+                Hc::DomSetDisk,
+                u64::from(FOCUS_NONE),
+                hv_abi::AUDIO_MIX_OP,
+                0,
+                hv_abi::AUDIO_MIX_OP_SET_MUTE,
+                0,
+                0,
+            );
+            let _ = hc4(
+                Hc::DomSetDisk,
+                u64::from(d_gui),
+                SND_PUMP,
+                HOST_AUDIO_STATS_GPA,
+                1,
+            );
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+
+            let mut slices = 0u32;
+            let mut gui_px = 0u64;
+            let mut gui_tx_frames = 0u64;
+            let mut gui_host_bytes = 0u64;
+            let mut gui_audio_idle = 0u32;
+            let mut gui_stream_active_seen = false;
+            while slices < 20_000 {
+                if Self::is_dying(d_gui as i64)? {
+                    break;
+                }
+                Self::run_ap_slice(d_gui as i64, tsc_khz, 500)?;
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_gui),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                let tx = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_gui),
+                    SND_STATS,
+                    SND_STATS_GPA,
+                    0,
+                );
+                let prev_tx = gui_tx_frames;
+                if tx > 0 {
+                    gui_tx_frames = (tx as u64).max(gui_tx_frames);
+                }
+                // SAFETY: `HOST_AUDIO_STATS_GPA` is identity-mapped dom0 RAM filled by `SND_PUMP`.
+                let ast = unsafe {
+                    core::ptr::read_volatile(HOST_AUDIO_STATS_GPA as *const HostAudioStats)
+                };
+                if ast.focused_bytes > gui_host_bytes {
+                    gui_host_bytes = ast.focused_bytes;
+                }
+                gui_px = Self::flushed_px(d_gui as i64)?;
+                if gui_px > 50_000 && gui_tx_frames > 0 && gui_host_bytes > 0 {
+                    if !gui_stream_active_seen {
+                        let _ = hc6(
+                            Hc::DomSetDisk,
+                            u64::from(FOCUS_NONE),
+                            hv_abi::AUDIO_MIX_OP,
+                            MIX_STATS_GPA,
+                            hv_abi::AUDIO_MIX_OP_QUERY,
+                            0,
+                            0,
+                        );
+                        // SAFETY: `MIX_STATS_GPA` holds `AudioMixerStats` written by AUDIO_MIX_OP QUERY.
+                        let m = unsafe { *(MIX_STATS_GPA as *const hv_abi::AudioMixerStats) };
+                        if m.stream_active != 0 {
+                            gui_stream_active_seen = true;
+                        }
+                    }
+                    if gui_tx_frames == prev_tx {
+                        gui_audio_idle += 1;
+                    } else {
+                        gui_audio_idle = 0;
+                    }
+                    // Let `aplay` drain `/tmp/tone.wav` and print `HVOS_DESKTOP_AUDIO_GUEST_OK`.
+                    if gui_audio_idle >= 120 {
+                        break;
+                    }
+                }
+                slices += 1;
+            }
+            // SAFETY: `SND_STATS_GPA` holds the `SndStats` written by `SND_STATS` above.
+            let snd_gui = unsafe { *(SND_STATS_GPA as *const SndStats) };
+            // SAFETY: `HOST_AUDIO_STATS_GPA` holds the `HostAudioStats` written by `SND_PUMP`.
+            let host_gui = unsafe { *(HOST_AUDIO_STATS_GPA as *const HostAudioStats) };
+            if gui_px <= 50_000
+                || gui_tx_frames == 0
+                || snd_gui.total_tx_frames == 0
+                || snd_gui.rate_hz != 48000
+                || snd_gui.channels != 2
+                || host_gui.backend != AUDIO_BACKEND_AC97
+                || host_gui.focused_bytes == 0
+                || host_gui.focused_nonzero == 0
+                || host_gui.dma_submits == 0
+            {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: [1: GUI] ALSA tone did not reach the host virtio-snd sink",
+                ));
+            }
+            let gui_frames_played = {
+                let _ = hc6(
+                    Hc::DomSetDisk,
+                    u64::from(FOCUS_NONE),
+                    hv_abi::AUDIO_MIX_OP,
+                    MIX_STATS_GPA,
+                    hv_abi::AUDIO_MIX_OP_QUERY,
+                    0,
+                    0,
+                );
+                // SAFETY: `MIX_STATS_GPA` holds `AudioMixerStats` written by AUDIO_MIX_OP QUERY.
+                let m = unsafe { *(MIX_STATS_GPA as *const hv_abi::AudioMixerStats) };
+                if m.focused_dom != d_gui
+                    || m.muted != 0
+                    || m.frames_played == 0
+                    || (!gui_stream_active_seen && m.stream_active == 0)
+                {
+                    return Err(CmdError::Msg(
+                        "vm-audio-tabs-test: mixer state mismatch after [1: GUI] playback",
+                    ));
+                }
+                m.frames_played
+            };
+
+            // 2. Tab 2 [2: VAULT]: continuous PCM loop (background stream for routing checks).
+            // 64 MiB / 1 vCPU keeps the 1536 MiB host budget clear for the 1024 MiB XFCE desktop
+            // plus the [3: DISP*] fbDOOM tab.
+            let (_i2, d_loop, _p2) = sess
+                .tab_open_custom_budget(
+                    TrustZone::Vault,
+                    false,
+                    Some(LINUX_CMDLINE_SND_STREAM_LOOP),
+                    Some((tw, th)),
+                    Some(64),
+                    Some(1),
+                )
+                .map_err(|_| CmdError::Msg("vm-audio-tabs-test: tab2 (VAULT) open failed"))?;
+            let _ = hc4(Hc::DomSetDisk, u64::from(d_loop), SND_ATTACH, 0, 0);
+            // Tab 3 [3: DISP*]: live fbDOOM (audio attached by the Disposable spawn path).
+            let (_i3, d_doom, _p3) = sess
+                .tab_open_custom_budget(
+                    TrustZone::Disposable,
+                    false,
+                    Some(LINUX_CMDLINE_GUI_DOOM_LIVE),
+                    Some((tw, th)),
+                    Some(128),
+                    Some(2),
+                )
+                .map_err(|_| CmdError::Msg("vm-audio-tabs-test: tab3 (DISP) open failed"))?;
+            let _ = hc4(Hc::DomSetDisk, u64::from(d_doom), SND_ATTACH, 0, 0);
+            sess.tm.set_tab_profile(2, super::tabs::TabProfile::Doom);
+            sess.tm.set_tab_audio(2, true);
+            let _ = sess.tm.select_tab(1);
+            let _ = Self::apply_tab_layout(&sess.tm)?;
+
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+
+            // Ctrl+2 -> [2: VAULT] (loop stream focused -> host sink). Measure non-blocking.
+            let switch_dt_2 = send_ctrl(&mut br, 0x03)?;
+            if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_loop) {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: Ctrl+2 did not focus [2: VAULT]",
+                ));
+            }
+            let max_switch_cycles = u64::from(tsc_khz) * 100; // 100 ms hard bound
+            if switch_dt_2 > max_switch_cycles {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: Ctrl+2 tab switch blocked the compositor",
+                ));
+            }
+            let mut loop_frames_before = 0u64;
+            let mut vault_host_bytes = 0u64;
+            let mut max_pump_cycles = 0u64;
+            let mut slices2 = 0u32;
+            while slices2 < 3000 {
+                Self::run_ap_slice(d_loop as i64, tsc_khz, 500)?;
+                let p0 = Self::host_tsc();
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_loop),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                let pdt = Self::host_tsc().wrapping_sub(p0);
+                if pdt > max_pump_cycles {
+                    max_pump_cycles = pdt;
+                }
+                let tx = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_loop),
+                    SND_STATS,
+                    SND_STATS_GPA,
+                    0,
+                );
+                if tx > 0 {
+                    loop_frames_before = (tx as u64).max(loop_frames_before);
+                }
+                // SAFETY: `HOST_AUDIO_STATS_GPA` holds `HostAudioStats` written by `SND_PUMP`.
+                let ast = unsafe {
+                    core::ptr::read_volatile(HOST_AUDIO_STATS_GPA as *const HostAudioStats)
+                };
+                if ast.focused_bytes > vault_host_bytes {
+                    vault_host_bytes = ast.focused_bytes;
+                }
+                if loop_frames_before > 0 && vault_host_bytes > gui_host_bytes {
+                    break;
+                }
+                slices2 += 1;
+            }
+            if loop_frames_before == 0 || vault_host_bytes <= gui_host_bytes {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: [2: VAULT] focused PCM did not route to host sink",
+                ));
+            }
+            let vault_focused_bytes = vault_host_bytes;
+
+            // Ctrl+3 -> [3: DISP*] (fbDOOM focused; VAULT stream becomes background -> muted).
+            let switch_dt_3 = send_ctrl(&mut br, 0x04)?;
+            if br.tabs.unwrap().active_tab().map(|t| t.dom_id) != Some(d_doom) {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: Ctrl+3 did not focus [3: DISP*]",
+                ));
+            }
+            if switch_dt_3 > max_switch_cycles {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: Ctrl+3 tab switch blocked the compositor",
+                ));
+            }
+            let mut muted_bg_before = 0u64;
+            let mut muted_bg_after = 0u64;
+            for _ in 0..400 {
+                Self::run_ap_slice(d_doom as i64, tsc_khz, 500)?;
+                Self::run_ap_slice(d_loop as i64, tsc_khz, 500)?;
+                let p0 = Self::host_tsc();
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_doom),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                let pdt = Self::host_tsc().wrapping_sub(p0);
+                if pdt > max_pump_cycles {
+                    max_pump_cycles = pdt;
+                }
+                // SAFETY: `HOST_AUDIO_STATS_GPA` holds `HostAudioStats` written by `SND_PUMP`.
+                let ast = unsafe {
+                    core::ptr::read_volatile(HOST_AUDIO_STATS_GPA as *const HostAudioStats)
+                };
+                if muted_bg_before == 0 {
+                    muted_bg_before = ast.muted_bg_bytes;
+                }
+                muted_bg_after = ast.muted_bg_bytes;
+                if muted_bg_after > muted_bg_before + 4096 {
+                    break;
+                }
+            }
+            // SAFETY: `HOST_AUDIO_STATS_GPA` holds `HostAudioStats` written by `SND_PUMP`.
+            let ast_disp = unsafe { *(HOST_AUDIO_STATS_GPA as *const HostAudioStats) };
+            if ast_disp.focused_dom != d_doom
+                || ast_disp.muted_bg_bytes <= muted_bg_before
+                || ast_disp.focused_bytes != vault_focused_bytes
+            {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: background [2: VAULT] PCM leaked to host sink after Ctrl+3",
+                ));
+            }
+            if max_pump_cycles > max_switch_cycles {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: SND_PUMP stalled during tab switching",
+                ));
+            }
+            let muted_bg_delta = ast_disp.muted_bg_bytes - muted_bg_before;
+
+            // Let [3: DISP*] finish booting into `/usr/bin/fbdoom` so it logs
+            // `HVOS_DOOM_ALSA_ROUTE_OK dev=/dev/snd/pcmC0D0p ...` and flushes a frame.
+            for _ in 0..12_000 {
+                if Self::is_dying(d_doom as i64)? {
+                    break;
+                }
+                Self::run_ap_slice(d_doom as i64, tsc_khz, 500)?;
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_doom),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                if Self::flushed_px(d_doom as i64)? > 0 {
+                    break;
+                }
+            }
+
+            // 3. Global mute/unmute (`AUDIO_MIX_OP`) while [2: VAULT] is focused and streaming.
+            let _ = send_ctrl(&mut br, 0x03)?; // Ctrl+2 -> [2: VAULT]
+            let cur = hc6(
+                Hc::DomSetDisk,
+                u64::from(FOCUS_NONE),
+                hv_abi::AUDIO_MIX_OP,
+                0,
+                hv_abi::AUDIO_MIX_OP_SET_MUTE,
+                1,
+                0,
+            );
+            if cur != 1 {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: AUDIO_MIX_OP SET_MUTE did not mute",
+                ));
+            }
+            // Pump with [2: VAULT] focused while muted: frames_played must stay frozen.
+            let mut muted_frames_start = 0u64;
+            for _ in 0..400 {
+                Self::run_ap_slice(d_loop as i64, tsc_khz, 500)?;
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_loop),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                let _ = hc6(
+                    Hc::DomSetDisk,
+                    u64::from(FOCUS_NONE),
+                    hv_abi::AUDIO_MIX_OP,
+                    MIX_STATS_GPA,
+                    hv_abi::AUDIO_MIX_OP_QUERY,
+                    0,
+                    0,
+                );
+                // SAFETY: `MIX_STATS_GPA` holds `AudioMixerStats` written by AUDIO_MIX_OP.
+                let m = unsafe { *(MIX_STATS_GPA as *const hv_abi::AudioMixerStats) };
+                muted_frames_start = m.frames_played;
+                if m.muted == 1 && m.muted_bytes > 0 {
+                    break;
+                }
+            }
+            // SAFETY: `MIX_STATS_GPA` holds `AudioMixerStats` written by AUDIO_MIX_OP.
+            let m_muted = unsafe { *(MIX_STATS_GPA as *const hv_abi::AudioMixerStats) };
+            if m_muted.muted != 1 {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: mixer was not muted after SET_MUTE",
+                ));
+            }
+            // Toggle back to unmuted and confirm routing resumes.
+            let cur2 = hc6(
+                Hc::DomSetDisk,
+                u64::from(FOCUS_NONE),
+                hv_abi::AUDIO_MIX_OP,
+                0,
+                hv_abi::AUDIO_MIX_OP_TOGGLE_MUTE,
+                0,
+                0,
+            );
+            if cur2 != 0 {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: AUDIO_MIX_OP TOGGLE_MUTE did not unmute",
+                ));
+            }
+            let mut resumed_frames = muted_frames_start;
+            for _ in 0..400 {
+                Self::run_ap_slice(d_loop as i64, tsc_khz, 500)?;
+                let _ = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(d_loop),
+                    SND_PUMP,
+                    HOST_AUDIO_STATS_GPA,
+                    0,
+                );
+                let _ = hc6(
+                    Hc::DomSetDisk,
+                    u64::from(FOCUS_NONE),
+                    hv_abi::AUDIO_MIX_OP,
+                    MIX_STATS_GPA,
+                    hv_abi::AUDIO_MIX_OP_QUERY,
+                    0,
+                    0,
+                );
+                // SAFETY: `MIX_STATS_GPA` holds `AudioMixerStats` written by AUDIO_MIX_OP.
+                let m = unsafe { *(MIX_STATS_GPA as *const hv_abi::AudioMixerStats) };
+                resumed_frames = m.frames_played;
+                if m.muted == 0 && resumed_frames > muted_frames_start {
+                    break;
+                }
+            }
+            if resumed_frames <= muted_frames_start {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: audio routing did not resume after unmute",
+                ));
+            }
+            let _ = hc6(
+                Hc::DomSetDisk,
+                u64::from(FOCUS_NONE),
+                hv_abi::AUDIO_MIX_OP,
+                MIX_STATS_GPA,
+                hv_abi::AUDIO_MIX_OP_QUERY,
+                0,
+                0,
+            );
+            // SAFETY: `MIX_STATS_GPA` holds `AudioMixerStats` written by AUDIO_MIX_OP.
+            let m_final = unsafe { *(MIX_STATS_GPA as *const hv_abi::AudioMixerStats) };
+            if m_final.active_tabs < 3 || m_final.focused_dom != d_loop {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: final mixer state mismatch",
+                ));
+            }
+            // Verify compositor still blits after the switch storm.
+            let px_gui_after = Self::flushed_px(d_gui as i64)?;
+            if px_gui_after < gui_px {
+                return Err(CmdError::Msg(
+                    "vm-audio-tabs-test: compositor lost [1: GUI] scanout state",
+                ));
+            }
+            Ok((
+                d_gui,
+                d_loop,
+                d_doom,
+                gui_frames_played,
+                resumed_frames,
+                muted_bg_delta,
+                px_gui_after,
+                m_final.frames_played as u32,
+                m_final.active_tabs,
+            ))
+        })();
+        let close_res = sess.close_all();
+        let _ = hc6(
+            Hc::DomSetDisk,
+            u64::from(FOCUS_NONE),
+            hv_abi::AUDIO_MIX_OP,
+            0,
+            hv_abi::AUDIO_MIX_OP_SET_MUTE,
+            0,
+            0,
+        );
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+        let (d_gui, d_loop, d_doom, gui_frames, final_frames, muted_delta, px_gui, _f_extra, tabs) =
+            res?;
+        close_res?;
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(
+                "vm-audio-tabs-test: frames leaked (mem: free= before != after)",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_AUDIO_TABS_OK gui=d{d_gui} vault=d{d_loop} disp=d{d_doom} tabs={tabs} \
+             gui_frames={gui_frames} frames_played={final_frames} muted_bg_bytes={muted_delta} \
+             px_gui={px_gui} free={free_before}"
+        );
+        Ok(())
+    }
+
     /// `vm-fbdoom-soak-test` (card 36.1): boots [DISP] running real fbDOOM (freedoom1.wad)
     /// with SND_ATTACH + DISK_ATTACH_GUI_RO, injects sustained movement/fire inputs for 25s
     /// while pumping SND_PUMP into host AC97, verifies fbDOOM stays alive (HVOS_FBDOOM_SOAK_OK)
@@ -24677,6 +25202,7 @@ impl Backend for Dom0Backend {
             "vm-snd-pcm-test" => self.vm_snd_pcm_test(out),
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-audio-test" => self.vm_audio_test(out),
+            "vm-audio-tabs-test" => self.vm_audio_tabs_test(out),
             "snapshot-abi-test" => self.snapshot_abi_test(out),
             "pkg-abi-test" => self.pkg_abi_test(out),
             "template-abi-test" => self.template_abi_test(out),

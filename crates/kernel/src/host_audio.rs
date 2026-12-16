@@ -151,6 +151,8 @@ struct HostAudioState {
     muted_bg_bytes: u64,
     muted_bg_samples: u64,
     dma_submits: u64,
+    /// Card 45.1: pure-logic desktop mixer state (mute, focus, per-tab frames/bytes).
+    mixer: virtio_modern::audio::Mixer,
 }
 
 impl HostAudioState {
@@ -163,6 +165,7 @@ impl HostAudioState {
             muted_bg_bytes: 0,
             muted_bg_samples: 0,
             dma_submits: 0,
+            mixer: virtio_modern::audio::Mixer::new(),
         }
     }
 }
@@ -357,6 +360,44 @@ pub fn reset_stats() {
     st.muted_bg_bytes = 0;
     st.muted_bg_samples = 0;
     st.dma_submits = 0;
+    let muted = st.mixer.muted;
+    st.mixer = virtio_modern::audio::Mixer::new();
+    st.mixer.muted = muted;
+}
+
+/// Card 45.1: desktop audio mixer control (`AUDIO_MIX_OP = 16`).
+/// `op`: 0 = query, 1 = set mute (`arg` = 0/1), 2 = toggle mute. Returns the mute state (0/1).
+pub fn mix_op(op: u64, arg: u64) -> u32 {
+    let mut st = HOST_AUDIO.lock();
+    match op {
+        hv_abi::AUDIO_MIX_OP_SET_MUTE => {
+            st.mixer.muted = arg != 0;
+        }
+        hv_abi::AUDIO_MIX_OP_TOGGLE_MUTE => {
+            st.mixer.muted = !st.mixer.muted;
+        }
+        _ => {}
+    }
+    u32::from(st.mixer.muted)
+}
+
+/// Card 45.1: snapshot the desktop audio mixer state for `dom0`.
+pub fn mix_stats() -> hv_abi::AudioMixerStats {
+    let st = HOST_AUDIO.lock();
+    let m = st.mixer.stats();
+    hv_abi::AudioMixerStats {
+        focused_dom: m.focused_dom,
+        muted: m.muted,
+        active_tabs: m.active_tabs,
+        stream_active: m.stream_active,
+        frames_played: m.frames_played,
+        muted_bytes: m.muted_bytes,
+    }
+}
+
+/// True while the global audio mixer is muted (card 45.1).
+pub fn is_muted() -> bool {
+    HOST_AUDIO.lock().mixer.muted
 }
 
 /// Immediately halt AC97 DMA (`PO_CR = 0x00`) and zero all BDL DMA buffers.
@@ -452,18 +493,33 @@ pub fn stats(focused_dom: u32) -> hv_abi::HostAudioStats {
 
 /// Focus-gated audio pump: drains `VirtioSnd` PCM ring buffers across all domains in `doms`,
 /// routing **only** `focused_dom_id` to the host audio sink and silently discarding all other
-/// domains' PCM samples. Stops and zero-fills AC97 immediately when the focused domain changes
-/// or has no active stream, and pads silence if an active stream briefly underruns.
+/// domains' PCM samples. Stops and zero-fills AC97 immediately when the focused domain changes,
+/// the global mixer is muted (card 45.1), or the focused domain has no active stream, and pads
+/// silence if an active stream briefly underruns.
 pub fn host_audio_pump(doms: &mut [crate::domain::Domain], focused_dom_id: u32) {
-    {
+    let muted = {
         let mut st = HOST_AUDIO.lock();
+        // Refresh the mixer's per-tab table from live domain state (attached + running stream),
+        // and apply the focus change to the AC97 sink.
+        st.mixer.focused_dom = focused_dom_id;
+        for d in doms.iter() {
+            let attached = d.virtio.snd.is_enabled();
+            let running = d.virtio.snd.is_running();
+            st.mixer.upsert_tab(d.id, attached, running);
+        }
+        let muted = st.mixer.muted;
         if let Some(hw) = st.ac97.as_mut()
-            && hw.active_dom != focused_dom_id
+            && (hw.active_dom != focused_dom_id || muted)
         {
             hw.stop_and_zero();
-            hw.active_dom = focused_dom_id;
+            hw.active_dom = if muted {
+                hv_abi::FOCUS_NONE
+            } else {
+                focused_dom_id
+            };
         }
-    }
+        muted
+    };
     let mut buf = [0u8; 4096];
     let mut focused_active = false;
     let mut focused_drained = 0usize;
@@ -477,9 +533,22 @@ pub fn host_audio_pump(doms: &mut [crate::domain::Domain], focused_dom_id: u32) 
             if n == 0 {
                 break;
             }
-            if is_focused {
+            // Stereo S16_LE = 4 bytes per frame.
+            let frames = (n / 4) as u32;
+            let routed_host = {
+                let mut st = HOST_AUDIO.lock();
+                let routed = !muted && is_focused;
+                let _ = st.mixer.submit(d.id, frames, n as u32);
+                routed
+            };
+            if routed_host {
                 focused_drained += n;
                 submit_pcm(&buf[..n]);
+            } else if is_focused {
+                // Muted focused tab: count as muted (not background) bytes but halt DMA.
+                let mut st = HOST_AUDIO.lock();
+                st.muted_bg_bytes += n as u64;
+                st.muted_bg_samples += (n / 2) as u64;
             } else {
                 discard_bg_pcm(&buf[..n]);
             }
@@ -487,7 +556,7 @@ pub fn host_audio_pump(doms: &mut [crate::domain::Domain], focused_dom_id: u32) 
     }
     let mut st = HOST_AUDIO.lock();
     if let Some(hw) = st.ac97.as_mut() {
-        if !focused_active && focused_drained == 0 {
+        if muted || (!focused_active && focused_drained == 0) {
             hw.stop_and_zero();
         } else if focused_active && focused_drained == 0 {
             hw.pad_silence_if_underrun();

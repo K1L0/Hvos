@@ -1159,6 +1159,34 @@ pub const SND_DRAIN: u64 = 12;
 /// (48 bytes), `r10` = flags (bit 0 = reset cumulative host audio counters before pumping).
 /// Returns cumulative focused bytes submitted to the host audio sink.
 pub const SND_PUMP: u64 = 13;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 45.1): control the desktop audio mixer state.
+/// `rdi` = `FOCUS_NONE` (mixer is global, not per-domain), `rdx` = optional GPA for
+/// [`AudioMixerStats`] (32 bytes), `r10` = mixer op (`AUDIO_MIX_OP_*`):
+/// - `AUDIO_MIX_OP_QUERY` (`0`) — copy [`AudioMixerStats`] to `rdx` (if non-zero), return 0
+/// - `AUDIO_MIX_OP_SET_MUTE` (`1`) — `r8` = `0` unmute / `1` mute; returns the new mute state
+/// - `AUDIO_MIX_OP_TOGGLE_MUTE` (`2`) — flip mute; returns the new mute state
+pub const AUDIO_MIX_OP: u64 = 16;
+/// Mixer op codes for `AUDIO_MIX_OP` (`r10`). See [`AUDIO_MIX_OP`].
+pub const AUDIO_MIX_OP_QUERY: u64 = 0;
+pub const AUDIO_MIX_OP_SET_MUTE: u64 = 1;
+pub const AUDIO_MIX_OP_TOGGLE_MUTE: u64 = 2;
+/// Desktop audio mixer snapshot returned by `AUDIO_MIX_OP` (32 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioMixerStats {
+    /// Focused domain receiving host audio (`FOCUS_NONE` when none).
+    pub focused_dom: u32,
+    /// `1` when the global mixer is muted (all taps silenced).
+    pub muted: u32,
+    /// Number of tabs tracked by the mixer.
+    pub active_tabs: u32,
+    /// `1` when the focused domain has a running `virtio-snd` stream.
+    pub stream_active: u32,
+    /// Total S16_LE stereo 48 kHz frames delivered to the host sink (focused, unmuted).
+    pub frames_played: u64,
+    /// Total bytes discarded from background or muted tabs.
+    pub muted_bytes: u64,
+}
 /// `Hc::DomSetDisk` (`DomDevCtrl`) op (card 41.1): expose the target domain's persistent CoW
 /// upperdir slice (`TemplateInfo.cow_start_lba..cow_start_lba+cow_sectors`, from its `DomTemplateOp
 /// Bind` binding) as a writable slice-offset `virtio-blk` device (`00:09.0` -> `/dev/vdc`, BAR0
@@ -2130,8 +2158,13 @@ mod linux_abi_tests {
         assert_eq!(SND_STATS, 11);
         assert_eq!(SND_DRAIN, 12);
         assert_eq!(SND_PUMP, 13);
+        assert_eq!(AUDIO_MIX_OP, 16);
+        assert_eq!(AUDIO_MIX_OP_QUERY, 0);
+        assert_eq!(AUDIO_MIX_OP_SET_MUTE, 1);
+        assert_eq!(AUDIO_MIX_OP_TOGGLE_MUTE, 2);
         assert_eq!(core::mem::size_of::<SndStats>(), 40);
         assert_eq!(core::mem::size_of::<HostAudioStats>(), 48);
+        assert_eq!(core::mem::size_of::<AudioMixerStats>(), 32);
         assert_eq!(core::mem::size_of::<VcpuInfo>(), 32);
         assert_eq!(core::mem::size_of::<SecAuditEntry>(), 32);
         assert_eq!(core::mem::size_of::<ViewportReq>(), 24);

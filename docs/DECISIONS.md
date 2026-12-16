@@ -683,3 +683,26 @@
 - 45.0: gate `scripts/gate-45.0.sh` runs one KVM q35 session with `HVOS_GUI_TEMPLATE=xfce
   HVOS_SLIRP_EXT=1`: `vm-live-net-test` -> `sec-audit` -> `vm-xfce-desktop --ticks 1500` ->
   `vm-session-stop` -> `mem` (before == after), zero `kind=7`.
+
+- 45.1: `sched::prepare_virq` shared-vector fix (`other_gsi_on_vec`): on 2-vCPU Linux guests,
+  the x86 IRQ allocator can assign the *same* IDT vector (e.g. `0x23`) to `COM1_GSI` (GSI 4) on
+  one vCPU and `virtio-snd` (GSI 12) on another. Previously `com1_routed` treated any pending
+  vector matching `route_gsi(COM1_GSI)` as stale COM1 when `!uart.irq_pending()` and silently
+  dropped it, starving `virtio-snd` TX completions. `prepare_virq` now checks
+  `other_gsi_on_vec = (0..24).any(|gsi| gsi != COM1_GSI && route_gsi(gsi) == Some(vec))` and
+  only suppresses stale COM1 when no other GSI shares that vector.
+- 45.1: `sched::run_slice_inner` `EXIT_NPF` flight-recorder fix: moved `trace::record_fault`
+  below the emulated MMIO (`vLAPIC`, `virtio-*`, `IOAPIC`) and dirty-page tracking handlers so
+  normal MMIO traps no longer emit bogus `TRACE_FAULT` (`kind=7`) entries in `hv-trace dump`;
+  only unhandled/fatal NPFs record `TRACE_FAULT`.
+- 45.1: pure host-tested `virtio_modern::audio::AudioMixer` (5 tests) drives the kernel's
+  `host_audio` focus-gated mixer (`AUDIO_MIX_OP = 16`, `QUERY`/`SET_MUTE`/`TOGGLE_MUTE`,
+  `AudioMixerStats` 32 B). Focused unmuted tabs drain to host AC97 DMA (`frames_played`), while
+  background or muted tabs are drained and discarded (`muted_bytes` / `muted_bg_bytes`) so
+  `virtio-snd` TX rings never stall across `Ctrl+1..3` tab switches.
+- 45.1: `vm-audio-tabs-test` budgets 1024 MiB `[1: GUI]` (XFCE4) + 64 MiB / 1 vCPU `[2: VAULT]`
+  (continuous PCM loop) + 128 MiB / 2 vCPU `[3: DISP*]` (live `fbDOOM`) to fit comfortably
+  within the 1536 MiB (`368512` free frames) KVM session. Phase 1 samples `stream_active` while
+  `aplay` is streaming and lets `aplay` drain `/tmp/tone.wav` to completion (`HVOS_DESKTOP_AUDIO_GUEST_OK`),
+  and Phase 2 waits for `[3: DISP*]` to flush its first `fbdoom` frame (`HVOS_DOOM_ALSA_ROUTE_OK`)
+  after verifying background `[2: VAULT]` PCM does not leak to the host sink.

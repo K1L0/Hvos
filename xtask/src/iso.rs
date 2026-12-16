@@ -1338,9 +1338,11 @@ static void write_tone_wav(void) {
     sc(SYS_exit_group, 0, 0, 0);
 }
 void snd_main(long *sp) {
+    int loop_mode = 0;
     if (sp[0] > 1) {
         const char *a1 = (const char *)sp[2];
         if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'w') write_tone_wav();
+        if (a1 && a1[0] == '-' && a1[1] == '-' && a1[2] == 'l') loop_mode = 1;
     }
     long fd = sc(SYS_open, (long)"/dev/snd/pcmC0D0p", HV_O_RDWR, 0);
     if (fd < 0) { say("hvos-snd-test: open err="); say_i(fd); say("\n"); sc(SYS_exit_group, 1, 0, 0); }
@@ -1382,9 +1384,11 @@ void snd_main(long *sp) {
 
     static int16_t pcm[1024 * 2];
     unsigned total = 0;
-    for (unsigned p = 0; p < 12; p++) {
+    unsigned rounds = loop_mode ? 400u : 12u;
+    for (unsigned p = 0; p < rounds; p++) {
+        unsigned base = (p % 12u) * 1024u;
         for (unsigned f = 0; f < 1024; f++) {
-            unsigned sample_idx = p * 1024 + f;
+            unsigned sample_idx = base + f;
             unsigned phase = (unsigned)(((uint64_t)sample_idx * 440ULL * 64ULL) / 48000ULL) & 63U;
             int16_t s = SIN64[phase];
             pcm[f * 2] = s;
@@ -1405,6 +1409,7 @@ void snd_main(long *sp) {
             off += (unsigned)xf.result;
             total += (unsigned)xf.result;
         }
+        if (loop_mode && p == 0) say("HVOS_VIRTIO_SND_STREAM_LOOP_OK\n");
     }
     (void)sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_DRAIN, 0);
     (void)sc(SYS_ioctl, fd, (long)SNDRV_PCM_IOCTL_DROP, 0);
@@ -2607,6 +2612,32 @@ case " $(cat /proc/cmdline) " in
     else
       echo "HVOS_GUEST_CLOCKSOURCE_FAIL current=${cs:-none} available=${cs_avail:-none}"
     fi
+    # Card 45.1: desktop audio routing. Verify the virtio-snd ALSA playback device (/dev/snd/pcmC0D0p,
+    # card 0 "VirtIO SoundCard"), the template's /etc/asound.conf (default -> virtio-snd), and play a
+    # deterministic 440 Hz 48 kHz S16_LE tone through the DEFAULT PCM (aplay respects asound.conf) so
+    # Firefox ESR / CLI tools route to virtio-snd with no manual mixer setup.
+    ai=0
+    while [ $ai -lt 30 ] && [ ! -c /dev/snd/pcmC0D0p ]; do ai=$((ai+1)); sleep 1; done
+    if [ -c /dev/snd/pcmC0D0p ] && [ -r /etc/asound.conf ] && grep -q 'defaults.pcm.card 0' /etc/asound.conf; then
+      a_ok=1
+      a_tool=tool-absent
+      if [ -x /usr/bin/aplay ]; then
+        /bin/hvos-snd-test --wav 2>/dev/null || true
+        if [ -s /tmp/tone.wav ] && /usr/bin/aplay -q -D default /tmp/tone.wav && /usr/bin/aplay -l 2>&1 | grep -qi "VirtIO SoundCard"; then
+          a_tool=aplay
+        else
+          a_ok=0
+          a_tool=aplay-failed
+        fi
+      fi
+      if [ $a_ok -eq 1 ]; then
+        echo "HVOS_DESKTOP_AUDIO_GUEST_OK card=0 dev=/dev/snd/pcmC0D0p tool=$a_tool asound=1"
+      else
+        echo "HVOS_DESKTOP_AUDIO_GUEST_FAIL dev=/dev/snd/pcmC0D0p tool=$a_tool"
+      fi
+    else
+      echo "HVOS_DESKTOP_AUDIO_GUEST_FAIL dev=$( [ -c /dev/snd/pcmC0D0p ] && echo ok || echo missing ) asound=$( [ -r /etc/asound.conf ] && echo ok || echo missing )"
+    fi
     if [ $xfce_live -eq 1 ]; then
       wait "$xorg_pid" 2>/dev/null
       exec sleep 3600
@@ -2770,6 +2801,13 @@ case " $(cat /proc/cmdline) " in
         echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
         if [ -c /dev/snd/pcmC0D0p ]; then
           echo "HVOS_REAL_DOOM_AUDIO_ENABLED dev=/dev/snd/pcmC0D0p"
+          # Card 45.1: stage `/etc/asound.conf` (default -> card 0 virtio-snd) so CLI tools in the
+          # [DISP*] tab also route to virtio-snd; fbDOOM's built-in ALSA SFX mixer plays directly.
+          if [ -r /mnt/gui/etc/asound.conf ] && [ ! -e /etc/asound.conf ]; then
+            ln -sf /mnt/gui/etc/asound.conf /etc/asound.conf 2>/dev/null || true
+          fi
+          [ -r /etc/asound.conf ] && echo "HVOS_DOOM_ALSA_ROUTE_OK dev=/dev/snd/pcmC0D0p asound=1" \
+            || echo "HVOS_DOOM_ALSA_ROUTE_OK dev=/dev/snd/pcmC0D0p asound=fallback"
           /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
           rc=$?
         else
@@ -2867,6 +2905,19 @@ case " $(cat /proc/cmdline) " in
     /bin/hvos-snd-test || { echo HVOS_VIRTIO_SND_PCM_GUEST_FAIL; exec sleep 3600; }
     sync
     exec poweroff -f
+    ;;
+  *" hvos_snd_stream_loop=1 "*)
+    # Card 45.1: continuous PCM playback guest (used as a background tab in `vm-audio-tabs-test`
+    # to prove focus-gated mixer routing: focused -> host AC97 sink, unfocused -> muted_bg bytes).
+    i=0
+    while [ $i -lt 40 ] && [ ! -c /dev/snd/pcmC0D0p ]; do i=$((i+1)); sleep 1; done
+    if [ ! -c /dev/snd/pcmC0D0p ]; then
+      echo HVOS_SND_STREAM_LOOP_FAIL
+      exec sleep 3600
+    fi
+    /bin/hvos-snd-test --loop || { echo HVOS_SND_STREAM_LOOP_FAIL; exec sleep 3600; }
+    echo HVOS_SND_STREAM_LOOP_DONE
+    exec sleep 3600
     ;;
   *" hvos_snd_alsa_test=1 "*)
     # Card 33.2: verify /etc/asound.conf + aplay -l (card 0: VirtIO SoundCard) and play 48 kHz S16_LE WAV.
@@ -5934,6 +5985,11 @@ fn build_alpine_rootfs_in(
     inject("bin/hvos-doom", &doom, 0o755)?;
     let openbox_fb = build_gfx_demo("hvos-openbox-fb", HVOS_OPENBOX_FB_C)?;
     inject("bin/hvos-openbox-fb", &openbox_fb, 0o755)?;
+    // Card 45.1: deterministic ALSA tone generator (`/bin/hvos-snd-test --wav` writes a 440 Hz
+    // 48 kHz S16_LE WAV to `/tmp/tone.wav`) so desktop guests can prove `aplay`/default PCM
+    // routing to `virtio-snd` without external audio tools.
+    let snd_test = build_gfx_demo("hvos-snd-test", HVOS_SND_TEST_C)?;
+    inject("bin/hvos-snd-test", &snd_test, 0o755)?;
     let clip = build_hvos_clip()?;
     inject("bin/hvos-clip", &clip, 0o755)?;
     let xfer = build_hvos_filexfer()?;
