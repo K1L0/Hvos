@@ -268,6 +268,15 @@ const UPLINK_OWN_IP: [u8; 4] = [10, 0, 2, 15];
 const UPLINK_ARP_TRIES: u32 = 5;
 const UPLINK_POLLS: u32 = 20_000;
 /// Host NIC frames `NetFabric::pump` takes per call (card 21.1).
+/// Bounded follow-up `sys-net` poll window (ticks) after uplink TX/RX activity.
+/// Runs immediately on TX/RX + 2 follow-up ticks, then probes once every 8 ticks
+/// for delayed SLIRP/internet replies (at most 10 `sys-net` slices total instead
+/// of 255 back-to-back spins), then stops completely so retries never starve
+/// `[1: GUI]`/`[2: WORK]` execution or HID input polling.
+const SYSNET_POLL_WINDOW: u8 = 64;
+const SYSNET_IMMEDIATE_TICKS: u8 = 3;
+const SYSNET_TAIL_STRIDE: u8 = 8;
+
 const UPLINK_RX_BURST: u32 = 16;
 /// `win-layout tile`: viewport (x, y, w, h) and trust border colour of the next graphical guest.
 const TILE_VIEWPORT: (u32, u32, u32, u32) = (40, 60, 580, 680);
@@ -3402,7 +3411,10 @@ impl NetFabric {
                 continue;
             }
             let zone = zones[port];
-            while let Some(n) = Dom0Backend::net_pop(id, &mut rx)? {
+            for _ in 0..UPLINK_RX_BURST {
+                let Some(n) = Dom0Backend::net_pop(id, &mut rx)? else {
+                    break;
+                };
                 sw.ingress(port, &rx[..n], &mut |to, frame| {
                     if to == net_gw::PORT_UPLINK {
                         if !*vpn_killswitch && vpn.is_none() {
@@ -3497,64 +3509,74 @@ impl NetFabric {
             }
         }
         if activity {
-            *sysnet_budget = 255;
+            *sysnet_budget = SYSNET_POLL_WINDOW;
         }
         if *uplink && *sysnet_budget > 0 {
-            *sysnet_budget -= 1;
-            sys_net.step()?;
-            for _ in 0..UPLINK_RX_BURST {
-                let Some(n) = sys_net.rx_frame(&mut rx) else {
-                    break;
-                };
-                *sysnet_budget = 255;
-                if let (Some(vpn_sess), Some(peer)) =
-                    (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
-                {
-                    if let Some(in_wg) = vpn::unwrap_wg_udp_frame(&peer, &rx[..n]) {
-                        let relayed_ok = matches!(
-                            vpn_sess.relay(in_wg, &mut vpn_buf)?,
-                            Some(m) if m == in_wg.len() && vpn_buf[..m] == *in_wg
-                        );
-                        if !relayed_ok {
+            let rem = *sysnet_budget;
+            *sysnet_budget = rem - 1;
+            let should_step = activity
+                || rem > SYSNET_POLL_WINDOW.saturating_sub(SYSNET_IMMEDIATE_TICKS)
+                || rem % SYSNET_TAIL_STRIDE == 0;
+            if should_step {
+                sys_net.step()?;
+                let mut rx_seen = false;
+                for _ in 0..UPLINK_RX_BURST {
+                    let Some(n) = sys_net.rx_frame(&mut rx) else {
+                        break;
+                    };
+                    rx_seen = true;
+                    if let (Some(vpn_sess), Some(peer)) =
+                        (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
+                    {
+                        if let Some(in_wg) = vpn::unwrap_wg_udp_frame(&peer, &rx[..n]) {
+                            let relayed_ok = matches!(
+                                vpn_sess.relay(in_wg, &mut vpn_buf)?,
+                                Some(m) if m == in_wg.len() && vpn_buf[..m] == *in_wg
+                            );
+                            if !relayed_ok {
+                                continue;
+                            }
+                            let Ok(inner_len) =
+                                vpn_state.decap_wg_payload(&vpn_buf[..in_wg.len()], &mut relay_buf)
+                            else {
+                                continue;
+                            };
+                            sw.ingress(
+                                net_gw::PORT_UPLINK,
+                                &relay_buf[..inner_len],
+                                &mut |to, frame| {
+                                    if to == net_gw::PORT_UPLINK {
+                                        let _ = sys_net.tx_frame(frame);
+                                        return Ok(());
+                                    }
+                                    Dom0Backend::net_push(ids[to], frame)
+                                },
+                            )?;
                             continue;
                         }
-                        let Ok(inner_len) =
-                            vpn_state.decap_wg_payload(&vpn_buf[..in_wg.len()], &mut relay_buf)
-                        else {
-                            continue;
-                        };
-                        sw.ingress(
-                            net_gw::PORT_UPLINK,
-                            &relay_buf[..inner_len],
-                            &mut |to, frame| {
+                        // While the WireGuard peer tunnel is active, only permit L2 ARP on the raw
+                        // uplink so non-tunneled IPv4 can never bypass `sys-vpn` into an AppVM.
+                        if n >= 14 && rx[12] == 0x08 && rx[13] == 0x06 {
+                            sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
                                 if to == net_gw::PORT_UPLINK {
                                     let _ = sys_net.tx_frame(frame);
-                                    return Ok(());
                                 }
-                                Dom0Backend::net_push(ids[to], frame)
-                            },
-                        )?;
+                                Ok(())
+                            })?;
+                        }
                         continue;
                     }
-                    // While the WireGuard peer tunnel is active, only permit L2 ARP on the raw
-                    // uplink so non-tunneled IPv4 can never bypass `sys-vpn` into an AppVM.
-                    if n >= 14 && rx[12] == 0x08 && rx[13] == 0x06 {
-                        sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
-                            if to == net_gw::PORT_UPLINK {
-                                let _ = sys_net.tx_frame(frame);
-                            }
-                            Ok(())
-                        })?;
-                    }
-                    continue;
+                    sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                        if to == net_gw::PORT_UPLINK {
+                            let _ = sys_net.tx_frame(frame);
+                            return Ok(());
+                        }
+                        Dom0Backend::net_push(ids[to], frame)
+                    })?;
                 }
-                sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
-                    if to == net_gw::PORT_UPLINK {
-                        let _ = sys_net.tx_frame(frame);
-                        return Ok(());
-                    }
-                    Dom0Backend::net_push(ids[to], frame)
-                })?;
+                if rx_seen {
+                    *sysnet_budget = SYSNET_POLL_WINDOW;
+                }
             }
         }
         Ok(())

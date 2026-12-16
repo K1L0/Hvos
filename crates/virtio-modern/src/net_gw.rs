@@ -2575,6 +2575,81 @@ mod switch_tests {
             assert_eq!(checksum(&back[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
         }
     }
+
+    #[test]
+    fn uplink_slirp_10_0_2_3_arp_and_dns_multitab() {
+        // Default QEMU SLIRP network: sys-net leases 10.0.2.15 with DNS 10.0.2.3 (same
+        // address as `DNS_IP`). Guests on ports 0..3 (`10.0.2.15`/`.16`/`.17`) treat
+        // `10.0.2.3` as on-link: they ARP for `10.0.2.3`, send UDP/53 to `GW_MAC`, and
+        // receive SLIRP's DNS replies demuxed back to each originating guest.
+        let mut sw = NetSwitch::new();
+        assert!(sw.enable_uplink(UP, Some(SLIRP)));
+        let up_ip = [10, 0, 2, 15];
+        sw.configure_uplink_l3(up_ip, DNS_IP);
+        assert!(sw.attach(0, MA)); // 10.0.2.15
+        assert!(sw.attach(1, MB)); // 10.0.2.16
+        assert!(sw.attach(2, MC)); // 10.0.2.17
+        let ipc = [10, 0, 2, 17];
+
+        for (port, mac, ip, lport) in [
+            (0, MA, IPA, 52001u16),
+            (1, MB, IPB, 52002),
+            (2, MC, ipc, 52003),
+        ] {
+            // 1. Guest ARPs for on-link 10.0.2.3 and must receive an ARP reply with GW_MAC.
+            let arp_replies = run(&mut sw, port, &arp_req(mac, ip, DNS_IP));
+            assert_eq!(ports(&arp_replies), [port]);
+            let r = &arp_replies[0].1;
+            assert_eq!(&r[0..6], &mac);
+            assert_eq!(&r[6..12], &GW_MAC);
+            assert_eq!(&r[12..14], &ETHERTYPE_ARP.to_be_bytes());
+            assert_eq!(&r[ETH_HLEN..ETH_HLEN + 8], &[0, 1, 8, 0, 6, 4, 0, 2]);
+            assert_eq!(&r[ETH_HLEN + 8..ETH_HLEN + 14], &GW_MAC);
+            assert_eq!(&r[ETH_HLEN + 14..ETH_HLEN + 18], &DNS_IP);
+            assert_eq!(&r[ETH_HLEN + 18..ETH_HLEN + 24], &mac);
+            assert_eq!(&r[ETH_HLEN + 24..ETH_HLEN + 28], &ip);
+
+            // 2. Guest sends UDP DNS query to 10.0.2.3:53 addressed to GW_MAC; it must exit
+            //    PORT_UPLINK rewritten to gateway_mac (SLIRP), src_mac = UP, src_ip = up_ip,
+            //    and dst_ip = 10.0.2.3.
+            let mut dns_q = [0u8; 20];
+            dns_q[0..2].copy_from_slice(&lport.to_be_bytes());
+            dns_q[2..4].copy_from_slice(&53u16.to_be_bytes());
+            dns_q[4..6].copy_from_slice(&20u16.to_be_bytes());
+            let q_frame = ip_frame(GW_MAC, mac, PROTO_UDP, ip, DNS_IP, &dns_q);
+            let out_dns = run(&mut sw, port, &q_frame);
+            assert_eq!(ports(&out_dns), [PORT_UPLINK]);
+            assert_eq!(&out_dns[0].1[0..6], &SLIRP);
+            assert_eq!(&out_dns[0].1[6..12], &UP);
+            assert_eq!(&out_dns[0].1[ETH_HLEN + 12..ETH_HLEN + 16], &up_ip);
+            assert_eq!(&out_dns[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &DNS_IP);
+            assert_eq!(checksum(&out_dns[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
+        }
+
+        // 3. SLIRP replies from 10.0.2.3:53 to 10.0.2.15:<lport> must demux back to each
+        //    requesting guest (10.0.2.15 / .16 / .17) in any order.
+        for (port, mac, ip, lport) in [
+            (2, MC, ipc, 52003u16),
+            (1, MB, IPB, 52002),
+            (0, MA, IPA, 52001),
+        ] {
+            let mut dns_r = [0u8; 20];
+            dns_r[0..2].copy_from_slice(&53u16.to_be_bytes());
+            dns_r[2..4].copy_from_slice(&lport.to_be_bytes());
+            dns_r[4..6].copy_from_slice(&20u16.to_be_bytes());
+            let back = run(
+                &mut sw,
+                PORT_UPLINK,
+                &ip_frame(UP, SLIRP, PROTO_UDP, DNS_IP, up_ip, &dns_r),
+            );
+            assert_eq!(ports(&back), [port]);
+            assert_eq!(&back[0].1[0..6], &mac);
+            assert_eq!(&back[0].1[6..12], &GW_MAC);
+            assert_eq!(&back[0].1[ETH_HLEN + 12..ETH_HLEN + 16], &DNS_IP);
+            assert_eq!(&back[0].1[ETH_HLEN + 16..ETH_HLEN + 20], &ip);
+            assert_eq!(checksum(&back[0].1[ETH_HLEN..ETH_HLEN + IP_HLEN], 0), 0);
+        }
+    }
 }
 
 /// Extracts `(proto, src_port_or_icmp_id, dst_port)` from an IPv4 packet for per-flow SNAT/DNAT.
