@@ -151,8 +151,10 @@ cat /etc/os-release 2>/dev/null | grep -q '^ID=debian' && echo "HVOS_DEBIAN_OS_R
 # Card 45.3: optional guest network bring-up for `debian-13` AppVMs (`hvos_live_net=1`).
 if [ "$live_net" = "1" ]; then
   ip link set lo up 2>/dev/null || true
+  wait_max=20
+  [ "$phase" = "shell" ] && wait_max=3
   i=0
-  while [ $i -lt 20 ] && [ ! -d /sys/class/net/eth0 ]; do i=$((i+1)); sleep 1; done
+  while [ $i -lt $wait_max ] && [ ! -d /sys/class/net/eth0 ]; do i=$((i+1)); sleep 1; done
   if [ -d /sys/class/net/eth0 ]; then
     ip link set eth0 up 2>/dev/null || true
     ip addr flush dev eth0 2>/dev/null || true
@@ -160,6 +162,8 @@ if [ "$live_net" = "1" ]; then
     ip route replace default via 10.0.2.2 dev eth0 2>/dev/null || true
     echo "nameserver 10.0.2.3" > /etc/resolv.conf
     echo "HVOS_LIVE_NET_OK dev=eth0 ip=10.0.2.${net_ip}/24 gw=10.0.2.2 dns=10.0.2.3"
+  elif [ "$phase" = "shell" ]; then
+    echo "HVOS_LIVE_NET_SKIP dev=eth0"
   else
     echo "HVOS_LIVE_NET_FAIL dev=eth0"
   fi
@@ -235,6 +239,13 @@ if [ "$phase" = "check" ]; then
   else
     echo "HVOS_DEBIAN_PHASE_CHECK_FAIL keep=$(cat /home/debian-keep.txt 2>/dev/null)"
   fi
+  sync
+  exec /usr/local/bin/hvOS-poweroff
+fi
+if [ "$phase" = "shell" ]; then
+  echo "HVOS_DEBIAN_BOOT_OK phase=shell"
+  echo "HVOS_DEBIAN_SHELL_READY"
+  /bin/bash -i </dev/ttyS0 >/dev/ttyS0 2>&1 || true
   sync
   exec /usr/local/bin/hvOS-poweroff
 fi
@@ -852,6 +863,9 @@ mod tests {
         assert!(DEBIAN_INIT.contains("/usr/local/bin/hvos-glibc-probe"));
         assert!(DEBIAN_INIT.contains("hvos_wg_phase=*"));
         assert!(DEBIAN_INIT.contains("HVOS_DEBIAN_PERSIST_OK"));
+        assert!(DEBIAN_INIT.contains("\"$phase\" = \"shell\""));
+        assert!(DEBIAN_INIT.contains("/bin/bash -i"));
+        assert!(DEBIAN_INIT.contains("HVOS_DEBIAN_SHELL_READY"));
         assert!(DEBIAN_INIT.contains("/usr/local/bin/hvos-wg-probe"));
         assert!(WG_PROBE_C.contains("SOCK_DGRAM"));
     }

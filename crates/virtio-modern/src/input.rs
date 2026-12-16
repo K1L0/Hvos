@@ -333,7 +333,7 @@ pub enum KeyAction {
     TabLauncher,
     /// `Ctrl+W`: close the currently focused AppVM tab in `dom0`.
     TabClose,
-    /// `Ctrl+Shift+N`: toggle `sys-vpn` (`vpn-up` / `vpn-down`) live from the top bar (card 45.2).
+    /// `Ctrl+Shift+N` / `Ctrl+Shift+P`: toggle `sys-vpn` (`vpn-up` / `vpn-down`) live from the top bar (card 45.2).
     VpnToggle,
     /// `Ctrl+Shift+B`: open a new `debian-13` (`glibc`) AppVM tab (card 45.2).
     DebTabNew,
@@ -368,6 +368,7 @@ impl Hotkeys {
     pub fn on_key(&mut self, ev: KeyEvent) -> KeyAction {
         const KEY_LEFTSHIFT: u16 = 42;
         const KEY_RIGHTSHIFT: u16 = 54;
+        const KEY_P: u16 = 25;
         const KEY_D: u16 = 32;
         const KEY_C: u16 = 46;
         const KEY_V: u16 = 47;
@@ -408,7 +409,9 @@ impl Hotkeys {
             KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DispTabNew,
             KEY_D if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DoomTabNew,
             KEY_N if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabLauncher,
-            KEY_N if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::VpnToggle,
+            KEY_N | KEY_P if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => {
+                KeyAction::VpnToggle
+            }
             KEY_B if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DebTabNew,
             KEY_U if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::UsbToggle,
             KEY_M if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => {
@@ -1142,10 +1145,12 @@ mod tests {
         act(&mut h, KEY_LEFTCTRL, true);
         assert_eq!(act(&mut h, 49, true), KeyAction::TabLauncher);
         assert_eq!(act(&mut h, 49, false), KeyAction::Swallow);
-        // Ctrl+Shift+N/B/U/M trigger top-bar compartment controls and swallow releases.
+        // Ctrl+Shift+N/P/B/U/M trigger top-bar compartment controls and swallow releases.
         act(&mut h, 42, true); // KEY_LEFTSHIFT
         assert_eq!(act(&mut h, 49, true), KeyAction::VpnToggle);
         assert_eq!(act(&mut h, 49, false), KeyAction::Swallow);
+        assert_eq!(act(&mut h, 25, true), KeyAction::VpnToggle); // KEY_P (scancode 0x19)
+        assert_eq!(act(&mut h, 25, false), KeyAction::Swallow);
         assert_eq!(act(&mut h, 48, true), KeyAction::DebTabNew);
         assert_eq!(act(&mut h, 48, false), KeyAction::Swallow);
         assert_eq!(act(&mut h, 22, true), KeyAction::UsbToggle);

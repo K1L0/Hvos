@@ -199,6 +199,7 @@ unsafe extern "C" {
 /// Unprivileged `sys-vpn` tunnel compartment session (card 43.2).
 pub struct VpnVmSession {
     pub dom_id: i64,
+    pub grant_ref: u32,
     pub grant_mapped: bool,
 }
 
@@ -253,14 +254,29 @@ impl VpnVmSession {
             return Err(errmsg(ur));
         }
 
-        let map_req = GrantMapReq {
-            owner_domid: id as u32,
-            grant_ref: grant_ref_hint,
-            local_gpa: VPN_GPA,
-        };
-        // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
-        unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
-        let mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+        // Probe `grant_ref_hint..hint+64` for `owner_domid == id` so interactive top-bar toggles
+        // still map `sys-vpn`'s offered grant even when earlier compartments (`sys-net`,
+        // `sys-firewall`) advanced the kernel's monotonic grant-ref counter ahead of the hint.
+        let mut matched_ref = 0u32;
+        let mut mr = -2i64;
+        for delta in 0..64u32 {
+            let cand = grant_ref_hint.wrapping_add(delta);
+            if cand == 0 {
+                continue;
+            }
+            let map_req = GrantMapReq {
+                owner_domid: id as u32,
+                grant_ref: cand,
+                local_gpa: VPN_GPA,
+            };
+            // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
+            unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
+            mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+            if mr >= 0 {
+                matched_ref = cand;
+                break;
+            }
+        }
         if mr < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(mr));
@@ -276,6 +292,7 @@ impl VpnVmSession {
 
         Ok(Self {
             dom_id: id,
+            grant_ref: matched_ref,
             grant_mapped: true,
         })
     }
@@ -333,6 +350,7 @@ impl VpnVmSession {
         }
         let fresh = Self::start(grant_ref_hint)?;
         self.dom_id = fresh.dom_id;
+        self.grant_ref = fresh.grant_ref;
         self.grant_mapped = fresh.grant_mapped;
         Ok(old_id)
     }

@@ -282,6 +282,14 @@ impl FwPolicy {
                 };
             }
         }
+        // Deny link-local (`169.254.0.0/16`) by default before evaluating built-in allow rules
+        // (keeps the 45 built-in rule table indices intact for `fw-rule list` / `gate-43.3`).
+        if in_cidr(pkt.dst, [169, 254, 0, 0], 16) {
+            return FwDecision {
+                allow: false,
+                rule: None,
+            };
+        }
         for (i, r) in self.rules[..self.count].iter().enumerate() {
             if !r.used || !r.builtin {
                 continue;
@@ -503,7 +511,21 @@ mod tests {
             assert!(p.check(zone, 2, &pkt(PROTO_UDP, [10, 0, 2, 2], 68)).allow);
             // ...but not HTTP through the gateway's RFC1918 address.
             assert!(!p.check(zone, 2, &pkt(PROTO_TCP, [10, 0, 2, 2], 80)).allow);
+            // Link-local (`169.254.0.0/16`) is also default-denied even on web/DNS ports.
+            assert!(
+                !p.check(zone, 2, &pkt(PROTO_TCP, [169, 254, 169, 254], 80))
+                    .allow
+            );
+            assert!(
+                !p.check(zone, 2, &pkt(PROTO_TCP, [169, 254, 169, 254], 443))
+                    .allow
+            );
+            assert!(
+                !p.check(zone, 2, &pkt(PROTO_UDP, [169, 254, 1, 1], 53))
+                    .allow
+            );
         }
+        assert_eq!(p.len(), 45);
     }
 
     #[test]

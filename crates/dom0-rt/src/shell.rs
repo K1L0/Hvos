@@ -596,8 +596,8 @@ static LINUX_CMDLINE_COW_TPL_WRITE_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyp
 /// Card 44.0 `debian-13` `vm-debian-template-test` phase 2: after `reset-cow`, verifies the `/home`
 /// marker survived and the `/etc` root-delta marker is gone, plus tsc + glibc probe again.
 static LINUX_CMDLINE_COW_TPL_CHECK_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=check hvos_tpl=debian";
-/// Ephemeral volatile CoW `debian-13` (`glibc`) AppVM tab cmdline (card 45.2).
-static LINUX_CMDLINE_DEBIAN_TAB: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile hvos_cow_phase=boot hvos_tpl=debian";
+/// Ephemeral volatile CoW `debian-13` (`glibc`) interactive shell AppVM tab cmdline (card 45.2).
+static LINUX_CMDLINE_DEBIAN_TAB: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile hvos_cow_phase=shell hvos_tpl=debian hvos_live_net=1 hvos_net_ip=17";
 /// Card 45.3 `vm-wg-debian-test` phase 1 (`vpn-down` kill-switch + encrypted `persist0` write):
 /// boots `debian-13` over unlocked encrypted `persist0` with `eth0` up while `sys-vpn` is down,
 /// verifies UDP egress fails closed (`HVOS_WG_KILLSWITCH_GUEST_OK`), and persists `/home` +
@@ -21706,7 +21706,7 @@ impl Dom0Backend {
                     "vm-topbar-test: Ctrl+Shift+B did not open 3rd tab",
                 ));
             }
-            let ended = Self::run_to_dying(d_deb as i64);
+            let ended = Self::run_shell_to_dying(d_deb as i64);
             if ended < 0 {
                 return Err(errmsg(ended));
             }
@@ -23808,6 +23808,41 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// Runs an interactive shell guest `id` until Dying, periodically sending `exit\n` on COM1
+    /// (`Hc::DomConsoleInput`) so automated tests cleanly leave `/bin/bash -i` after boot probes.
+    fn run_shell_to_dying(id: i64) -> i64 {
+        let mut r = 0;
+        let mut slices = 0u32;
+        while r >= 0 {
+            r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                break;
+            }
+            let mut list = [None; MAX_DOMS];
+            let n = match dom_list(&mut list) {
+                Ok(n) => n,
+                Err(_) => return -22,
+            };
+            let dying = list[..n]
+                .iter()
+                .flatten()
+                .any(|d| d.id as i64 == id && d.state == DomState::Dying as u32);
+            if dying {
+                break;
+            }
+            slices += 1;
+            if slices % 64 == 0 {
+                for &b in b"exit\n" {
+                    let _ = hc(Hc::DomConsoleInput, id as u64, u64::from(b));
+                }
+            }
+            if slices >= REAL_MAX_SLICES {
+                return -16;
+            }
+        }
+        r
+    }
+
     /// Runs guest `id` until it is Dying (power-off). Returns 0, or a negative errno
     /// (`-16` when the slice limit hits). Does not destroy the domain.
     fn run_to_dying(id: i64) -> i64 {
@@ -25055,8 +25090,8 @@ impl HidBridge {
                     );
                 } else {
                     let gref = TOPBAR_GRANT_REF;
-                    TOPBAR_GRANT_REF = TOPBAR_GRANT_REF.wrapping_add(1);
                     if let Ok(v) = super::sys_vpn::VpnVmSession::start(gref) {
+                        TOPBAR_GRANT_REF = v.grant_ref.wrapping_add(1);
                         let id = v.dom_id;
                         *slot = Some(v);
                         if let (Some(sn), Some(lease)) = (sess.sys_net.as_ref(), sess.live_lease)
