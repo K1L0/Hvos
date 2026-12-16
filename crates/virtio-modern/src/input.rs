@@ -333,6 +333,14 @@ pub enum KeyAction {
     TabLauncher,
     /// `Ctrl+W`: close the currently focused AppVM tab in `dom0`.
     TabClose,
+    /// `Ctrl+Shift+N`: toggle `sys-vpn` (`vpn-up` / `vpn-down`) live from the top bar (card 45.2).
+    VpnToggle,
+    /// `Ctrl+Shift+B`: open a new `debian-13` (`glibc`) AppVM tab (card 45.2).
+    DebTabNew,
+    /// `Ctrl+Shift+U`: toggle `sys-usb` primary token (`1:2`) attachment on the active tab (card 45.2).
+    UsbToggle,
+    /// `Ctrl+Shift+M`: toggle global audio mixer mute (`AUDIO_MIX_OP_TOGGLE_MUTE`, card 45.2).
+    AudioMuteToggle,
     /// The release of a hotkey that was handled by dom0; dropped.
     Swallow,
 }
@@ -363,7 +371,10 @@ impl Hotkeys {
         const KEY_D: u16 = 32;
         const KEY_C: u16 = 46;
         const KEY_V: u16 = 47;
+        const KEY_B: u16 = 48;
         const KEY_N: u16 = 49;
+        const KEY_M: u16 = 50;
+        const KEY_U: u16 = 22;
         const KEY_X: u16 = 45;
         let bit = if ev.code < 128 { 1u128 << ev.code } else { 0 };
         match ev.code {
@@ -397,6 +408,12 @@ impl Hotkeys {
             KEY_T if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DispTabNew,
             KEY_D if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DoomTabNew,
             KEY_N if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabLauncher,
+            KEY_N if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::VpnToggle,
+            KEY_B if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::DebTabNew,
+            KEY_U if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => KeyAction::UsbToggle,
+            KEY_M if self.ctrl != 0 && self.alt == 0 && self.shift != 0 => {
+                KeyAction::AudioMuteToggle
+            }
             KEY_W if self.ctrl != 0 && self.alt == 0 && self.shift == 0 => KeyAction::TabClose,
             KEY_Q if self.alt != 0 && self.ctrl != 0 => KeyAction::Exit,
             KEY_Q if self.ctrl != 0 && self.shift != 0 && self.alt == 0 => KeyAction::QuitDesktop,
@@ -1115,5 +1132,27 @@ mod tests {
         act(&mut h, 54, false);
         assert_eq!(act(&mut h, KEY_W, true), KeyAction::TabClose);
         assert_eq!(act(&mut h, KEY_W, false), KeyAction::Swallow);
+    }
+
+    #[test]
+    fn topbar_compartment_control_hotkeys() {
+        let mut h = Hotkeys::new();
+        let act = |h: &mut Hotkeys, code, down| h.on_key(KeyEvent { code, down });
+        // Ctrl+N stays TabLauncher when Shift is not held.
+        act(&mut h, KEY_LEFTCTRL, true);
+        assert_eq!(act(&mut h, 49, true), KeyAction::TabLauncher);
+        assert_eq!(act(&mut h, 49, false), KeyAction::Swallow);
+        // Ctrl+Shift+N/B/U/M trigger top-bar compartment controls and swallow releases.
+        act(&mut h, 42, true); // KEY_LEFTSHIFT
+        assert_eq!(act(&mut h, 49, true), KeyAction::VpnToggle);
+        assert_eq!(act(&mut h, 49, false), KeyAction::Swallow);
+        assert_eq!(act(&mut h, 48, true), KeyAction::DebTabNew);
+        assert_eq!(act(&mut h, 48, false), KeyAction::Swallow);
+        assert_eq!(act(&mut h, 22, true), KeyAction::UsbToggle);
+        assert_eq!(act(&mut h, 22, false), KeyAction::Swallow);
+        assert_eq!(act(&mut h, 50, true), KeyAction::AudioMuteToggle);
+        assert_eq!(act(&mut h, 50, false), KeyAction::Swallow);
+        act(&mut h, 42, false);
+        act(&mut h, KEY_LEFTCTRL, false);
     }
 }

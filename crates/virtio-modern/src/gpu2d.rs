@@ -1472,13 +1472,19 @@ pub struct TabPill<'a> {
     pub is_disposable: bool,
 }
 
-/// State of the Cyber-Druid multi-tab top bar (cards 28.0 / 34.0).
+pub use crate::topbar::{
+    CompBadges, TOPBAR_MAX_HITBOXES, TopBarHit, TopBarHitbox, TopBarHudSpec, TopBarTab,
+    compute_topbar_hitboxes, format_comp_badges, hit_test_topbar,
+};
+
+/// State of the Cyber-Druid multi-tab top bar (cards 28.0 / 34.0 / 45.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabBarState<'a> {
     pub tabs: &'a [TabPill<'a>],
     pub active_idx: Option<usize>,
     pub split_mode: bool,
     pub hud: Option<HudTelemetry>,
+    pub comp: Option<CompBadges>,
 }
 
 /// Render the Cyber-Druid multi-tab top bar (`HVOS [1: GUI] [2: VAULT] [+ TAB] [TAB|SPLIT] ...
@@ -1537,6 +1543,16 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
     p.outline(x, 3, aw, 26, 1, HUD_CYAN);
     x = x.saturating_add(aw + 6);
 
+    // [+ DEB] quick debian-13 AppVM launcher pill (card 45.2).
+    if st.comp.is_some() {
+        let deb_text: &[u8] = b"[+ DEB]";
+        let dw = 12 + deb_text.len() as u32 * FONT_W;
+        p.rect(x, 3, dw, 26, BAR_BADGE_BG);
+        p.text(x + 6, 8, deb_text, HUD_CYAN);
+        p.outline(x, 3, dw, 26, 1, HUD_CYAN);
+        x = x.saturating_add(dw + 6);
+    }
+
     // Layout mode badge: [SPLIT] or [TAB].
     let mode_text: &[u8] = if st.split_mode { b"[SPLIT]" } else { b"[TAB]" };
     let mode_accent = if st.split_mode { HUD_GREEN } else { HUD_CYAN };
@@ -1572,6 +1588,71 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
             let snd_color = if hud.audio_on { HUD_GREEN } else { HUD_CRIMSON };
             let _ = p.text(tx, 8, s_snd, snd_color);
             right_edge = hx.saturating_sub(8);
+        }
+    }
+
+    // Live compartment status pill (card 45.2: NET / FW / VPN / USB / CRYPT).
+    if let Some(comp) = st.comp {
+        let s_net: &[u8] = if comp.net_up { b"NET:UP" } else { b"NET:DN" };
+        let s_fw: &[u8] = if comp.fw_up { b"FW:ON" } else { b"FW:OFF" };
+        let s_vpn: &[u8] = if comp.vpn_up { b"VPN:UP" } else { b"VPN:DN" };
+        let s_usb: &[u8] = if comp.usb_attached {
+            b"USB:ON"
+        } else {
+            b"USB:OFF"
+        };
+        let s_crypt: &[u8] = if comp.crypt_open {
+            b"CRYPT:OPEN"
+        } else {
+            b"CRYPT:LOCK"
+        };
+        let total_chars =
+            s_net.len() + 1 + s_fw.len() + 1 + s_vpn.len() + 1 + s_usb.len() + 1 + s_crypt.len();
+        let cw = 12 + total_chars as u32 * FONT_W;
+        let cx = right_edge.saturating_sub(cw);
+        if cx > left_end.saturating_add(6) {
+            p.rect(cx, 3, cw, 26, BAR_BADGE_BG);
+            p.outline(cx, 3, cw, 26, 1, HUD_CYAN);
+            let mut tx = cx + 6;
+            tx = p.text(
+                tx,
+                8,
+                s_net,
+                if comp.net_up { HUD_GREEN } else { BAR_TEXT_DIM },
+            ) + FONT_W;
+            tx = p.text(
+                tx,
+                8,
+                s_fw,
+                if comp.fw_up { HUD_CYAN } else { BAR_TEXT_DIM },
+            ) + FONT_W;
+            tx = p.text(
+                tx,
+                8,
+                s_vpn,
+                if comp.vpn_up { HUD_GREEN } else { HUD_AMBER },
+            ) + FONT_W;
+            tx = p.text(
+                tx,
+                8,
+                s_usb,
+                if comp.usb_attached {
+                    HUD_CYAN
+                } else {
+                    BAR_TEXT_DIM
+                },
+            ) + FONT_W;
+            let _ = p.text(
+                tx,
+                8,
+                s_crypt,
+                if comp.crypt_open {
+                    HUD_GREEN
+                } else {
+                    HUD_CRIMSON
+                },
+            );
+            right_edge = cx.saturating_sub(8);
         }
     }
 
@@ -2602,6 +2683,7 @@ mod tests {
             active_idx: Some(0),
             split_mode: true,
             hud: None,
+            comp: None,
         };
         let written = render_status_bar_tabs(&mut fb_a, &st_split, None);
         assert!(written > 0);
@@ -2613,6 +2695,7 @@ mod tests {
             active_idx: Some(1),
             split_mode: true,
             hud: None,
+            comp: None,
         };
         render_status_bar_tabs(&mut fb_a, &st_split_tab1, None);
         let sum_split_tab1 = checksum_rows(&fb_a, 0);
@@ -2623,6 +2706,7 @@ mod tests {
             active_idx: Some(1),
             split_mode: false,
             hud: None,
+            comp: None,
         };
         render_status_bar_tabs(&mut fb_a, &st_tabbed, None);
         let sum_tabbed_tab1 = checksum_rows(&fb_a, 0);
@@ -2679,6 +2763,7 @@ mod tests {
                 free_ram_mib: 1448,
                 audio_on: true,
             }),
+            comp: None,
         };
         let written_on = render_status_bar_tabs(&mut fb, &st_on, Some((2, 30)));
         assert!(written_on > 35_000);
@@ -2694,11 +2779,106 @@ mod tests {
                 free_ram_mib: 1448,
                 audio_on: false,
             }),
+            comp: None,
         };
         let written_mute = render_status_bar_tabs(&mut fb, &st_mute, Some((2, 30)));
         assert!(written_mute > 35_000);
         assert_ne!(sum_on, checksum_rows(&fb, 0));
         assert_eq!(checksum_rows(&fb, BAR_H), below_before);
+    }
+
+    #[test]
+    fn comp_badges_format_and_hitboxes() {
+        let mut buf = [0u8; 64];
+        let c_off = CompBadges::default();
+        let n = format_comp_badges(c_off, &mut buf);
+        assert_eq!(&buf[..n], b"NET:DN FW:OFF VPN:DN USB:OFF CRYPT:LOCK");
+
+        let c_on = CompBadges {
+            net_up: true,
+            fw_up: true,
+            vpn_up: true,
+            usb_attached: true,
+            crypt_open: true,
+        };
+        let n2 = format_comp_badges(c_on, &mut buf);
+        assert_eq!(&buf[..n2], b"NET:UP FW:ON VPN:UP USB:ON CRYPT:OPEN");
+
+        const FULL_W: u32 = 1280;
+        let pills = [
+            TabPill {
+                dom_id: 2,
+                label: b"WORK",
+                accent_rgb: 0x06B6D4,
+                is_disposable: false,
+            },
+            TabPill {
+                dom_id: 3,
+                label: b"DISP",
+                accent_rgb: 0xF59E0B,
+                is_disposable: true,
+            },
+        ];
+        let st_a = TabBarState {
+            tabs: &pills,
+            active_idx: Some(0),
+            split_mode: false,
+            hud: Some(HudTelemetry {
+                active_vcpus: 2,
+                free_ram_mib: 1024,
+                audio_on: true,
+            }),
+            comp: Some(c_off),
+        };
+        let st_b = TabBarState {
+            comp: Some(c_on),
+            ..st_a
+        };
+        let mut fb_buf = alloc::vec![0u8; (FULL_W * 64 * 4) as usize];
+        let mut fb = HostFb {
+            pixels: &mut fb_buf,
+            width: FULL_W,
+            height: 64,
+            pitch: FULL_W * 4,
+        };
+        let px_a = render_status_bar_tabs(&mut fb, &st_a, None);
+        let sum_a = checksum_rows(&fb, 0);
+        let px_b = render_status_bar_tabs(&mut fb, &st_b, None);
+        let sum_b = checksum_rows(&fb, 0);
+        assert!(px_a > 35_000 && px_b > 35_000);
+        assert_ne!(sum_a, sum_b);
+
+        let tab_specs = [
+            TopBarTab {
+                dom_id: 2,
+                label: b"WORK",
+                is_disposable: false,
+            },
+            TopBarTab {
+                dom_id: 3,
+                label: b"DISP",
+                is_disposable: true,
+            },
+        ];
+        let hud_spec = Some(TopBarHudSpec {
+            active_vcpus: 2,
+            free_ram_mib: 1024,
+            audio_on: true,
+        });
+        let (boxes, count) =
+            compute_topbar_hitboxes(FULL_W, &tab_specs, false, hud_spec, Some(c_off));
+        assert_eq!(count, 8); // Tab(0), Tab(1), AddTab, AddDeb, ModeToggle, SndToggle, VpnToggle, UsbToggle
+        for hb in boxes[..count].iter().flatten() {
+            let mid = hb.x + hb.w / 2;
+            assert_eq!(
+                hit_test_topbar(FULL_W, &tab_specs, false, hud_spec, Some(c_off), mid, 16),
+                Some(hb.hit)
+            );
+            assert_eq!(
+                hit_test_topbar(FULL_W, &tab_specs, false, hud_spec, Some(c_off), mid, BAR_H),
+                None
+            );
+        }
     }
 
     #[test]

@@ -706,3 +706,19 @@
   `aplay` is streaming and lets `aplay` drain `/tmp/tone.wav` to completion (`HVOS_DESKTOP_AUDIO_GUEST_OK`),
   and Phase 2 waits for `[3: DISP*]` to flush its first `fbdoom` frame (`HVOS_DOOM_ALSA_ROUTE_OK`)
   after verifying background `[2: VAULT]` PCM does not leak to the host sink.
+
+- 45.2: compartment status badges (`NET`/`FW`/`VPN`/`USB`/`CRYPT`) are packed into the 6
+  previously unused bits (`25..=30`) of `TabBarReq.hud_telemetry` (`TAB_HUD_COMP_VALID`..
+  `TAB_HUD_CRYPT_OPEN`), keeping `TabBarReq` at 112 bytes and 100% backward-compatible with
+  legacy callers that only set `TAB_HUD_VALID` (bit 31).
+- 45.2: `crates/virtio-modern/src/topbar.rs` is a pure, `no_std`, zero-`alloc` module shared by
+  path (`#[path = "../../virtio-modern/src/topbar.rs"]`) with `dom0-rt` (which has no heap) and
+  re-exported by `virtio_modern::gpu2d` (for the kernel renderer and host unit tests), ensuring
+  rendered top-bar pills/badges and mouse click hitboxes match 1:1 by construction.
+- 45.2: `TOPBAR_GRANT_REF` in `dom0-rt/src/shell.rs` tracks the monotonic `grant_ref` counter
+  for interactive `sys-vpn` / `sys-usb` spawns triggered from `HidBridge::drain_tab_actions`
+  (synced with `Dom0Backend.next_ref` in `vm-topbar-test`), since `GrantOffer` inside the
+  compartment guest assigns refs sequentially from 1.
+- 45.2: `TabSession::debian_tab_open` (`Ctrl+Shift+B` / `[+ DEB]`) boots `debian-13` with
+  `hvos_cow=volatile hvos_cow_phase=boot hvos_tpl=debian` + `DISK_ATTACH_GUI_RO` (128 MiB, 1 vCPU),
+  avoiding `persist0` CoW slice contention when spawned interactively alongside existing tabs.

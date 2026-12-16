@@ -1198,3 +1198,29 @@ debug-exit port `0xF4` (`0x20`).
   + `hv-trace dump`, asserting `HVOS_REAL_XFCE_SESSION_OK`, `HVOS_DESKTOP_AUDIO_GUEST_OK`,
   `HVOS_DOOM_ALSA_ROUTE_OK`, `HVOS_AUDIO_TABS_OK`, `mem: free=` before == after, and zero
   `TRACE_FAULT` (`kind=7`).
+
+## Batch 45 (card 45.2): Interactive Top-Bar Compartment Badges & Controls
+
+- `TabBarReq.hud_telemetry` bit extension (zero struct size change — `TabBarReq` stays 112 B,
+  backward-compatible with `pack_tab_hud`/`unpack_tab_hud`):
+  - `TAB_HUD_COMP_VALID = 1 << 25` — marks compartment status bits valid (`unpack_tab_hud_comp`
+    returns `None` when clear).
+  - `TAB_HUD_NET_UP = 1 << 26` (`NET:UP` / `NET:DN`)
+  - `TAB_HUD_FW_UP = 1 << 27` (`FW:ON` / `FW:OFF`)
+  - `TAB_HUD_VPN_UP = 1 << 28` (`VPN:UP` / `VPN:DN`)
+  - `TAB_HUD_USB_ATTACHED = 1 << 29` (`USB:ON` / `USB:OFF`)
+  - `TAB_HUD_CRYPT_OPEN = 1 << 30` (`CRYPT:OPEN` / `CRYPT:LOCK`)
+  - Helpers: `pack_tab_hud_comp(...)` / `unpack_tab_hud_comp(word)`.
+- `sec-audit` VPN transition op codes (logged via `Hc::DomSetCaps(CAPS_AUDIT_LOG, dom_id, op, 0)`):
+  - `VPN_AUDIT_UP = 0x4520` (decoded by `sec-audit` as `vpn-up dom=<id>`)
+  - `VPN_AUDIT_DOWN = 0x4521` (decoded by `sec-audit` as `vpn-down dom=<id>`)
+- Interactive top-bar hotkeys (`virtio_modern::input::KeyAction`) and matching click hitboxes
+  (`virtio_modern::topbar::{TopBarHit, compute_topbar_hitboxes, hit_test_topbar}`):
+  - `Ctrl+Shift+N` / `VPN` badge click (`KeyAction::VpnToggle` / `TopBarHit::VpnToggle`): live `vpn-up` / `vpn-down` with `sec-audit` logging.
+  - `Ctrl+Shift+B` / `[+ DEB]` pill click (`KeyAction::DebTabNew` / `TopBarHit::AddDeb`): spawns a volatile CoW `debian-13` (`glibc`) AppVM tab directly in the active `TabSession`.
+  - `Ctrl+Shift+U` / `USB` badge click (`KeyAction::UsbToggle` / `TopBarHit::UsbToggle`): toggles `sys-usb` token (`1:2`) attach/detach on the focused tab (enforcing trust-zone policy: `[DISP*]` denied with `usb-deny`, `[WORK]`/`[VAULT]` allowed with `usb-attach`/`usb-detach`).
+  - `Ctrl+Shift+M` / `SND` badge click (`KeyAction::AudioMuteToggle` / `TopBarHit::SndToggle`): toggles `AUDIO_MIX_OP_TOGGLE_MUTE` and updates `SND:ON` / `SND:MUTE`.
+- `scripts/gate-45.2.sh`: single KVM q35 `-smp 4 -m 1536M` session (`HVOS_GUI_TEMPLATE=debian`)
+  running `vm-topbar-test` + `sec-audit` + `hv-trace dump`, verifying `HVOS_TOPBAR_STATE_OK`,
+  `HVOS_DEBIAN_GLIBC_OK`, `HVOS_TOPBAR_CTRL_OK`, all 5 `sec-audit` rows (`vpn-up`/`vpn-down`/
+  `usb-deny`/`usb-attach`/`usb-detach`), `mem: free=` before == after, and zero `TRACE_FAULT`.

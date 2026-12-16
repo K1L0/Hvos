@@ -596,6 +596,8 @@ static LINUX_CMDLINE_COW_TPL_WRITE_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyp
 /// Card 44.0 `debian-13` `vm-debian-template-test` phase 2: after `reset-cow`, verifies the `/home`
 /// marker survived and the `/etc` root-delta marker is gone, plus tsc + glibc probe again.
 static LINUX_CMDLINE_COW_TPL_CHECK_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=check hvos_tpl=debian";
+/// Ephemeral volatile CoW `debian-13` (`glibc`) AppVM tab cmdline (card 45.2).
+static LINUX_CMDLINE_DEBIAN_TAB: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile hvos_cow_phase=boot hvos_tpl=debian";
 /// `hvos_cow=persist hvos_cow_phase=twrite` (card 41.2 `vm-template-test`): stamps
 /// `/home/keep-me.txt` (persistent) + `/etc/wipe-me.txt` (root-delta) and powers off.
 static LINUX_CMDLINE_COW_TPL_WRITE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=twrite";
@@ -2242,6 +2244,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-audio-tabs-test",
         usage: "vm-audio-tabs-test",
         help: "boot [1: GUI] alpine-xfce live desktop + [2: VAULT] PCM loop + [3: DISP*] fbDOOM with SND_ATTACH, verify aplay default-PCM tone reaches host AC97 (HVOS_AUDIO_TABS_OK), switch tabs Ctrl+1..3 with non-blocking SND_PUMP, verify background mute + AUDIO_MIX_OP mute/unmute and zero leaked frames",
+    },
+    CmdSpec {
+        name: "vm-topbar-test",
+        usage: "vm-topbar-test",
+        help: "exercise live top-bar status badges (NET/FW/VPN/USB/CRYPT/SND) and interactive hotkeys/click hitboxes (Ctrl+Shift+N VPN toggle, Ctrl+Shift+M audio mute, Ctrl+Shift+U USB attach/deny policy, Ctrl+Shift+B debian-13 AppVM tab spawn) with sec-audit verification and zero leaked frames",
     },
     CmdSpec {
         name: "snapshot-abi-test",
@@ -6266,10 +6273,90 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// Renders the Cyber-Druid `32px` multi-tab top bar with live telemetry HUD from `tm`.
+    /// Query live compartment status badges (`NET`/`FW`/`VPN`/`USB`/`CRYPT`, card 45.2).
+    fn query_live_comp_badges() -> crate::topbar::CompBadges {
+        // SAFETY: dom0 is single-threaded and exclusively accesses the SHELL_* globals.
+        let (net_up, fw_up, vpn_up, usb_running) = unsafe {
+            let tab_live_net = (*(&raw const SHELL_TABS))
+                .as_ref()
+                .is_some_and(|s| s.live_net_active || s.sys_net.is_some());
+            let tab_fw = (*(&raw const SHELL_TABS))
+                .as_ref()
+                .is_some_and(|s| s.firewall.is_some());
+            let tab_vpn = (*(&raw const SHELL_TABS))
+                .as_ref()
+                .is_some_and(|s| s.vpn.is_some());
+            (
+                tab_live_net || (*(&raw const SHELL_SYSNET)).is_some(),
+                tab_fw || (*(&raw const SHELL_FIREWALL)).is_some(),
+                tab_vpn || (*(&raw const SHELL_VPN)).is_some(),
+                (*(&raw const SHELL_USB)).is_some(),
+            )
+        };
+        let mut usb_attached = false;
+        if usb_running {
+            let n = hc4(
+                Hc::DomUsbOp,
+                hv_abi::USB_LIST,
+                0,
+                USBLIST_GPA,
+                hv_abi::USB_MAX_DEVICES as u64,
+            );
+            if n > 0 {
+                let count = (n as usize).min(hv_abi::USB_MAX_DEVICES);
+                for i in 0..count {
+                    // SAFETY: `USBLIST_GPA` is identity-mapped dom0 RAM filled by `USB_LIST`.
+                    let d = unsafe {
+                        core::ptr::read_volatile((USBLIST_GPA as *const hv_abi::UsbDevice).add(i))
+                    };
+                    if d.attached_dom != 0 {
+                        usb_attached = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let crypt_open = Self::crypt_query_status()
+            .map(|st| st.locked == 0)
+            .unwrap_or(false);
+        crate::topbar::CompBadges {
+            net_up,
+            fw_up,
+            vpn_up,
+            usb_attached,
+            crypt_open,
+        }
+    }
+
+    /// Query global audio mixer mute state (`AUDIO_MIX_OP_QUERY`, card 45.2).
+    fn query_audio_muted() -> bool {
+        const MIX_STATS_GPA: u64 = 0x0181_4400;
+        let r = hc6(
+            Hc::DomSetDisk,
+            u64::from(FOCUS_NONE),
+            hv_abi::AUDIO_MIX_OP,
+            MIX_STATS_GPA,
+            hv_abi::AUDIO_MIX_OP_QUERY,
+            0,
+            0,
+        );
+        if r < 0 {
+            return false;
+        }
+        // SAFETY: `MIX_STATS_GPA` is identity-mapped dom0 RAM filled by `AUDIO_MIX_OP_QUERY`.
+        let m =
+            unsafe { core::ptr::read_volatile(MIX_STATS_GPA as *const hv_abi::AudioMixerStats) };
+        m.muted != 0
+    }
+
+    /// Renders the Cyber-Druid `32px` multi-tab top bar with live telemetry HUD and compartment
+    /// status badges (`NET`/`FW`/`VPN`/`USB`/`CRYPT`, card 45.2) from `tm`.
     fn draw_tab_bar(tm: &super::tabs::TabManager) -> Result<u64, CmdError> {
+        let comp = Self::query_live_comp_badges();
+        let muted = Self::query_audio_muted();
         let (px, _snap) =
-            super::compositor::draw_tab_bar_hud(tm, TABBAR_GPA, SYSINFO_GPA).map_err(errmsg)?;
+            super::compositor::draw_tab_bar_hud_comp(tm, TABBAR_GPA, SYSINFO_GPA, comp, muted)
+                .map_err(errmsg)?;
         Ok(px)
     }
 
@@ -21281,6 +21368,299 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `vm-topbar-test` (card 45.2): interactive `dom0` top-bar status badges & compartment
+    /// controls (`NET`/`FW`/`VPN`/`USB`/`CRYPT`/`SND`) via both hotkeys (`Ctrl+Shift+N/M/U/B`)
+    /// and clickable top-bar hitboxes (`hit_test_topbar`), with `sec-audit` verification and
+    /// zero leaked frames.
+    fn vm_topbar_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TrustZone, ViewMode};
+        use crate::topbar::{
+            TopBarHit, TopBarHudSpec, TopBarTab, compute_topbar_hitboxes, format_comp_badges,
+        };
+        let free_before = sysinfo()?.pool_free_pages;
+        // SAFETY: dom0 is single-threaded; sync top-bar grant_ref counter with shell's next_ref.
+        unsafe {
+            TOPBAR_GRANT_REF = self.next_ref;
+        }
+        let _ = hc(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0);
+        let _ = hc6(
+            Hc::DomSetDisk,
+            u64::from(FOCUS_NONE),
+            hv_abi::AUDIO_MIX_OP,
+            0,
+            hv_abi::AUDIO_MIX_OP_SET_MUTE,
+            0,
+            0,
+        );
+
+        let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+            DESK_BASE_FB
+        } else {
+            ((info as u64 >> 32) as u32, info as u32)
+        };
+        let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, true);
+
+        let send_ctrl_shift = |br: &mut HidBridge, code: u8| -> Result<(), CmdError> {
+            for b in [0x1Du8, 0x2Au8, code, code | 0x80, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            Ok(())
+        };
+
+        let click_hit =
+            |br: &mut HidBridge, sess: &TabSession, target: TopBarHit| -> Result<(), CmdError> {
+                let comp = Self::query_live_comp_badges();
+                let muted = Self::query_audio_muted();
+                let snap = super::compositor::hud_snapshot(&sess.tm, SYSINFO_GPA);
+                let req = sess
+                    .tm
+                    .build_bar_req_with_comp(snap.free_ram_mib, muted, comp);
+                let count = (req.count as usize).min(hv_abi::TAB_BAR_MAX);
+                let mut pills = [TopBarTab {
+                    dom_id: 0,
+                    label: &[],
+                    is_disposable: false,
+                }; hv_abi::TAB_BAR_MAX];
+                for (dst, src) in pills.iter_mut().zip(req.tabs.iter()).take(count) {
+                    let len = (src.label_len as usize).min(src.label.len());
+                    *dst = TopBarTab {
+                        dom_id: src.dom_id,
+                        label: &src.label[..len],
+                        is_disposable: src.is_disposable != 0,
+                    };
+                }
+                let hud_spec = Some(TopBarHudSpec {
+                    active_vcpus: snap.active_vcpus,
+                    free_ram_mib: snap.free_ram_mib,
+                    audio_on: snap.audio_on && !muted,
+                });
+                let (boxes, n) = compute_topbar_hitboxes(
+                    DESK_BASE_FB.0,
+                    &pills[..count],
+                    req.view_mode == hv_abi::TAB_VIEW_SPLIT,
+                    hud_spec,
+                    Some(comp),
+                );
+                let hb = boxes[..n]
+                    .iter()
+                    .flatten()
+                    .find(|h| h.hit == target)
+                    .ok_or(CmdError::Msg("vm-topbar-test: target hitbox missing"))?;
+                br.cursor.x = (hb.x + hb.w / 2) as i32;
+                br.cursor.y = 16;
+                br.on_mouse(&virtio_input::MousePacket {
+                    dx: 0,
+                    dy: 0,
+                    left: true,
+                    right: false,
+                    middle: false,
+                })?;
+                br.on_mouse(&virtio_input::MousePacket {
+                    dx: 0,
+                    dy: 0,
+                    left: false,
+                    right: false,
+                    middle: false,
+                })?;
+                Ok(())
+            };
+
+        let res = (|| -> Result<(u32, usize, u32), CmdError> {
+            // 1. Open [1: WORK] (audio enabled so SND:ON shows) and [2: DISP*].
+            let (i1, _d_work, _p1) = sess
+                .tab_open_custom_budget(TrustZone::Work, false, None, None, Some(64), Some(1))
+                .map_err(|_| CmdError::Msg("vm-topbar-test: tab1 (WORK) open failed"))?;
+            sess.tm.set_tab_audio(i1, true);
+            let (_i2, _d_disp, _p2) = sess
+                .tab_open_custom_budget(TrustZone::Disposable, false, None, None, Some(64), Some(1))
+                .map_err(|_| CmdError::Msg("vm-topbar-test: tab2 (DISP) open failed"))?;
+            let _ = sess.tm.select_tab(1);
+            let bar_px = Self::apply_tab_layout(&sess.tm)?;
+
+            let mut br = HidBridge::new_tabbed(sess.tm);
+            let _ = br.sync_tab_focus_and_layout()?;
+
+            let init_comp = Self::query_live_comp_badges();
+            let init_muted = Self::query_audio_muted();
+            let mut bbuf = [0u8; 64];
+            let blen = format_comp_badges(init_comp, &mut bbuf);
+            let bstr = core::str::from_utf8(&bbuf[..blen]).unwrap_or("");
+            let _ = writeln!(
+                out,
+                "HVOS_TOPBAR_STATE_OK badges=\"{bstr}\" snd={} bar_px={bar_px}",
+                if !init_muted { "ON" } else { "MUTE" }
+            );
+            if init_comp.vpn_up || init_comp.usb_attached || init_comp.crypt_open || init_muted {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: unexpected initial top-bar badge state",
+                ));
+            }
+
+            // 2. VPN toggle: Ctrl+Shift+N -> VPN:UP, then click VPN hitbox -> VPN:DN.
+            send_ctrl_shift(&mut br, 0x31)?; // N
+            let _ = br.drain_tab_actions(&mut sess)?;
+            if !Self::query_live_comp_badges().vpn_up {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: Ctrl+Shift+N did not bring sys-vpn up",
+                ));
+            }
+            click_hit(&mut br, &sess, TopBarHit::VpnToggle)?;
+            let _ = br.drain_tab_actions(&mut sess)?;
+            if Self::query_live_comp_badges().vpn_up {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: VPN badge click did not bring sys-vpn down",
+                ));
+            }
+
+            // 3. SND mute toggle: Ctrl+Shift+M -> SND:MUTE, then click SND hitbox -> SND:ON.
+            send_ctrl_shift(&mut br, 0x32)?; // M
+            let _ = br.drain_tab_actions(&mut sess)?;
+            if !Self::query_audio_muted() {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: Ctrl+Shift+M did not mute audio",
+                ));
+            }
+            click_hit(&mut br, &sess, TopBarHit::SndToggle)?;
+            let _ = br.drain_tab_actions(&mut sess)?;
+            if Self::query_audio_muted() {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: SND badge click did not unmute audio",
+                ));
+            }
+
+            // 4. USB attach/deny policy toggle:
+            //    - Focus [2: DISP*] via tab pill click -> Ctrl+Shift+U denied (USB:OFF, usb-deny).
+            //    - Focus [1: WORK] via tab pill click -> click USB hitbox -> attached (USB:ON).
+            //    - Ctrl+Shift+U -> detached (USB:OFF).
+            click_hit(&mut br, &sess, TopBarHit::Tab(1))?;
+            if let Some(tm) = br.tabs {
+                sess.tm = tm;
+            }
+            send_ctrl_shift(&mut br, 0x16)?; // U
+            let _ = br.drain_tab_actions(&mut sess)?;
+            if Self::query_live_comp_badges().usb_attached {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: USB attach was not denied on [DISP*]",
+                ));
+            }
+            click_hit(&mut br, &sess, TopBarHit::Tab(0))?;
+            if let Some(tm) = br.tabs {
+                sess.tm = tm;
+            }
+            click_hit(&mut br, &sess, TopBarHit::UsbToggle)?;
+            let _ = br.drain_tab_actions(&mut sess)?;
+            if !Self::query_live_comp_badges().usb_attached {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: USB badge click did not attach token to [WORK]",
+                ));
+            }
+            send_ctrl_shift(&mut br, 0x16)?; // U
+            let _ = br.drain_tab_actions(&mut sess)?;
+            if Self::query_live_comp_badges().usb_attached {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: Ctrl+Shift+U did not detach token from [WORK]",
+                ));
+            }
+
+            // 5. Spawn debian-13 AppVM tab via Ctrl+Shift+B and boot it through glibc probe.
+            send_ctrl_shift(&mut br, 0x30)?; // B
+            let _ = br.drain_tab_actions(&mut sess)?;
+            let tab_count = sess.tm.count();
+            let d_deb = sess
+                .tm
+                .active_tab()
+                .map(|t| t.dom_id)
+                .ok_or(CmdError::Msg("vm-topbar-test: debian-13 tab not focused"))?;
+            if tab_count != 3 {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: Ctrl+Shift+B did not open 3rd tab",
+                ));
+            }
+            let ended = Self::run_to_dying(d_deb as i64);
+            if ended < 0 {
+                return Err(errmsg(ended));
+            }
+
+            // 6. Verify sec-audit recorded vpn-up, vpn-down, usb-deny, usb-attach, usb-detach.
+            let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+            let mut vpn_up_n = 0u32;
+            let mut vpn_dn_n = 0u32;
+            let mut usb_deny_n = 0u32;
+            let mut usb_att_n = 0u32;
+            let mut usb_det_n = 0u32;
+            if n > 0 {
+                let count = (n as usize).min(hv_abi::SEC_AUDIT_MAX);
+                for i in 0..count {
+                    // SAFETY: `DIRTYMAP_GPA` holds `SecAuditEntry` rows written by CAPS_AUDIT_READ.
+                    let e = unsafe {
+                        core::ptr::read_volatile(
+                            (DIRTYMAP_GPA as *const hv_abi::SecAuditEntry).add(i),
+                        )
+                    };
+                    match e.op_code {
+                        hv_abi::VPN_AUDIT_UP => vpn_up_n += 1,
+                        hv_abi::VPN_AUDIT_DOWN => vpn_dn_n += 1,
+                        hv_abi::USB_AUDIT_DENY => usb_deny_n += 1,
+                        hv_abi::USB_AUDIT_ATTACH => usb_att_n += 1,
+                        hv_abi::USB_AUDIT_DETACH => usb_det_n += 1,
+                        _ => {}
+                    }
+                }
+            }
+            if vpn_up_n == 0 || vpn_dn_n == 0 || usb_deny_n == 0 || usb_att_n == 0 || usb_det_n == 0
+            {
+                return Err(CmdError::Msg(
+                    "vm-topbar-test: missing expected sec-audit entries",
+                ));
+            }
+            Ok((
+                d_deb,
+                tab_count,
+                vpn_up_n + vpn_dn_n + usb_deny_n + usb_att_n + usb_det_n,
+            ))
+        })();
+
+        // Clean teardown of tabs + persistent sys-vpn / sys-usb compartments started by the test.
+        let close_res = sess.close_all();
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN` / `SHELL_USB`.
+        unsafe {
+            if let Some(v) = (*(&raw mut SHELL_VPN)).take() {
+                let _ = v.stop();
+            }
+            if let Some(u) = (*(&raw mut SHELL_USB)).take() {
+                let _ = hc3(Hc::DomUsbOp, hv_abi::USB_RESET, 0, 0);
+                let _ = u.stop();
+            }
+            self.next_ref = TOPBAR_GRANT_REF;
+        }
+        let _ = hc6(
+            Hc::DomSetDisk,
+            u64::from(FOCUS_NONE),
+            hv_abi::AUDIO_MIX_OP,
+            0,
+            hv_abi::AUDIO_MIX_OP_SET_MUTE,
+            0,
+            0,
+        );
+        let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
+
+        let (d_deb, tab_count, audit_n) = res?;
+        close_res?;
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(
+                "vm-topbar-test: frames leaked (mem: free= before != after)",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_TOPBAR_CTRL_OK vpn=up->down snd=mute->on usb=disp_deny,work_ok,detach_ok \
+             deb_tab=d{d_deb} tabs={tab_count} audit={audit_n} free={free_before}->{free_after}"
+        );
+        Ok(())
+    }
+
     /// `vm-fbdoom-soak-test` (card 36.1): boots [DISP] running real fbDOOM (freedoom1.wad)
     /// with SND_ATTACH + DISK_ATTACH_GUI_RO, injects sustained movement/fire inputs for 25s
     /// while pumping SND_PUMP into host AC97, verifies fbDOOM stays alive (HVOS_FBDOOM_SOAK_OK)
@@ -23293,6 +23673,8 @@ static mut SHELL_USB: Option<super::sys_usb::UsbVmSession> = None;
 /// Explicit `[DISP]` override for `usb-attach` (card 44.1): default `false` (untrusted disposable
 /// compartments are denied USB devices unless the operator runs `usb-policy allow disp`).
 static mut USB_DISP_ALLOW: bool = false;
+/// Shared monotonic grant_ref counter for top-bar `sys-vpn` / `sys-usb` spawns (card 45.2).
+static mut TOPBAR_GRANT_REF: u32 = 1;
 
 impl TabSession {
     fn new(fb_w: u32, fb_h: u32, mode: super::tabs::ViewMode, lightweight_disk: bool) -> Self {
@@ -23336,6 +23718,24 @@ impl TabSession {
         // the fallback `/bin/hvos-doom` harness would need a synthetic key injected, which the
         // live loop cannot supply (`HVOS_FBDOOM_FAIL no_key`).
         let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
+        Ok((idx, id, port))
+    }
+
+    /// Spawn a `debian-13` (`glibc`) AppVM tab directly in the active session (card 45.2,
+    /// bound to `Ctrl+Shift+B` and the `[+ DEB]` top-bar pill). Attaches the read-only Debian
+    /// template disk (`DISK_ATTACH_GUI_RO`) with a volatile CoW overlay and focuses the new tab.
+    fn debian_tab_open(&mut self) -> Result<(usize, u32, u8), CmdError> {
+        let (idx, id, port) = self.tab_open_custom_budget(
+            super::tabs::TrustZone::Work,
+            false,
+            Some(LINUX_CMDLINE_DEBIAN_TAB),
+            None,
+            Some(128),
+            Some(1),
+        )?;
+        let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
+        self.tm.set_tab_label(idx, b"DEBIAN");
+        let _ = self.tm.select_tab((idx + 1) as u8);
         Ok((idx, id, port))
     }
 
@@ -23839,6 +24239,14 @@ struct HidBridge {
     doom_tab_new_req: bool,
     /// Set when `Ctrl+W` (`KeyAction::TabClose`) was seen; drained by `drain_tab_actions`.
     tab_close_req: bool,
+    /// Set when `Ctrl+Shift+N` / `VPN` badge click was seen; drained by `drain_tab_actions` (card 45.2).
+    vpn_toggle_req: bool,
+    /// Set when `Ctrl+Shift+B` / `[+ DEB]` pill click was seen; drained by `drain_tab_actions` (card 45.2).
+    deb_tab_new_req: bool,
+    /// Set when `Ctrl+Shift+U` / `USB` badge click was seen; drained by `drain_tab_actions` (card 45.2).
+    usb_toggle_req: bool,
+    /// Set when `Ctrl+Shift+M` / `SND` badge click was seen; drained by `drain_tab_actions` (card 45.2).
+    snd_mute_toggle_req: bool,
     /// Bitmask of modifier keys (`LShift=0, RShift=1, LCtrl=2, RCtrl=3, LAlt=4, RAlt=5`)
     /// forwarded as pressed to the active guest, released automatically on shortcuts (card 34.1).
     held_mods: u8,
@@ -23887,6 +24295,10 @@ impl HidBridge {
             disp_tab_new_req: false,
             doom_tab_new_req: false,
             tab_close_req: false,
+            vpn_toggle_req: false,
+            deb_tab_new_req: false,
+            usb_toggle_req: false,
+            snd_mute_toggle_req: false,
             held_mods: 0,
             launcher_open: false,
             launcher_choice: None,
@@ -23923,6 +24335,10 @@ impl HidBridge {
             disp_tab_new_req: false,
             doom_tab_new_req: false,
             tab_close_req: false,
+            vpn_toggle_req: false,
+            deb_tab_new_req: false,
+            usb_toggle_req: false,
+            snd_mute_toggle_req: false,
             held_mods: 0,
             launcher_open: false,
             launcher_choice: None,
@@ -24117,6 +24533,122 @@ impl HidBridge {
             self.focus = sess.tm.active_slot();
             handled += 1;
         }
+        // Card 45.2: interactive top-bar compartment controls (VPN, SND, USB, +DEB).
+        if self.vpn_toggle_req {
+            self.vpn_toggle_req = false;
+            // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN` / `TOPBAR_GRANT_REF`.
+            unsafe {
+                let slot = &mut *(&raw mut SHELL_VPN);
+                if let Some(v) = slot.take() {
+                    let id = v.dom_id;
+                    let _ = v.stop();
+                    let _ = hc4(
+                        Hc::DomSetCaps,
+                        hv_abi::CAPS_AUDIT_LOG,
+                        id as u64,
+                        u64::from(hv_abi::VPN_AUDIT_DOWN),
+                        0,
+                    );
+                } else {
+                    let gref = TOPBAR_GRANT_REF;
+                    TOPBAR_GRANT_REF = TOPBAR_GRANT_REF.wrapping_add(1);
+                    if let Ok(v) = super::sys_vpn::VpnVmSession::start(gref) {
+                        let id = v.dom_id;
+                        *slot = Some(v);
+                        let _ = hc4(
+                            Hc::DomSetCaps,
+                            hv_abi::CAPS_AUDIT_LOG,
+                            id as u64,
+                            u64::from(hv_abi::VPN_AUDIT_UP),
+                            0,
+                        );
+                    }
+                }
+            }
+            let _ = Dom0Backend::draw_tab_bar(&sess.tm);
+            handled += 1;
+        }
+        if self.snd_mute_toggle_req {
+            self.snd_mute_toggle_req = false;
+            let _ = hc6(
+                Hc::DomSetDisk,
+                u64::from(FOCUS_NONE),
+                hv_abi::AUDIO_MIX_OP,
+                0,
+                hv_abi::AUDIO_MIX_OP_TOGGLE_MUTE,
+                0,
+                0,
+            );
+            let _ = Dom0Backend::draw_tab_bar(&sess.tm);
+            handled += 1;
+        }
+        if self.usb_toggle_req {
+            self.usb_toggle_req = false;
+            // Ensure `sys-usb` is running so the primary token (`1:2`) is registered.
+            // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_USB` / `TOPBAR_GRANT_REF`.
+            let usb_ready = unsafe {
+                let slot = &mut *(&raw mut SHELL_USB);
+                if slot.is_none() {
+                    let gref = TOPBAR_GRANT_REF;
+                    TOPBAR_GRANT_REF = TOPBAR_GRANT_REF.wrapping_add(1);
+                    if let Ok(u) = super::sys_usb::UsbVmSession::start(gref) {
+                        *slot = Some(u);
+                    }
+                }
+                slot.is_some()
+            };
+            if usb_ready && let Some(active) = sess.tm.active_tab() {
+                let dev_id = hv_abi::usb_device_id(1, 2);
+                let mut attached_to_active = false;
+                let n = hc4(
+                    Hc::DomUsbOp,
+                    hv_abi::USB_LIST,
+                    0,
+                    USBLIST_GPA,
+                    hv_abi::USB_MAX_DEVICES as u64,
+                );
+                if n > 0 {
+                    let count = (n as usize).min(hv_abi::USB_MAX_DEVICES);
+                    for i in 0..count {
+                        // SAFETY: `USBLIST_GPA` holds `UsbDevice` entries written by `USB_LIST`.
+                        let d = unsafe {
+                            core::ptr::read_volatile(
+                                (USBLIST_GPA as *const hv_abi::UsbDevice).add(i),
+                            )
+                        };
+                        if d.bus == 1 && d.dev == 2 && d.attached_dom == active.dom_id {
+                            attached_to_active = true;
+                            break;
+                        }
+                    }
+                }
+                if attached_to_active {
+                    let _ = hc4(Hc::DomUsbOp, hv_abi::USB_DETACH, dev_id, 0, 0);
+                } else {
+                    let zone = active.trust_zone.abi_zone();
+                    // SAFETY: dom0 is single-threaded and exclusively accesses `USB_DISP_ALLOW`.
+                    let disp_allow = unsafe { *(&raw const USB_DISP_ALLOW) };
+                    let zone_arg = u64::from(zone) | (u64::from(disp_allow) << 8);
+                    let _ = hc4(
+                        Hc::DomUsbOp,
+                        hv_abi::USB_ATTACH,
+                        dev_id,
+                        u64::from(active.dom_id),
+                        zone_arg,
+                    );
+                }
+            }
+            let _ = Dom0Backend::draw_tab_bar(&sess.tm);
+            handled += 1;
+        }
+        if self.deb_tab_new_req {
+            self.deb_tab_new_req = false;
+            sess.debian_tab_open()?;
+            self.tabs = Some(sess.tm);
+            self.focus = sess.tm.active_slot();
+            let _ = self.sync_tab_focus_and_layout();
+            handled += 1;
+        }
         Ok(handled)
     }
 
@@ -24293,6 +24825,26 @@ impl HidBridge {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.tab_close_req = true;
+            }
+            KeyAction::VpnToggle => {
+                self.release_held_modifiers();
+                self.hotkeys += 1;
+                self.vpn_toggle_req = true;
+            }
+            KeyAction::DebTabNew => {
+                self.release_held_modifiers();
+                self.hotkeys += 1;
+                self.deb_tab_new_req = true;
+            }
+            KeyAction::UsbToggle => {
+                self.release_held_modifiers();
+                self.hotkeys += 1;
+                self.usb_toggle_req = true;
+            }
+            KeyAction::AudioMuteToggle => {
+                self.release_held_modifiers();
+                self.hotkeys += 1;
+                self.snd_mute_toggle_req = true;
             }
             KeyAction::Exit => {
                 self.release_held_modifiers();
@@ -24491,22 +25043,73 @@ impl HidBridge {
         if cy < 36 {
             if p.left && !self.left {
                 self.left = true;
-                // Click on the `[+ TAB]` pill in the 32px top bar opens the launcher overlay.
-                if (48..=680).contains(&cx)
-                    && let Some(ref tm) = self.tabs
-                {
-                    let mut bx = 54u32;
-                    for i in 0..super::tabs::MAX_TABS {
-                        if let Some(t) = tm.tab(i) {
-                            let lbl_len = t.label_len as u32 + 5 + u32::from(t.is_disposable);
-                            bx += 28 + lbl_len * 8 + 6;
-                        }
+                // Card 45.2: use the shared `virtio_modern::gpu2d::hit_test_topbar` geometry so
+                // every tab pill, `[+ TAB]`, `[+ DEB]`, `[TAB|SPLIT]`, `VPN`, `USB`, and `SND`
+                // badge click matches rendered pixels 1:1.
+                if let Some(mut tm) = self.tabs {
+                    let comp = Dom0Backend::query_live_comp_badges();
+                    let muted = Dom0Backend::query_audio_muted();
+                    let snap = super::compositor::hud_snapshot(&tm, SYSINFO_GPA);
+                    let req = tm.build_bar_req_with_comp(snap.free_ram_mib, muted, comp);
+                    let count = (req.count as usize).min(hv_abi::TAB_BAR_MAX);
+                    let mut pills = [crate::topbar::TopBarTab {
+                        dom_id: 0,
+                        label: &[],
+                        is_disposable: false,
+                    }; hv_abi::TAB_BAR_MAX];
+                    for (dst, src) in pills.iter_mut().zip(req.tabs.iter()).take(count) {
+                        let len = (src.label_len as usize).min(src.label.len());
+                        *dst = crate::topbar::TopBarTab {
+                            dom_id: src.dom_id,
+                            label: &src.label[..len],
+                            is_disposable: src.is_disposable != 0,
+                        };
                     }
-                    if cx >= bx && cx < bx + 68 {
+                    let hud_spec = Some(crate::topbar::TopBarHudSpec {
+                        active_vcpus: snap.active_vcpus,
+                        free_ram_mib: snap.free_ram_mib,
+                        audio_on: snap.audio_on && !muted,
+                    });
+                    if let Some(hit) = crate::topbar::hit_test_topbar(
+                        DESK_BASE_FB.0,
+                        &pills[..count],
+                        req.view_mode == hv_abi::TAB_VIEW_SPLIT,
+                        hud_spec,
+                        Some(comp),
+                        cx,
+                        cy,
+                    ) {
                         self.release_held_modifiers();
                         self.hotkeys += 1;
-                        self.launcher_open = true;
-                        self.launcher_repaint(0);
+                        match hit {
+                            crate::topbar::TopBarHit::Tab(i) => {
+                                if tm.select_tab((i + 1) as u8).is_some() {
+                                    self.tabs = Some(tm);
+                                    let _ = self.sync_tab_focus_and_layout();
+                                }
+                            }
+                            crate::topbar::TopBarHit::AddTab => {
+                                self.launcher_open = true;
+                                self.launcher_repaint(0);
+                            }
+                            crate::topbar::TopBarHit::AddDeb => {
+                                self.deb_tab_new_req = true;
+                            }
+                            crate::topbar::TopBarHit::ModeToggle => {
+                                tm.toggle_view_mode();
+                                self.tabs = Some(tm);
+                                let _ = self.sync_tab_focus_and_layout();
+                            }
+                            crate::topbar::TopBarHit::VpnToggle => {
+                                self.vpn_toggle_req = true;
+                            }
+                            crate::topbar::TopBarHit::UsbToggle => {
+                                self.usb_toggle_req = true;
+                            }
+                            crate::topbar::TopBarHit::SndToggle => {
+                                self.snd_mute_toggle_req = true;
+                            }
+                        }
                         self.ptr_buttons = mask;
                         return Ok(());
                     }
@@ -25203,6 +25806,7 @@ impl Backend for Dom0Backend {
             "vm-snd-alsa-test" => self.vm_snd_alsa_test(out),
             "vm-audio-test" => self.vm_audio_test(out),
             "vm-audio-tabs-test" => self.vm_audio_tabs_test(out),
+            "vm-topbar-test" => self.vm_topbar_test(out),
             "snapshot-abi-test" => self.snapshot_abi_test(out),
             "pkg-abi-test" => self.pkg_abi_test(out),
             "template-abi-test" => self.template_abi_test(out),
@@ -25378,6 +25982,12 @@ impl Backend for Dom0Backend {
                                 firewall::proto_name(proto),
                                 port
                             );
+                        }
+                        if e.op_code == hv_abi::VPN_AUDIT_UP {
+                            let _ = writeln!(out, "  vpn-up dom={}", e.dom_id);
+                        }
+                        if e.op_code == hv_abi::VPN_AUDIT_DOWN {
+                            let _ = writeln!(out, "  vpn-down dom={}", e.dom_id);
                         }
                         if e.op_code == hv_abi::CRYPT_AUDIT_LOCKED {
                             let _ = writeln!(

@@ -18,6 +18,7 @@ pub mod input;
 pub mod mmio;
 pub mod net;
 pub mod net_gw;
+pub mod topbar;
 pub mod usb;
 pub mod vpn;
 

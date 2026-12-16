@@ -92,6 +92,32 @@ pub fn draw_tab_bar_hud(
     Ok((r as u64, snap))
 }
 
+/// Render the `32px` Cyber-Druid multi-tab top bar with live telemetry HUD and compartment
+/// status badges (`NET`/`FW`/`VPN`/`USB`/`CRYPT`, card 45.2).
+pub fn draw_tab_bar_hud_comp(
+    tm: &TabManager,
+    tabbar_gpa: u64,
+    sysinfo_gpa: u64,
+    comp: crate::topbar::CompBadges,
+    audio_muted: bool,
+) -> Result<(u64, HudSnapshot), i64> {
+    let mut snap = hud_snapshot(tm, sysinfo_gpa);
+    if audio_muted {
+        snap.audio_on = false;
+    }
+    let req = tm.build_bar_req_with_comp(snap.free_ram_mib, audio_muted, comp);
+    // SAFETY: `tabbar_gpa` is identity-mapped dom0 RAM reserved for `TabBarReq`.
+    unsafe { core::ptr::write_volatile(tabbar_gpa as *mut TabBarReq, req) };
+    let r = hc(Hc::DomSetFocus, tabbar_gpa, FOCUS_DRAW_TABS);
+    if r == hv_abi::Errno::NoEnt as i64 {
+        return Ok((0, snap));
+    }
+    if r < 0 {
+        return Err(r);
+    }
+    Ok((r as u64, snap))
+}
+
 /// Explicitly blit a domain's accumulated dirty bounding box (or full viewport when
 /// `force_full == true`) to the host framebuffer via `FOCUS_BLIT_SURFACE` (card 34.1).
 pub fn blit_surface(dom_id: u32, force_full: bool) -> Result<u64, i64> {

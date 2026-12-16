@@ -1576,6 +1576,21 @@ pub struct TabPillReq {
 pub const TAB_HUD_VALID: u32 = 1 << 31;
 /// Bit 24 of `TabBarReq.hud_telemetry` indicates focused-tab audio is active (`SND:ON`).
 pub const TAB_HUD_AUDIO_ON: u32 = 1 << 24;
+/// Bit 25 of `TabBarReq.hud_telemetry` marks live compartment badges as valid (card 45.2).
+pub const TAB_HUD_COMP_VALID: u32 = 1 << 25;
+/// Bit 26 of `TabBarReq.hud_telemetry`: `sys-net` uplink is active (`NET:UP`).
+pub const TAB_HUD_NET_UP: u32 = 1 << 26;
+/// Bit 27 of `TabBarReq.hud_telemetry`: `sys-firewall` is active (`FW:ON`).
+pub const TAB_HUD_FW_UP: u32 = 1 << 27;
+/// Bit 28 of `TabBarReq.hud_telemetry`: `sys-vpn` tunnel is up (`VPN:UP`).
+pub const TAB_HUD_VPN_UP: u32 = 1 << 28;
+/// Bit 29 of `TabBarReq.hud_telemetry`: a `sys-usb` device is attached to a tab (`USB:ON`).
+pub const TAB_HUD_USB_ATTACHED: u32 = 1 << 29;
+/// Bit 30 of `TabBarReq.hud_telemetry`: `persist0` encryption is unlocked (`CRYPT:OPEN`).
+pub const TAB_HUD_CRYPT_OPEN: u32 = 1 << 30;
+/// `sec-audit` op codes for interactive `sys-vpn` tunnel state transitions (card 45.2).
+pub const VPN_AUDIT_UP: u32 = 0x4520;
+pub const VPN_AUDIT_DOWN: u32 = 0x4521;
 
 /// Pack live compositor HUD telemetry into `TabBarReq.hud_telemetry` (card 34.0).
 pub const fn pack_tab_hud(active_vcpus: u8, free_ram_mib: u16, audio_on: bool) -> u32 {
@@ -1583,6 +1598,32 @@ pub const fn pack_tab_hud(active_vcpus: u8, free_ram_mib: u16, audio_on: bool) -
         | if audio_on { TAB_HUD_AUDIO_ON } else { 0 }
         | ((active_vcpus as u32) << 16)
         | (free_ram_mib as u32)
+}
+
+/// Pack live compositor HUD telemetry + compartment status badges into `TabBarReq.hud_telemetry`
+/// (card 45.2). Backward-compatible with [`unpack_tab_hud`].
+#[allow(clippy::too_many_arguments)]
+pub const fn pack_tab_hud_comp(
+    active_vcpus: u8,
+    free_ram_mib: u16,
+    audio_on: bool,
+    net_up: bool,
+    fw_up: bool,
+    vpn_up: bool,
+    usb_attached: bool,
+    crypt_open: bool,
+) -> u32 {
+    pack_tab_hud(active_vcpus, free_ram_mib, audio_on)
+        | TAB_HUD_COMP_VALID
+        | if net_up { TAB_HUD_NET_UP } else { 0 }
+        | if fw_up { TAB_HUD_FW_UP } else { 0 }
+        | if vpn_up { TAB_HUD_VPN_UP } else { 0 }
+        | if usb_attached {
+            TAB_HUD_USB_ATTACHED
+        } else {
+            0
+        }
+        | if crypt_open { TAB_HUD_CRYPT_OPEN } else { 0 }
 }
 
 /// Unpack `TabBarReq.hud_telemetry` into `(active_vcpus, free_ram_mib, audio_on)`.
@@ -1595,6 +1636,22 @@ pub const fn unpack_tab_hud(word: u32) -> Option<(u8, u16, bool)> {
     let free_ram_mib = (word & 0xFFFF) as u16;
     let audio_on = (word & TAB_HUD_AUDIO_ON) != 0;
     Some((active_vcpus, free_ram_mib, audio_on))
+}
+
+/// Unpack compartment status badge bits from `TabBarReq.hud_telemetry` (card 45.2):
+/// `(net_up, fw_up, vpn_up, usb_attached, crypt_open)`. Returns `None` when `TAB_HUD_COMP_VALID`
+/// is clear.
+pub const fn unpack_tab_hud_comp(word: u32) -> Option<(bool, bool, bool, bool, bool)> {
+    if word & TAB_HUD_COMP_VALID == 0 {
+        return None;
+    }
+    Some((
+        (word & TAB_HUD_NET_UP) != 0,
+        (word & TAB_HUD_FW_UP) != 0,
+        (word & TAB_HUD_VPN_UP) != 0,
+        (word & TAB_HUD_USB_ATTACHED) != 0,
+        (word & TAB_HUD_CRYPT_OPEN) != 0,
+    ))
 }
 
 /// Request struct for `Hc::DomSetFocus` op `FOCUS_DRAW_TABS = 8` (112 bytes, `#[repr(C)]`).
@@ -2197,6 +2254,17 @@ mod linux_abi_tests {
         assert_eq!(TRACE_FAULT, 7);
         assert_eq!(TRACE_CLIPBOARD, 8);
         assert_eq!(TRACE_DIODE, 9);
+        assert_eq!(VPN_AUDIT_UP, 0x4520);
+        assert_eq!(VPN_AUDIT_DOWN, 0x4521);
+        let legacy = pack_tab_hud(2, 1024, true);
+        assert_eq!(unpack_tab_hud(legacy), Some((2, 1024, true)));
+        assert_eq!(unpack_tab_hud_comp(legacy), None);
+        let full = pack_tab_hud_comp(4, 512, false, true, true, false, true, false);
+        assert_eq!(unpack_tab_hud(full), Some((4, 512, false)));
+        assert_eq!(
+            unpack_tab_hud_comp(full),
+            Some((true, true, false, true, false))
+        );
     }
 
     #[test]

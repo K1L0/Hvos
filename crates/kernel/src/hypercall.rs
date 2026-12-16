@@ -963,11 +963,21 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                     audio_on,
                 },
             );
+            let comp = hv_abi::unpack_tab_hud_comp(req.hud_telemetry).map(
+                |(net_up, fw_up, vpn_up, usb_attached, crypt_open)| gpu2d::CompBadges {
+                    net_up,
+                    fw_up,
+                    vpn_up,
+                    usb_attached,
+                    crypt_open,
+                },
+            );
             let st = gpu2d::TabBarState {
                 tabs: &pills[..count],
                 active_idx,
                 split_mode: req.view_mode == hv_abi::TAB_VIEW_SPLIT,
                 hud,
+                comp,
             };
             let packed = CLIP_BAR_INFO.load(Ordering::Relaxed);
             let clip = if (packed & 0xFFFF_FFFF) > 0 {

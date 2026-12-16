@@ -288,6 +288,16 @@ impl TabManager {
         }
     }
 
+    /// Override the displayed pill label on tab slot `idx` (e.g. `b"DEBIAN"`, card 45.2).
+    pub fn set_tab_label(&mut self, idx: usize, label: &[u8]) {
+        if let Some(Some(t)) = self.tabs.get_mut(idx) {
+            let n = label.len().min(t.label.len());
+            t.label = [0u8; 12];
+            t.label[..n].copy_from_slice(&label[..n]);
+            t.label_len = n as u8;
+        }
+    }
+
     /// Removes the tab at slot `idx`, moving focus to another active tab if needed.
     pub fn remove_tab(&mut self, idx: usize) -> Option<TabEntry> {
         let removed = self.tabs.get_mut(idx)?.take()?;
@@ -514,6 +524,34 @@ impl TabManager {
             }
         }
         req.count = out_idx as u32;
+        req
+    }
+
+    /// Builds `hv_abi::TabBarReq` with live HUD telemetry + compartment badges (card 45.2).
+    pub fn build_bar_req_with_comp(
+        &self,
+        free_ram_mib: u16,
+        audio_muted: bool,
+        comp: crate::topbar::CompBadges,
+    ) -> TabBarReq {
+        let mut req = self.build_bar_req_with_hud(Some(free_ram_mib));
+        let (active_vcpus, audio_on) = match self.active_tab() {
+            Some(t) => (
+                t.vcpus.min(u8::MAX as u32) as u8,
+                t.has_audio && !audio_muted,
+            ),
+            None => (0, false),
+        };
+        req.hud_telemetry = hv_abi::pack_tab_hud_comp(
+            active_vcpus,
+            free_ram_mib,
+            audio_on,
+            comp.net_up,
+            comp.fw_up,
+            comp.vpn_up,
+            comp.usb_attached,
+            comp.crypt_open,
+        );
         req
     }
 }
