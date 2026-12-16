@@ -245,7 +245,14 @@ fi
 if [ "$phase" = "shell" ]; then
   echo "HVOS_DEBIAN_BOOT_OK phase=shell"
   echo "HVOS_DEBIAN_SHELL_READY"
-  /bin/bash -i </dev/ttyS0 >/dev/ttyS0 2>&1 || true
+  if [ -e /dev/fb0 ] && [ -x /usr/local/bin/hvos-fbterm ]; then
+    /usr/local/bin/hvos-fbterm --scale 2 --shell /bin/bash --serial-in \
+      || /bin/bash -i </dev/ttyS0 >/dev/ttyS0 2>&1 || true
+    # Let drm_fbdev_generic restore + virtio-gpu flush IRQ EOI before reboot(POWER_OFF).
+    sleep 1
+  else
+    /bin/bash -i </dev/ttyS0 >/dev/ttyS0 2>&1 || true
+  fi
   sync
   exec /usr/local/bin/hvOS-poweroff
 fi
@@ -377,6 +384,7 @@ fn build_stamp() -> u64 {
     add(GLIBC_PROBE_C.as_bytes());
     add(WG_PROBE_C.as_bytes());
     add(HVOS_POWEROFF_C.as_bytes());
+    add(crate::iso::FBTERM_C.as_bytes());
     for p in DEBIAN_PKGS {
         add(p.as_bytes());
     }
@@ -661,6 +669,8 @@ fn build_debian_rootfs() -> Result<(), String> {
     inject("usr/local/bin/hvos-wg-probe", &wg_probe_bin, 0o755)?;
     let poweroff_bin = build_hvos_poweroff()?;
     inject("usr/local/bin/hvOS-poweroff", &poweroff_bin, 0o755)?;
+    let fbterm_bin = crate::iso::build_gfx_demo("hvos-fbterm", crate::iso::FBTERM_C)?;
+    inject("usr/local/bin/hvos-fbterm", &fbterm_bin, 0o755)?;
     write_ca_bundle(&stage_dir)?;
     // `ld.so.cache` isn't strictly needed because the default trusted dirs are
     // `/lib/x86_64-linux-gnu` and `/usr/lib/x86_64-linux-gnu`; populate `/etc/ld.so.conf.d` defaults.
@@ -864,6 +874,8 @@ mod tests {
         assert!(DEBIAN_INIT.contains("hvos_wg_phase=*"));
         assert!(DEBIAN_INIT.contains("HVOS_DEBIAN_PERSIST_OK"));
         assert!(DEBIAN_INIT.contains("\"$phase\" = \"shell\""));
+        assert!(DEBIAN_INIT.contains("/usr/local/bin/hvos-fbterm"));
+        assert!(DEBIAN_INIT.contains("/dev/fb0"));
         assert!(DEBIAN_INIT.contains("/bin/bash -i"));
         assert!(DEBIAN_INIT.contains("HVOS_DEBIAN_SHELL_READY"));
         assert!(DEBIAN_INIT.contains("/usr/local/bin/hvos-wg-probe"));

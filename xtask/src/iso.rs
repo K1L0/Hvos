@@ -554,7 +554,7 @@ exit 0
 /// scrolling and a block cursor, flushing with `DIRTYFB`. Opens `/dev/input/event*`
 /// non-blocking. `--render-only` draws the banner + prompt, flushes and exits 0; without it opens `/dev/ptmx`, forks `/bin/sh -i` onto the PTY slave,
 /// translates `KEY_*` events into VT100 bytes for the master and renders the shell output (card 19.2); exits 0 when the shell exits.
-const FBTERM_C: &str = r#"#include <stdint.h>
+pub(crate) const FBTERM_C: &str = r#"#include <stdint.h>
 #include <stddef.h>
 #include <linux/input.h>
 #include <drm/drm.h>
@@ -1049,8 +1049,10 @@ static void input_drain(int fd) {
 #define TIOCSPTLCK_ 0x40045431
 #define TIOCSWINSZ_ 0x5414
 struct hv_winsize { unsigned short row, col, xpix, ypix; };
+static char *sh_path = "/bin/sh";
 static char *sh_argv[] = { "/bin/sh", "-i", 0 };
-static char *sh_envp[] = { "PATH=/bin:/sbin", "TERM=linux", "HOME=/root", "SHELL=/bin/sh", "PS1=hvos-term:~$ ", 0 };
+static char *sh_envp[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "TERM=linux", "HOME=/root", "SHELL=/bin/sh", "PS1=hvos-term:~$ ", 0 };
+static int serial_fd = -1, want_serial = 0;
 /* Returns 0, or -step on failure. */
 static int pty_spawn(void) {
     unsigned n = 0, lock = 0;
@@ -1059,6 +1061,7 @@ static int pty_spawn(void) {
     struct hv_winsize ws;
     int len = 9, di = 0, slave, i;
     long pid;
+    sh_argv[0] = sh_path;
     master = (int)sc(SYS_open, (long)"/dev/ptmx", HV_O_RDWR | HV_O_NONBLOCK, 0);
     if (master < 0) { master = -1; return -1; }
     if (sc(SYS_ioctl, master, TIOCGPTN_, (long)&n) < 0) return -2;
@@ -1076,6 +1079,7 @@ static int pty_spawn(void) {
     if (pid == 0) {
         sc(SYS_close, master, 0, 0);
         if (drm_fd >= 0) sc(SYS_close, drm_fd, 0, 0);
+        if (serial_fd >= 0) sc(SYS_close, serial_fd, 0, 0);
         for (i = 0; i < n_in; i++) sc(SYS_close, in_fds[i], 0, 0);
         sc(SYS_setsid, 0, 0, 0);
         sc(SYS_ioctl, slave, TIOCSCTTY_, 0);
@@ -1083,7 +1087,7 @@ static int pty_spawn(void) {
         sc(SYS_dup2, slave, 1, 0);
         sc(SYS_dup2, slave, 2, 0);
         if (slave > 2) sc(SYS_close, slave, 0, 0);
-        sc6(SYS_execve, (long)"/bin/sh", (long)sh_argv, (long)sh_envp, 0, 0, 0);
+        sc6(SYS_execve, (long)sh_path, (long)sh_argv, (long)sh_envp, 0, 0, 0);
         sc(SYS_exit_group, 127, 0, 0);
     }
     child_pid = (int)pid;
@@ -1139,15 +1143,25 @@ static int pty_drain(int *got) {
 static int shell_loop(void) {
     int presented = 0, idle = 0, exited = 0, i;
     while (!exited) {
-        struct pfd p[MAX_IN + 1];
-        int np = 0, mi, r, got = 0, st = 0;
+        struct pfd p[MAX_IN + 2];
+        int np = 0, mi, si = -1, r, got = 0, st = 0;
         for (i = 0; i < n_in; i++) { p[np].fd = in_fds[i]; p[np].events = HV_POLLIN; p[np].revents = 0; np++; }
+        if (serial_fd >= 0) { si = np; p[np].fd = serial_fd; p[np].events = HV_POLLIN; p[np].revents = 0; np++; }
         mi = np;
         p[np].fd = master; p[np].events = HV_POLLIN; p[np].revents = 0; np++;
         r = (int)sc(SYS_poll, (long)p, np, 500);
         if (r > 0) {
             idle = 0;
-            for (i = 0; i < mi; i++) if (p[i].revents & HV_POLLIN) input_drain(p[i].fd);
+            for (i = 0; i < n_in; i++) if (p[i].revents & HV_POLLIN) input_drain(p[i].fd);
+            if (si >= 0 && (p[si].revents & HV_POLLIN)) {
+                char sbuf[128];
+                for (;;) {
+                    long sn = sc(SYS_read, serial_fd, (long)sbuf, sizeof sbuf);
+                    if (sn > 0) pty_put(sbuf, (size_t)sn);
+                    else if (sn == -4) continue;
+                    else break;
+                }
+            }
             if (p[mi].revents & (HV_POLLIN | 8 | 16)) { if (pty_drain(&got)) exited = 1; }
         } else if (r == 0) idle++;
         if (!exited && sc6(SYS_wait4, child_pid, (long)&st, 1, 0, 0, 0) == child_pid) {
@@ -1192,6 +1206,8 @@ static int fbterm_main(int argc, char **argv) {
     for (i = 1; i < argc; i++) {
         if (seq(argv[i], "--render-only")) render_only = 1;
         else if (seq(argv[i], "--expect") && i + 1 < argc) want_text = argv[++i];
+        else if (seq(argv[i], "--shell") && i + 1 < argc) sh_path = argv[++i];
+        else if (seq(argv[i], "--serial-in")) want_serial = 1;
         else if ((seq(argv[i], "--scale") || seq(argv[i], "--font-scale")) && i + 1 < argc) {
             i++;
             if (seq(argv[i], "2")) fscale = 2;
@@ -1225,6 +1241,9 @@ static int fbterm_main(int argc, char **argv) {
         sleep_ms(300);
         say("HVOS_FBTERM_GUEST_RENDER_DONE\n");
         return 0;
+    }
+    if (want_serial) {
+        serial_fd = (int)sc(SYS_open, (long)"/dev/ttyS0", HV_O_NONBLOCK | 0400, 0);
     }
     i = pty_spawn();
     if (i < 0) { say("hvos-fbterm: PTY setup failed step "); say_u((unsigned)-i); say(" rc="); say_u((unsigned)-last_rc); say("\n"); return 1; }
@@ -4589,7 +4608,7 @@ void alt_main_entry(void) { alt_main(); for (;;) {} }
 "#;
 
 /// Compile the C source `code` into `target/linux-guest/<name>` and return the ELF bytes.
-fn build_gfx_demo(name: &str, code: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn build_gfx_demo(name: &str, code: &str) -> Result<Vec<u8>, String> {
     let src = format!("{LINUX_GUEST_DIR}/{name}.c");
     let bin = format!("{LINUX_GUEST_DIR}/{name}");
     fs::write(&src, code).map_err(|e| format!("failed to write {src}: {e}"))?;

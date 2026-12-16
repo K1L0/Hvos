@@ -529,6 +529,43 @@ mod tests {
     }
 
     #[test]
+    fn zone_gui_dns_to_slirp_allowed_and_rfc1918_denied() {
+        let p = FwPolicy::new();
+        assert_eq!(p.len(), 45);
+        // `[1: GUI]` (`ZONE_GUI`) may query SLIRP DNS (`10.0.2.3:53` UDP/TCP) before the
+        // `10.0.0.0/8` RFC1918 deny rule, matching `ZONE_WORK`.
+        assert!(
+            p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, [10, 0, 2, 3], 53))
+                .allow
+        );
+        assert!(
+            p.check(ZONE_GUI, 2, &pkt(PROTO_TCP, [10, 0, 2, 3], 53))
+                .allow
+        );
+        // Other RFC1918 and link-local destinations remain denied for `ZONE_GUI`.
+        assert!(
+            !p.check(ZONE_GUI, 2, &pkt(PROTO_TCP, [10, 0, 2, 100], 80))
+                .allow
+        );
+        assert!(
+            !p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, [10, 0, 2, 100], 53))
+                .allow
+        );
+        assert!(
+            !p.check(ZONE_GUI, 2, &pkt(PROTO_TCP, [172, 16, 0, 1], 443))
+                .allow
+        );
+        assert!(
+            !p.check(ZONE_GUI, 2, &pkt(PROTO_TCP, [192, 168, 1, 1], 80))
+                .allow
+        );
+        assert!(
+            !p.check(ZONE_GUI, 2, &pkt(PROTO_TCP, [169, 254, 169, 254], 80))
+                .allow
+        );
+    }
+
+    #[test]
     fn vault_is_air_gapped() {
         let p = FwPolicy::new();
         assert!(

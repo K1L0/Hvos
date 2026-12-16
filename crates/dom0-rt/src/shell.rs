@@ -6404,21 +6404,31 @@ impl Dom0Backend {
 
     /// Query live compartment status badges (`NET`/`FW`/`VPN`/`USB`/`CRYPT`, card 45.2).
     fn query_live_comp_badges() -> crate::topbar::CompBadges {
-        // SAFETY: dom0 is single-threaded and exclusively accesses the SHELL_* globals.
+        // SAFETY: dom0 is single-threaded and exclusively accesses the SHELL_* and DESKTOP_SESSION
+        // globals.
         let (net_up, fw_up, vpn_up, usb_running) = unsafe {
             let tab_live_net = (*(&raw const SHELL_TABS))
                 .as_ref()
                 .is_some_and(|s| s.live_net_active || s.sys_net.is_some());
+            let desk_live_net = (*(&raw const DESKTOP_SESSION))
+                .as_ref()
+                .is_some_and(|d| d.sess.live_net_active || d.sess.sys_net.is_some());
             let tab_fw = (*(&raw const SHELL_TABS))
                 .as_ref()
                 .is_some_and(|s| s.firewall.is_some());
+            let desk_fw = (*(&raw const DESKTOP_SESSION))
+                .as_ref()
+                .is_some_and(|d| d.sess.firewall.is_some());
             let tab_vpn = (*(&raw const SHELL_TABS))
                 .as_ref()
                 .is_some_and(|s| s.vpn.is_some());
+            let desk_vpn = (*(&raw const DESKTOP_SESSION))
+                .as_ref()
+                .is_some_and(|d| d.sess.vpn.is_some());
             (
-                tab_live_net || (*(&raw const SHELL_SYSNET)).is_some(),
-                tab_fw || (*(&raw const SHELL_FIREWALL)).is_some(),
-                tab_vpn || (*(&raw const SHELL_VPN)).is_some(),
+                tab_live_net || desk_live_net || (*(&raw const SHELL_SYSNET)).is_some(),
+                tab_fw || desk_fw || (*(&raw const SHELL_FIREWALL)).is_some(),
+                tab_vpn || desk_vpn || (*(&raw const SHELL_VPN)).is_some(),
                 (*(&raw const SHELL_USB)).is_some(),
             )
         };
