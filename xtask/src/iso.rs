@@ -2454,6 +2454,16 @@ case " $(cat /proc/cmdline) " in
     # zero stale `.parentlock`/`lock` files or `SEC_ERROR_LIBRARY_FAILURE`.
     mount -t tmpfs -o mode=0700,size=256M tmpfs /root 2>/dev/null || true
     mkdir -p /root/.config /root/.mozilla /root/.cache /tmp/ff-profile /tmp/.X11-unix /run/dbus /var/log /var/lib/dbus /var/cache 2>/dev/null || true
+    cat <<'EOF' > /tmp/ff-profile/user.js
+user_pref("browser.preferences.defaultPerformanceSettings.enabled", false);
+user_pref("dom.ipc.processCount", 1);
+user_pref("dom.ipc.processCount.webIsolated", 1);
+user_pref("browser.cache.disk.enable", false);
+user_pref("general.smoothScroll", false);
+user_pref("toolkit.cosmeticAnimations.enabled", false);
+user_pref("security.sandbox.warn_unprivileged_namespaces", false);
+EOF
+    [ -s /tmp/ff-profile/user.js ] && echo "HVOS_FF_USERJS_OK bytes=$(wc -c < /tmp/ff-profile/user.js)"
     chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
     chmod 0700 /root /root/.mozilla /root/.cache /tmp/ff-profile 2>/dev/null || true
     rm -f /tmp/ff-profile/.parentlock /tmp/ff-profile/lock 2>/dev/null || true

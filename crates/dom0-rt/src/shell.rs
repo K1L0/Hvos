@@ -24660,18 +24660,22 @@ impl TabSession {
     }
 
     /// Opens an ephemeral `1264x752` tab running real `fbdoom` (`hvos_gui=doom`, `doom-tab` /
-    /// `Ctrl+Shift+D`, cards 30.2 / 32.2). Zero NVMe writeback. Card 43.2 fix: the live-desktop
-    /// path uses `hvos_gui=doom hvos_gui_live=1` (continuous interactive loop, not the
-    /// auto-exiting harness), attaches `DISK_ATTACH_GUI_RO` so `/usr/bin/fbdoom` +
-    /// `/usr/share/doom/freedoom1.wad` resolve, and focuses the `[3: DISP*]` slot.
+    /// `Ctrl+Shift+D`, cards 30.2 / 32.2). Zero NVMe writeback. Uses `hvos_gui=doom hvos_gui_live=1`
+    /// (continuous interactive loop, not the auto-exiting harness) with a 96 MiB / 1 vCPU budget so
+    /// it fits alongside a live 1024 MiB `vm-xfce-desktop` session on `-m 1536M`, and explicitly
+    /// attaches `gui0` (`DISK_ATTACH_GUI_RO`, arg=0) + `SND_ATTACH` (never `deb0`).
     fn doom_tab_open(&mut self) -> Result<(usize, u32, u8), CmdError> {
         let (_, _, tw, th) = self.tm.tabbed_rect();
-        let (idx, id, port, _) =
-            self.dispvm_open_custom(Some(LINUX_CMDLINE_GUI_DOOM_LIVE), Some((tw, th)))?;
-        // Attach the read-only WAD disk so the real fbDOOM binary + freedoom1.wad are present;
-        // the fallback `/bin/hvos-doom` harness would need a synthetic key injected, which the
-        // live loop cannot supply (`HVOS_FBDOOM_FAIL no_key`).
-        let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 1, 0);
+        let (idx, id, port) = self.tab_open_custom_budget(
+            super::tabs::TrustZone::Disposable,
+            false,
+            Some(LINUX_CMDLINE_GUI_DOOM_LIVE),
+            Some((tw, th)),
+            Some(96),
+            Some(1),
+        )?;
+        self.tm.set_tab_profile(idx, super::tabs::TabProfile::Doom);
+        self.tm.set_tab_audio(idx, true);
         Ok((idx, id, port))
     }
 
@@ -24814,7 +24818,7 @@ impl TabSession {
         };
         let (idx, id, port) = self.tab_open_custom(zone, persist, cmdline, None)?;
         if profile.needs_gui_disk() {
-            let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 1, 0);
+            let _ = hc4(Hc::DomSetDisk, u64::from(id), DISK_ATTACH_GUI_RO, 0, 0);
             let _ = hc4(Hc::DomSetDisk, u64::from(id), SND_ATTACH, 0, 0);
             self.tm.set_tab_audio(idx, true);
         }
@@ -24952,9 +24956,10 @@ impl TabSession {
         }
         self.net.set_zone(port as usize, Self::fw_zone(zone));
         let slot_opt = if persist { Some(port) } else { None };
+        let is_disp = matches!(zone, super::tabs::TrustZone::Disposable);
         let Some(idx) =
             self.tm
-                .add_tab_with_port(id as u32, zone.label(), zone, slot_opt, port, false, true)
+                .add_tab_with_port(id as u32, zone.label(), zone, slot_opt, port, is_disp, true)
         else {
             self.net.unbind(port as usize);
             let _ = hc(Hc::DomDestroy, id as u64, 0);
