@@ -862,15 +862,23 @@ impl VirtioGpu {
             let rlen = if is_info {
                 gpu::handle_ctrl_sized(&req, &mut resp, dw, dh)
             } else if is_flush && blitted_this_kick >= 1 {
-                // Coalesce burst flushes within a single notify into `g2d.dirty` so we
-                // never perform multiple synchronous host-fb blits while `dom.dev_lock`
-                // (`cli`) is held; the compositor drains the coalesced union on its tick.
+                // Coalesce burst flushes within a single notify into `g2d.dirty` so at most one
+                // synchronous host-fb blit runs per notify (card 47.1); the compositor drains
+                // the coalesced union on its tick.
                 g2d.coalesce_flush(&req, &mut resp)
-            } else {
-                if is_flush {
-                    blitted_this_kick += 1;
-                }
+            } else if gpu2d::ctrl_uses_host_fb(cmd_ty) {
+                blitted_this_kick += 1;
+                // Card 47.1: the pixel copy runs with host interrupts enabled so the LAPIC
+                // timer is not masked across a full-viewport blit. Only this domain's
+                // `DevLock::Gpu` (plain spin lock) and the fb `CURSOR` lock are held, neither
+                // of which is ever taken from IRQ context; `CURSOR` serializes the copy
+                // against every other CPU touching the host framebuffer.
+                let _irq = HostIrqWindow::open();
                 crate::fb::with_host_fb(|fb| g2d.handle_ctrl(&req, ram, fb, &mut resp))
+            } else {
+                // CREATE/UNREF/SET_SCANOUT/TRANSFER/ATTACH/DETACH never touch the host fb:
+                // skip the cursor lift/compose and the fb lock entirely (card 47.1).
+                g2d.handle_ctrl(&req, ram, None, &mut resp)
             };
             let flushed = self.g2d.stats.flushes != before_flush;
             if flushed && self.g2d.stats.flushes <= 32 {
@@ -1780,6 +1788,41 @@ impl VirtioBlkSlice {
     }
 }
 
+/// RAII host-interrupt window (card 47.1): `open` executes `sti` when host IF is 0 and the drop
+/// restores IF=0 with `cli`, so an early return can never leave interrupts enabled on the
+/// VMEXIT path. A no-op when IF was already 1.
+struct HostIrqWindow {
+    opened: bool,
+}
+
+impl HostIrqWindow {
+    fn open() -> Self {
+        let rflags: u64;
+        // SAFETY: `pushfq; pop` only reads RFLAGS into a register (balanced stack use).
+        unsafe {
+            core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(nomem, preserves_flags));
+        }
+        let opened = rflags & (1 << 9) == 0;
+        if opened {
+            // SAFETY: the host IDT is loaded on every CPU and GIF=1 between VMEXIT and VMRUN
+            // (same as the EXIT_INTR `sti; nop; cli` window). The LAPIC timer/wakeup/spurious
+            // handlers only bump `TICKS` and send EOI; they take no locks, so no lock held by
+            // this CPU can be re-entered from IRQ context. `Drop` restores IF=0.
+            unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+        }
+        Self { opened }
+    }
+}
+
+impl Drop for HostIrqWindow {
+    fn drop(&mut self) {
+        if self.opened {
+            // SAFETY: restores the IF=0 state that `open` observed on entry.
+            unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+        }
+    }
+}
+
 /// All devices of one domain.
 pub struct VirtioDevices {
     pub console: VirtioConsole,
@@ -1809,6 +1852,25 @@ impl VirtioDevices {
             snd: VirtioSnd::new(),
             blk3: VirtioBlkSlice::new(),
             blk4: VirtioBlkSlice::new(),
+        }
+    }
+
+    /// Device lock class guarding the legacy device behind `port` (card 47.1); mirrors the
+    /// dispatch in [`Self::handle_io`].
+    pub fn lock_class(port: u16) -> crate::domain::DevLock {
+        use crate::domain::DevLock;
+        if port >= BLK3_BASE {
+            DevLock::Blk
+        } else if port >= SND_BASE {
+            DevLock::Snd
+        } else if port >= BLK2_BASE {
+            DevLock::Blk
+        } else if port >= VSOCK_BASE {
+            DevLock::Console
+        } else if port >= BLK_BASE {
+            DevLock::Blk
+        } else {
+            DevLock::Console
         }
     }
 

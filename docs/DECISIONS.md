@@ -745,3 +745,23 @@
   persists `/home/debian-wg-user.txt`, `/var/cache/apt/archives` (bind-mounted from
   `/home/.hvos-apt/archives`), and `/var/lib/dpkg/status` across an AppVM restart separated by
   `crypt-lock` (zeroize + raw ciphertext scan) -> `crypt-unlock` on ChaCha20-Poly1305 `persist0`.
+- 47.1 (files): the per-domain lock call sites live in `crates/kernel/src/sched.rs` (24) and
+  `crates/kernel/src/msr.rs` (1), not `virtio.rs`, so card 47.1 also edits those (lock lines only;
+  no scheduling/pinning change) plus `crates/kernel/src/fb.rs` (single host-fb lock). Full list:
+  `crates/kernel/src/{domain,virtio,sched,msr,fb}.rs`, `crates/virtio-modern/src/gpu2d.rs`,
+  `docs/{DECISIONS,PROGRESS}.md`, `docs/cards/batch-47/`; one-shot `scripts/write-batch-47-cards.sh` deleted.
+- 47.1 (lock split): `DOM_DEV_LOCKS`/`lock_dev` became the *domain* lock `lock_dom` (IrqSpinLock:
+  vLAPIC/IOAPIC/PIC/PIT/UART/PCI cfg/IPI/vCPU state/`raise_gsi`). Virtio state uses per-device
+  `spin::Mutex<()>` locks `lock_device(dom, DevLock::{Gpu,Net,Blk,Input,Snd,Console})` (blk..blk4 ->
+  `Blk`, kbd+ptr -> `Input`, console+vsock -> `Console`). Order `TABLE -> domain -> device -> fb CURSOR`;
+  at most one device lock per CPU; device exits drop the device lock before `raise_gsi` under the
+  domain lock. A per-CPU marker (`DEV_HELD[cpu_id]`) panics (`[lock]`) on two device locks or
+  `lock_dom` while a device lock is held. Real API: `spin` 0.9.9 `spin::Mutex::new` is `const fn`,
+  guard `spin::MutexGuard<'a, T>`.
+- 47.1 (IRQ window): exit handling runs with host IF=0 even without locks, so `VirtioGpu::process_ctrl`
+  wraps only the `RESOURCE_FLUSH` pixel copy in an RAII `HostIrqWindow` (`sti` on create, `cli` on
+  drop, including early returns). Safe because the LAPIC timer/wakeup handlers only bump
+  `TICKS` + EOI and take no locks. Non-flush ctrl commands pass `fb = None` (no CURSOR lift/compose).
+  `preempted` accounting unchanged (global `TICKS` would give false preemptions). Host-fb race: every
+  host-fb access (`with_host_fb`, `with_host_fb_raw`, `set_cursor`) now runs under the single `CURSOR`
+  mutex, so concurrent CPUs serialize on the framebuffer during a blit.

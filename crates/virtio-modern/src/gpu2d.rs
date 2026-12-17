@@ -364,6 +364,13 @@ impl Default for Gpu2d {
     }
 }
 
+/// True when `cmd_ty` may write to the host framebuffer inside [`Gpu2d::handle_ctrl`] (card 47.1).
+/// Only `CMD_RESOURCE_FLUSH` touches `fb`; all other control commands operate purely on 2D state
+/// and can skip host-fb locking / cursor lifting.
+pub const fn ctrl_uses_host_fb(cmd_ty: u32) -> bool {
+    cmd_ty == CMD_RESOURCE_FLUSH
+}
+
 impl Gpu2d {
     pub const fn new() -> Self {
         Self {
@@ -3053,5 +3060,96 @@ mod tests {
         assert_eq!(launcher_row_at(1280, 800, mx + 30, my + 132), Some(2));
         assert_eq!(launcher_row_at(1280, 800, mx + 30, my + 168), Some(3));
         assert_eq!(launcher_row_at(1280, 800, 10, 10), None);
+    }
+
+    #[test]
+    fn ctrl_uses_host_fb_only_for_flush() {
+        assert!(ctrl_uses_host_fb(CMD_RESOURCE_FLUSH));
+        assert!(!ctrl_uses_host_fb(gpu::CMD_GET_DISPLAY_INFO));
+        assert!(!ctrl_uses_host_fb(CMD_RESOURCE_CREATE_2D));
+        assert!(!ctrl_uses_host_fb(CMD_RESOURCE_UNREF));
+        assert!(!ctrl_uses_host_fb(CMD_SET_SCANOUT));
+        assert!(!ctrl_uses_host_fb(CMD_TRANSFER_TO_HOST_2D));
+        assert!(!ctrl_uses_host_fb(CMD_RESOURCE_ATTACH_BACKING));
+        assert!(!ctrl_uses_host_fb(CMD_RESOURCE_DETACH_BACKING));
+    }
+
+    #[test]
+    fn coalesce_flush_unions_burst_without_blitting() {
+        let mut g = Gpu2d::new();
+        let ram = Ram(vec![0x77; 128 * 64 * 4]);
+        assert_eq!(
+            run(
+                &mut g,
+                &cmd(CMD_RESOURCE_CREATE_2D, &[1, FORMAT_B8G8R8X8, 128, 64]),
+                &ram,
+                None,
+            ),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            run(&mut g, &attach(1, &[(0, 128 * 64 * 4)]), &ram, None),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            run(
+                &mut g,
+                &cmd(CMD_SET_SCANOUT, &[0, 0, 128, 64, 0, 1]),
+                &ram,
+                None,
+            ),
+            RESP_OK_NODATA
+        );
+        let flushes_before = g.stats.flushes;
+        let blit_px_before = g.stats.blit_px;
+        let (_, seq_before) = g.take_dirty();
+        g.dirty = DirtyRect::EMPTY;
+
+        let mut out = [0u8; DISPLAY_INFO_LEN];
+        let f1 = cmd(CMD_RESOURCE_FLUSH, &[10, 5, 20, 10, 1, 0]);
+        let f2 = cmd(CMD_RESOURCE_FLUSH, &[40, 20, 15, 12, 1, 0]);
+        assert_eq!(g.coalesce_flush(&f1, &mut out), HDR_LEN);
+        assert_eq!(u32_at(&out, 0), RESP_OK_NODATA);
+        assert_eq!(g.coalesce_flush(&f2, &mut out), HDR_LEN);
+        assert_eq!(u32_at(&out, 0), RESP_OK_NODATA);
+
+        assert_eq!(g.stats.flushes, flushes_before + 2);
+        assert_eq!(g.stats.blit_px, blit_px_before);
+        // Bounding union of (10..30, 5..15) and (40..55, 20..32) = (10..55, 5..32) -> w=45, h=27.
+        let expected = DirtyRect {
+            x: 10,
+            y: 5,
+            w: 45,
+            h: 27,
+        };
+        assert_eq!(g.dirty, expected);
+        let (pending, seq_after) = g.take_dirty();
+        assert_eq!(pending, expected);
+        assert_eq!(seq_after, seq_before + 2);
+    }
+
+    #[test]
+    fn coalesce_flush_rejects_bad_resource_and_rect() {
+        let mut g = Gpu2d::new();
+        let ram = Ram(vec![0u8; 64 * 64 * 4]);
+        assert_eq!(
+            run(
+                &mut g,
+                &cmd(CMD_RESOURCE_CREATE_2D, &[1, FORMAT_B8G8R8X8, 64, 64]),
+                &ram,
+                None,
+            ),
+            RESP_OK_NODATA
+        );
+        let mut out = [0u8; DISPLAY_INFO_LEN];
+        // Unknown resource id -> INVALID_RESOURCE_ID.
+        let bad_id = cmd(CMD_RESOURCE_FLUSH, &[0, 0, 10, 10, 99, 0]);
+        assert_eq!(g.coalesce_flush(&bad_id, &mut out), HDR_LEN);
+        assert_eq!(u32_at(&out, 0), RESP_ERR_INVALID_RESOURCE_ID);
+        // Out-of-bounds rect -> INVALID_PARAMETER.
+        let bad_rect = cmd(CMD_RESOURCE_FLUSH, &[60, 0, 10, 10, 1, 0]);
+        assert_eq!(g.coalesce_flush(&bad_rect, &mut out), HDR_LEN);
+        assert_eq!(u32_at(&out, 0), RESP_ERR_INVALID_PARAMETER);
+        assert_eq!(g.stats.flushes, 0);
     }
 }

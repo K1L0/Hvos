@@ -117,22 +117,104 @@ pub struct Domain {
     pub ap_fatal: core::sync::atomic::AtomicBool,
 }
 
-/// Per-domain device & cross-vCPU IPI lock pool (indexed by `dom_id % MAX_LIVE_DOMAINS`).
+/// Per-domain interrupt-routing & cross-vCPU lock pool (indexed by `dom_id % MAX_LIVE_DOMAINS`).
+/// Covers vLAPIC/IOAPIC/PIC/PIT/UART/PCI config, IPIs, vCPU state and `raise_gsi` — but NOT
+/// virtio device state, which uses the per-device [`lock_device`] locks (card 47.1).
 /// Kept outside `Domain` so callers can hold the guard while mutably borrowing `&mut Domain`.
-static DOM_DEV_LOCKS: [crate::smp::IrqSpinLock<()>; MAX_LIVE_DOMAINS] = [
-    crate::smp::IrqSpinLock::new(()),
-    crate::smp::IrqSpinLock::new(()),
-    crate::smp::IrqSpinLock::new(()),
-    crate::smp::IrqSpinLock::new(()),
-    crate::smp::IrqSpinLock::new(()),
-    crate::smp::IrqSpinLock::new(()),
-    crate::smp::IrqSpinLock::new(()),
-    crate::smp::IrqSpinLock::new(()),
-];
+static DOM_LOCKS: [crate::smp::IrqSpinLock<()>; MAX_LIVE_DOMAINS] =
+    [const { crate::smp::IrqSpinLock::new(()) }; MAX_LIVE_DOMAINS];
 
-/// Acquire the per-domain device & IPI synchronization lock for `dom_id`.
-pub fn lock_dev(dom_id: u32) -> crate::smp::IrqSpinGuard<'static, ()> {
-    DOM_DEV_LOCKS[(dom_id as usize) % MAX_LIVE_DOMAINS].lock()
+/// Per-device lock classes (card 47.1). Lock order is `TABLE -> domain -> device -> fb CURSOR`
+/// and a CPU holds at most one device lock at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum DevLock {
+    /// Modern `virtio-gpu` (BAR4 MMIO).
+    Gpu = 0,
+    /// Modern `virtio-net` (BAR4 MMIO).
+    Net = 1,
+    /// Legacy `virtio-blk` devices (`blk`, `blk2`, `blk3`, `blk4`).
+    Blk = 2,
+    /// Modern `virtio-input` keyboard + pointer.
+    Input = 3,
+    /// `virtio-snd` (modern MMIO, legacy PIO and the periodic `snd_tick`).
+    Snd = 4,
+    /// Legacy `virtio-console` + `virtio-vsock`.
+    Console = 5,
+}
+
+/// Number of [`DevLock`] classes.
+pub const DEV_LOCK_CLASSES: usize = 6;
+
+/// Per-domain, per-device locks. Plain (non-IRQ-disabling) spin locks: they are only taken in
+/// VMEXIT-handler context (host IF already 0) and never from IRQ context, so the GPU path may
+/// briefly re-enable host interrupts while holding `DevLock::Gpu` (card 47.1).
+static DEV_LOCKS: [[spin::Mutex<()>; DEV_LOCK_CLASSES]; MAX_LIVE_DOMAINS] =
+    [const { [const { spin::Mutex::new(()) }; DEV_LOCK_CLASSES] }; MAX_LIVE_DOMAINS];
+
+/// No device lock held on this CPU.
+const DEV_HELD_NONE: u8 = 0xFF;
+
+/// Per-CPU marker of the device lock class currently held (`DEV_HELD_NONE` when none); enforces
+/// the non-nested `domain -> device` discipline at runtime (card 47.1).
+static DEV_HELD: [core::sync::atomic::AtomicU8; arch_x86_64::acpi::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU8::new(DEV_HELD_NONE) }; arch_x86_64::acpi::MAX_CPUS];
+
+fn dev_held_slot() -> &'static core::sync::atomic::AtomicU8 {
+    &DEV_HELD[(crate::smp::current_cpu().cpu_id as usize) % arch_x86_64::acpi::MAX_CPUS]
+}
+
+/// Acquire the per-domain interrupt-routing / IPI / vCPU-state lock for `dom_id`.
+/// Panics if this CPU holds a device lock (the order is `domain -> device`, never the reverse).
+pub fn lock_dom(dom_id: u32) -> crate::smp::IrqSpinGuard<'static, ()> {
+    let held = dev_held_slot().load(core::sync::atomic::Ordering::Relaxed);
+    if held != DEV_HELD_NONE {
+        panic!(
+            "[lock] d{} domain lock taken while holding device lock class {}",
+            dom_id, held
+        );
+    }
+    DOM_LOCKS[(dom_id as usize) % MAX_LIVE_DOMAINS].lock()
+}
+
+/// Guard for one per-device lock; clears this CPU's held marker on drop.
+pub struct DevGuard {
+    _g: spin::MutexGuard<'static, ()>,
+    slot: &'static core::sync::atomic::AtomicU8,
+}
+
+impl Drop for DevGuard {
+    fn drop(&mut self) {
+        self.slot
+            .store(DEV_HELD_NONE, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Acquire device lock `class` of `dom_id`. Panics if this CPU already holds a device lock.
+pub fn lock_device(dom_id: u32, class: DevLock) -> DevGuard {
+    let slot = dev_held_slot();
+    let held = slot.load(core::sync::atomic::Ordering::Relaxed);
+    if held != DEV_HELD_NONE {
+        panic!(
+            "[lock] d{} device lock class {} taken while holding device lock class {}",
+            dom_id, class as u8, held
+        );
+    }
+    let g = DEV_LOCKS[(dom_id as usize) % MAX_LIVE_DOMAINS][class as usize].lock();
+    slot.store(class as u8, core::sync::atomic::Ordering::Relaxed);
+    DevGuard { _g: g, slot }
+}
+
+impl Domain {
+    /// The domain lock, only for multi-vCPU domains (single-vCPU guests keep the lock-free path).
+    pub fn dom_guard(&self) -> Option<crate::smp::IrqSpinGuard<'static, ()>> {
+        (self.nr_vcpus > 1).then(|| lock_dom(self.id))
+    }
+
+    /// Device lock `class`, only for multi-vCPU domains.
+    pub fn dev_guard(&self, class: DevLock) -> Option<DevGuard> {
+        (self.nr_vcpus > 1).then(|| lock_device(self.id, class))
+    }
 }
 
 // SAFETY: a `Domain` is exclusively owned by one CPU at a time (either in `TABLE`, in

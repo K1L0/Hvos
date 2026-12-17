@@ -140,7 +140,7 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                 // Dispatch any AP that transitioned to `Runnable` (e.g. via SIPI).
                 for ap_idx in 0..d.ap_vcpus.len() {
                     let should_dispatch = {
-                        let _g = crate::domain::lock_dev(d.id);
+                        let _g = crate::domain::lock_dom(d.id);
                         d.ap_vcpus[ap_idx].state == crate::domain::VcpuState::Runnable
                             && !d.ap_vcpus[ap_idx].dispatched.load(Acquire)
                     };
@@ -171,7 +171,7 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                     core::hint::spin_loop();
                 }
                 let any_runnable = {
-                    let _g = crate::domain::lock_dev(d.id);
+                    let _g = crate::domain::lock_dom(d.id);
                     d.bsp_state == crate::domain::VcpuState::Runnable
                         || d.ap_vcpus
                             .iter()
@@ -337,7 +337,7 @@ fn pit0_tick(hhdm: u64, d: &mut Domain) {
         last + period
     };
     if d.nr_vcpus > 1 {
-        let _g = crate::domain::lock_dev(d.id);
+        let _g = crate::domain::lock_dom(d.id);
         if d.ioapic.route_gsi(2).is_some() {
             d.raise_gsi(hhdm, 2);
         } else if d.pic.master_imr() & 1 == 0 {
@@ -363,21 +363,13 @@ pub(crate) fn prepare_virq(hhdm: u64, d: &mut Domain) {
         d.pending_virq = Some(d.virq_backlog.remove(0));
     }
     if d.pending_virq.is_none() {
-        let _g = if d.nr_vcpus > 1 {
-            Some(crate::domain::lock_dev(d.id))
-        } else {
-            None
-        };
+        let _g = d.dom_guard();
         if let Some(vec) = d.vlapic.pop_irr() {
             d.pending_virq = Some(vec);
         }
     }
     if d.pending_virq.is_none() {
-        let _g = if d.nr_vcpus > 1 {
-            Some(crate::domain::lock_dev(d.id))
-        } else {
-            None
-        };
+        let _g = d.dom_guard();
         if d.uart.irq_pending() {
             if d.nr_vcpus <= 1 {
                 d.pending_virq = Some(d.ioapic.route_gsi(COM1_GSI).unwrap_or(COM1_LEGACY_VECTOR));
@@ -561,7 +553,7 @@ fn hlt_wait_for_timer(d: &mut Domain) -> bool {
 fn halt_wake_pending(d: &Domain) -> bool {
     d.pending_virq.is_some() || !d.virq_backlog.is_empty() || d.uart.irq_pending() || {
         let irr = if d.nr_vcpus > 1 {
-            let _g = crate::domain::lock_dev(d.id);
+            let _g = crate::domain::lock_dom(d.id);
             d.vlapic.irr.iter().any(|&w| w != 0)
         } else {
             d.vlapic.irr.iter().any(|&w| w != 0)
@@ -595,11 +587,6 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 o => return o,
             },
             svm_defs::EXIT_IOIO => {
-                let _dev_guard = if d.nr_vcpus > 1 {
-                    Some(crate::domain::lock_dev(d.id))
-                } else {
-                    None
-                };
                 let io = svm_defs::IoioInfo::decode(info1, info2);
                 let is_pci =
                     (crate::pci::PCI_PORT_FIRST..=crate::pci::PCI_PORT_LAST).contains(&io.port);
@@ -614,6 +601,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                         arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
                         return Outcome::Fatal;
                     }
+                    let _dom_guard = d.dom_guard();
                     let rax = d.vcpu.rax();
                     let mask: u64 = match io.size {
                         1 => 0xFF,
@@ -705,16 +693,19 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 };
                 let data = (rax & mask) as u32;
                 let v = if is_virtio {
-                    let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
-                    let (v, irq) = d.virtio.handle_io(
-                        d.id,
-                        d.active_vcpu as u8,
-                        io.port,
-                        io.size,
-                        io.is_in,
-                        data,
-                        &ram,
-                    );
+                    let (v, irq) = {
+                        let _dev_g = d.dev_guard(crate::virtio::VirtioDevices::lock_class(io.port));
+                        let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+                        d.virtio.handle_io(
+                            d.id,
+                            d.active_vcpu as u8,
+                            io.port,
+                            io.size,
+                            io.is_in,
+                            data,
+                            &ram,
+                        )
+                    };
                     if let Some(raised) = irq {
                         // PCI INTx: blk on GSI 10, console on GSI 11, vsock on GSI 12. A masked pin is not
                         // delivered; the guest finds the work via ISR/used ring.
@@ -733,10 +724,12 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                         } else {
                             crate::pci::CONSOLE_GSI
                         };
+                        let _dom_g = d.dom_guard();
                         d.raise_gsi(hhdm, gsi);
                     }
                     v
                 } else {
+                    let _dom_g = d.dom_guard();
                     d.pci.handle_io(io.port, io.size, io.is_in, data)
                 };
                 if io.is_in {
@@ -797,7 +790,7 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 pit0_tick(hhdm, d);
                 snd_tick(hhdm, d);
                 let has_irr = d.nr_vcpus > 1 && {
-                    let _g = crate::domain::lock_dev(d.id);
+                    let _g = crate::domain::lock_dom(d.id);
                     d.vlapic.irr.iter().any(|&w| w != 0)
                 };
                 if d.pending_virq.is_some() || has_irr {
@@ -835,73 +828,34 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     continue;
                 }
                 if let Some(off) = d.pci.gpu_bar4_offset(n.gpa)
-                    && {
-                        let _g = if d.nr_vcpus > 1 {
-                            Some(crate::domain::lock_dev(d.id))
-                        } else {
-                            None
-                        };
-                        handle_modern_mmio(hhdm, d, ModernDev::Gpu, off)
-                    }
+                    && handle_modern_mmio(hhdm, d, ModernDev::Gpu, off)
                 {
                     continue;
                 }
                 if let Some(off) = d.pci.input_bar4_offset(n.gpa)
-                    && {
-                        let _g = if d.nr_vcpus > 1 {
-                            Some(crate::domain::lock_dev(d.id))
-                        } else {
-                            None
-                        };
-                        handle_modern_mmio(hhdm, d, ModernDev::Input, off)
-                    }
+                    && handle_modern_mmio(hhdm, d, ModernDev::Input, off)
                 {
                     continue;
                 }
                 if let Some(off) = d.pci.input_ptr_bar4_offset(n.gpa)
-                    && {
-                        let _g = if d.nr_vcpus > 1 {
-                            Some(crate::domain::lock_dev(d.id))
-                        } else {
-                            None
-                        };
-                        handle_modern_mmio(hhdm, d, ModernDev::InputPtr, off)
-                    }
+                    && handle_modern_mmio(hhdm, d, ModernDev::InputPtr, off)
                 {
                     continue;
                 }
                 if let Some(off) = d.pci.net_bar4_offset(n.gpa)
-                    && {
-                        let _g = if d.nr_vcpus > 1 {
-                            Some(crate::domain::lock_dev(d.id))
-                        } else {
-                            None
-                        };
-                        handle_modern_mmio(hhdm, d, ModernDev::Net, off)
-                    }
+                    && handle_modern_mmio(hhdm, d, ModernDev::Net, off)
                 {
                     continue;
                 }
                 if let Some(off) = d.pci.snd_bar4_offset(n.gpa)
-                    && {
-                        let _g = if d.nr_vcpus > 1 {
-                            Some(crate::domain::lock_dev(d.id))
-                        } else {
-                            None
-                        };
-                        handle_modern_mmio(hhdm, d, ModernDev::Snd, off)
-                    }
+                    && handle_modern_mmio(hhdm, d, ModernDev::Snd, off)
                 {
                     continue;
                 }
                 if (ioapic::IOAPIC_BASE_GPA..ioapic::IOAPIC_BASE_GPA + ioapic::IOAPIC_PAGE_SIZE)
                     .contains(&n.gpa)
                     && {
-                        let _g = if d.nr_vcpus > 1 {
-                            Some(crate::domain::lock_dev(d.id))
-                        } else {
-                            None
-                        };
+                        let _g = d.dom_guard();
                         handle_ioapic_mmio(hhdm, d, n.gpa)
                     }
                 {
@@ -1230,11 +1184,7 @@ fn handle_vlapic_mmio(hhdm: u64, d: &mut Domain, gpa: u64) -> bool {
     }
     d.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
     if let Some(req) = ipi {
-        let _g = if d.nr_vcpus > 1 {
-            Some(crate::domain::lock_dev(d.id))
-        } else {
-            None
-        };
+        let _g = d.dom_guard();
         d.deliver_ipi(req);
         if req.delivery_mode == vlapic::DELIVERY_FIXED {
             for ap in &d.ap_vcpus {
@@ -1258,6 +1208,18 @@ enum ModernDev {
     Snd,
 }
 
+impl ModernDev {
+    const fn lock_class(self) -> crate::domain::DevLock {
+        use crate::domain::DevLock;
+        match self {
+            Self::Gpu => DevLock::Gpu,
+            Self::Input | Self::InputPtr => DevLock::Input,
+            Self::Net => DevLock::Net,
+            Self::Snd => DevLock::Snd,
+        }
+    }
+}
+
 /// Emulate the guest instruction at RIP that faulted on a modern virtio device's BAR4 window
 /// (virtio-gpu, virtio-input or virtio-net registers). Handles 8/16/32-bit loads and stores; returns false when the
 /// instruction cannot be decoded (caller treats the NPF as fatal).
@@ -1271,12 +1233,15 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
     };
     match insn.access {
         virtio_modern::mmio::Access::Load { reg, .. } => {
-            let v = match dev {
-                ModernDev::Gpu => d.virtio.gpu.mmio_read(off, insn.size),
-                ModernDev::Input => d.virtio.input.mmio_read(off, insn.size),
-                ModernDev::InputPtr => d.virtio.input_ptr.mmio_read(off, insn.size),
-                ModernDev::Net => d.virtio.net.mmio_read(off, insn.size),
-                ModernDev::Snd => d.virtio.snd.mmio_read(off, insn.size),
+            let v = {
+                let _dev_g = d.dev_guard(dev.lock_class());
+                match dev {
+                    ModernDev::Gpu => d.virtio.gpu.mmio_read(off, insn.size),
+                    ModernDev::Input => d.virtio.input.mmio_read(off, insn.size),
+                    ModernDev::InputPtr => d.virtio.input_ptr.mmio_read(off, insn.size),
+                    ModernDev::Net => d.virtio.net.mmio_read(off, insn.size),
+                    ModernDev::Snd => d.virtio.snd.mmio_read(off, insn.size),
+                }
             };
             let new = insn.apply_load(gpr_get(d, reg), v);
             gpr_set(d, reg, new);
@@ -1287,44 +1252,48 @@ fn handle_modern_mmio(hhdm: u64, d: &mut Domain, dev: ModernDev, off: u32) -> bo
                 _ => 0,
             };
             let val = insn.store_value(regval);
-            let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
-            let (raised, gsi) = match dev {
-                ModernDev::Gpu => (
-                    d.virtio.gpu.mmio_write(off, insn.size, val, &ram),
-                    crate::pci::GPU_GSI,
-                ),
-                ModernDev::Input => (
-                    {
-                        d.virtio.input.allowed = crate::virtio::input_allowed(d.id);
-                        d.virtio.input.mmio_write(off, insn.size, val, &ram)
-                    },
-                    crate::pci::INPUT_GSI,
-                ),
-                ModernDev::InputPtr => (
-                    {
-                        d.virtio.input_ptr.allowed = crate::virtio::input_allowed(d.id);
-                        d.virtio.input_ptr.mmio_write(off, insn.size, val, &ram)
-                    },
-                    crate::pci::INPUT_GSI,
-                ),
-                ModernDev::Net => (
-                    d.virtio.net.mmio_write(off, insn.size, val, &ram),
-                    crate::pci::NET_GSI,
-                ),
-                ModernDev::Snd => (
-                    d.virtio.snd.mmio_write(
-                        off,
-                        insn.size,
-                        val,
-                        &ram,
-                        d.id as u16,
-                        d.active_vcpu as u8,
+            let (raised, gsi) = {
+                let _dev_g = d.dev_guard(dev.lock_class());
+                let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+                match dev {
+                    ModernDev::Gpu => (
+                        d.virtio.gpu.mmio_write(off, insn.size, val, &ram),
+                        crate::pci::GPU_GSI,
                     ),
-                    crate::pci::SND_GSI,
-                ),
+                    ModernDev::Input => (
+                        {
+                            d.virtio.input.allowed = crate::virtio::input_allowed(d.id);
+                            d.virtio.input.mmio_write(off, insn.size, val, &ram)
+                        },
+                        crate::pci::INPUT_GSI,
+                    ),
+                    ModernDev::InputPtr => (
+                        {
+                            d.virtio.input_ptr.allowed = crate::virtio::input_allowed(d.id);
+                            d.virtio.input_ptr.mmio_write(off, insn.size, val, &ram)
+                        },
+                        crate::pci::INPUT_GSI,
+                    ),
+                    ModernDev::Net => (
+                        d.virtio.net.mmio_write(off, insn.size, val, &ram),
+                        crate::pci::NET_GSI,
+                    ),
+                    ModernDev::Snd => (
+                        d.virtio.snd.mmio_write(
+                            off,
+                            insn.size,
+                            val,
+                            &ram,
+                            d.id as u16,
+                            d.active_vcpu as u8,
+                        ),
+                        crate::pci::SND_GSI,
+                    ),
+                }
             };
             if raised.is_some() {
                 // PCI INTx on GSI 13/14/15; a masked pin is not delivered (the guest sees ISR/used ring).
+                let _dom_g = d.dom_guard();
                 d.raise_gsi(hhdm, gsi);
             }
         }
@@ -1339,34 +1308,49 @@ fn snd_tick(hhdm: u64, d: &mut Domain) {
     if !d.virtio.snd.is_running() {
         return;
     }
-    let _g = if d.nr_vcpus > 1 {
-        Some(crate::domain::lock_dev(d.id))
-    } else {
-        None
+    let raised = {
+        let _dev_g = d.dev_guard(crate::domain::DevLock::Snd);
+        let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+        d.virtio.snd.tick(&ram, d.id as u16, d.active_vcpu as u8)
     };
-    let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
-    if d.virtio.snd.tick(&ram, d.id as u16, d.active_vcpu as u8) {
+    if raised {
+        let _dom_g = d.dom_guard();
         d.raise_gsi(hhdm, crate::pci::SND_GSI);
     }
 }
 
 fn reassert_level_irqs(hhdm: u64, d: &mut Domain, off: u32, val: u32) {
     // When Linux unmasks a level-triggered IOAPIC pin (IOWIN write with mask bit 16 clear),
-    // re-assert any virtio-blk device whose legacy INTx line is still high (`isr_status != 0`).
+    // re-assert any virtio-blk/snd device whose legacy INTx line is still high (`isr_status != 0`).
+    // Caller holds the domain lock; acquire each device lock briefly (`domain -> device`,
+    // never two device locks simultaneously — card 47.1).
     if off == 0x10 && (val & (1 << 16)) == 0 {
-        if d.virtio.blk.isr_pending() {
+        let (blk1, blk2, blk3, blk4) = {
+            let _g = d.dev_guard(crate::domain::DevLock::Blk);
+            (
+                d.virtio.blk.isr_pending(),
+                d.virtio.blk2.isr_pending(),
+                d.virtio.blk3.isr_pending(),
+                d.virtio.blk4.isr_pending(),
+            )
+        };
+        if blk1 {
             d.raise_gsi(hhdm, crate::pci::BLK_GSI);
         }
-        if d.virtio.blk2.isr_pending() {
+        if blk2 {
             d.raise_gsi(hhdm, crate::pci::BLK2_GSI);
         }
-        if d.virtio.blk3.isr_pending() {
+        if blk3 {
             d.raise_gsi(hhdm, crate::pci::COW_GSI);
         }
-        if d.virtio.blk4.isr_pending() {
+        if blk4 {
             d.raise_gsi(hhdm, crate::pci::HOME_GSI);
         }
-        if d.virtio.snd.isr_pending() {
+        let snd = {
+            let _g = d.dev_guard(crate::domain::DevLock::Snd);
+            d.virtio.snd.isr_pending()
+        };
+        if snd {
             d.raise_gsi(hhdm, crate::pci::SND_GSI);
         }
     }
@@ -1536,7 +1520,7 @@ fn ap_prepare_virq(dom: &Domain, ap: &mut crate::domain::ApVcpu) {
         ap.pending_virq = Some(ap.virq_backlog.remove(0));
     }
     if ap.pending_virq.is_none() && ap.irq_pending.load(core::sync::atomic::Ordering::Acquire) {
-        let _g = crate::domain::lock_dev(dom.id);
+        let _g = crate::domain::lock_dom(dom.id);
         if let Some(vec) = ap.vlapic.pop_irr() {
             ap.pending_virq = Some(vec);
         } else {
@@ -1580,11 +1564,11 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
     use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     // SAFETY: `dom_ptr` points to a live `Domain` pinned on `run_to_end`'s stack while
     // `ap_running_count > 0`; `ap_vcpus[ap_idx]` is exclusively owned by this host AP except
-    // for cross-vCPU `vlapic.irr` / `state` accesses which are serialized by `dom.dev_lock`.
+    // for cross-vCPU `vlapic.irr` / `state` accesses which are serialized by `domain::lock_dom`.
     let dom: &mut Domain = unsafe { &mut *(dom_ptr as *mut Domain) };
     let ap_ptr: *mut crate::domain::ApVcpu = &mut dom.ap_vcpus[ap_idx];
     // SAFETY: disjoint from shared device fields (`uart`, `virtio`, `pci`, `ioapic`, `pit`, `pic`)
-    // and BSP's `vcpu`; cross-vCPU accesses acquire `dom.dev_lock`.
+    // and BSP's `vcpu`; cross-vCPU accesses acquire `domain::lock_dom` or `domain::lock_device`.
     let ap: &mut crate::domain::ApVcpu = unsafe { &mut *ap_ptr };
 
     timer_start(hhdm);
@@ -1633,7 +1617,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
             }
             svm_defs::EXIT_HLT => {
                 if ap.vcpu.view().u64_at(svm_defs::OFF_RFLAGS) & svm_defs::RFLAGS_IF == 0 {
-                    let _g = crate::domain::lock_dev(dom.id);
+                    let _g = crate::domain::lock_dom(dom.id);
                     ap.state = crate::domain::VcpuState::Halted;
                     break;
                 }
@@ -1755,7 +1739,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         }
                         vlapic::MSR_X2APIC_ICR => {
                             let req = ap.vlapic.x2apic_write_icr(val);
-                            let _g = crate::domain::lock_dev(dom.id);
+                            let _g = crate::domain::lock_dom(dom.id);
                             dom.deliver_ipi_from(ap.id, req);
                             crate::smp::kick_host_apic(hhdm, dom.last_apic_id);
                         }
@@ -1807,7 +1791,6 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                     ap.state = crate::domain::VcpuState::Dead;
                     break;
                 }
-                let _g = crate::domain::lock_dev(dom.id);
                 let rax = ap.vcpu.rax();
                 let mask: u64 = match io.size {
                     1 => 0xFF,
@@ -1821,16 +1804,18 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         0x20..=0x21 | 0xA0..=0xA1 | 0x40..=0x43 | 0x61 | 0x70..=0x71 | 0x80
                     )
                 {
-                    let v = if (crate::uart16550::UART_PORT_FIRST
-                        ..=crate::uart16550::UART_PORT_LAST)
-                        .contains(&io.port)
-                    {
-                        dom.uart
-                            .handle_io(dom.id, io.port, !io.is_in, (rax & mask) as u32)
-                    } else if matches!(io.port, 0x20..=0x21 | 0xA0..=0xA1) {
-                        dom.pic.handle_io(io.port, !io.is_in, (rax & mask) as u32)
-                    } else {
-                        dom.pit.handle_io(io.port, !io.is_in, (rax & mask) as u32)
+                    let v = {
+                        let _dom_g = crate::domain::lock_dom(dom.id);
+                        if (crate::uart16550::UART_PORT_FIRST..=crate::uart16550::UART_PORT_LAST)
+                            .contains(&io.port)
+                        {
+                            dom.uart
+                                .handle_io(dom.id, io.port, !io.is_in, (rax & mask) as u32)
+                        } else if matches!(io.port, 0x20..=0x21 | 0xA0..=0xA1) {
+                            dom.pic.handle_io(io.port, !io.is_in, (rax & mask) as u32)
+                        } else {
+                            dom.pit.handle_io(io.port, !io.is_in, (rax & mask) as u32)
+                        }
                     };
                     if io.is_in {
                         let new = if io.size == 4 {
@@ -1853,9 +1838,11 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                 } else if (crate::pci::PCI_PORT_FIRST..=crate::pci::PCI_PORT_LAST)
                     .contains(&io.port)
                 {
-                    let v = dom
-                        .pci
-                        .handle_io(io.port, io.size, io.is_in, (rax & mask) as u32);
+                    let v = {
+                        let _dom_g = crate::domain::lock_dom(dom.id);
+                        dom.pci
+                            .handle_io(io.port, io.size, io.is_in, (rax & mask) as u32)
+                    };
                     if io.is_in {
                         let new = if io.size == 4 {
                             v as u64
@@ -1867,16 +1854,22 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                 } else if (crate::virtio::VIRTIO_PORT_FIRST..=crate::virtio::VIRTIO_PORT_LAST)
                     .contains(&io.port)
                 {
-                    let ram = crate::virtio::GuestRam::new(&dom.extents, hhdm);
-                    let (v, irq) = dom.virtio.handle_io(
-                        dom.id,
-                        dom.active_vcpu as u8,
-                        io.port,
-                        io.size,
-                        io.is_in,
-                        (rax & mask) as u32,
-                        &ram,
-                    );
+                    let (v, irq) = {
+                        let _dev_g = crate::domain::lock_device(
+                            dom.id,
+                            crate::virtio::VirtioDevices::lock_class(io.port),
+                        );
+                        let ram = crate::virtio::GuestRam::new(&dom.extents, hhdm);
+                        dom.virtio.handle_io(
+                            dom.id,
+                            dom.active_vcpu as u8,
+                            io.port,
+                            io.size,
+                            io.is_in,
+                            (rax & mask) as u32,
+                            &ram,
+                        )
+                    };
                     if let Some(raised) = irq {
                         let gsi = if raised == crate::virtio::SND_IRQ {
                             crate::pci::SND_GSI
@@ -1893,6 +1886,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         } else {
                             crate::pci::CONSOLE_GSI
                         };
+                        let _dom_g = crate::domain::lock_dom(dom.id);
                         dom.raise_gsi(hhdm, gsi);
                     }
                     if io.is_in {
@@ -1979,7 +1973,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                     }
                     ap.vcpu.view().set_u64(svm_defs::OFF_RIP, rip + len);
                     if let Some(req) = ipi {
-                        let _g = crate::domain::lock_dev(dom.id);
+                        let _g = crate::domain::lock_dom(dom.id);
                         dom.deliver_ipi_from(ap.id, req);
                         crate::smp::kick_host_apic(hhdm, dom.last_apic_id);
                     }
@@ -1999,7 +1993,7 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         break;
                     };
                     let off = (n.gpa - ioapic::IOAPIC_BASE_GPA) as u32;
-                    let _g = crate::domain::lock_dev(dom.id);
+                    let _g = crate::domain::lock_dom(dom.id);
                     match op {
                         MovOp::Load { reg } => {
                             let v = dom.ioapic.mmio_read(off);
@@ -2042,17 +2036,19 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                         ap.state = crate::domain::VcpuState::Dead;
                         break;
                     };
-                    let _g = crate::domain::lock_dev(dom.id);
                     match insn.access {
                         virtio_modern::mmio::Access::Load { reg, .. } => {
-                            let v = match dev {
-                                ModernDev::Gpu => dom.virtio.gpu.mmio_read(off, insn.size),
-                                ModernDev::Input => dom.virtio.input.mmio_read(off, insn.size),
-                                ModernDev::InputPtr => {
-                                    dom.virtio.input_ptr.mmio_read(off, insn.size)
+                            let v = {
+                                let _dev_g = crate::domain::lock_device(dom.id, dev.lock_class());
+                                match dev {
+                                    ModernDev::Gpu => dom.virtio.gpu.mmio_read(off, insn.size),
+                                    ModernDev::Input => dom.virtio.input.mmio_read(off, insn.size),
+                                    ModernDev::InputPtr => {
+                                        dom.virtio.input_ptr.mmio_read(off, insn.size)
+                                    }
+                                    ModernDev::Net => dom.virtio.net.mmio_read(off, insn.size),
+                                    ModernDev::Snd => dom.virtio.snd.mmio_read(off, insn.size),
                                 }
-                                ModernDev::Net => dom.virtio.net.mmio_read(off, insn.size),
-                                ModernDev::Snd => dom.virtio.snd.mmio_read(off, insn.size),
                             };
                             let new = insn.apply_load(ap_gpr_get(&ap.vcpu, reg), v);
                             ap_gpr_set(&mut ap.vcpu, reg, new);
@@ -2065,45 +2061,51 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
                                 _ => 0,
                             };
                             let val = insn.store_value(regval);
-                            let ram = crate::virtio::GuestRam::new(&dom.extents, hhdm);
-                            let (raised, gsi) = match dev {
-                                ModernDev::Gpu => (
-                                    dom.virtio.gpu.mmio_write(off, insn.size, val, &ram),
-                                    crate::pci::GPU_GSI,
-                                ),
-                                ModernDev::Input => (
-                                    {
-                                        dom.virtio.input.allowed =
-                                            crate::virtio::input_allowed(dom.id);
-                                        dom.virtio.input.mmio_write(off, insn.size, val, &ram)
-                                    },
-                                    crate::pci::INPUT_GSI,
-                                ),
-                                ModernDev::InputPtr => (
-                                    {
-                                        dom.virtio.input_ptr.allowed =
-                                            crate::virtio::input_allowed(dom.id);
-                                        dom.virtio.input_ptr.mmio_write(off, insn.size, val, &ram)
-                                    },
-                                    crate::pci::INPUT_GSI,
-                                ),
-                                ModernDev::Net => (
-                                    dom.virtio.net.mmio_write(off, insn.size, val, &ram),
-                                    crate::pci::NET_GSI,
-                                ),
-                                ModernDev::Snd => (
-                                    dom.virtio.snd.mmio_write(
-                                        off,
-                                        insn.size,
-                                        val,
-                                        &ram,
-                                        dom.id as u16,
-                                        ap.id as u8,
+                            let (raised, gsi) = {
+                                let _dev_g = crate::domain::lock_device(dom.id, dev.lock_class());
+                                let ram = crate::virtio::GuestRam::new(&dom.extents, hhdm);
+                                match dev {
+                                    ModernDev::Gpu => (
+                                        dom.virtio.gpu.mmio_write(off, insn.size, val, &ram),
+                                        crate::pci::GPU_GSI,
                                     ),
-                                    crate::pci::SND_GSI,
-                                ),
+                                    ModernDev::Input => (
+                                        {
+                                            dom.virtio.input.allowed =
+                                                crate::virtio::input_allowed(dom.id);
+                                            dom.virtio.input.mmio_write(off, insn.size, val, &ram)
+                                        },
+                                        crate::pci::INPUT_GSI,
+                                    ),
+                                    ModernDev::InputPtr => (
+                                        {
+                                            dom.virtio.input_ptr.allowed =
+                                                crate::virtio::input_allowed(dom.id);
+                                            dom.virtio
+                                                .input_ptr
+                                                .mmio_write(off, insn.size, val, &ram)
+                                        },
+                                        crate::pci::INPUT_GSI,
+                                    ),
+                                    ModernDev::Net => (
+                                        dom.virtio.net.mmio_write(off, insn.size, val, &ram),
+                                        crate::pci::NET_GSI,
+                                    ),
+                                    ModernDev::Snd => (
+                                        dom.virtio.snd.mmio_write(
+                                            off,
+                                            insn.size,
+                                            val,
+                                            &ram,
+                                            dom.id as u16,
+                                            ap.id as u8,
+                                        ),
+                                        crate::pci::SND_GSI,
+                                    ),
+                                }
                             };
                             if raised.is_some() {
+                                let _dom_g = crate::domain::lock_dom(dom.id);
                                 dom.raise_gsi(hhdm, gsi);
                             }
                         }
