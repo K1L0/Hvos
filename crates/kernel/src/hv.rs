@@ -327,6 +327,7 @@ pub fn boot_dom0(hhdm: u64) {
         return;
     };
     dom.privileged = true;
+    dom.log_pin();
     let entry = elf64::load_elf64(
         image,
         &mut Dom0Sink {

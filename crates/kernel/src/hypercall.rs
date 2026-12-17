@@ -1638,6 +1638,7 @@ fn dom_create(hhdm: u64, dom: &mut Domain) -> HvResult {
             return Err(e);
         }
     }
+    d.log_pin();
     t.next_id += 1;
     t.doms.push(d);
     Ok(id as u64)
@@ -2098,7 +2099,11 @@ fn dom_set_vcpus(hhdm: u64, dom: &mut Domain) -> HvResult {
             if d.status != Status::Ready || d.state == hv_abi::DomState::Running {
                 return Err(Errno::Busy);
             }
+            let prev = d.nr_vcpus;
             let n = d.set_vcpus(caps, count)?;
+            if n != prev {
+                d.log_pin();
+            }
             Ok(n as u64)
         }
         hv_abi::VCPU_OP_QUERY => {
@@ -2232,13 +2237,23 @@ fn dom_unpause(hhdm: u64, dom: &mut Domain) -> HvResult {
         (pos, t.doms.remove(pos))
     };
     child.state = hv_abi::DomState::Running;
-    // The table lock is not held while the child runs.
-    if !crate::sched::run_to_end(hhdm, &mut child, Some(UNPAUSE_PREEMPT_BUDGET)) {
-        child.state = hv_abi::DomState::Paused;
+    child.halted = false;
+    // Card 47.2: run `child` on its statically pinned physical core (Core 1 for service domains,
+    // Cores 2+ for guests) whenever that core differs from the caller's CPU; run inline when
+    // `pinned_cpu == current_cpu` (e.g. `-smp 1` fallback) so it can never self-deadlock.
+    if child.pinned_cpu != crate::smp::current_cpu().cpu_id
+        && crate::smp::cpu_can_run(child.pinned_cpu)
+    {
+        crate::smp::run_domain_on_pinned(hhdm, child, Some(UNPAUSE_PREEMPT_BUDGET));
+    } else {
+        // The table lock is not held while the child runs.
+        if !crate::sched::run_to_end(hhdm, &mut child, Some(UNPAUSE_PREEMPT_BUDGET)) {
+            child.state = hv_abi::DomState::Paused;
+        }
+        let mut t = TABLE.lock();
+        let pos = pos.min(t.doms.len());
+        t.doms.insert(pos, child);
     }
-    let mut t = TABLE.lock();
-    let pos = pos.min(t.doms.len());
-    t.doms.insert(pos, child);
     Ok(0)
 }
 

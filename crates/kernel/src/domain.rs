@@ -36,6 +36,8 @@ pub struct ApVcpu {
     pub last_asid: u32,
     pub last_asid_gen: u32,
     pub last_apic_id: u32,
+    /// Statically pinned physical host CPU for this secondary vCPU (card 47.2).
+    pub pinned_cpu: u32,
     pub dispatched: core::sync::atomic::AtomicBool,
     pub host_apic_id: core::sync::atomic::AtomicU32,
     pub irq_pending: core::sync::atomic::AtomicBool,
@@ -99,6 +101,12 @@ pub struct Domain {
     pub last_asid_gen: u32,
     /// Host Local APIC ID of the physical core that last executed this domain.
     pub last_apic_id: u32,
+    /// Static scheduling role (`dom0` / `service` / `guest`, card 47.2).
+    pub core_role: hv_abi::affinity::CoreRole,
+    /// Monotonic guest slot assigned at creation for deterministic static pinning (card 47.2).
+    pub guest_slot: u32,
+    /// Statically pinned physical host CPU for vCPU 0 (card 47.2; zero migration).
+    pub pinned_cpu: u32,
     /// Per-domain capability mask (`hv_abi::CAP_*`, card 27.0).
     pub caps: u64,
     /// Total configured vCPU count (`1..=hv_abi::MAX_VCPUS_PER_DOM`, card 31.0).
@@ -434,6 +442,9 @@ impl Domain {
             last_asid: 0,
             last_asid_gen: 0,
             last_apic_id: 0,
+            core_role: hv_abi::affinity::CoreRole::Dom0,
+            guest_slot: 0,
+            pinned_cpu: 0,
             caps: hv_abi::CAP_ALL,
             nr_vcpus: 1,
             bsp_state: VcpuState::Runnable,
@@ -457,6 +468,14 @@ impl Domain {
         let (vcpu, ram_hpa, extents, npt, allocs) =
             crate::hv::try_build_guest(hhdm, caps, &[], id, pages, npt::PageSize::Size4K)?;
         clear_osxsave(&vcpu);
+        let core_role = hv_abi::affinity::classify_role(id, &name);
+        let guest_slot = if core_role == hv_abi::affinity::CoreRole::Guest {
+            crate::smp::next_guest_slot()
+        } else {
+            0
+        };
+        let mut pins = [0u32; hv_abi::MAX_VCPUS_PER_DOM as usize];
+        crate::smp::partition().assign_vcpus(core_role, 1, guest_slot, &mut pins);
         Some(Self {
             id,
             ram_hpa,
@@ -488,6 +507,9 @@ impl Domain {
             last_asid: 0,
             last_asid_gen: 0,
             last_apic_id: 0,
+            core_role,
+            guest_slot,
+            pinned_cpu: pins[0],
             caps: hv_abi::CAP_ALL,
             nr_vcpus: 1,
             bsp_state: VcpuState::Runnable,
@@ -559,6 +581,7 @@ impl Domain {
                 last_asid: 0,
                 last_asid_gen: 0,
                 last_apic_id: 0,
+                pinned_cpu: 0,
                 dispatched: core::sync::atomic::AtomicBool::new(false),
                 host_apic_id: core::sync::atomic::AtomicU32::new(u32::MAX),
                 irq_pending: core::sync::atomic::AtomicBool::new(false),
@@ -567,7 +590,48 @@ impl Domain {
         self.allocs.extend_from_slice(&rec.log);
         self.ap_vcpus.extend(new_aps);
         self.nr_vcpus = count;
+        // Recompute static core pins across BSP + AP vCPUs using the domain's fixed guest slot
+        // so multi-vCPU guests receive strictly monotonic contiguous spans (card 47.2).
+        let mut pins = [0u32; hv_abi::MAX_VCPUS_PER_DOM as usize];
+        crate::smp::partition().assign_vcpus(self.core_role, count, self.guest_slot, &mut pins);
+        self.pinned_cpu = pins[0];
+        for (idx, ap) in self.ap_vcpus.iter_mut().enumerate() {
+            ap.pinned_cpu = pins[idx + 1];
+        }
         Ok(self.nr_vcpus)
+    }
+
+    /// True when every secondary vCPU is pinned to a distinct online SVM-capable AP core strictly
+    /// greater than `self.pinned_cpu` (DAG-safe parallel AP execution, card 47.2).
+    pub fn has_parallel_ap_pins(&self) -> bool {
+        if self.ap_vcpus.is_empty() {
+            return false;
+        }
+        let mut ap_cpus = [0u32; hv_abi::MAX_VCPUS_PER_DOM as usize];
+        let n = self.ap_vcpus.len().min(ap_cpus.len());
+        for (i, ap) in self.ap_vcpus.iter().take(n).enumerate() {
+            if !crate::smp::cpu_can_run(ap.pinned_cpu) {
+                return false;
+            }
+            ap_cpus[i] = ap.pinned_cpu;
+        }
+        crate::smp::partition().can_run_ap_parallel(self.pinned_cpu, &ap_cpus[..n])
+    }
+
+    /// Log this domain's resolved static core-pinning assignment (card 47.2).
+    pub fn log_pin(&self) {
+        let mut cpus = alloc::string::String::new();
+        let _ = core::fmt::write(&mut cpus, format_args!("{}", self.pinned_cpu));
+        for ap in &self.ap_vcpus {
+            let _ = core::fmt::write(&mut cpus, format_args!(",{}", ap.pinned_cpu));
+        }
+        arch_x86_64::serial_println!(
+            "[smp] pin d{} name={} role={} cpus=[{}]",
+            self.id,
+            self.name,
+            self.core_role.as_str(),
+            cpus
+        );
     }
 
     /// Snapshot metadata for `vcpu_id` (`0..self.nr_vcpus`).

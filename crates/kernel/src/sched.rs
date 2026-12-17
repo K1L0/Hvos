@@ -128,9 +128,10 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                     break true;
                 }
             }
-        } else if crate::smp::has_spare_ap() {
-            // Card 31.2: Parallel host execution — run BSP (`vcpu 0`) on this physical core
-            // while concurrently dispatching runnable AP vCPUs (`1..N-1`) to spare physical APs.
+        } else if d.has_parallel_ap_pins() {
+            // Card 31.2 / 47.2: Parallel host execution — run BSP (`vcpu 0`) on its statically
+            // pinned physical core while concurrently dispatching runnable AP vCPUs (`1..N-1`) to
+            // their statically pinned cores (`ap.pinned_cpu > d.pinned_cpu`).
             use core::sync::atomic::Ordering::{Acquire, Release};
             d.ap_stop.store(false, Release);
             d.ap_fatal.store(false, Release);
@@ -147,7 +148,12 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                     if should_dispatch {
                         d.ap_vcpus[ap_idx].dispatched.store(true, Release);
                         d.ap_running_count.fetch_add(1, Release);
-                        crate::smp::submit_ap_vcpu(hhdm, dom_ptr, ap_idx);
+                        crate::smp::submit_ap_vcpu(
+                            hhdm,
+                            dom_ptr,
+                            ap_idx,
+                            d.ap_vcpus[ap_idx].pinned_cpu,
+                        );
                     }
                 }
                 if d.ap_fatal.load(Acquire) {

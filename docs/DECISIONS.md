@@ -765,3 +765,20 @@
   `preempted` accounting unchanged (global `TICKS` would give false preemptions). Host-fb race: every
   host-fb access (`with_host_fb`, `with_host_fb_raw`, `set_cursor`) now runs under the single `CURSOR`
   mutex, so concurrent CPUs serialize on the framebuffer during a blit.
+- 47.2 (files): static core pinning touches `crates/hv-abi/src/{affinity,lib}.rs` (pure host-tested
+  policy, zero ABI struct change), `crates/kernel/src/{smp,domain,sched,hypercall,hv}.rs`,
+  `docs/{DECISIONS,PROGRESS}.md`, and user-side `~/.bashrc` (`hvos-run` `HVOS_SMP` override, default 4).
+  `crates/dom0-rt/src/shell.rs` stays untouched (async service-domain pump belongs to Card 47.3).
+- 47.2 (static asymmetric core pinning): global `SMP_READY_QUEUE`/`SMP_VCPU_QUEUE` replaced by
+  per-CPU static queues `CPU_READY_QUEUES[MAX_CPUS]` and `CPU_VCPU_QUEUES[MAX_CPUS]` with targeted
+  wakeup IPIs (zero work-stealing, zero cross-core migration). `CorePartition::for_cpus(n)` maps
+  `n >= 4` (`mode=asymmetric`) to Core 0 = `dom0`, Core 1 = service (`sys-net`, `sys-firewall`,
+  `sys-vpn`, `sys-usb`), Cores `2..n` = guest pool; fallbacks: `n=3` -> `dom0=0 svc=1 guests=2..=2`,
+  `n=2` -> `dom0=0 svc=1 guests=1..=1`, `n=1` -> `dom0=0 svc=0 guests=0..=0`. Multi-vCPU guests use
+  strictly monotonic contiguous spans (`cpu(vcpu 0) < cpu(vcpu 1) < ...`) when `guest_count >= nr_vcpus`
+  so wait-for edges form a strict DAG (`0 -> i -> j`, no AB-BA deadlock), and pin all vCPUs to one
+  guest core (round-robin fallback) when `guest_count < nr_vcpus`. `dom_unpause` runs inline whenever
+  `pinned_cpu == current_cpu` (so `-smp 1` / fallback never self-deadlocks) and otherwise dispatches
+  to `pinned_cpu` via lock-free `IN_FLIGHT_SEQ` wait. `prepare_asid`/`prepare_ap_asid` assert
+  `cpu.cpu_id == pinned_cpu` at runtime. Logs: `[smp] pin layout: mode=<asymmetric|fallback> cpus=<N>
+  dom0=0 svc=<S> guests=<G0>..=<G1>` and `[smp] pin d<id> name=<name> role=<role> cpus=[...]`.

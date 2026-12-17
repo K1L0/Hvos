@@ -134,15 +134,21 @@ static PER_CPU: [PerCpu; MAX_CPUS] = {
 };
 
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
+static PIN_SVM_CPUS: AtomicU32 = AtomicU32::new(1);
+static GUEST_SLOT_SEQ: AtomicU32 = AtomicU32::new(0);
+static IN_FLIGHT_SEQ: AtomicU64 = AtomicU64::new(0);
 static HHDM: AtomicU64 = AtomicU64::new(0);
 static SVM_MAX_ASIDS: AtomicU32 = AtomicU32::new(2);
 static SVM_FLUSH_BY_ASID: AtomicBool = AtomicBool::new(false);
-static SMP_READY_QUEUE: IrqSpinLock<Vec<(Box<crate::domain::Domain>, Option<u32>)>> =
-    IrqSpinLock::new(Vec::new());
+/// Per-CPU static ready queues (card 47.2): each AP pops ONLY domains statically pinned to its
+/// own `cpu_id`. Zero work-stealing and zero cross-core migration so ASIDs stay core-local.
+static CPU_READY_QUEUES: [IrqSpinLock<Vec<(Box<crate::domain::Domain>, Option<u32>)>>; MAX_CPUS] =
+    [const { IrqSpinLock::new(Vec::new()) }; MAX_CPUS];
 static SMP_IN_FLIGHT: IrqSpinLock<Vec<u32>> = IrqSpinLock::new(Vec::new());
-/// Queue of secondary guest vCPUs `(dom_ptr, ap_idx, hhdm)` dispatched to run concurrently on
-/// physical host APs alongside their domain's BSP vCPU (card 31.2).
-static SMP_VCPU_QUEUE: IrqSpinLock<Vec<(usize, usize, u64)>> = IrqSpinLock::new(Vec::new());
+/// Per-CPU static secondary-vCPU queues `(dom_ptr, ap_idx, hhdm)` (card 47.2): each AP pops ONLY
+/// secondary guest vCPUs statically pinned to its own `cpu_id`.
+static CPU_VCPU_QUEUES: [IrqSpinLock<Vec<(usize, usize, u64)>>; MAX_CPUS] =
+    [const { IrqSpinLock::new(Vec::new()) }; MAX_CPUS];
 
 #[repr(C)]
 struct TrampolineArgs {
@@ -277,7 +283,9 @@ extern "C" fn ap_entry_rust(cpu_id: u64) -> ! {
 }
 
 /// Idle/dispatch loop executed by every online AP after bring-up.
+/// Strictly pops work statically pinned to this AP's `cpu_id` (card 47.2 — zero migration).
 fn ap_scheduler_loop(hhdm: u64) -> ! {
+    let my_cpu = (current_cpu().cpu_id as usize) % MAX_CPUS;
     loop {
         // SAFETY: disable interrupts before checking the ready queue so a wakeup IPI
         // cannot be lost before `sti; hlt`.
@@ -285,7 +293,7 @@ fn ap_scheduler_loop(hhdm: u64) -> ! {
             core::arch::asm!("cli", options(nomem, nostack));
         }
         let ap_job = {
-            let mut vq = SMP_VCPU_QUEUE.lock();
+            let mut vq = CPU_VCPU_QUEUES[my_cpu].lock();
             if vq.is_empty() {
                 None
             } else {
@@ -297,7 +305,7 @@ fn ap_scheduler_loop(hhdm: u64) -> ! {
             continue;
         }
         let next = {
-            let mut q = SMP_READY_QUEUE.lock();
+            let mut q = CPU_READY_QUEUES[my_cpu].lock();
             if q.is_empty() {
                 None
             } else {
@@ -319,6 +327,7 @@ fn ap_scheduler_loop(hhdm: u64) -> ! {
                     inflight.remove(pos);
                 }
             }
+            IN_FLIGHT_SEQ.fetch_add(1, Ordering::Release);
         } else {
             // SAFETY: `sti; hlt` atomically enables interrupts and halts until a wakeup IPI
             // arrives; `cli` re-masks before looping.
@@ -483,12 +492,48 @@ pub fn init(hhdm: u64, rsdp_addr: Option<u64>) {
     );
 }
 
-/// Record BSP's SVM host-save region and ASID capabilities once `hv::phase2` enables SVM.
+/// Record BSP's SVM host-save region and ASID capabilities once `hv::phase2` enables SVM,
+/// resolve the static asymmetric core partition, and log the layout (card 47.2).
 pub fn register_bsp_svm(hsave_pa: u64, max_asids: u32, flush_by_asid: bool) {
     PER_CPU[0].hsave_pa.store(hsave_pa, Ordering::Release);
     PER_CPU[0].svm_enabled.store(true, Ordering::Release);
     SVM_MAX_ASIDS.store(max_asids.max(2), Ordering::Release);
     SVM_FLUSH_BY_ASID.store(flush_by_asid, Ordering::Release);
+
+    let svm_cpus = PER_CPU
+        .iter()
+        .take_while(|c| c.online.load(Ordering::Acquire) && c.svm_enabled.load(Ordering::Acquire))
+        .count()
+        .max(1) as u32;
+    PIN_SVM_CPUS.store(svm_cpus, Ordering::Release);
+    let part = hv_abi::affinity::CorePartition::for_cpus(svm_cpus);
+    arch_x86_64::serial_println!(
+        "[smp] pin layout: mode={} cpus={} dom0={} svc={} guests={}..={}",
+        part.mode_str(),
+        part.online_cpus,
+        part.dom0_cpu,
+        part.service_cpu,
+        part.guest_first,
+        part.guest_last()
+    );
+}
+
+/// Active static core-pinning partition resolved from the contiguous online SVM-capable CPUs.
+pub fn partition() -> hv_abi::affinity::CorePartition {
+    hv_abi::affinity::CorePartition::for_cpus(PIN_SVM_CPUS.load(Ordering::Acquire))
+}
+
+/// Allocate the next monotonic guest slot for static round-robin assignment across guest cores.
+pub fn next_guest_slot() -> u32 {
+    GUEST_SLOT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// True when `cpu_id` is an online, SVM-capable physical host CPU.
+pub fn cpu_can_run(cpu_id: u32) -> bool {
+    let idx = cpu_id as usize;
+    idx < MAX_CPUS
+        && PER_CPU[idx].online.load(Ordering::Acquire)
+        && PER_CPU[idx].svm_enabled.load(Ordering::Acquire)
 }
 
 /// Return the [`PerCpu`] record for the calling CPU via `gs:[0]`.
@@ -508,9 +553,16 @@ pub fn current_cpu() -> &'static PerCpu {
 }
 
 /// Allocate/refresh a per-CPU ASID and TLB control word for `d` before `VMRUN`,
-/// and record the executing host CPU's APIC ID in `d.last_apic_id`.
+/// enforce static core pinning (zero migration — card 47.2), and record the executing
+/// host CPU's APIC ID in `d.last_apic_id`.
 pub fn prepare_asid(d: &mut crate::domain::Domain) -> (u32, u32) {
     let cpu = current_cpu();
+    if d.pinned_cpu != cpu.cpu_id {
+        panic!(
+            "[smp] migration violation: d{} (vcpu 0) ran on cpu {} instead of pinned cpu {}",
+            d.id, cpu.cpu_id, d.pinned_cpu
+        );
+    }
     let max_asids = SVM_MAX_ASIDS.load(Ordering::Relaxed).max(2);
     let flush_by_asid = SVM_FLUSH_BY_ASID.load(Ordering::Relaxed);
     let cur_gen = cpu.asid_gen.load(Ordering::Relaxed);
@@ -535,9 +587,16 @@ pub fn prepare_asid(d: &mut crate::domain::Domain) -> (u32, u32) {
     (d.last_asid, tlb_ctl)
 }
 
-/// Allocate/refresh a per-CPU ASID and TLB control word for a secondary vCPU (`ApVcpu`).
+/// Allocate/refresh a per-CPU ASID and TLB control word for a secondary vCPU (`ApVcpu`)
+/// and enforce static core pinning (zero migration — card 47.2).
 pub fn prepare_ap_asid(ap: &mut crate::domain::ApVcpu) -> (u32, u32) {
     let cpu = current_cpu();
+    if ap.pinned_cpu != cpu.cpu_id {
+        panic!(
+            "[smp] migration violation: ap vcpu {} ran on cpu {} instead of pinned cpu {}",
+            ap.id, cpu.cpu_id, ap.pinned_cpu
+        );
+    }
     let max_asids = SVM_MAX_ASIDS.load(Ordering::Relaxed).max(2);
     let flush_by_asid = SVM_FLUSH_BY_ASID.load(Ordering::Relaxed);
     let cur_gen = cpu.asid_gen.load(Ordering::Relaxed);
@@ -564,27 +623,18 @@ pub fn prepare_ap_asid(ap: &mut crate::domain::ApVcpu) -> (u32, u32) {
     (ap.last_asid, tlb_ctl)
 }
 
-/// True when another online SVM-capable host AP is available beyond the calling CPU.
-pub fn has_spare_ap() -> bool {
-    let cur = current_cpu().cpu_id;
-    PER_CPU[1..].iter().any(|c| {
-        c.cpu_id != cur && c.online.load(Ordering::Acquire) && c.svm_enabled.load(Ordering::Acquire)
-    })
-}
-
-/// Enqueue a secondary guest vCPU to execute concurrently on an idle host AP.
-pub fn submit_ap_vcpu(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
-    SMP_VCPU_QUEUE.lock().push((dom_ptr, ap_idx, hhdm));
-    let cur = current_cpu().cpu_id;
-    for cpu in &PER_CPU[1..] {
-        if cpu.cpu_id != cur
-            && cpu.online.load(Ordering::Acquire)
-            && cpu.svm_enabled.load(Ordering::Acquire)
-        {
-            let apic = cpu.apic_id.load(Ordering::Relaxed) as u8;
-            lapic::send_ipi(hhdm, apic, lapic::WAKEUP_VECTOR);
-        }
-    }
+/// Enqueue a secondary guest vCPU onto its statically pinned physical AP (`target_cpu`) and
+/// wake only that core (card 47.2).
+pub fn submit_ap_vcpu(hhdm: u64, dom_ptr: usize, ap_idx: usize, target_cpu: u32) {
+    let target = target_cpu as usize;
+    assert!(
+        target > 0 && cpu_can_run(target_cpu),
+        "[smp] invalid AP vCPU target cpu {}",
+        target_cpu
+    );
+    CPU_VCPU_QUEUES[target].lock().push((dom_ptr, ap_idx, hhdm));
+    let apic = PER_CPU[target].apic_id.load(Ordering::Relaxed) as u8;
+    lapic::send_ipi(hhdm, apic, lapic::WAKEUP_VECTOR);
 }
 
 /// Send a host wakeup IPI to `apic_id` (interrupting a guest `VMRUN` via `EXIT_INTR`).
@@ -594,14 +644,14 @@ pub fn kick_host_apic(hhdm: u64, apic_id: u32) {
     }
 }
 
-/// Submit a ready domain for concurrent execution on an idle AP (or synchronously on BSP
-/// when running single-core `-smp 1`). `max_preempts = None` runs to completion; `Some(n)` runs
+/// Submit a ready domain to its statically pinned host AP (`dom.pinned_cpu`), waking only that
+/// core (card 47.2). Runs inline on the calling CPU when `dom.pinned_cpu == current_cpu` or
+/// when running single-core `-smp 1`. `max_preempts = None` runs to completion; `Some(n)` runs
 /// one preemption-budgeted slice (like `DomUnpause`).
 pub fn submit_domain(hhdm: u64, mut dom: crate::domain::Domain, max_preempts: Option<u32>) {
-    let ap_svm_ready = PER_CPU[1..]
-        .iter()
-        .any(|c| c.online.load(Ordering::Acquire) && c.svm_enabled.load(Ordering::Acquire));
-    if !ap_svm_ready {
+    let target = dom.pinned_cpu;
+    let cur = current_cpu().cpu_id;
+    if target == cur || !cpu_can_run(target) {
         if !crate::sched::run_to_end(hhdm, &mut dom, max_preempts) {
             dom.state = hv_abi::DomState::Paused;
         }
@@ -609,12 +659,28 @@ pub fn submit_domain(hhdm: u64, mut dom: crate::domain::Domain, max_preempts: Op
         return;
     }
     let id = dom.id;
+    let idx = target as usize;
     SMP_IN_FLIGHT.lock().push(id);
-    SMP_READY_QUEUE.lock().push((Box::new(dom), max_preempts));
-    for cpu in &PER_CPU[1..] {
-        if cpu.online.load(Ordering::Acquire) && cpu.svm_enabled.load(Ordering::Acquire) {
-            let apic = cpu.apic_id.load(Ordering::Relaxed) as u8;
-            lapic::send_ipi(hhdm, apic, lapic::WAKEUP_VECTOR);
+    CPU_READY_QUEUES[idx]
+        .lock()
+        .push((Box::new(dom), max_preempts));
+    let apic = PER_CPU[idx].apic_id.load(Ordering::Relaxed) as u8;
+    lapic::send_ipi(hhdm, apic, lapic::WAKEUP_VECTOR);
+}
+
+/// Run `dom` on its statically pinned core for up to `max_preempts` slices and wait for it to
+/// return to `domain::TABLE` (card 47.2). Runs inline when `dom.pinned_cpu == current_cpu`
+/// (e.g., `-smp 1` fallback) so it can never self-deadlock.
+pub fn run_domain_on_pinned(hhdm: u64, dom: crate::domain::Domain, max_preempts: Option<u32>) {
+    let id = dom.id;
+    submit_domain(hhdm, dom, max_preempts);
+    loop {
+        let seq = IN_FLIGHT_SEQ.load(Ordering::Acquire);
+        if !is_in_flight(id) {
+            return;
+        }
+        while IN_FLIGHT_SEQ.load(Ordering::Acquire) == seq {
+            core::hint::spin_loop();
         }
     }
 }

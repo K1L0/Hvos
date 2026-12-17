@@ -1,5 +1,7 @@
 #![no_std]
 
+/// Pure static asymmetric core-pinning policy (card 47.2).
+pub mod affinity;
 /// Pure CMOS RTC register decoding shared with `dom0-rt` (card 45.0).
 pub mod rtc;
 
