@@ -114,6 +114,7 @@ cargo xtask test-qemu --image target/hvos.iso --name <run> --kvm --timeout <secs
 - **`HVOS_GUI_TEMPLATE=xfce`** (card 42.2): every runner (`test-qemu`, `live-gui`, `run_uefi_q35`) attaches `target/alpine-xfce/xfce-rootfs.ext4` as the read-only `gui0` drive instead of `target/alpine-gui/gui-rootfs.ext4`. The guest only mounts a template volume whose probe marker matches the cmdline — `hvos_gui=xfce` looks for `/usr/bin/xfce4-session`, `hvos_gui=openbox` for `/usr/bin/openbox` — so the two templates never shadow each other (`cargo xtask build-alpine-xfce` must have been run first).
 - **`HVOS_GUI_TEMPLATE=debian`** (card 44.0): attaches `target/debian-trixie/trixie-rootfs.ext4` as the read-only `gui0` drive instead, so `vm-template clone debian-13 work` / `vm-app-create <name> debian-13` AppVMs overlay the Debian `glibc` rootfs (`hvos_tpl=debian` `lowerdir`) with their persistent CoW upper layer and `/home` slice on `persist0`.
 - **`HVOS_AUDIO_BACKEND=<none|pa|pipewire|sdl|alsa>`** (card 42.2): overrides the AC97 `-audiodev` probe. Interactive runs (`--qemu-arg -display --qemu-arg gtk`) auto-probe `pa` → `pipewire` → `sdl` → `alsa` (checking the runtime sockets and that this QEMU was built with the backend) and fall back to `none`; scripted headless runs keep `-audiodev none` so gates stay hermetic.
+- **`HVOS_AUDIO=<sdl|dummy|none>`** (`hvos-run` shell helper): selects the interactive QEMU AC97 audio mode without WSLg SDL2 crashes — `HVOS_AUDIO=dummy hvos-run` (or `none`) sets `SDL_AUDIODRIVER=dummy` and `-audiodev none,id=snd0`, while `HVOS_AUDIO=sdl` uses SDL2 (falling back to `SDL_AUDIODRIVER=dummy` when `/mnt/wslg/PulseServer` is absent).
 
 ---
 
@@ -355,3 +356,9 @@ Live desktop commands (`vm-desktop`, `vm-desktop-live`, `vm-term-desktop`, `vm-n
 - `vm-q35-boot-test`: verifies ACPI RSDP/MADT/MCFG/HPET discovery, calibrated `tsc_khz` (`[500_000..=10_000_000]` kHz), host PCIe ECAM/CF8 bus scan, and `dom0>` post-GUI PS/2 modifier reset + AUX mouse byte discarding (`HVOS_Q35_ACPI_TSC_OK`) with zero leaked frames.
 - `hw-report`: prints a structured bare-metal hardware readiness report covering CPU vendor/brand, `SVM`/`NPT`/`NRIPS`/`AVIC`/`Invariant TSC` flags, calibrated `tsc_khz` + source, free/total physical RAM (`MiB`), ACPI/PCIe ECAM (`MCFG` + bridge VID:DID + device count), detected NVMe controller (`BDF`, `VID:DID`, sectors, `safe_ro`/`hvos_magic`), and detected NIC (`BDF`, `VID:DID`, driver, MAC, link status), ending with `HVOS_HW_REPORT_OK`.
 - `hv-trace [dump|clear|stats]` — Inspect or clear the lock-free per-CPU kernel flight-recorder ring buffer (`HVOS_TRACE_OK`).
+
+### At-Rest Storage Encryption (`persist0`)
+- `crypt-format <passphrase>`: first-boot non-destructive initialization of ChaCha20-Poly1305 encryption in place on a fresh `persist0` volume (CoW + `/home` slot-0 slices); refuses to re-format if an `HVOSCRYPTV01` header is already present.
+- `crypt-unlock <passphrase>`: derive the 256-bit volume key, verify the `HVOSCRYPTV01` header MACs, and unlock `persist0` slices.
+- `crypt-lock`: zeroize the in-memory volume key and re-engage locked fail-closed mode.
+- `crypt-status`: report lock state, cipher, active slices, and verified/failed sector counts.

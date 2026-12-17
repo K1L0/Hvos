@@ -1943,7 +1943,13 @@ const HELP_GROUPS: &[HelpGroup] = &[
     },
     HelpGroup {
         title: "At-Rest Encryption & Power",
-        names: &["crypt-status", "crypt-unlock", "crypt-lock", "poweroff"],
+        names: &[
+            "crypt-status",
+            "crypt-format",
+            "crypt-unlock",
+            "crypt-lock",
+            "poweroff",
+        ],
     },
     HelpGroup {
         title: "Packages & Security",
@@ -2128,6 +2134,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "crypt-status",
         usage: "crypt-status",
         help: "report persist0 at-rest encryption state: locked/unlocked, ChaCha20-Poly1305, active encrypted slices and verified/failed sector counts",
+    },
+    CmdSpec {
+        name: "crypt-format",
+        usage: "crypt-format <passphrase>",
+        help: "non-destructively initialize ChaCha20-Poly1305 encryption in place on a fresh persist0 volume (refuses if already formatted)",
     },
     CmdSpec {
         name: "crypt-unlock",
@@ -18063,6 +18074,50 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `dom0> crypt-format <passphrase>`: non-destructively initialize ChaCha20-Poly1305
+    /// encryption in place on a fresh `persist0` volume (CoW + `/home` slot-0 slices). Refuses
+    /// if either tail header sector already carries `HVOSCRYPTV01`, preventing accidental
+    /// double-encryption of an existing volume.
+    fn cmd_crypt_format(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let [passphrase] = args else {
+            return Err(CmdError::Usage);
+        };
+        let cap = self.host_disk_sectors()?;
+        if cap < HOME_START_LBA + HOME_SLICE_SECTORS {
+            return Err(CmdError::Msg("crypt-format: persist0 too small for slices"));
+        }
+        // Non-destructive guard: tail sectors `cap - 2` (/home) and `cap - 1` (CoW) carry the
+        // 12-byte `HVOSCRYPTV01` magic once formatted.
+        const CRYPT_MAGIC: &[u8; 12] = b"HVOSCRYPTV01";
+        let mut hdr = [0u8; 512];
+        for hdr_lba in [cap - 2, cap - 1] {
+            self.read_sector_into(hdr_lba, &mut hdr)?;
+            if &hdr[..CRYPT_MAGIC.len()] == CRYPT_MAGIC {
+                return Err(CmdError::Msg(
+                    "crypt-format: persist0 is already encrypted (refusing to re-format; use crypt-unlock <passphrase>)",
+                ));
+            }
+        }
+        Self::crypt_unlock_volume(passphrase)?;
+        for (lba, sectors, sel) in [
+            (COW_START_LBA, COW_SLICE_SECTORS, hv_abi::CRYPT_SLICE_COW),
+            (HOME_START_LBA, HOME_SLICE_SECTORS, hv_abi::CRYPT_SLICE_HOME),
+        ] {
+            let r = Self::crypt_ctl(CRYPT_FORMAT_SLICE, lba, sectors | (sel << 32));
+            if r < 0 {
+                let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
+                return Err(CmdError::Msg(
+                    "crypt-format: failed to initialize persist0 slices",
+                ));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "crypt-format: initialized 2 persist0 slices (ChaCha20-Poly1305, unlocked; use crypt-lock to lock)"
+        );
+        Ok(())
+    }
+
     /// `dom0> crypt-unlock <passphrase>` (card 44.2): derive the 256-bit volume key, verify the
     /// encrypted slice header MAC (fail closed on wrong passphrase) and unlock the slices.
     fn cmd_crypt_unlock(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
@@ -26539,6 +26594,7 @@ impl Backend for Dom0Backend {
             }
             "fw-rule" => self.cmd_fw_rule(args, out),
             "crypt-status" => self.cmd_crypt_status(out),
+            "crypt-format" => self.cmd_crypt_format(args, out),
             "crypt-unlock" => self.cmd_crypt_unlock(args, out),
             "crypt-lock" => self.cmd_crypt_lock(out),
             "crypt-test" => self.crypt_test(out),

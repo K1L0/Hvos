@@ -2448,11 +2448,16 @@ case " $(cat /proc/cmdline) " in
         exec poweroff -f
       fi
     done
-    # The image is read-only: `/var`, `/run` and `/tmp` are already tmpfs (mounted above), `/root`
-    # is the writable Alpine guest root, and the image's `/usr` + `/etc` are bind-merged over the
-    # guest's so the whole XFCE stack resolves through one coherent tree (no chroot binary needed).
-    mkdir -p /root/.config /tmp/.X11-unix /run/dbus /var/log /var/lib/dbus /var/cache 2>/dev/null || true
+    # The image is read-only: `/var`, `/run` and `/tmp` are already tmpfs (mounted above). Mount a
+    # clean writable tmpfs on `/root` so `$HOME/.mozilla`, `$HOME/.cache`, and `/tmp/ff-profile`
+    # always have full POSIX locking/mmap for Firefox ESR SQLite + NSS (`cert9.db`/`key4.db`) with
+    # zero stale `.parentlock`/`lock` files or `SEC_ERROR_LIBRARY_FAILURE`.
+    mount -t tmpfs -o mode=0700,size=256M tmpfs /root 2>/dev/null || true
+    mkdir -p /root/.config /root/.mozilla /root/.cache /tmp/ff-profile /tmp/.X11-unix /run/dbus /var/log /var/lib/dbus /var/cache 2>/dev/null || true
     chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
+    chmod 0700 /root /root/.mozilla /root/.cache /tmp/ff-profile 2>/dev/null || true
+    rm -f /tmp/ff-profile/.parentlock /tmp/ff-profile/lock 2>/dev/null || true
+    rm -rf /root/.mozilla/firefox/*/.parentlock /root/.mozilla/firefox/*/lock 2>/dev/null || true
     cp -a /mnt/gui/etc/hvos/hvos-xfce-skel/. /root/ 2>/dev/null || true
     # Deferred live-desktop fix (card 44.0): `firefox-esr` refuses to run as root when `$HOME`
     # (`/root`) is owned by an unprivileged uid ("Running Firefox as root in a regular user's
@@ -2500,6 +2505,7 @@ case " $(cat /proc/cmdline) " in
     chmod 1777 /dev/shm 2>/dev/null || true
     export MOZ_DISABLE_CONTENT_SANDBOX=1
     export MOZ_DISABLE_RDD_SANDBOX=1
+    export SQLITE_TMPDIR=/tmp
     mkdir -p /run/dbus 2>/dev/null || true
     # `apk add --no-scripts` skips the post-install cache builders. `build-alpine-xfce`
     # pre-bakes `gschemas.compiled` and `loaders.cache` into the template's `/usr`; only rebuild

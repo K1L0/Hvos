@@ -1299,6 +1299,11 @@ pub const XFCE_PKGS: &[&str] = &[
     "eudev",
     "gcompat",
     "font-dejavu",
+    "font-droid-nonlatin",
+    "ca-certificates",
+    "nss",
+    "p11-kit",
+    "p11-kit-trust",
     "xprop",
     "xsetroot",
     "xfce4",
@@ -1455,13 +1460,14 @@ Icon=system-file-manager
 Terminal=false
 Categories=System;FileManager;
 ";
-/// Desktop launcher for Firefox ESR (`gcompat` keeps glibc-only plugins working).
+/// Desktop launcher for Firefox ESR (`gcompat` keeps glibc-only plugins working; launches on
+/// clean tmpfs `/tmp/ff-profile` so SQLite & NSS `cert9.db`/`key4.db` never hit lock/RO errors).
 pub const XFCE_LAUNCHER_FIREFOX: &str = "[Desktop Entry]
 Version=1.0
 Type=Application
 Name=Firefox ESR
 Comment=Web browser
-Exec=firefox-esr
+Exec=firefox-esr --profile /tmp/ff-profile
 Icon=firefox-esr
 Terminal=false
 Categories=Network;WebBrowser;
@@ -1808,6 +1814,9 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
     // Deterministic ext4 image populated from `stage_dir`. Run `mke2fs` under `fakeroot` when
     // available so every inode (notably `/root`, which `firefox-esr` refuses to use as `$HOME` if
     // it is owned by uid 1000) lands owned by `0:0` even on a non-root build host.
+    // Ensure no stale Firefox profile or lock files are ever baked into the image.
+    let _ = fs::remove_dir_all(format!("{stage_dir}/root/.mozilla"));
+    let _ = fs::remove_dir_all(format!("{stage_dir}{XFCE_SKEL_DIR}/.mozilla"));
     let _ = fs::remove_dir_all(format!("{stage_dir}/var/cache/apk"));
     let tmp_img = format!("{XFCE_ROOTFS_OUT}.tmp");
     let _ = fs::remove_file(&tmp_img);
@@ -2168,6 +2177,11 @@ mod tests {
             "xwd",
             "alsa-utils",
             "font-dejavu",
+            "font-droid-nonlatin",
+            "ca-certificates",
+            "nss",
+            "p11-kit",
+            "p11-kit-trust",
         ]
         .iter()
         {
