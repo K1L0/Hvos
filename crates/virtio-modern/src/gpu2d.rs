@@ -623,6 +623,35 @@ impl Gpu2d {
         HDR_LEN
     }
 
+    /// Record a `CMD_RESOURCE_FLUSH` into the pending/dirty bounding box without performing a
+    /// synchronous host framebuffer blit. Used to coalesce bursts of flushes within a single
+    /// virtqueue notify so the compositor can blit the union once instead of stalling under `cli`.
+    pub fn coalesce_flush(&mut self, req: &[u8], out: &mut [u8; DISPLAY_INFO_LEN]) -> usize {
+        if req.len() < HDR_LEN + 24 {
+            return gpu::handle_ctrl(req, out);
+        }
+        let b = &req[HDR_LEN..];
+        let rect = Rect::parse(b);
+        let id = u32_at(b, 16);
+        let resp = match self.find(id) {
+            None => RESP_ERR_INVALID_RESOURCE_ID,
+            Some(r) if !rect.within(r.width, r.height) => RESP_ERR_INVALID_PARAMETER,
+            Some(_) => {
+                if id == self.scanout_res {
+                    self.stats.flushes += 1;
+                    if let Some(vis) = rect.intersect(&self.scanout) {
+                        let dr = DirtyRect::from_rect(&vis);
+                        self.dirty = self.dirty.union(dr);
+                        self.note_flush(dr);
+                    }
+                }
+                RESP_OK_NODATA
+            }
+        };
+        gpu::put_hdr(out, resp, &req[..HDR_LEN]);
+        HDR_LEN
+    }
+
     fn create(&mut self, b: &[u8]) -> u32 {
         if b.len() < 16 {
             return RESP_ERR_UNSPEC;

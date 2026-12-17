@@ -101,7 +101,14 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
         cpu.preempted.store(false, Relaxed);
         if d.nr_vcpus <= 1 {
             match run_until_switch(hhdm, d) {
-                Outcome::Yield | Outcome::Resume => {
+                Outcome::Yield => {
+                    cpu.preempted.store(false, Relaxed);
+                    preempts += 1;
+                    if max_preempts.is_some_and(|m| preempts >= m) {
+                        break false;
+                    }
+                }
+                Outcome::Resume => {
                     if cpu.preempted.swap(false, Relaxed) {
                         preempts += 1;
                         if max_preempts.is_some_and(|m| preempts >= m) {

@@ -650,7 +650,7 @@ pub const PORT_CAP_NET_PEER: u64 = 1 << 1;
 pub const PORT_CAP_DEFAULT: u64 = PORT_CAP_NET_WAN | PORT_CAP_NET_PEER;
 
 /// Number of concurrent L4 SNAT/DNAT flows tracked across guest tabs (`10.0.2.15..18`).
-const SNAT_FLOWS: usize = 32;
+const SNAT_FLOWS: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
 struct SnatFlow {

@@ -827,6 +827,7 @@ impl VirtioGpu {
             return false;
         };
         let mut done = false;
+        let mut blitted_this_kick = 0u32;
         while let Some(chain) = next_chain(vq, ram) {
             // Concatenate the device-readable segments (header + payload, bounded; the
             // largest legal request is ATTACH_BACKING with `MAX_BACKING_ENTRIES` entries).
@@ -850,13 +851,25 @@ impl VirtioGpu {
             let before_flush = self.g2d.stats.flushes;
             let tiled_before = self.g2d.stats.tiled_px;
             let g2d = &mut self.g2d;
-            let is_info = req.len() >= gpu::HDR_LEN
-                && u32::from_le_bytes([req[0], req[1], req[2], req[3]])
-                    == gpu::CMD_GET_DISPLAY_INFO;
+            let cmd_ty = if req.len() >= gpu::HDR_LEN {
+                u32::from_le_bytes([req[0], req[1], req[2], req[3]])
+            } else {
+                0
+            };
+            let is_info = cmd_ty == gpu::CMD_GET_DISPLAY_INFO;
+            let is_flush = cmd_ty == gpu2d::CMD_RESOURCE_FLUSH;
             let (dw, dh) = self.display;
             let rlen = if is_info {
                 gpu::handle_ctrl_sized(&req, &mut resp, dw, dh)
+            } else if is_flush && blitted_this_kick >= 1 {
+                // Coalesce burst flushes within a single notify into `g2d.dirty` so we
+                // never perform multiple synchronous host-fb blits while `dom.dev_lock`
+                // (`cli`) is held; the compositor drains the coalesced union on its tick.
+                g2d.coalesce_flush(&req, &mut resp)
             } else {
+                if is_flush {
+                    blitted_this_kick += 1;
+                }
                 crate::fb::with_host_fb(|fb| g2d.handle_ctrl(&req, ram, fb, &mut resp))
             };
             let flushed = self.g2d.stats.flushes != before_flush;
