@@ -3013,6 +3013,8 @@ struct NetFabric {
     /// Total frames handed to `sys_net.tx_frame` by `pump_sysnet` (used to prove zero leaks
     /// while `vpn-down` kill-switch is engaged).
     vpn_net_tx: u64,
+    /// Non-blocking Core 1 async service-domain pump state & telemetry (card 47.3).
+    async_pump: net_gw::AsyncSvcPumpState,
 }
 /// Egress outcome of one `sys-firewall` policy check/relay.
 enum FwEgress {
@@ -3164,6 +3166,7 @@ impl NetFabric {
             vpn_state: vpn::VpnTunnelState::new(),
             vpn_killswitch: false,
             vpn_net_tx: 0,
+            async_pump: net_gw::AsyncSvcPumpState::new(),
         }
     }
 
@@ -3369,6 +3372,7 @@ impl NetFabric {
         }
         self.sw.configure_uplink_l3(lease.ip, lease.dns);
         self.uplink = true;
+        self.sysnet_budget = SYSNET_POLL_WINDOW;
         for port in 0..net_gw::SWITCH_PORTS {
             let id = self.ids[port];
             if id >= 0 {
@@ -3414,6 +3418,7 @@ impl NetFabric {
             vpn_state,
             vpn_killswitch,
             vpn_net_tx,
+            ..
         } = self;
         let mut activity = false;
         for port in 0..net_gw::SWITCH_PORTS {
@@ -3600,6 +3605,289 @@ impl NetFabric {
                 if rx_seen {
                     *sysnet_budget = SYSNET_POLL_WINDOW;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-blocking service-domain pump for `desktop_session_run` (card 47.3).
+    ///
+    /// Exchanges frames over the lock-free atomic `hvchan` SPSC rings with bounded per-tick
+    /// bursts and kicks `sys-vpn` / `sys-firewall` / `sys-net` asynchronously on Core 1 via
+    /// `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)` (never calling synchronous `Hc::DomUnpause` on
+    /// Core 0 and never double-submitting an already-in-flight service domain).
+    fn pump_sysnet_async(
+        &mut self,
+        sys_net: &super::sys_net::NetVmSession,
+        vpn: Option<&super::sys_vpn::VpnVmSession>,
+        firewall: Option<&super::sys_firewall::FirewallVmSession>,
+    ) -> Result<(), CmdError> {
+        let mut rx = [0u8; NET_FRAME_MAX];
+        let mut relay_buf = [0u8; NET_FRAME_MAX];
+        let mut outer_buf = [0u8; NET_FRAME_MAX];
+        let mut vpn_buf = [0u8; vpn::TUNNEL_MAX];
+        let mut wg_pkt = [0u8; vpn::TUNNEL_MAX];
+        let NetFabric {
+            sw,
+            ids,
+            zones,
+            pongs,
+            uplink,
+            sysnet_budget,
+            vpn_state,
+            vpn_killswitch,
+            vpn_net_tx,
+            async_pump,
+        } = self;
+        let mut sn_work = false;
+        let mut fw_work = false;
+        let mut vpn_work = false;
+
+        // 1. Drain completed `sys-firewall` echoed frames -> non-blocking `sys_net.tx_frame`.
+        if let Some(fw) = firewall {
+            for _ in 0..UPLINK_RX_BURST {
+                let Some(m) = fw.rx_frame(&mut relay_buf) else {
+                    break;
+                };
+                async_pump.on_fw_rx();
+                if sys_net.tx_frame(&relay_buf[..m]) {
+                    async_pump.tx_frames += 1;
+                    if vpn.is_some() && vpn_state.is_active() {
+                        *vpn_net_tx += 1;
+                    }
+                    sn_work = true;
+                }
+            }
+        }
+
+        // 2. Drain completed `sys-vpn` echoed frames using the bounded FIFO direction ring.
+        if let (Some(vpn_sess), Some(peer)) =
+            (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
+        {
+            for _ in 0..UPLINK_RX_BURST {
+                let Some(m) = vpn_sess.rx_frame(&mut vpn_buf) else {
+                    break;
+                };
+                let Some(dir) = async_pump.pop_vpn_dir() else {
+                    continue;
+                };
+                if dir == net_gw::VPN_DIR_TX {
+                    if let Some(outer_len) =
+                        vpn::wrap_wg_udp_frame(&peer, &vpn_buf[..m], &mut outer_buf)
+                    {
+                        if let Some(fw) = firewall {
+                            if fw.tx_frame(&outer_buf[..outer_len]) {
+                                async_pump.on_fw_tx();
+                                fw_work = true;
+                            }
+                        } else if sys_net.tx_frame(&outer_buf[..outer_len]) {
+                            async_pump.tx_frames += 1;
+                            *vpn_net_tx += 1;
+                            sn_work = true;
+                        }
+                    }
+                } else if dir == net_gw::VPN_DIR_RX {
+                    if let Ok(inner_len) = vpn_state.decap_wg_payload(&vpn_buf[..m], &mut relay_buf)
+                    {
+                        sw.ingress(
+                            net_gw::PORT_UPLINK,
+                            &relay_buf[..inner_len],
+                            &mut |to, frame| {
+                                if to == net_gw::PORT_UPLINK {
+                                    if sys_net.tx_frame(frame) {
+                                        async_pump.tx_frames += 1;
+                                        sn_work = true;
+                                    }
+                                    return Ok(());
+                                }
+                                Dom0Backend::net_push(ids[to], frame)
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+
+        // 3. Drain guest `virtio-net` egress -> policy check -> non-blocking service rings.
+        for port in 0..net_gw::SWITCH_PORTS {
+            let id = ids[port];
+            if id < 0 || Dom0Backend::is_dying(id)? {
+                continue;
+            }
+            let zone = zones[port];
+            for _ in 0..UPLINK_RX_BURST {
+                let Some(n) = Dom0Backend::net_pop(id, &mut rx)? else {
+                    break;
+                };
+                sw.ingress(port, &rx[..n], &mut |to, frame| {
+                    if to == net_gw::PORT_UPLINK {
+                        if !*vpn_killswitch && vpn.is_none() {
+                            if let Some(fw) = firewall {
+                                let (decision, pkt) =
+                                    fw_policy().check_frame(zone, id as u32, frame);
+                                if !decision.allow {
+                                    let meta_pkt = pkt.unwrap_or(firewall::FwPacket {
+                                        proto: 0,
+                                        dst: [0; 4],
+                                        port: 0,
+                                    });
+                                    let meta = firewall::pack_audit_meta(zone, &meta_pkt);
+                                    let _ = hc4(
+                                        Hc::DomSetCaps,
+                                        hv_abi::CAPS_AUDIT_LOG,
+                                        id as u64,
+                                        u64::from(firewall::FW_AUDIT_DENY),
+                                        meta,
+                                    );
+                                    return Ok(());
+                                }
+                                if fw.tx_frame(frame) {
+                                    async_pump.on_fw_tx();
+                                    fw_work = true;
+                                }
+                            } else if sys_net.tx_frame(frame) {
+                                async_pump.tx_frames += 1;
+                                sn_work = true;
+                            }
+                            return Ok(());
+                        }
+                        // Fail-closed kill-switch when tunnel is down or peer is unconfigured.
+                        let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) else {
+                            if vpn_routed_zone(zone) {
+                                let pkt = firewall::FwPacket::from_ethernet(frame).unwrap_or(
+                                    firewall::FwPacket {
+                                        proto: 0,
+                                        dst: [0; 4],
+                                        port: 0,
+                                    },
+                                );
+                                let meta = firewall::pack_audit_meta(zone, &pkt);
+                                let _ = hc4(
+                                    Hc::DomSetCaps,
+                                    hv_abi::CAPS_AUDIT_LOG,
+                                    id as u64,
+                                    u64::from(firewall::VPN_AUDIT_DENY),
+                                    meta,
+                                );
+                                vpn_state.dropped_killswitch += 1;
+                            }
+                            return Ok(());
+                        };
+                        let Some(peer) = vpn_state.peer else {
+                            return Ok(());
+                        };
+                        let Ok(wg_len) = vpn_state.encap_wg_payload(frame, &mut wg_pkt) else {
+                            return Ok(());
+                        };
+                        if firewall.is_some() {
+                            let Some(outer_len) =
+                                vpn::wrap_wg_udp_frame(&peer, &wg_pkt[..wg_len], &mut outer_buf)
+                            else {
+                                return Ok(());
+                            };
+                            let (decision, pkt) =
+                                fw_policy().check_frame(zone, id as u32, &outer_buf[..outer_len]);
+                            if !decision.allow {
+                                let meta_pkt = pkt.unwrap_or(firewall::FwPacket {
+                                    proto: 0,
+                                    dst: [0; 4],
+                                    port: 0,
+                                });
+                                let meta = firewall::pack_audit_meta(zone, &meta_pkt);
+                                let _ = hc4(
+                                    Hc::DomSetCaps,
+                                    hv_abi::CAPS_AUDIT_LOG,
+                                    id as u64,
+                                    u64::from(firewall::FW_AUDIT_DENY),
+                                    meta,
+                                );
+                                return Ok(());
+                            }
+                        }
+                        if async_pump.can_push_vpn() && vpn_sess.tx_frame(&wg_pkt[..wg_len]) {
+                            let _ = async_pump.push_vpn_dir(net_gw::VPN_DIR_TX);
+                            vpn_work = true;
+                        }
+                        return Ok(());
+                    }
+                    if net_gw::find(frame, PONG_TEXT) {
+                        pongs[to] += 1;
+                    }
+                    Dom0Backend::net_push(ids[to], frame)
+                })?;
+            }
+        }
+
+        // 4. Drain completed `sys-net` RX frames (non-blocking) -> guests or `sys-vpn`.
+        let mut rx_seen = false;
+        for _ in 0..UPLINK_RX_BURST {
+            let Some(n) = sys_net.rx_frame(&mut rx) else {
+                break;
+            };
+            rx_seen = true;
+            async_pump.rx_frames += 1;
+            if let (Some(vpn_sess), Some(peer)) =
+                (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
+            {
+                if let Some(in_wg) = vpn::unwrap_wg_udp_frame(&peer, &rx[..n]) {
+                    if async_pump.can_push_vpn() && vpn_sess.tx_frame(in_wg) {
+                        let _ = async_pump.push_vpn_dir(net_gw::VPN_DIR_RX);
+                        vpn_work = true;
+                    }
+                    continue;
+                }
+                if n >= 14 && rx[12] == 0x08 && rx[13] == 0x06 {
+                    sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                        if to == net_gw::PORT_UPLINK {
+                            if sys_net.tx_frame(frame) {
+                                async_pump.tx_frames += 1;
+                                sn_work = true;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                continue;
+            }
+            sw.ingress(net_gw::PORT_UPLINK, &rx[..n], &mut |to, frame| {
+                if to == net_gw::PORT_UPLINK {
+                    if sys_net.tx_frame(frame) {
+                        async_pump.tx_frames += 1;
+                        sn_work = true;
+                    }
+                    return Ok(());
+                }
+                Dom0Backend::net_push(ids[to], frame)
+            })?;
+        }
+
+        // 5. Kick Core 1 service domains asynchronously (zero `DomUnpause`, no double-submit).
+        if sn_work || fw_work || vpn_work || rx_seen {
+            *sysnet_budget = SYSNET_POLL_WINDOW;
+        }
+        if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) {
+            if vpn_work || async_pump.need_vpn_kick() {
+                if vpn_sess.kick_async()? {
+                    async_pump.kicks_vpn += 1;
+                }
+            }
+        }
+        if let Some(fw) = firewall {
+            if fw_work || async_pump.need_fw_kick() {
+                if fw.kick_async()? {
+                    async_pump.kicks_fw += 1;
+                }
+            }
+        }
+        if *uplink && *sysnet_budget > 0 {
+            let rem = *sysnet_budget;
+            *sysnet_budget = rem - 1;
+            let should_step = sn_work
+                || rx_seen
+                || rem > SYSNET_POLL_WINDOW.saturating_sub(SYSNET_IMMEDIATE_TICKS)
+                || rem % SYSNET_TAIL_STRIDE == 0;
+            if should_step && sys_net.kick_async()? {
+                async_pump.kicks_sn += 1;
             }
         }
         Ok(())
@@ -11501,7 +11789,7 @@ impl Dom0Backend {
                         }
                     }
                 }
-                ds.sess.pump_net()?;
+                ds.sess.pump_net_async()?;
                 let focused_dom = ds
                     .sess
                     .tm
@@ -11520,6 +11808,17 @@ impl Dom0Backend {
             }
             Ok(())
         })();
+        // Card 47.3: wait for any in-flight Core 1 service-domain slices to return to `TABLE`
+        // before detaching or tearing down, and log async pump telemetry when live-net ran.
+        ds.sess.wait_svc_idle();
+        if ds.sess.live_net_active {
+            let ap = ds.sess.net.async_pump;
+            let _ = writeln!(
+                out,
+                "HVOS_ASYNC_NET_OK kicks_sn={} kicks_fw={} kicks_vpn={} tx={} rx={}",
+                ap.kicks_sn, ap.kicks_fw, ap.kicks_vpn, ap.tx_frames, ap.rx_frames
+            );
+        }
         // Persist the compositor's tab state (Ctrl+T/W, view mode, focus) into the session.
         if let Some(tm) = br.tabs {
             ds.sess.tm = tm;
@@ -24783,6 +25082,40 @@ impl TabSession {
             return self.net.pump_sysnet(sn, vpn_ref, self.firewall.as_ref());
         }
         self.net.pump()
+    }
+
+    /// Non-blocking service-domain network pump for `desktop_session_run` (card 47.3).
+    fn pump_net_async(&mut self) -> Result<(), CmdError> {
+        if let Some(sn) = self.sys_net.as_ref() {
+            // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+            let vpn_ref = self
+                .vpn
+                .as_ref()
+                .or_else(|| unsafe { (*(&raw const SHELL_VPN)).as_ref() });
+            return self
+                .net
+                .pump_sysnet_async(sn, vpn_ref, self.firewall.as_ref());
+        }
+        self.net.pump()
+    }
+
+    /// Quiesce any in-flight Core 1 service-domain slices before detaching or tearing down
+    /// (card 47.3).
+    fn wait_svc_idle(&mut self) {
+        if let Some(sn) = self.sys_net.as_ref() {
+            sn.wait_idle();
+        }
+        if let Some(fw) = self.firewall.as_ref() {
+            fw.wait_idle();
+        }
+        if let Some(v) = self.vpn.as_ref() {
+            v.wait_idle();
+        }
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        if let Some(v) = unsafe { (*(&raw const SHELL_VPN)).as_ref() } {
+            v.wait_idle();
+        }
+        self.net.async_pump.clear_in_flight();
     }
 
     /// Card 45.0: brings up the live desktop internet path for this session. Starts an

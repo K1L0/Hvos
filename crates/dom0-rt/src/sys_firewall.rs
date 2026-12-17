@@ -298,6 +298,38 @@ impl FirewallVmSession {
         if r < 0 { Err(errmsg(r)) } else { Ok(()) }
     }
 
+    /// Non-blocking async kick onto Core 1 via `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)` (card 47.3).
+    /// Returns `Ok(false)` when a slice is already in flight (never double-submits).
+    pub fn kick_async(&self) -> Result<bool, CmdError> {
+        let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, self.dom_id as u64);
+        if p == hv_abi::Errno::Busy as i64 {
+            return Ok(false);
+        }
+        if p < 0 {
+            return Err(errmsg(p));
+        }
+        let r = hc(
+            Hc::DomSmpRun,
+            hv_abi::SMP_RUN_SUBMIT_SLICE,
+            self.dom_id as u64,
+        );
+        if r < 0 { Err(errmsg(r)) } else { Ok(true) }
+    }
+
+    /// Wait until any in-flight Core 1 slice completes and returns `sys-firewall` to `TABLE`.
+    pub fn wait_idle(&self) {
+        if self.dom_id <= 0 {
+            return;
+        }
+        for _ in 0..2_000_000u32 {
+            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, self.dom_id as u64);
+            if p != hv_abi::Errno::Busy as i64 {
+                return;
+            }
+            let _ = hc(Hc::SchedYield, 0, 0);
+        }
+    }
+
     /// Sends one frame through the `sys-firewall` compartment and waits for the relayed copy.
     pub fn relay(&self, frame: &[u8], out: &mut [u8]) -> Result<Option<usize>, CmdError> {
         if !self.tx_frame(frame) {
@@ -315,6 +347,7 @@ impl FirewallVmSession {
     /// Destroys the active `sys-firewall` domain, reclaims its grant page, and spawns a fresh
     /// unprivileged compartment. Returns the old domain id.
     pub fn restart(&mut self, grant_ref_hint: u32) -> Result<i64, CmdError> {
+        self.wait_idle();
         let old_id = self.dom_id;
         if self.grant_mapped {
             let _ = hc(Hc::GrantUnmap, FW_GPA, 0);
@@ -334,6 +367,7 @@ impl FirewallVmSession {
     }
 
     pub fn stop(mut self) -> Result<(), CmdError> {
+        self.wait_idle();
         if self.grant_mapped {
             let _ = hc(Hc::GrantUnmap, FW_GPA, 0);
             self.grant_mapped = false;

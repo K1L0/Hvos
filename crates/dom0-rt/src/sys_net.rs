@@ -362,6 +362,39 @@ impl NetVmSession {
         if r < 0 { Err(errmsg(r)) } else { Ok(()) }
     }
 
+    /// Non-blocking async kick onto Core 1 via `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)` (card 47.3).
+    /// Returns `Ok(false)` immediately when a slice is already in flight (never double-submits).
+    /// Safe in `mode=fallback` (`-smp 1` runs inline on Core 0).
+    pub fn kick_async(&self) -> Result<bool, CmdError> {
+        let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, self.dom_id as u64);
+        if p == hv_abi::Errno::Busy as i64 {
+            return Ok(false);
+        }
+        if p < 0 {
+            return Err(errmsg(p));
+        }
+        let r = hc(
+            Hc::DomSmpRun,
+            hv_abi::SMP_RUN_SUBMIT_SLICE,
+            self.dom_id as u64,
+        );
+        if r < 0 { Err(errmsg(r)) } else { Ok(true) }
+    }
+
+    /// Wait until any in-flight Core 1 slice completes and returns `sys-net` to `TABLE` (card 47.3).
+    pub fn wait_idle(&self) {
+        if self.dom_id <= 0 {
+            return;
+        }
+        for _ in 0..2_000_000u32 {
+            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, self.dom_id as u64);
+            if p != hv_abi::Errno::Busy as i64 {
+                return;
+            }
+            let _ = hc(Hc::SchedYield, 0, 0);
+        }
+    }
+
     /// Cleanly destroys the active `sys-net` domain, reclaims its `hvchan` grant page and
     /// frames, spawns a fresh `sys-net` domain (`CAP_NET_DRV`), and re-runs `DhcpClient` / ARP
     /// gateway discovery over the host NIC (`e1000e` or `virtio-net`).
@@ -372,6 +405,7 @@ impl NetVmSession {
         grant_ref_hint: u32,
         xid: u32,
     ) -> Result<(i64, super::dhcp_client::DhcpLease), CmdError> {
+        self.wait_idle();
         let old_id = self.dom_id;
         if self.grant_mapped {
             let _ = hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
@@ -394,6 +428,7 @@ impl NetVmSession {
     }
 
     pub fn stop(mut self) -> Result<(), CmdError> {
+        self.wait_idle();
         if self.grant_mapped {
             let _ = hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
             self.grant_mapped = false;

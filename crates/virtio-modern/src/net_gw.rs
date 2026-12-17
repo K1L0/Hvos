@@ -2725,3 +2725,194 @@ fn rewrite_ipv4_addr(frame: &mut [u8], is_src: bool, new_ip: [u8; 4]) {
         }
     }
 }
+
+/// Capacity of the fixed-size FIFO direction ring tracking in-flight `sys-vpn` async relay frames
+/// (card 47.3).
+pub const VPN_RELAY_QUEUE_CAP: usize = 32;
+/// Direction tag for an egress WireGuard frame staged into `sys-vpn`.
+pub const VPN_DIR_TX: u8 = 1;
+/// Direction tag for an ingress WireGuard frame staged into `sys-vpn`.
+pub const VPN_DIR_RX: u8 = 2;
+
+/// Pure, zero-`alloc` state machine for the non-blocking Core 1 service-domain pump (card 47.3).
+///
+/// Tracks bounded pending frame counts for `sys-firewall` and direction tags for `sys-vpn`
+/// (`hvchan` relays preserve strict FIFO order) plus telemetry counters so `dom0` can exchange
+/// frames via lock-free SPSC rings and kick service domains asynchronously without ever calling
+/// synchronous `Hc::DomUnpause` on Core 0's compositor tick.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncSvcPumpState {
+    vpn_dirs: [u8; VPN_RELAY_QUEUE_CAP],
+    vpn_head: u8,
+    vpn_len: u8,
+    fw_pending: u16,
+    pub kicks_sn: u64,
+    pub kicks_fw: u64,
+    pub kicks_vpn: u64,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+}
+
+impl Default for AsyncSvcPumpState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncSvcPumpState {
+    pub const fn new() -> Self {
+        Self {
+            vpn_dirs: [0; VPN_RELAY_QUEUE_CAP],
+            vpn_head: 0,
+            vpn_len: 0,
+            fw_pending: 0,
+            kicks_sn: 0,
+            kicks_fw: 0,
+            kicks_vpn: 0,
+            tx_frames: 0,
+            rx_frames: 0,
+        }
+    }
+
+    /// True when the VPN direction ring has room for another in-flight relay frame.
+    pub const fn can_push_vpn(&self) -> bool {
+        (self.vpn_len as usize) < VPN_RELAY_QUEUE_CAP
+    }
+
+    /// Record one frame enqueued into `sys-vpn` with direction `dir` (`VPN_DIR_TX` or `VPN_DIR_RX`).
+    /// Returns `false` when the bounded ring is full (caller must drop rather than block Core 0).
+    pub fn push_vpn_dir(&mut self, dir: u8) -> bool {
+        if !self.can_push_vpn() {
+            return false;
+        }
+        let idx = (usize::from(self.vpn_head) + usize::from(self.vpn_len)) % VPN_RELAY_QUEUE_CAP;
+        self.vpn_dirs[idx] = dir;
+        self.vpn_len += 1;
+        true
+    }
+
+    /// Pop the direction tag for the next completed frame drained from `sys-vpn`'s RX ring.
+    pub fn pop_vpn_dir(&mut self) -> Option<u8> {
+        if self.vpn_len == 0 {
+            return None;
+        }
+        let dir = self.vpn_dirs[usize::from(self.vpn_head)];
+        self.vpn_head = ((usize::from(self.vpn_head) + 1) % VPN_RELAY_QUEUE_CAP) as u8;
+        self.vpn_len -= 1;
+        Some(dir)
+    }
+
+    /// Number of in-flight frames awaiting echo from `sys-vpn`.
+    pub const fn vpn_pending(&self) -> u8 {
+        self.vpn_len
+    }
+
+    /// Record one allowed egress frame enqueued into `sys-firewall`.
+    pub fn on_fw_tx(&mut self) {
+        self.fw_pending = self.fw_pending.saturating_add(1);
+    }
+
+    /// Record one echoed frame drained from `sys-firewall`.
+    pub fn on_fw_rx(&mut self) {
+        self.fw_pending = self.fw_pending.saturating_sub(1);
+    }
+
+    /// Number of in-flight frames awaiting echo from `sys-firewall`.
+    pub const fn fw_pending(&self) -> u16 {
+        self.fw_pending
+    }
+
+    /// True when `sys-firewall` should be kicked asynchronously on Core 1.
+    pub const fn need_fw_kick(&self) -> bool {
+        self.fw_pending > 0
+    }
+
+    /// True when `sys-vpn` should be kicked asynchronously on Core 1.
+    pub const fn need_vpn_kick(&self) -> bool {
+        self.vpn_len > 0
+    }
+
+    /// Reset transient in-flight queue counters (e.g. on VPN toggle or teardown), preserving
+    /// cumulative telemetry counters.
+    pub fn clear_in_flight(&mut self) {
+        self.vpn_head = 0;
+        self.vpn_len = 0;
+        self.fw_pending = 0;
+    }
+}
+
+#[cfg(test)]
+mod async_pump_tests {
+    use super::*;
+
+    #[test]
+    fn vpn_dir_fifo_preserves_order_and_bounds_capacity() {
+        let mut st = AsyncSvcPumpState::new();
+        assert!(!st.need_vpn_kick());
+        assert_eq!(st.pop_vpn_dir(), None);
+
+        for i in 0..VPN_RELAY_QUEUE_CAP {
+            let dir = if i % 2 == 0 { VPN_DIR_TX } else { VPN_DIR_RX };
+            assert!(st.push_vpn_dir(dir));
+        }
+        // Bounded: rejects overflow instead of blocking or panicking.
+        assert!(!st.can_push_vpn());
+        assert!(!st.push_vpn_dir(VPN_DIR_TX));
+        assert!(st.need_vpn_kick());
+        assert_eq!(st.vpn_pending() as usize, VPN_RELAY_QUEUE_CAP);
+
+        // Drain half, wrap around, and verify strict FIFO ordering.
+        for i in 0..16 {
+            let expected = if i % 2 == 0 { VPN_DIR_TX } else { VPN_DIR_RX };
+            assert_eq!(st.pop_vpn_dir(), Some(expected));
+        }
+        assert!(st.push_vpn_dir(VPN_DIR_RX));
+        assert!(st.push_vpn_dir(VPN_DIR_TX));
+        for i in 16..VPN_RELAY_QUEUE_CAP {
+            let expected = if i % 2 == 0 { VPN_DIR_TX } else { VPN_DIR_RX };
+            assert_eq!(st.pop_vpn_dir(), Some(expected));
+        }
+        assert_eq!(st.pop_vpn_dir(), Some(VPN_DIR_RX));
+        assert_eq!(st.pop_vpn_dir(), Some(VPN_DIR_TX));
+        assert_eq!(st.pop_vpn_dir(), None);
+        assert!(!st.need_vpn_kick());
+    }
+
+    #[test]
+    fn fw_pending_tracks_kicks_and_quiesces_on_drain() {
+        let mut st = AsyncSvcPumpState::new();
+        assert!(!st.need_fw_kick());
+        st.on_fw_tx();
+        st.on_fw_tx();
+        assert_eq!(st.fw_pending(), 2);
+        assert!(st.need_fw_kick());
+        st.on_fw_rx();
+        assert!(st.need_fw_kick());
+        st.on_fw_rx();
+        assert!(!st.need_fw_kick());
+        // Extra drain saturates cleanly at 0.
+        st.on_fw_rx();
+        assert_eq!(st.fw_pending(), 0);
+    }
+
+    #[test]
+    fn clear_in_flight_resets_queues_but_keeps_telemetry() {
+        let mut st = AsyncSvcPumpState::new();
+        st.on_fw_tx();
+        assert!(st.push_vpn_dir(VPN_DIR_TX));
+        st.kicks_sn = 12;
+        st.kicks_fw = 5;
+        st.tx_frames = 9;
+        st.rx_frames = 7;
+
+        st.clear_in_flight();
+        assert_eq!(st.fw_pending(), 0);
+        assert_eq!(st.vpn_pending(), 0);
+        assert!(!st.need_fw_kick());
+        assert!(!st.need_vpn_kick());
+        assert_eq!(
+            (st.kicks_sn, st.kicks_fw, st.tx_frames, st.rx_frames),
+            (12, 5, 9, 7)
+        );
+    }
+}

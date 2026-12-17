@@ -782,3 +782,18 @@
   to `pinned_cpu` via lock-free `IN_FLIGHT_SEQ` wait. `prepare_asid`/`prepare_ap_asid` assert
   `cpu.cpu_id == pinned_cpu` at runtime. Logs: `[smp] pin layout: mode=<asymmetric|fallback> cpus=<N>
   dom0=0 svc=<S> guests=<G0>..=<G1>` and `[smp] pin d<id> name=<name> role=<role> cpus=[...]`.
+- 47.3 (files): async service-domain pump + `gate-47.0.sh` + `BOOK.md` sync touches
+  `crates/virtio-modern/src/net_gw.rs` (pure host-tested `AsyncSvcPumpState`),
+  `crates/dom0-rt/src/{sys_net,sys_firewall,sys_vpn,shell}.rs`, `scripts/gate-47.0.sh` (new),
+  `docs/{BOOK,DECISIONS,PROGRESS}.md`. No kernel, `Cargo.toml`, or existing gate script edits.
+- 47.3 (async pump): `desktop_session_run` calls `TabSession::pump_net_async()` ->
+  `NetFabric::pump_sysnet_async()`, which drains/feeds the lock-free atomic `hvchan` SPSC rings
+  with bounded per-tick bursts (`UPLINK_RX_BURST`) and kicks `sys-vpn`/`sys-firewall`/`sys-net`
+  on Core 1 via `kick_async()` (`Hc::DomSmpRun(SMP_RUN_POLL)` -> if `Busy` skip, never
+  double-submit; else `SMP_RUN_SUBMIT_SLICE`). On `-smp 1` (`mode=fallback`), `SMP_RUN_SUBMIT_SLICE`
+  runs inline safely on Core 0 and returns `Ok(0)`. `wait_idle()` runs at the start of `stop()` /
+  `restart()` on all three service sessions and before `desktop_session_run` returns, preventing
+  any `GrantUnmap`/`DomDestroy` race against an in-flight Core 1 slice. Synchronous `pump_sysnet()`
+  is retained for existing CLI tests (`vm-live-net-test`, `sys-firewall-test`, `sys-vpn-test`,
+  `vm-wg-debian-test`). `desktop_session_run` logs `HVOS_ASYNC_NET_OK kicks_sn=... kicks_fw=...
+  kicks_vpn=... tx=... rx=...` on detach/exit when `live_net_active`.
