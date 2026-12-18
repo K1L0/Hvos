@@ -1246,6 +1246,11 @@ impl VirtioNet {
         self.mac
     }
 
+    /// True when legacy INTx status is still asserted (`isr != 0`) awaiting guest acknowledgement.
+    pub fn isr_pending(&self) -> bool {
+        self.isr != 0
+    }
+
     fn core(&mut self) -> &mut net::NetCore {
         self.core.get_or_insert_with(net::NetCore::new)
     }

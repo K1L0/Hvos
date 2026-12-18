@@ -1484,8 +1484,11 @@ fn dom_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
             },
             _ => (Ok(0), false),
         };
-        if raise && let Some(vec) = d.ioapic.route_gsi(crate::pci::NET_GSI) {
-            d.raise_virq(vec);
+        if raise {
+            // Route through the IOAPIC redirection table so the interrupt reaches the guest's
+            // programmed vector *and* destination vCPU (multi-vCPU guests like `[1: GUI]` may
+            // route GSI 15 to AP vCPU 1; `raise_virq` always targeted BSP vCPU 0).
+            d.raise_gsi(hhdm, crate::pci::NET_GSI);
             d.halted = false;
         }
         res

@@ -797,3 +797,22 @@
   is retained for existing CLI tests (`vm-live-net-test`, `sys-firewall-test`, `sys-vpn-test`,
   `vm-wg-debian-test`). `desktop_session_run` logs `HVOS_ASYNC_NET_OK kicks_sn=... kicks_fw=...
   kicks_vpn=... tx=... rx=...` on detach/exit when `live_net_active`.
+- 47.3 (post-v3.7.0 network latency fix): diagnosed ~1–2s per-RTT stalls inside 2-vCPU
+  `vm-xfce-desktop` guests (`nslookup` 2.56s, IP `wget` 5.25s, host `wget` 11.54s). Four causes:
+  (1) primary: `dom_net_io` (`crates/kernel/src/hypercall.rs`) injected `virtio-net` RX IRQs with
+  `d.raise_virq(vec)` (always BSP vCPU 0) instead of `d.raise_gsi(hhdm, crate::pci::NET_GSI)` — on
+  2-vCPU guests Linux routes IOAPIC GSI 15 (`virtio-net`) to AP vCPU 1, so every RX interrupt was
+  lost until a protocol retransmission triggered TX NOTIFY (`raise_gsi`); also added `virtio.net`
+  to `reassert_level_irqs` (`sched.rs`, under `DevLock::Net`, preserving Card 47.1 lock order).
+  (2) `sys-net`, `sys-firewall`, and `sys-vpn` assembly loops polled `HOST_NET_RX` / Ring B without
+  checking `hvchan` Ring A free space (`1983` usable bytes fits 1 MTU-1500 frame), silently
+  dropping back-to-back burst frames; added Ring A free-space backpressure (`>= 1520` / `>= 1638`)
+  and matching `tx_has_space()` / `rx_pending()` checks in `pump_sysnet_async`.
+  (3) `desktop_session_run` only called `pump_net_async()` once after 2 full guest slices with
+  `SYSNET_IMMEDIATE_TICKS = 3` / `SYSNET_TAIL_STRIDE = 8`; added `pump_svc_rings_async()` during
+  `run_ap_slice_pumped` (`poll_us = 1000`, cutting CPU 0 `SMP_RUN_POLL` hypercalls nearly in half
+  while pipelining `sys-firewall -> sys-net -> SLIRP` concurrently on Core 1), inter-slice
+  `pump_net_async()`, and `SYSNET_ASYNC_IMMEDIATE_TICKS = 32` / `SYSNET_ASYNC_TAIL_STRIDE = 2`.
+  Verified under KVM (`HVOS_GUI_TEMPLATE=xfce HVOS_SLIRP_EXT=1`): `nslookup example.com 10.0.2.3`
+  0.39s, `wget http://104.20.23.154` 0.11s (577 B), `wget http://example.com` 0.11s (577 B),
+  `IRQ 15` 0/31 on CPU0/CPU1, `gate-47.0.sh` PASS.

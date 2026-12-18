@@ -276,6 +276,12 @@ const UPLINK_POLLS: u32 = 20_000;
 const SYSNET_POLL_WINDOW: u8 = 64;
 const SYSNET_IMMEDIATE_TICKS: u8 = 3;
 const SYSNET_TAIL_STRIDE: u8 = 8;
+/// Async Core 1 service-domain pump cadence (more aggressive because Core 1 kicks are non-blocking).
+const SYSNET_ASYNC_IMMEDIATE_TICKS: u8 = 32;
+const SYSNET_ASYNC_TAIL_STRIDE: u8 = 2;
+/// Minimum `hvchan` Ring B free space needed before popping a frame destined for an Ethernet/VPN ring.
+const HVCHAN_ETH_NEED: usize = NET_FRAME_MAX + 2;
+const HVCHAN_VPN_NEED: usize = vpn::TUNNEL_MAX + 2;
 
 const UPLINK_RX_BURST: u32 = 16;
 /// `win-layout tile`: viewport (x, y, w, h) and trust border colour of the next graphical guest.
@@ -3646,6 +3652,9 @@ impl NetFabric {
         // 1. Drain completed `sys-firewall` echoed frames -> non-blocking `sys_net.tx_frame`.
         if let Some(fw) = firewall {
             for _ in 0..UPLINK_RX_BURST {
+                if !sys_net.tx_has_space(HVCHAN_ETH_NEED) {
+                    break;
+                }
                 let Some(m) = fw.rx_frame(&mut relay_buf) else {
                     break;
                 };
@@ -3665,6 +3674,13 @@ impl NetFabric {
             (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
         {
             for _ in 0..UPLINK_RX_BURST {
+                let downstream_ready = firewall.map_or_else(
+                    || sys_net.tx_has_space(HVCHAN_ETH_NEED),
+                    |fw| fw.tx_has_space(HVCHAN_ETH_NEED),
+                );
+                if !downstream_ready {
+                    break;
+                }
                 let Some(m) = vpn_sess.rx_frame(&mut vpn_buf) else {
                     break;
                 };
@@ -3716,6 +3732,22 @@ impl NetFabric {
             }
             let zone = zones[port];
             for _ in 0..UPLINK_RX_BURST {
+                // Backpressure: ensure the next service-domain ring has room for a full frame
+                // before popping from the guest's virtio-net TX ring so bursts never drop packets.
+                let tx_space_ok = if !*vpn_killswitch && vpn.is_none() {
+                    if let Some(fw) = firewall {
+                        fw.tx_has_space(HVCHAN_ETH_NEED)
+                    } else {
+                        sys_net.tx_has_space(HVCHAN_ETH_NEED)
+                    }
+                } else if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) {
+                    async_pump.can_push_vpn() && vpn_sess.tx_has_space(HVCHAN_VPN_NEED)
+                } else {
+                    true
+                };
+                if !tx_space_ok {
+                    break;
+                }
                 let Some(n) = Dom0Backend::net_pop(id, &mut rx)? else {
                     break;
                 };
@@ -3821,6 +3853,11 @@ impl NetFabric {
         // 4. Drain completed `sys-net` RX frames (non-blocking) -> guests or `sys-vpn`.
         let mut rx_seen = false;
         for _ in 0..UPLINK_RX_BURST {
+            if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active())
+                && (!async_pump.can_push_vpn() || !vpn_sess.tx_has_space(HVCHAN_VPN_NEED))
+            {
+                break;
+            }
             let Some(n) = sys_net.rx_frame(&mut rx) else {
                 break;
             };
@@ -3866,14 +3903,14 @@ impl NetFabric {
             *sysnet_budget = SYSNET_POLL_WINDOW;
         }
         if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) {
-            if vpn_work || async_pump.need_vpn_kick() {
+            if (vpn_work || async_pump.need_vpn_kick()) && !vpn_sess.rx_pending() {
                 if vpn_sess.kick_async()? {
                     async_pump.kicks_vpn += 1;
                 }
             }
         }
         if let Some(fw) = firewall {
-            if fw_work || async_pump.need_fw_kick() {
+            if (fw_work || async_pump.need_fw_kick()) && !fw.rx_pending() {
                 if fw.kick_async()? {
                     async_pump.kicks_fw += 1;
                 }
@@ -3884,11 +3921,73 @@ impl NetFabric {
             *sysnet_budget = rem - 1;
             let should_step = sn_work
                 || rx_seen
-                || rem > SYSNET_POLL_WINDOW.saturating_sub(SYSNET_IMMEDIATE_TICKS)
-                || rem % SYSNET_TAIL_STRIDE == 0;
-            if should_step && sys_net.kick_async()? {
+                || rem > SYSNET_POLL_WINDOW.saturating_sub(SYSNET_ASYNC_IMMEDIATE_TICKS)
+                || rem % SYSNET_ASYNC_TAIL_STRIDE == 0;
+            if should_step && (sn_work || !sys_net.rx_pending()) && sys_net.kick_async()? {
                 async_pump.kicks_sn += 1;
             }
+        }
+        Ok(())
+    }
+
+    /// Lightweight Core 0 -> Core 1 `hvchan` SPSC ring pump safe to call while a guest domain
+    /// is running on Cores 2+ (never issues `DomNetIo` against guest domains). Moves completed
+    /// `sys-firewall` frames directly into `sys-net` and kicks Core 1 asynchronously so packets
+    /// cross `sys-firewall -> sys-net -> SLIRP` within the same guest slice instead of waiting
+    /// multiple full compositor ticks. Zero hypercalls when idle.
+    fn pump_svc_rings_async(
+        &mut self,
+        sys_net: &super::sys_net::NetVmSession,
+        vpn: Option<&super::sys_vpn::VpnVmSession>,
+        firewall: Option<&super::sys_firewall::FirewallVmSession>,
+        poll_sn: bool,
+    ) -> Result<(), CmdError> {
+        let mut relay_buf = [0u8; NET_FRAME_MAX];
+        let NetFabric {
+            uplink,
+            sysnet_budget,
+            vpn_state,
+            vpn_net_tx,
+            async_pump,
+            ..
+        } = self;
+        let mut sn_work = false;
+        if let Some(fw) = firewall {
+            for _ in 0..UPLINK_RX_BURST {
+                if !fw.rx_pending() || !sys_net.tx_has_space(HVCHAN_ETH_NEED) {
+                    break;
+                }
+                let Some(m) = fw.rx_frame(&mut relay_buf) else {
+                    break;
+                };
+                async_pump.on_fw_rx();
+                if sys_net.tx_frame(&relay_buf[..m]) {
+                    async_pump.tx_frames += 1;
+                    if vpn.is_some() && vpn_state.is_active() {
+                        *vpn_net_tx += 1;
+                    }
+                    sn_work = true;
+                }
+            }
+        }
+        if sn_work {
+            *sysnet_budget = SYSNET_POLL_WINDOW;
+        }
+        if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) {
+            if async_pump.need_vpn_kick() && !vpn_sess.rx_pending() && vpn_sess.kick_async()? {
+                async_pump.kicks_vpn += 1;
+            }
+        }
+        if let Some(fw) = firewall {
+            if async_pump.need_fw_kick() && !fw.rx_pending() && fw.kick_async()? {
+                async_pump.kicks_fw += 1;
+            }
+        }
+        if *uplink
+            && (sn_work || (poll_sn && *sysnet_budget > 0 && !sys_net.rx_pending()))
+            && sys_net.kick_async()?
+        {
+            async_pump.kicks_sn += 1;
         }
         Ok(())
     }
@@ -11762,14 +11861,15 @@ impl Dom0Backend {
                         if Self::is_dying(id)? {
                             break;
                         }
-                        Self::run_ap_slice(id, tsc_khz, 500)?;
+                        Self::run_ap_slice_pumped(id, tsc_khz, 1000, &mut ds.sess)?;
                         if slice_i == 0 {
-                            // Poll HID between the active tab's two slices so heavy GUI bursts
-                            // cannot starve keyboard/mouse responsiveness or exit chords.
+                            // Poll HID and drain guest/service network rings between the active
+                            // tab's two slices so replies reach `[1: GUI]` within a single tick.
                             br.pump_host()?;
                             if br.exit {
                                 break;
                             }
+                            ds.sess.pump_net_async()?;
                         }
                     }
                     if br.exit {
@@ -11784,7 +11884,7 @@ impl Dom0Backend {
                         if let Some(tab) = ds.sess.tm.tab(slot) {
                             let id = tab.dom_id as i64;
                             if !Self::is_dying(id)? {
-                                Self::run_ap_slice(id, tsc_khz, 500)?;
+                                Self::run_ap_slice_pumped(id, tsc_khz, 1000, &mut ds.sess)?;
                             }
                         }
                     }
@@ -14454,6 +14554,39 @@ impl Dom0Backend {
             if p != hv_abi::Errno::Busy as i64 {
                 return Err(errmsg(p));
             }
+            Self::delay_cycles(poll_cycles);
+        }
+    }
+
+    /// Like [`run_ap_slice`], while concurrently forwarding lock-free Core 1 service-domain
+    /// `hvchan` rings (`sys-firewall -> sys-net -> SLIRP`) on each poll iteration so network
+    /// packets pipeline through Core 1 while the guest slice executes on Cores 2+.
+    fn run_ap_slice_pumped(
+        id: i64,
+        tsc_khz: u32,
+        poll_us: u64,
+        sess: &mut TabSession,
+    ) -> Result<(), CmdError> {
+        let sub = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_SUBMIT_SLICE, id as u64);
+        if sub < 0 {
+            let r = hc(Hc::DomUnpause, id as u64, 0);
+            if r < 0 {
+                return Err(errmsg(r));
+            }
+            return Ok(());
+        }
+        let poll_cycles = (u64::from(tsc_khz).saturating_mul(poll_us) / 1000).max(1);
+        let mut polls = 0u32;
+        loop {
+            let p = hc(Hc::DomSmpRun, hv_abi::SMP_RUN_POLL, id as u64);
+            if p >= 0 {
+                return Ok(());
+            }
+            if p != hv_abi::Errno::Busy as i64 {
+                return Err(errmsg(p));
+            }
+            sess.pump_svc_rings_async(polls % 2 == 0)?;
+            polls = polls.wrapping_add(1);
             Self::delay_cycles(poll_cycles);
         }
     }
@@ -25102,6 +25235,21 @@ impl TabSession {
                 .pump_sysnet_async(sn, vpn_ref, self.firewall.as_ref());
         }
         self.net.pump()
+    }
+
+    /// Forward lock-free Core 1 service-domain `hvchan` rings while a guest slice is in flight.
+    fn pump_svc_rings_async(&mut self, poll_sn: bool) -> Result<(), CmdError> {
+        if let Some(sn) = self.sys_net.as_ref() {
+            // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+            let vpn_ref = self
+                .vpn
+                .as_ref()
+                .or_else(|| unsafe { (*(&raw const SHELL_VPN)).as_ref() });
+            return self
+                .net
+                .pump_svc_rings_async(sn, vpn_ref, self.firewall.as_ref(), poll_sn);
+        }
+        Ok(())
     }
 
     /// Quiesce any in-flight Core 1 service-domain slices before detaching or tearing down

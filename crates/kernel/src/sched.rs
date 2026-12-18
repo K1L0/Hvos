@@ -1359,6 +1359,13 @@ fn reassert_level_irqs(hhdm: u64, d: &mut Domain, off: u32, val: u32) {
         if snd {
             d.raise_gsi(hhdm, crate::pci::SND_GSI);
         }
+        let net = {
+            let _g = d.dev_guard(crate::domain::DevLock::Net);
+            d.virtio.net.isr_pending()
+        };
+        if net {
+            d.raise_gsi(hhdm, crate::pci::NET_GSI);
+        }
     }
 }
 

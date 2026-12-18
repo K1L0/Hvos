@@ -82,6 +82,23 @@ sys_net_drv_start:
     call .Lring_a_send
 
 .Lloop:
+    # Backpressure: only poll HostNetIo(HOST_NET_RX) when Ring A (0x80000) has room for a
+    # maximum-size Ethernet frame (1518 + 2 = 1520 bytes) so bursts stay buffered in host_net's
+    # RX ring instead of being popped and dropped by .Lring_a_send.
+    mov rbx, 0x80000
+    mov ecx, [rbx + 8]          # Ring A head (consumer)
+    mov eax, [rbx + 12]         # Ring A tail (producer)
+    mov edx, eax
+    add edx, 1984
+    sub edx, ecx
+    cmp edx, 1984
+    jb 8f
+    sub edx, 1984
+8:
+    mov ecx, 1983
+    sub ecx, edx                # free bytes in Ring A
+    cmp ecx, 1520
+    jb .Lcheck_tx
     # Poll HostNetIo(HOST_NET_RX = 2, 0x82000)
     mov eax, 37
     mov edi, 2
@@ -355,6 +372,38 @@ impl NetVmSession {
             Ok(Some(n)) if n > 0 => Some(n),
             _ => None,
         }
+    }
+
+    /// True when Ring B (`dom0 -> sys-net`) has at least `need` free bytes (including 2-byte len).
+    pub fn tx_has_space(&self, need: usize) -> bool {
+        let hdr = (FOREIGN_GPA + hvchan::HALF_SIZE as u64) as *const u32;
+        // SAFETY: FOREIGN_GPA is mapped RW from sys-net's grant page; Ring B header starts at
+        // HALF_SIZE with `head` at +8 bytes (u32 offset 2) and `tail` at +12 bytes (u32 offset 3).
+        let (head, tail) = unsafe {
+            (
+                core::ptr::read_volatile(hdr.add(2)) as usize,
+                core::ptr::read_volatile(hdr.add(3)) as usize,
+            )
+        };
+        if head >= hvchan::DATA_CAP || tail >= hvchan::DATA_CAP {
+            return false;
+        }
+        let used = (tail + hvchan::DATA_CAP - head) % hvchan::DATA_CAP;
+        hvchan::DATA_CAP - 1 - used >= need
+    }
+
+    /// True when Ring A (`sys-net -> dom0`) has at least one unread frame waiting.
+    pub fn rx_pending(&self) -> bool {
+        let hdr = FOREIGN_GPA as *const u32;
+        // SAFETY: FOREIGN_GPA is mapped RW from sys-net's grant page; Ring A `head` (+8) and
+        // `tail` (+12) are 4-byte aligned u32 header fields.
+        let (head, tail) = unsafe {
+            (
+                core::ptr::read_volatile(hdr.add(2)),
+                core::ptr::read_volatile(hdr.add(3)),
+            )
+        };
+        head != tail
     }
 
     pub fn step(&self) -> Result<(), CmdError> {
