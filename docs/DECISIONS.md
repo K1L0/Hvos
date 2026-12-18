@@ -850,3 +850,32 @@
   validation before disk mutation in `VirtioBlk`/`VirtioBlkRo`/`VirtioBlkSlice`, `checked_add`
   in `gather_net_tx`/`scatter_net_rx`/`serve_chain`, and a deterministic 4,000-iteration fuzz &
   property harness under `cargo test -p virtio-modern`.
+- 49 (real WireGuard peer support in `sys-vpn`): added pure `#![no_std]`, zero-`alloc`,
+  zero-dependency `crates/virtio-modern/src/wg.rs` (shared by `#[path]` into `dom0-rt` and
+  `xtask/src/qemu.rs`, matching `vpn.rs`/`crypt_blk.rs`). Implements RFC 7693 BLAKE2s-256 /
+  keyed BLAKE2s-128 (`mac1`) / HMAC-BLAKE2s / WireGuard HKDF (`kdf1`/`kdf2`/`kdf3`), RFC 7748
+  constant-time Curve25519 / X25519 (5×51-bit Montgomery ladder with all-zero DH rejection),
+  strict RFC 4648 Base64 32-byte key codec, standard INI WireGuard `.conf` parser (`[Interface]`
+  `PrivateKey`/`Address`/optional `DNS`/`ListenPort`/`MTU`, `[Peer]` `PublicKey`/optional
+  `PresharedKey`/`Endpoint`/`AllowedIPs`/optional `PersistentKeepalive`) with redacted `Debug`/
+  status output and volatile key zeroization, full `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`
+  handshake (Type 1 148B initiation, Type 2 92B response, monotonic TAI64N timestamp replay
+  check, `mac1` authentication, `(tx_key, rx_key)` session key derivation), 2048-bit sliding
+  replay window (RFC 6479), Type 4 ChaCha20-Poly1305 raw L3 IPv4 transport (`16B` header + AEAD),
+  egress & ingress `AllowedIPs` CIDR cryptokey routing, keepalive/rekey/hard-expiry timers, and
+  inner IPv4 `src`/`dst` address + IPv4/TCP/UDP checksum rewriting between `NetSwitch` uplink IP
+  and `[Interface] Address`.
+- 49 (RFC 8439 Poly1305 fix): `crates/virtio-modern/src/vpn.rs`'s `poly1305` previously ran a
+  trailing zero-length block step when `data.len() % 16 == 0` (every AEAD MAC input) and omitted
+  the final conditional subtraction mod `2^130 - 5`. Fixed both and pinned the exact RFC 8439
+  §2.8.2 expected AEAD tag (`1ae10b594f09e26a7e902ecbd0600691`) in `vpn::tests` so WireGuard
+  Type 1/2/4 AEAD tags are wire-interoperable with standard peers.
+- 49 (`dom0` & `xtask` wiring): added `dom0> vpn-conf [show|clear|begin|line <text>|commit]`
+  (documented in `docs/USAGE.md`, zeroizing staging buffer on commit/clear and never logging
+  private keys or PSKs), wired `NetFabric` (`pump_sysnet`, `pump_sysnet_async`,
+  `pump_svc_rings_async`, `vm-wg-debian-test`, and top-bar `VpnToggle`) to `wg::WgPeerSession`
+  with strict fail-closed dropping before `WgState::Established` and on `AllowedIPs` mismatch
+  while preserving Core 1 `sys-vpn` pinning (Card 47.2), Card 47.1 lock order, and `14a3acc`
+  `hvchan` Ring A/B backpressure. Upgraded `xtask/src/qemu.rs`'s `UdpTunnelTerminator` to run
+  `wg::WgResponder` (real `Noise_IKpsk2` responder + 2048-bit replay window + Type 4 IPv4+UDP
+  reply) with 20ms socket read timeout instead of 2ms polling sleeps.

@@ -68,6 +68,10 @@ mod usb;
 #[path = "../../virtio-modern/src/vpn.rs"]
 #[allow(dead_code)]
 mod vpn;
+/// Real WireGuard peer protocol core (Noise_IKpsk2 + `.conf` parser + AllowedIPs, Batch 49).
+#[path = "../../virtio-modern/src/wg.rs"]
+#[allow(dead_code)]
+mod wg;
 use hv_abi::{HOST_NET_INFO, HOST_NET_RX, HOST_NET_TX};
 use hv_abi::{NET_FRAME_MAX, NET_RX_PUSH, NET_STATS, NET_TX_POP, NetStats};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, HelpGroup, LineEditor, Outcome};
@@ -1988,6 +1992,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "sys-net-restart",
             "sys-firewall-restart",
             "vpn-status",
+            "vpn-conf",
             "vpn-up",
             "vpn-down",
             "sys-vpn-restart",
@@ -2085,6 +2090,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vpn-status",
         usage: "vpn-status",
         help: "report the sys-vpn WireGuard tunnel compartment state (up/down/unconfigured, compartment dom_id if running)",
+    },
+    CmdSpec {
+        name: "vpn-conf",
+        usage: "vpn-conf [show|clear|begin|line <text>|commit]",
+        help: "load, inspect (redacted), or clear a standard WireGuard .conf peer profile for sys-vpn",
     },
     CmdSpec {
         name: "vpn-up",
@@ -3010,8 +3020,15 @@ struct NetFabric {
     /// Remaining `sys-net` poll slices armed by recent uplink TX/RX activity (avoids stalling
     /// SMP guest APIC calibration with idle `sys-net` `DomUnpause` slices).
     sysnet_budget: u8,
-    /// WireGuard ChaCha20-Poly1305 UDP peer tunnel state & anti-replay filter (card 45.3).
-    vpn_state: vpn::VpnTunnelState,
+    /// Real WireGuard Noise_IKpsk2 peer session & 2048-bit replay filter (Batch 49).
+    wg_session: wg::WgPeerSession,
+    /// Outer Ethernet+IPv4+UDP framing tuple derived from the loaded `.conf` + uplink lease.
+    wg_outer: Option<vpn::VpnPeerEndpoint>,
+    /// Base CMOS RTC epoch (seconds) & TSC snapshot for zero-VM-exit WireGuard timers.
+    wg_base_epoch: u64,
+    wg_base_tsc: u64,
+    wg_tsc_khz: u64,
+    wg_ephem_seq: u64,
     /// When true, `pump_sysnet` enforces the fail-closed WireGuard kill-switch (all VPN-routed
     /// traffic must traverse `sys-vpn`). When false (default `vm-xfce-desktop` live internet),
     /// `pump_sysnet` forwards egress directly through `sys-firewall -> sys-net -> SLIRP`.
@@ -3169,34 +3186,92 @@ impl NetFabric {
             pongs: [0; net_gw::SWITCH_PORTS],
             uplink: false,
             sysnet_budget: 0,
-            vpn_state: vpn::VpnTunnelState::new(),
+            wg_session: wg::WgPeerSession::new(),
+            wg_outer: None,
+            wg_base_epoch: 1_770_000_000,
+            wg_base_tsc: 0,
+            wg_tsc_khz: 2_500_000,
+            wg_ephem_seq: 1,
             vpn_killswitch: false,
             vpn_net_tx: 0,
             async_pump: net_gw::AsyncSvcPumpState::new(),
         }
     }
 
-    /// Configures a real WireGuard UDP peer endpoint and brings the tunnel up (card 45.3).
-    fn configure_vpn_peer(&mut self, peer: vpn::VpnPeerEndpoint) {
-        self.vpn_killswitch = true;
-        self.vpn_state.bring_up(peer);
+    fn wg_now_secs(base_epoch: u64, base_tsc: u64, tsc_khz: u64) -> (u64, u32) {
+        // SAFETY: `rdtsc` is unprivileged and always available on x86_64.
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let hz = tsc_khz.max(1_000).saturating_mul(1_000);
+        let delta = tsc.saturating_sub(base_tsc);
+        let secs = base_epoch.saturating_add(delta / hz);
+        let rem = delta % hz;
+        let nanos = ((rem as u128 * 1_000_000_000u128) / (hz as u128)) as u32;
+        (secs, nanos)
     }
 
-    /// Tears down the WireGuard UDP peer endpoint (fail-closed kill-switch engaged).
+    fn wg_ephem_seed(now_secs: u64, base_tsc: u64, seq: &mut u64) -> [u8; 32] {
+        // SAFETY: `rdtsc` is unprivileged and always available on x86_64.
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        let s = *seq;
+        *seq = seq.wrapping_add(1);
+        let mut material = [0u8; 32];
+        material[0..8].copy_from_slice(&tsc.to_le_bytes());
+        material[8..16].copy_from_slice(&now_secs.to_le_bytes());
+        material[16..24].copy_from_slice(&base_tsc.to_le_bytes());
+        material[24..32].copy_from_slice(&s.to_le_bytes());
+        wg::blake2s_256(&material)
+    }
+
+    /// Loads a parsed WireGuard `.conf` profile into `NetFabric` (Batch 49).
+    /// Enters `Configured` (fail-closed until the Noise_IK handshake completes).
+    fn configure_wg_conf(
+        &mut self,
+        cfg: wg::WgConfig,
+        local_mac: [u8; 6],
+        peer_mac: [u8; 6],
+        local_ip: [u8; 4],
+    ) {
+        self.vpn_killswitch = true;
+        self.wg_base_epoch = Dom0Backend::read_cmos_epoch().unwrap_or(1_770_000_000);
+        // SAFETY: `rdtsc` is unprivileged and always available on x86_64.
+        self.wg_base_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        self.wg_tsc_khz = sysinfo().map(|s| s.tsc_khz).unwrap_or(2_500_000).max(1_000);
+        self.wg_session.load_config(cfg);
+        self.wg_outer = self
+            .wg_session
+            .outer_endpoint(local_mac, peer_mac, local_ip);
+        let mut con = Console::new();
+        let _ = write!(con, "[vpn] config loaded ");
+        if let Some(c) = self.wg_session.config() {
+            let _ = c.fmt_status(&mut con);
+        }
+        let _ = writeln!(con);
+    }
+
+    /// Tears down the WireGuard session and wipes all keys (fail-closed kill-switch engaged).
     fn clear_vpn_peer(&mut self) {
         self.vpn_killswitch = true;
-        self.vpn_state.bring_down();
+        self.wg_session.bring_down();
+        self.wg_outer = None;
     }
 
-    /// Returns `(tx_encap, rx_decap, dropped_killswitch, dropped_auth, dropped_replay, net_tx)`.
+    /// Returns `(tx_encap, rx_decap, dropped_fail_closed, dropped_auth, dropped_replay, net_tx)`.
     fn vpn_stats(&self) -> (u64, u64, u64, u64, u64, u64) {
         (
-            self.vpn_state.tx_encap,
-            self.vpn_state.rx_decap,
-            self.vpn_state.dropped_killswitch,
-            self.vpn_state.dropped_auth,
-            self.vpn_state.dropped_replay,
+            self.wg_session.tx_packets,
+            self.wg_session.rx_packets,
+            self.wg_session.dropped_fail_closed + self.wg_session.dropped_allowed_ips,
+            self.wg_session.dropped_auth,
+            self.wg_session.dropped_replay,
             self.vpn_net_tx,
+        )
+    }
+
+    /// Returns `(handshakes_initiated, handshakes_established)`.
+    fn wg_handshakes(&self) -> (u64, u64) {
+        (
+            self.wg_session.handshakes_initiated,
+            self.wg_session.handshakes_established,
         )
     }
 
@@ -3421,12 +3496,109 @@ impl NetFabric {
             pongs,
             uplink,
             sysnet_budget,
-            vpn_state,
+            wg_session,
+            wg_outer,
+            wg_base_epoch,
+            wg_base_tsc,
+            wg_tsc_khz,
+            wg_ephem_seq,
             vpn_killswitch,
             vpn_net_tx,
             ..
         } = self;
+        let (now_secs, now_nanos) = Self::wg_now_secs(*wg_base_epoch, *wg_base_tsc, *wg_tsc_khz);
         let mut activity = false;
+
+        // 0. Drive WireGuard Noise_IK handshake initiation, rekey, keepalive, and expiry timers.
+        if let (Some(vpn_sess), Some(outer)) =
+            (vpn.filter(|_| wg_session.is_configured()), *wg_outer)
+        {
+            match wg_session.poll_timers(now_secs) {
+                wg::WgTimerAction::SendHandshakeInit => {
+                    let mut init_msg = [0u8; wg::WG_HANDSHAKE_INIT_LEN];
+                    let seed = Self::wg_ephem_seed(now_secs, *wg_base_tsc, wg_ephem_seq);
+                    if let Ok(local_idx) =
+                        wg_session.initiate_handshake(now_secs, now_nanos, seed, &mut init_msg)
+                    {
+                        let relayed = matches!(
+                            vpn_sess.relay(&init_msg, &mut vpn_buf)?,
+                            Some(m) if m == init_msg.len() && vpn_buf[..m] == init_msg
+                        );
+                        if relayed
+                            && let Some(outer_len) = vpn::wrap_wg_udp_frame(
+                                &outer,
+                                &vpn_buf[..init_msg.len()],
+                                &mut outer_buf,
+                            )
+                        {
+                            let sent = if let Some(fw) = firewall {
+                                match fw_filter_egress(
+                                    fw,
+                                    firewall::ZONE_WORK,
+                                    vpn_sess.dom_id as u32,
+                                    &outer_buf[..outer_len],
+                                    &mut relay_buf,
+                                )? {
+                                    FwEgress::Forwarded(m) => sys_net.tx_frame(&relay_buf[..m]),
+                                    FwEgress::Denied | FwEgress::RelayFailed => false,
+                                }
+                            } else {
+                                sys_net.tx_frame(&outer_buf[..outer_len])
+                            };
+                            if sent {
+                                activity = true;
+                                let mut con = Console::new();
+                                let _ = writeln!(
+                                    con,
+                                    "[vpn] handshake initiated idx=0x{local_idx:x} endpoint={}.{}.{}.{}:{}",
+                                    outer.peer_ip[0],
+                                    outer.peer_ip[1],
+                                    outer.peer_ip[2],
+                                    outer.peer_ip[3],
+                                    outer.peer_port,
+                                );
+                            }
+                        }
+                    }
+                }
+                wg::WgTimerAction::SendKeepalive => {
+                    let mut ka = [0u8; wg::WG_KEEPALIVE_LEN];
+                    if let Ok(ka_len) = wg_session.build_keepalive(now_secs, &mut ka) {
+                        let relayed = matches!(
+                            vpn_sess.relay(&ka[..ka_len], &mut vpn_buf)?,
+                            Some(m) if m == ka_len && vpn_buf[..m] == ka[..ka_len]
+                        );
+                        if relayed
+                            && let Some(outer_len) =
+                                vpn::wrap_wg_udp_frame(&outer, &vpn_buf[..ka_len], &mut outer_buf)
+                        {
+                            let sent = if let Some(fw) = firewall {
+                                match fw_filter_egress(
+                                    fw,
+                                    firewall::ZONE_WORK,
+                                    vpn_sess.dom_id as u32,
+                                    &outer_buf[..outer_len],
+                                    &mut relay_buf,
+                                )? {
+                                    FwEgress::Forwarded(m) => sys_net.tx_frame(&relay_buf[..m]),
+                                    FwEgress::Denied | FwEgress::RelayFailed => false,
+                                }
+                            } else {
+                                sys_net.tx_frame(&outer_buf[..outer_len])
+                            };
+                            if sent {
+                                activity = true;
+                            }
+                        }
+                    }
+                }
+                wg::WgTimerAction::SessionExpired => {
+                    let mut con = Console::new();
+                    let _ = writeln!(con, "[vpn] session expired (fail-closed)");
+                }
+                wg::WgTimerAction::None => {}
+            }
+        }
         for port in 0..net_gw::SWITCH_PORTS {
             let id = ids[port];
             if id < 0 || Dom0Backend::is_dying(id)? {
@@ -3470,8 +3642,12 @@ impl NetFabric {
                             }
                             return Ok(());
                         }
-                        // Fail-closed kill-switch when tunnel is down or peer is unconfigured.
-                        let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) else {
+                        // Fail-closed kill-switch when tunnel is down, unconfigured, or handshake
+                        // has not yet completed (Batch 49: zero plaintext before Established).
+                        let Some((vpn_sess, outer)) = vpn
+                            .filter(|_| wg_session.is_established())
+                            .and_then(|v| (*wg_outer).map(|o| (v, o)))
+                        else {
                             if vpn_routed_zone(zone) {
                                 let pkt = firewall::FwPacket::from_ethernet(frame).unwrap_or(
                                     firewall::FwPacket {
@@ -3488,15 +3664,40 @@ impl NetFabric {
                                     u64::from(firewall::VPN_AUDIT_DENY),
                                     meta,
                                 );
-                                vpn_state.dropped_killswitch += 1;
+                                wg_session.dropped_fail_closed += 1;
                                 return Ok(());
                             }
                             return Ok(());
                         };
-                        // Real WireGuard UDP peer egress: ChaCha20-Poly1305 encap -> sys-vpn
-                        // hvchan relay -> outer UDP frame -> sys-firewall -> sys-net -> SLIRP.
-                        let Ok(wg_len) = vpn_state.encap_wg_payload(frame, &mut wg_pkt) else {
-                            return Ok(());
+                        // Real WireGuard Noise_IK Type 4 IPv4 egress: AllowedIPs check +
+                        // ChaCha20-Poly1305 encap -> sys-vpn hvchan relay -> outer UDP frame ->
+                        // sys-firewall -> sys-net -> SLIRP.
+                        let wg_len = match wg_session.encap_eth_ipv4(
+                            frame,
+                            outer.local_ip,
+                            now_secs,
+                            &mut wg_pkt,
+                        ) {
+                            Ok(n) => n,
+                            Err(wg::WgError::AllowedIpsDenied) => {
+                                let pkt = firewall::FwPacket::from_ethernet(frame).unwrap_or(
+                                    firewall::FwPacket {
+                                        proto: 0,
+                                        dst: [0; 4],
+                                        port: 0,
+                                    },
+                                );
+                                let meta = firewall::pack_audit_meta(zone, &pkt);
+                                let _ = hc4(
+                                    Hc::DomSetCaps,
+                                    hv_abi::CAPS_AUDIT_LOG,
+                                    id as u64,
+                                    u64::from(firewall::VPN_AUDIT_DENY),
+                                    meta,
+                                );
+                                return Ok(());
+                            }
+                            Err(_) => return Ok(()),
                         };
                         let relayed_ok = matches!(
                             vpn_sess.relay(&wg_pkt[..wg_len], &mut vpn_buf)?,
@@ -3505,11 +3706,8 @@ impl NetFabric {
                         if !relayed_ok {
                             return Ok(());
                         }
-                        let Some(peer) = vpn_state.peer else {
-                            return Ok(());
-                        };
                         let Some(outer_len) =
-                            vpn::wrap_wg_udp_frame(&peer, &vpn_buf[..wg_len], &mut outer_buf)
+                            vpn::wrap_wg_udp_frame(&outer, &vpn_buf[..wg_len], &mut outer_buf)
                         else {
                             return Ok(());
                         };
@@ -3559,33 +3757,55 @@ impl NetFabric {
                         break;
                     };
                     rx_seen = true;
-                    if let (Some(vpn_sess), Some(peer)) =
-                        (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
+                    if let (Some(vpn_sess), Some(outer)) =
+                        (vpn.filter(|_| wg_session.is_configured()), *wg_outer)
                     {
-                        if let Some(in_wg) = vpn::unwrap_wg_udp_frame(&peer, &rx[..n]) {
+                        if let Some(in_wg) = vpn::unwrap_wg_udp_frame(&outer, &rx[..n]) {
                             let relayed_ok = matches!(
                                 vpn_sess.relay(in_wg, &mut vpn_buf)?,
                                 Some(m) if m == in_wg.len() && vpn_buf[..m] == *in_wg
                             );
-                            if !relayed_ok {
+                            if !relayed_ok || in_wg.is_empty() {
                                 continue;
                             }
-                            let Ok(inner_len) =
-                                vpn_state.decap_wg_payload(&vpn_buf[..in_wg.len()], &mut relay_buf)
-                            else {
+                            if vpn_buf[0] == wg::WG_MSG_HANDSHAKE_RESP {
+                                if let Ok((li, ri)) = wg_session
+                                    .handle_handshake_response(&vpn_buf[..in_wg.len()], now_secs)
+                                {
+                                    let mut con = Console::new();
+                                    let _ = writeln!(
+                                        con,
+                                        "[vpn] handshake established local=0x{li:x} remote=0x{ri:x}"
+                                    );
+                                }
                                 continue;
-                            };
-                            sw.ingress(
-                                net_gw::PORT_UPLINK,
-                                &relay_buf[..inner_len],
-                                &mut |to, frame| {
-                                    if to == net_gw::PORT_UPLINK {
-                                        let _ = sys_net.tx_frame(frame);
-                                        return Ok(());
-                                    }
-                                    Dom0Backend::net_push(ids[to], frame)
-                                },
-                            )?;
+                            }
+                            if vpn_buf[0] == wg::WG_MSG_TRANSPORT_DATA {
+                                let Ok(inner_len) = wg_session.decap_eth_ipv4(
+                                    &vpn_buf[..in_wg.len()],
+                                    outer.local_mac,
+                                    outer.peer_mac,
+                                    outer.local_ip,
+                                    now_secs,
+                                    &mut relay_buf,
+                                ) else {
+                                    continue;
+                                };
+                                if inner_len == 0 {
+                                    continue;
+                                }
+                                sw.ingress(
+                                    net_gw::PORT_UPLINK,
+                                    &relay_buf[..inner_len],
+                                    &mut |to, frame| {
+                                        if to == net_gw::PORT_UPLINK {
+                                            let _ = sys_net.tx_frame(frame);
+                                            return Ok(());
+                                        }
+                                        Dom0Backend::net_push(ids[to], frame)
+                                    },
+                                )?;
+                            }
                             continue;
                         }
                         // While the WireGuard peer tunnel is active, only permit L2 ARP on the raw
@@ -3640,14 +3860,65 @@ impl NetFabric {
             pongs,
             uplink,
             sysnet_budget,
-            vpn_state,
+            wg_session,
+            wg_outer,
+            wg_base_epoch,
+            wg_base_tsc,
+            wg_tsc_khz,
+            wg_ephem_seq,
             vpn_killswitch,
             vpn_net_tx,
             async_pump,
         } = self;
+        let (now_secs, now_nanos) = Self::wg_now_secs(*wg_base_epoch, *wg_base_tsc, *wg_tsc_khz);
         let mut sn_work = false;
         let mut fw_work = false;
         let mut vpn_work = false;
+
+        // 0. Non-blocking WireGuard Noise_IK handshake/keepalive/rekey timers on Core 1.
+        if let (Some(vpn_sess), Some(outer)) =
+            (vpn.filter(|_| wg_session.is_configured()), *wg_outer)
+            && async_pump.can_push_vpn()
+            && vpn_sess.tx_has_space(HVCHAN_VPN_NEED)
+        {
+            match wg_session.poll_timers(now_secs) {
+                wg::WgTimerAction::SendHandshakeInit => {
+                    let mut init_msg = [0u8; wg::WG_HANDSHAKE_INIT_LEN];
+                    let seed = Self::wg_ephem_seed(now_secs, *wg_base_tsc, wg_ephem_seq);
+                    if let Ok(local_idx) =
+                        wg_session.initiate_handshake(now_secs, now_nanos, seed, &mut init_msg)
+                        && vpn_sess.tx_frame(&init_msg)
+                    {
+                        let _ = async_pump.push_vpn_dir(net_gw::VPN_DIR_TX);
+                        vpn_work = true;
+                        let mut con = Console::new();
+                        let _ = writeln!(
+                            con,
+                            "[vpn] handshake initiated idx=0x{local_idx:x} endpoint={}.{}.{}.{}:{}",
+                            outer.peer_ip[0],
+                            outer.peer_ip[1],
+                            outer.peer_ip[2],
+                            outer.peer_ip[3],
+                            outer.peer_port,
+                        );
+                    }
+                }
+                wg::WgTimerAction::SendKeepalive => {
+                    let mut ka = [0u8; wg::WG_KEEPALIVE_LEN];
+                    if let Ok(ka_len) = wg_session.build_keepalive(now_secs, &mut ka)
+                        && vpn_sess.tx_frame(&ka[..ka_len])
+                    {
+                        let _ = async_pump.push_vpn_dir(net_gw::VPN_DIR_TX);
+                        vpn_work = true;
+                    }
+                }
+                wg::WgTimerAction::SessionExpired => {
+                    let mut con = Console::new();
+                    let _ = writeln!(con, "[vpn] session expired (fail-closed)");
+                }
+                wg::WgTimerAction::None => {}
+            }
+        }
 
         // 1. Drain completed `sys-firewall` echoed frames -> non-blocking `sys_net.tx_frame`.
         if let Some(fw) = firewall {
@@ -3661,7 +3932,7 @@ impl NetFabric {
                 async_pump.on_fw_rx();
                 if sys_net.tx_frame(&relay_buf[..m]) {
                     async_pump.tx_frames += 1;
-                    if vpn.is_some() && vpn_state.is_active() {
+                    if vpn.is_some() && wg_session.is_established() {
                         *vpn_net_tx += 1;
                     }
                     sn_work = true;
@@ -3670,8 +3941,8 @@ impl NetFabric {
         }
 
         // 2. Drain completed `sys-vpn` echoed frames using the bounded FIFO direction ring.
-        if let (Some(vpn_sess), Some(peer)) =
-            (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
+        if let (Some(vpn_sess), Some(outer)) =
+            (vpn.filter(|_| wg_session.is_configured()), *wg_outer)
         {
             for _ in 0..UPLINK_RX_BURST {
                 let downstream_ready = firewall.map_or_else(
@@ -3689,7 +3960,7 @@ impl NetFabric {
                 };
                 if dir == net_gw::VPN_DIR_TX {
                     if let Some(outer_len) =
-                        vpn::wrap_wg_udp_frame(&peer, &vpn_buf[..m], &mut outer_buf)
+                        vpn::wrap_wg_udp_frame(&outer, &vpn_buf[..m], &mut outer_buf)
                     {
                         if let Some(fw) = firewall {
                             if fw.tx_frame(&outer_buf[..outer_len]) {
@@ -3698,12 +3969,33 @@ impl NetFabric {
                             }
                         } else if sys_net.tx_frame(&outer_buf[..outer_len]) {
                             async_pump.tx_frames += 1;
-                            *vpn_net_tx += 1;
+                            if wg_session.is_established() {
+                                *vpn_net_tx += 1;
+                            }
                             sn_work = true;
                         }
                     }
-                } else if dir == net_gw::VPN_DIR_RX {
-                    if let Ok(inner_len) = vpn_state.decap_wg_payload(&vpn_buf[..m], &mut relay_buf)
+                } else if dir == net_gw::VPN_DIR_RX && m > 0 {
+                    if vpn_buf[0] == wg::WG_MSG_HANDSHAKE_RESP {
+                        if let Ok((li, ri)) =
+                            wg_session.handle_handshake_response(&vpn_buf[..m], now_secs)
+                        {
+                            let mut con = Console::new();
+                            let _ = writeln!(
+                                con,
+                                "[vpn] handshake established local=0x{li:x} remote=0x{ri:x}"
+                            );
+                        }
+                    } else if vpn_buf[0] == wg::WG_MSG_TRANSPORT_DATA
+                        && let Ok(inner_len) = wg_session.decap_eth_ipv4(
+                            &vpn_buf[..m],
+                            outer.local_mac,
+                            outer.peer_mac,
+                            outer.local_ip,
+                            now_secs,
+                            &mut relay_buf,
+                        )
+                        && inner_len > 0
                     {
                         sw.ingress(
                             net_gw::PORT_UPLINK,
@@ -3740,7 +4032,7 @@ impl NetFabric {
                     } else {
                         sys_net.tx_has_space(HVCHAN_ETH_NEED)
                     }
-                } else if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) {
+                } else if let Some(vpn_sess) = vpn.filter(|_| wg_session.is_established()) {
                     async_pump.can_push_vpn() && vpn_sess.tx_has_space(HVCHAN_VPN_NEED)
                 } else {
                     true
@@ -3783,8 +4075,12 @@ impl NetFabric {
                             }
                             return Ok(());
                         }
-                        // Fail-closed kill-switch when tunnel is down or peer is unconfigured.
-                        let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) else {
+                        // Fail-closed kill-switch when tunnel is down, unconfigured, or handshake
+                        // has not completed.
+                        let Some((vpn_sess, outer)) = vpn
+                            .filter(|_| wg_session.is_established())
+                            .and_then(|v| (*wg_outer).map(|o| (v, o)))
+                        else {
                             if vpn_routed_zone(zone) {
                                 let pkt = firewall::FwPacket::from_ethernet(frame).unwrap_or(
                                     firewall::FwPacket {
@@ -3801,19 +4097,40 @@ impl NetFabric {
                                     u64::from(firewall::VPN_AUDIT_DENY),
                                     meta,
                                 );
-                                vpn_state.dropped_killswitch += 1;
+                                wg_session.dropped_fail_closed += 1;
                             }
                             return Ok(());
                         };
-                        let Some(peer) = vpn_state.peer else {
-                            return Ok(());
-                        };
-                        let Ok(wg_len) = vpn_state.encap_wg_payload(frame, &mut wg_pkt) else {
-                            return Ok(());
+                        let wg_len = match wg_session.encap_eth_ipv4(
+                            frame,
+                            outer.local_ip,
+                            now_secs,
+                            &mut wg_pkt,
+                        ) {
+                            Ok(n) => n,
+                            Err(wg::WgError::AllowedIpsDenied) => {
+                                let pkt = firewall::FwPacket::from_ethernet(frame).unwrap_or(
+                                    firewall::FwPacket {
+                                        proto: 0,
+                                        dst: [0; 4],
+                                        port: 0,
+                                    },
+                                );
+                                let meta = firewall::pack_audit_meta(zone, &pkt);
+                                let _ = hc4(
+                                    Hc::DomSetCaps,
+                                    hv_abi::CAPS_AUDIT_LOG,
+                                    id as u64,
+                                    u64::from(firewall::VPN_AUDIT_DENY),
+                                    meta,
+                                );
+                                return Ok(());
+                            }
+                            Err(_) => return Ok(()),
                         };
                         if firewall.is_some() {
                             let Some(outer_len) =
-                                vpn::wrap_wg_udp_frame(&peer, &wg_pkt[..wg_len], &mut outer_buf)
+                                vpn::wrap_wg_udp_frame(&outer, &wg_pkt[..wg_len], &mut outer_buf)
                             else {
                                 return Ok(());
                             };
@@ -3853,7 +4170,7 @@ impl NetFabric {
         // 4. Drain completed `sys-net` RX frames (non-blocking) -> guests or `sys-vpn`.
         let mut rx_seen = false;
         for _ in 0..UPLINK_RX_BURST {
-            if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active())
+            if let Some(vpn_sess) = vpn.filter(|_| wg_session.is_configured())
                 && (!async_pump.can_push_vpn() || !vpn_sess.tx_has_space(HVCHAN_VPN_NEED))
             {
                 break;
@@ -3863,10 +4180,10 @@ impl NetFabric {
             };
             rx_seen = true;
             async_pump.rx_frames += 1;
-            if let (Some(vpn_sess), Some(peer)) =
-                (vpn.filter(|_| vpn_state.is_active()), vpn_state.peer)
+            if let (Some(vpn_sess), Some(outer)) =
+                (vpn.filter(|_| wg_session.is_configured()), *wg_outer)
             {
-                if let Some(in_wg) = vpn::unwrap_wg_udp_frame(&peer, &rx[..n]) {
+                if let Some(in_wg) = vpn::unwrap_wg_udp_frame(&outer, &rx[..n]) {
                     if async_pump.can_push_vpn() && vpn_sess.tx_frame(in_wg) {
                         let _ = async_pump.push_vpn_dir(net_gw::VPN_DIR_RX);
                         vpn_work = true;
@@ -3902,7 +4219,7 @@ impl NetFabric {
         if sn_work || fw_work || vpn_work || rx_seen {
             *sysnet_budget = SYSNET_POLL_WINDOW;
         }
-        if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) {
+        if let Some(vpn_sess) = vpn.filter(|_| wg_session.is_configured()) {
             if (vpn_work || async_pump.need_vpn_kick()) && !vpn_sess.rx_pending() {
                 if vpn_sess.kick_async()? {
                     async_pump.kicks_vpn += 1;
@@ -3946,7 +4263,7 @@ impl NetFabric {
         let NetFabric {
             uplink,
             sysnet_budget,
-            vpn_state,
+            wg_session,
             vpn_net_tx,
             async_pump,
             ..
@@ -3963,7 +4280,7 @@ impl NetFabric {
                 async_pump.on_fw_rx();
                 if sys_net.tx_frame(&relay_buf[..m]) {
                     async_pump.tx_frames += 1;
-                    if vpn.is_some() && vpn_state.is_active() {
+                    if vpn.is_some() && wg_session.is_established() {
                         *vpn_net_tx += 1;
                     }
                     sn_work = true;
@@ -3973,7 +4290,7 @@ impl NetFabric {
         if sn_work {
             *sysnet_budget = SYSNET_POLL_WINDOW;
         }
-        if let Some(vpn_sess) = vpn.filter(|_| vpn_state.is_active()) {
+        if let Some(vpn_sess) = vpn.filter(|_| wg_session.is_configured()) {
             if async_pump.need_vpn_kick() && !vpn_sess.rx_pending() && vpn_sess.kick_async()? {
                 async_pump.kicks_vpn += 1;
             }
@@ -9925,9 +10242,10 @@ impl Dom0Backend {
         unsafe { (*(&raw const SHELL_VPN)).is_some() }
     }
 
-    /// `vpn-status` (card 43.2): report the `sys-vpn` tunnel compartment state.
+    /// `vpn-status` (card 43.2 / Batch 49): report the `sys-vpn` tunnel compartment state
+    /// and redacted `.conf` profile summary (never logs private or preshared keys).
     fn cmd_vpn_status(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
-        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN` / `SHELL_WG_CONF`.
         let dom = unsafe { (*(&raw const SHELL_VPN)).as_ref().map(|v| v.dom_id) };
         match dom {
             Some(id) if id > 0 => {
@@ -9937,7 +10255,127 @@ impl Dom0Backend {
                 let _ = writeln!(out, "vpn-status: down (kill-switch engaged)");
             }
         }
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_WG_CONF`.
+        if let Some(cfg) = unsafe { *(&raw const SHELL_WG_CONF) } {
+            let _ = write!(out, "vpn-conf: loaded ");
+            let _ = cfg.fmt_status(out);
+            let _ = writeln!(out);
+        }
         Ok(())
+    }
+
+    /// `vpn-conf [show|clear|begin|line <text>|commit]` (Batch 49): manage the WireGuard `.conf`
+    /// peer profile for `sys-vpn`. Never prints raw `PrivateKey` or `PresharedKey`.
+    fn cmd_vpn_conf(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let sub = args.first().copied().unwrap_or("show");
+        match sub {
+            "show" => {
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_WG_CONF`.
+                if let Some(cfg) = unsafe { *(&raw const SHELL_WG_CONF) } {
+                    let _ = write!(out, "vpn-conf: loaded ");
+                    let _ = cfg.fmt_status(out);
+                    let _ = writeln!(out);
+                } else {
+                    let _ = writeln!(out, "vpn-conf: none");
+                }
+                Ok(())
+            }
+            "clear" => {
+                Self::clear_shell_wg_conf();
+                let _ = writeln!(out, "vpn-conf: cleared");
+                Ok(())
+            }
+            "begin" => {
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_WG_STAGE*`.
+                unsafe {
+                    wg::zeroize(&mut *(&raw mut SHELL_WG_STAGE));
+                    *(&raw mut SHELL_WG_STAGE_LEN) = 0;
+                }
+                let _ = writeln!(out, "vpn-conf: staging started");
+                Ok(())
+            }
+            "line" => {
+                if args.len() < 2 {
+                    return Err(CmdError::Usage);
+                }
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_WG_STAGE*`.
+                let new_len = unsafe {
+                    let buf = &mut *(&raw mut SHELL_WG_STAGE);
+                    let len = &mut *(&raw mut SHELL_WG_STAGE_LEN);
+                    for (idx, tok) in args[1..].iter().enumerate() {
+                        if idx > 0 {
+                            if *len >= buf.len() {
+                                return Err(CmdError::Msg("vpn-conf: staging buffer full"));
+                            }
+                            buf[*len] = b' ';
+                            *len += 1;
+                        }
+                        let tb = tok.as_bytes();
+                        if *len + tb.len() + 1 > buf.len() {
+                            return Err(CmdError::Msg("vpn-conf: staging buffer full"));
+                        }
+                        buf[*len..*len + tb.len()].copy_from_slice(tb);
+                        *len += tb.len();
+                    }
+                    buf[*len] = b'\n';
+                    *len += 1;
+                    *len
+                };
+                let _ = writeln!(out, "vpn-conf: staged bytes={new_len}");
+                Ok(())
+            }
+            "commit" => {
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_WG_*`.
+                let parsed = unsafe {
+                    let buf = &mut *(&raw mut SHELL_WG_STAGE);
+                    let len = *(&raw const SHELL_WG_STAGE_LEN);
+                    let res = core::str::from_utf8(&buf[..len])
+                        .map_err(|_| wg::WgConfigError::MalformedLine)
+                        .and_then(wg::parse_wg_conf);
+                    wg::zeroize(buf);
+                    *(&raw mut SHELL_WG_STAGE_LEN) = 0;
+                    res
+                };
+                match parsed {
+                    Ok(cfg) => {
+                        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_WG_CONF`.
+                        unsafe {
+                            let slot = &mut *(&raw mut SHELL_WG_CONF);
+                            if let Some(ref mut old) = *slot {
+                                old.clear_secrets();
+                            }
+                            *slot = Some(cfg);
+                        }
+                        let _ = write!(out, "vpn-conf: loaded ");
+                        let _ = cfg.fmt_status(out);
+                        let _ = writeln!(out);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "vpn-conf: error: {}", e.as_str());
+                        Err(CmdError::Msg("vpn-conf: invalid config"))
+                    }
+                }
+            }
+            _ => Err(CmdError::Usage),
+        }
+    }
+
+    fn shell_wg_conf() -> Option<wg::WgConfig> {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_WG_CONF`.
+        unsafe { *(&raw const SHELL_WG_CONF) }
+    }
+
+    fn clear_shell_wg_conf() {
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_WG_*`.
+        unsafe {
+            if let Some(ref mut cfg) = *(&raw mut SHELL_WG_CONF) {
+                cfg.clear_secrets();
+            }
+            *(&raw mut SHELL_WG_CONF) = None;
+            wg::zeroize(&mut *(&raw mut SHELL_WG_STAGE));
+            *(&raw mut SHELL_WG_STAGE_LEN) = 0;
+        }
     }
 
     /// `vpn-up` (card 43.2): start the unprivileged `sys-vpn` tunnel compartment.
@@ -18640,6 +19078,7 @@ impl Dom0Backend {
 
     /// Stop the persistent `sys-vpn` compartment (card 43.2 / 44.2 `poweroff`).
     fn stop_shell_vpn() -> Result<bool, CmdError> {
+        Self::clear_shell_wg_conf();
         // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
         let vpn = unsafe { (*(&raw mut SHELL_VPN)).take() };
         match vpn {
@@ -22594,7 +23033,8 @@ impl Dom0Backend {
             Self::crypt_unlock_volume(PASSPHRASE)?;
             let _ = Self::crypt_enable_slices()?;
 
-            // 6. vpn-up: start sys-vpn and configure the real WireGuard UDP peer endpoint.
+            // 6. vpn-up: start sys-vpn, parse standard WireGuard `.conf` profile, execute real
+            //    Noise_IKpsk2 handshake over `sys-vpn -> sys-firewall -> sys-net -> SLIRP`.
             let vpn = VpnVmSession::start(grant_vpn)?;
             vpn_id = vpn.dom_id;
             let _ = hc4(
@@ -22605,15 +23045,58 @@ impl Dom0Backend {
                 0,
             );
             vpn_slot = Some(vpn);
-            net.configure_vpn_peer(vpn::VpnPeerEndpoint {
-                local_mac: sys_net.mac,
-                peer_mac: lease.gateway_mac,
-                local_ip: lease.ip,
-                peer_ip,
-                local_port: vpn::WG_DEFAULT_PORT,
-                peer_port: wg_port,
-                key: vpn::TUNNEL_KEY,
-            });
+            let wg_cfg = if let Some(c) = Self::shell_wg_conf() {
+                c
+            } else {
+                let mut conf_buf = [0u8; 512];
+                let parsed = wg::format_local_slirp_conf(peer_ip, wg_port, &mut conf_buf)
+                    .ok_or(CmdError::Msg("vm-wg-debian-test: failed to build wg .conf"))
+                    .and_then(|s| {
+                        wg::parse_wg_conf(s).map_err(|_| {
+                            CmdError::Msg("vm-wg-debian-test: failed to parse wg .conf")
+                        })
+                    });
+                wg::zeroize(&mut conf_buf);
+                parsed?
+            };
+            let _ = fw_policy().add(
+                firewall::FwSrc::Zone(firewall::ZONE_WORK),
+                true,
+                firewall::PROTO_UDP,
+                wg_cfg.endpoint_ip,
+                32,
+                wg_cfg.endpoint_port,
+            );
+            net.configure_wg_conf(wg_cfg, sys_net.mac, lease.gateway_mac, lease.ip);
+            // Must remain fail-closed before Noise_IK handshake completes.
+            if net.wg_session.is_established() {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: tunnel unexpectedly established before handshake",
+                ));
+            }
+            // Drive Noise_IK handshake Type 1 -> Type 2 to completion over sys-vpn -> sys-firewall -> sys-net.
+            // Poll up to 2 seconds wall-clock (yielding between polls) so host SLIRP + responder
+            // round-trip completes deterministically even under host CPU load.
+            // SAFETY: `rdtsc` is unprivileged and always available on x86_64.
+            let hs_start_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let hs_deadline = hs_start_tsc.saturating_add(net.wg_tsc_khz.saturating_mul(2_000));
+            for _ in 0..4096 {
+                net.sysnet_budget = SYSNET_POLL_WINDOW;
+                net.pump_sysnet(&sys_net, vpn_slot.as_ref(), Some(&firewall))?;
+                if net.wg_session.is_established() {
+                    break;
+                }
+                let _ = hc(Hc::SchedYield, 0, 0);
+                // SAFETY: `rdtsc` is unprivileged and always available on x86_64.
+                if unsafe { core::arch::x86_64::_rdtsc() } >= hs_deadline {
+                    break;
+                }
+            }
+            if !net.wg_session.is_established() || net.wg_handshakes().1 == 0 {
+                return Err(CmdError::Msg(
+                    "vm-wg-debian-test: WireGuard Noise_IK handshake did not complete",
+                ));
+            }
 
             // 7. Boot 2 (debian-13 restart with vpn-up): re-verifies persisted /home + dpkg +
             //    apt cache + glibc and round-trips real ChaCha20-Poly1305 UDP peer datagrams.
@@ -24753,6 +25236,11 @@ static mut SHELL_FIREWALL: Option<super::sys_firewall::FirewallVmSession> = None
 /// `None` means the tunnel is *down*: `net.pump_sysnet` treats every VPN-routed zone
 /// (WORK/DISP/GUI/DEV) as fail-closed and drops egress before `sys-firewall`/`sys-net`.
 static mut SHELL_VPN: Option<super::sys_vpn::VpnVmSession> = None;
+/// Loaded WireGuard `.conf` profile managed by `dom0> vpn-conf` (Batch 49).
+static mut SHELL_WG_CONF: Option<wg::WgConfig> = None;
+/// Temporary multi-line staging buffer for `vpn-conf begin|line|commit` (zeroized on commit/clear).
+static mut SHELL_WG_STAGE: [u8; 1024] = [0u8; 1024];
+static mut SHELL_WG_STAGE_LEN: usize = 0;
 /// Interactive `dom0>` shell `sys-usb` compartment backing `usb-ls`/`usb-attach`/`sys-usb-restart`
 /// (card 44.1). Lazily started by `usb-ls` (or `sys-usb-restart`), torn down by
 /// `sys-usb-restart` / `vm-session-stop`.
@@ -25701,34 +26189,46 @@ impl HidBridge {
                         TOPBAR_GRANT_REF = v.grant_ref.wrapping_add(1);
                         let id = v.dom_id;
                         *slot = Some(v);
-                        if let (Some(sn), Some(lease)) = (sess.sys_net.as_ref(), sess.live_lease)
-                            && let Some(wg_port) = lease.wg_peer_port
-                        {
-                            let _ = fw_policy().add(
-                                firewall::FwSrc::Zone(firewall::ZONE_WORK),
-                                true,
-                                firewall::PROTO_UDP,
-                                lease.gateway,
-                                32,
-                                wg_port,
-                            );
-                            let _ = fw_policy().add(
-                                firewall::FwSrc::Zone(firewall::ZONE_GUI),
-                                true,
-                                firewall::PROTO_UDP,
-                                lease.gateway,
-                                32,
-                                wg_port,
-                            );
-                            sess.net.configure_vpn_peer(vpn::VpnPeerEndpoint {
-                                local_mac: sn.mac,
-                                peer_mac: lease.gateway_mac,
-                                local_ip: lease.ip,
-                                peer_ip: lease.gateway,
-                                local_port: vpn::WG_DEFAULT_PORT,
-                                peer_port: wg_port,
-                                key: vpn::TUNNEL_KEY,
-                            });
+                        if let (Some(sn), Some(lease)) = (sess.sys_net.as_ref(), sess.live_lease) {
+                            let cfg_opt = if let Some(c) = Dom0Backend::shell_wg_conf() {
+                                Some(c)
+                            } else if let Some(wg_port) = lease.wg_peer_port {
+                                let mut conf_buf = [0u8; 512];
+                                let parsed = wg::format_local_slirp_conf(
+                                    lease.gateway,
+                                    wg_port,
+                                    &mut conf_buf,
+                                )
+                                .and_then(|s| wg::parse_wg_conf(s).ok());
+                                wg::zeroize(&mut conf_buf);
+                                parsed
+                            } else {
+                                None
+                            };
+                            if let Some(cfg) = cfg_opt {
+                                let _ = fw_policy().add(
+                                    firewall::FwSrc::Zone(firewall::ZONE_WORK),
+                                    true,
+                                    firewall::PROTO_UDP,
+                                    cfg.endpoint_ip,
+                                    32,
+                                    cfg.endpoint_port,
+                                );
+                                let _ = fw_policy().add(
+                                    firewall::FwSrc::Zone(firewall::ZONE_GUI),
+                                    true,
+                                    firewall::PROTO_UDP,
+                                    cfg.endpoint_ip,
+                                    32,
+                                    cfg.endpoint_port,
+                                );
+                                sess.net.configure_wg_conf(
+                                    cfg,
+                                    sn.mac,
+                                    lease.gateway_mac,
+                                    lease.ip,
+                                );
+                            }
                         }
                         let _ = hc4(
                             Hc::DomSetCaps,
@@ -26964,6 +27464,7 @@ impl Backend for Dom0Backend {
             "sys-firewall-test" => self.sys_firewall_test(out),
             "vm-live-net-test" => self.vm_live_net_test(out),
             "vpn-status" => self.cmd_vpn_status(out),
+            "vpn-conf" => self.cmd_vpn_conf(args, out),
             "vpn-up" => self.cmd_vpn_up(out),
             "vpn-down" => self.cmd_vpn_down(out),
             "sys-vpn-restart" => self.cmd_sys_vpn_restart(out),

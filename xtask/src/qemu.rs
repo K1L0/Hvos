@@ -14,6 +14,8 @@ use crate::verdict;
 
 #[path = "../../crates/virtio-modern/src/vpn.rs"]
 mod vpn;
+#[path = "../../crates/virtio-modern/src/wg.rs"]
+mod wg;
 
 /// Standard OVMF UEFI firmware paths to search.
 const OVMF_CODE_PATHS: &[&str] = &[
@@ -641,6 +643,7 @@ impl Drop for HttpResponder {
 pub struct UdpTunnelTerminator {
     pub port: u16,
     received: Arc<AtomicU64>,
+    wg_handshakes: Arc<AtomicU64>,
     wg_decapped: Arc<AtomicU64>,
     wg_rejected: Arc<AtomicU64>,
     wg_replayed: Arc<AtomicU64>,
@@ -649,13 +652,15 @@ pub struct UdpTunnelTerminator {
 }
 
 impl UdpTunnelTerminator {
-    /// Binds a `UdpSocket` on `127.0.0.1:0` and spawns a background WireGuard UDP peer responder
-    /// thread (card 43.2 / 45.3).
+    /// Binds a `UdpSocket` on `127.0.0.1:0` and spawns a background real WireGuard
+    /// (`Noise_IKpsk2`) UDP peer responder thread (Batch 49).
     ///
-    /// - Valid WireGuard `WG_TYPE_DATA` (`type = 4`) ChaCha20-Poly1305 datagrams are checked
-    ///   against a 64-packet anti-replay window and authenticated with `vpn::TUNNEL_KEY`:
-    ///   tampered or replayed datagrams are dropped silently (fail-closed); authenticated inner
-    ///   Ethernet+IPv4+UDP frames receive an authenticated ChaCha20-Poly1305 inner reply carrying
+    /// - WireGuard Type 1 Handshake Initiations (`148 B`) are verified (`mac1`, Curve25519 DH,
+    ///   static peer public key, monotonic TAI64N timestamp) and answered with a 92-byte Type 2
+    ///   Handshake Response establishing real ChaCha20-Poly1305 transport session keys.
+    /// - WireGuard Type 4 Transport Data datagrams are checked against the 2048-bit sliding
+    ///   replay window, authenticated with the negotiated `rx_key`, verified against
+    ///   `AllowedIPs`, and answered with an encrypted Type 4 inner IPv4+UDP reply carrying
     ///   `HVOS_WG_PEER_OK seq=<n> peer=203.0.113.2:<port>`.
     /// - Non-WireGuard datagrams (e.g. raw `wg-handshake` loopback smoke tests) are echoed as-is.
     ///
@@ -664,77 +669,108 @@ impl UdpTunnelTerminator {
     /// without colliding across parallel `-P 3` runs.
     pub fn start() -> std::io::Result<Self> {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
-        socket.set_nonblocking(true)?;
+        socket.set_read_timeout(Some(Duration::from_millis(20)))?;
         let port = socket.local_addr()?.port();
         let received = Arc::new(AtomicU64::new(0));
+        let wg_handshakes = Arc::new(AtomicU64::new(0));
         let wg_decapped = Arc::new(AtomicU64::new(0));
         let wg_rejected = Arc::new(AtomicU64::new(0));
         let wg_replayed = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let recv = received.clone();
+        let handshakes = wg_handshakes.clone();
         let decapped = wg_decapped.clone();
         let rejected = wg_rejected.clone();
         let replayed = wg_replayed.clone();
         let flag = stop.clone();
         let mut buf = [0u8; 2048];
-        let mut inner = [0u8; vpn::TUNNEL_MAX];
-        let mut reply_inner = [0u8; vpn::TUNNEL_MAX];
-        let mut sealed_reply = [0u8; vpn::TUNNEL_MAX];
-        let mut replay = vpn::ReplayWindow::new();
-        let mut reply_counter = 1u64;
+        let mut inner = [0u8; wg::WG_MAX_INNER_IPV4];
+        let mut reply_inner = [0u8; wg::WG_MAX_INNER_IPV4];
+        let mut sealed_reply = [0u8; wg::WG_MAX_TRANSPORT_PKT];
+        let mut resp_msg = [0u8; wg::WG_HANDSHAKE_RESP_LEN];
+        let mut responder = wg::WgResponder::new(
+            wg::LOCAL_PEER_SERVER_PRIV,
+            wg::x25519_public_key(&wg::LOCAL_PEER_CLIENT_PRIV),
+            wg::LOCAL_PEER_PSK,
+            wg::CidrV4 {
+                addr: wg::LOCAL_PEER_CLIENT_ADDR,
+                prefix: 32,
+            },
+        );
+        let mut ephem_ctr = 1u64;
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match socket.recv_from(&mut buf) {
                     Ok((n, peer)) => {
                         recv.fetch_add(1, Ordering::Relaxed);
-                        if n >= vpn::TUNNEL_HEADER_LEN + vpn::TUNNEL_TAG_LEN
-                            && u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
-                                == vpn::WG_TYPE_DATA
+                        if n == wg::WG_HANDSHAKE_INIT_LEN
+                            && buf[0] == wg::WG_MSG_HANDSHAKE_INIT
+                            && buf[1..4] == [0, 0, 0]
                         {
-                            let counter = u64::from_le_bytes(buf[4..12].try_into().unwrap());
-                            if !replay.would_accept(counter) {
-                                replayed.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            let Some(inner_len) =
-                                vpn::tunnel_decap(&vpn::TUNNEL_KEY, &buf[..n], &mut inner)
-                            else {
-                                rejected.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            };
-                            replay.accept(counter);
-                            let seq = decapped.fetch_add(1, Ordering::Relaxed) + 1;
-                            let reply_text =
-                                format!("HVOS_WG_PEER_OK seq={seq} peer=203.0.113.2:{port}\n");
-                            let sealed_len = if let Some(rlen) = vpn::build_inner_udp_reply(
-                                &inner[..inner_len],
-                                reply_text.as_bytes(),
-                                &mut reply_inner,
+                            let mut seed_in = [0u8; 24];
+                            seed_in[0..8].copy_from_slice(&ephem_ctr.to_le_bytes());
+                            ephem_ctr = ephem_ctr.wrapping_add(1);
+                            let nanos = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos() as u64)
+                                .unwrap_or(0);
+                            seed_in[8..16].copy_from_slice(&nanos.to_le_bytes());
+                            seed_in[16..24].copy_from_slice(&(u64::from(port)).to_le_bytes());
+                            let ephem_priv = wg::blake2s_256(&seed_in);
+                            match responder.handle_handshake_init(
+                                &buf[..n],
+                                ephem_priv,
+                                &mut resp_msg,
                             ) {
-                                vpn::tunnel_encap(
-                                    &vpn::TUNNEL_KEY,
-                                    reply_counter,
-                                    &reply_inner[..rlen],
-                                    &mut sealed_reply,
-                                )
-                            } else {
-                                vpn::tunnel_encap(
-                                    &vpn::TUNNEL_KEY,
-                                    reply_counter,
-                                    reply_text.as_bytes(),
-                                    &mut sealed_reply,
-                                )
-                            };
-                            reply_counter = reply_counter.wrapping_add(1);
-                            let _ = socket.send_to(&sealed_reply[..sealed_len], peer);
+                                Ok(_) => {
+                                    handshakes.fetch_add(1, Ordering::Relaxed);
+                                    let _ = socket.send_to(&resp_msg, peer);
+                                }
+                                Err(wg::WgError::Replay) => {
+                                    replayed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(_) => {
+                                    rejected.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        } else if n >= wg::WG_KEEPALIVE_LEN
+                            && buf[0] == wg::WG_MSG_TRANSPORT_DATA
+                            && buf[1..4] == [0, 0, 0]
+                        {
+                            match responder.decrypt_ipv4(&buf[..n], &mut inner) {
+                                Ok(0) => {
+                                    // Authenticated empty keepalive.
+                                }
+                                Ok(inner_len) => {
+                                    let seq = decapped.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let reply_text = format!(
+                                        "HVOS_WG_PEER_OK seq={seq} peer=203.0.113.2:{port}\n"
+                                    );
+                                    if let Some(rlen) = wg::build_inner_ipv4_udp_reply(
+                                        &inner[..inner_len],
+                                        reply_text.as_bytes(),
+                                        &mut reply_inner,
+                                    ) && let Ok(sealed_len) = responder
+                                        .encrypt_ipv4(&reply_inner[..rlen], &mut sealed_reply)
+                                    {
+                                        let _ = socket.send_to(&sealed_reply[..sealed_len], peer);
+                                    }
+                                }
+                                Err(wg::WgError::Replay) => {
+                                    replayed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(_) => {
+                                    rejected.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         } else {
                             // Legacy non-WG echo path for loopback smoke tests.
                             let _ = socket.send_to(&buf[..n], peer);
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
                 }
             }
@@ -742,6 +778,7 @@ impl UdpTunnelTerminator {
         Ok(Self {
             port,
             received,
+            wg_handshakes,
             wg_decapped,
             wg_rejected,
             wg_replayed,
@@ -753,6 +790,11 @@ impl UdpTunnelTerminator {
     #[allow(dead_code)]
     pub fn received(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn wg_handshakes(&self) -> u64 {
+        self.wg_handshakes.load(Ordering::Relaxed)
     }
 
     #[allow(dead_code)]
@@ -2042,7 +2084,7 @@ mod tests {
 
     #[test]
     fn udp_tunnel_terminator_verifies_wg_aead_and_replay() {
-        use super::vpn;
+        use super::{vpn, wg};
         use std::net::UdpSocket;
         let t = super::UdpTunnelTerminator::start().unwrap();
         let port = t.port;
@@ -2050,7 +2092,28 @@ mod tests {
         sock.set_read_timeout(Some(std::time::Duration::from_millis(300)))
             .unwrap();
 
-        // Build an inner Ethernet+IPv4+UDP probe frame and seal it with ChaCha20-Poly1305.
+        // 1. Parse standard `.conf` profile and execute real Noise_IKpsk2 handshake.
+        let mut conf_buf = [0u8; 512];
+        let conf_str = wg::format_local_slirp_conf([127, 0, 0, 1], port, &mut conf_buf).unwrap();
+        let cfg = wg::parse_wg_conf(conf_str).unwrap();
+        let mut client = wg::WgPeerSession::new();
+        client.load_config(cfg);
+
+        let mut init_msg = [0u8; wg::WG_HANDSHAKE_INIT_LEN];
+        client
+            .initiate_handshake(1_770_000_000, 1, [0x2au8; 32], &mut init_msg)
+            .unwrap();
+        sock.send_to(&init_msg, ("127.0.0.1", port)).unwrap();
+        let mut rx = [0u8; wg::WG_MAX_TRANSPORT_PKT];
+        let (rn, _) = sock.recv_from(&mut rx).unwrap();
+        assert_eq!(rn, wg::WG_HANDSHAKE_RESP_LEN);
+        client
+            .handle_handshake_response(&rx[..rn], 1_770_000_000)
+            .unwrap();
+        assert!(client.is_established());
+        assert_eq!(t.wg_handshakes(), 1);
+
+        // Build an inner Ethernet+IPv4+UDP probe frame and encrypt via real WireGuard session.
         let inner_ep = vpn::VpnPeerEndpoint {
             local_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x02],
             peer_mac: [0x52, 0x55, 0xcb, 0x00, 0x71, 0x02],
@@ -2058,32 +2121,41 @@ mod tests {
             peer_ip: [203, 0, 113, 10],
             local_port: 44444,
             peer_port: vpn::WG_DEFAULT_PORT,
-            key: vpn::TUNNEL_KEY,
+            key: [0u8; 32],
         };
-        let mut inner = [0u8; 128];
-        let inner_len = vpn::wrap_wg_udp_frame(&inner_ep, b"HVOS_WG_PING", &mut inner).unwrap();
-        let mut wg_pkt = [0u8; vpn::TUNNEL_MAX];
-        let wg_len = vpn::tunnel_encap(&vpn::TUNNEL_KEY, 1, &inner[..inner_len], &mut wg_pkt);
+        let mut inner_eth = [0u8; 128];
+        let inner_len = vpn::wrap_wg_udp_frame(&inner_ep, b"HVOS_WG_PING", &mut inner_eth).unwrap();
+        let mut wg_pkt = [0u8; wg::WG_MAX_TRANSPORT_PKT];
+        let wg_len = client
+            .encap_eth_ipv4(
+                &inner_eth[..inner_len],
+                [203, 0, 113, 15],
+                1_770_000_001,
+                &mut wg_pkt,
+            )
+            .unwrap();
 
-        // 1. Tampered datagram must be rejected silently.
+        // 2. Tampered datagram must be rejected silently.
         let mut bad = wg_pkt;
-        bad[vpn::TUNNEL_HEADER_LEN + 2] ^= 0x40;
+        bad[wg::WG_TRANSPORT_HDR_LEN + 2] ^= 0x40;
         sock.send_to(&bad[..wg_len], ("127.0.0.1", port)).unwrap();
-        let mut rx = [0u8; vpn::TUNNEL_MAX];
         assert!(sock.recv_from(&mut rx).is_err());
         assert_eq!(t.wg_rejected(), 1);
 
-        // 2. Valid authenticated datagram returns a sealed inner UDP reply carrying HVOS_WG_PEER_OK.
+        // 3. Valid authenticated datagram returns a sealed Type 4 reply carrying HVOS_WG_PEER_OK.
         sock.send_to(&wg_pkt[..wg_len], ("127.0.0.1", port))
             .unwrap();
         let (n, _) = sock.recv_from(&mut rx).unwrap();
-        let mut dec = [0u8; vpn::TUNNEL_MAX];
-        let dec_len = vpn::tunnel_decap(&vpn::TUNNEL_KEY, &rx[..n], &mut dec).unwrap();
-        let reply_str = std::str::from_utf8(&dec[vpn::WG_OUTER_HLEN..dec_len]).unwrap();
+        let mut dec = [0u8; wg::WG_MAX_INNER_IPV4];
+        let dec_len = client
+            .decrypt_ipv4(&rx[..n], 1_770_000_001, &mut dec)
+            .unwrap();
+        let reply_str =
+            std::str::from_utf8(&dec[vpn::WG_IP_HLEN + vpn::WG_UDP_HLEN..dec_len]).unwrap();
         assert!(reply_str.contains("HVOS_WG_PEER_OK seq=1"));
         assert_eq!(t.wg_decapped(), 1);
 
-        // 3. Replaying counter=1 must be dropped silently.
+        // 4. Replaying counter=0 must be dropped silently.
         sock.send_to(&wg_pkt[..wg_len], ("127.0.0.1", port))
             .unwrap();
         assert!(sock.recv_from(&mut rx).is_err());

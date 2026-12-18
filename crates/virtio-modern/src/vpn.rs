@@ -188,12 +188,33 @@ pub fn poly1305(one_time_key: &[u8; 32], data: &[u8]) -> [u8; 16] {
         idx += 16;
         rem -= 16;
     }
-    // Final partial (or empty) block: length `rem` sets the continuation bit position.
-    let mut block = [0u8; 16];
+    // Final partial block (RFC 8439 §2.5.1: only when rem > 0).
     if rem > 0 {
+        let mut block = [0u8; 16];
         block[..rem].copy_from_slice(&data[idx..]);
+        step(&mut h, &block, rem);
     }
-    step(&mut h, &block, rem);
+
+    // Constant-time final reduction mod (2^130 - 5).
+    let mut g = [0u32; 5];
+    let mut gc = h[0] + 5;
+    g[0] = gc & 0x3ff_ffff;
+    gc >>= 26;
+    gc += h[1];
+    g[1] = gc & 0x3ff_ffff;
+    gc >>= 26;
+    gc += h[2];
+    g[2] = gc & 0x3ff_ffff;
+    gc >>= 26;
+    gc += h[3];
+    g[3] = gc & 0x3ff_ffff;
+    gc >>= 26;
+    let g4 = h[4].wrapping_add(gc).wrapping_sub(1 << 26);
+    let mask = (g4 >> 31).wrapping_sub(1);
+    g[4] = g4 & 0x3ff_ffff;
+    for k in 0..5 {
+        h[k] = (h[k] & !mask) | (g[k] & mask);
+    }
 
     // h -> 128-bit LE, + s.
     let mut acc = 0u128;
@@ -270,7 +291,7 @@ pub fn aead_open(key: &Key, nonce: &[u8; 12], aad: &[u8], input: &[u8], out: &mu
     true
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -890,6 +911,14 @@ mod tests {
             AEAD_PLAINTEXT,
             &mut sealed[..AEAD_PLAINTEXT.len() + 16],
         );
+        // RFC 8439 §2.8.2 expected 16-byte authentication tag.
+        assert_eq!(
+            &sealed[AEAD_PLAINTEXT.len()..AEAD_PLAINTEXT.len() + 16],
+            &[
+                0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60,
+                0x06, 0x91
+            ]
+        );
         let mut pt = [0u8; 512];
         let ok = aead_open(
             &AEAD_KEY,
@@ -913,6 +942,14 @@ mod tests {
             &mut sealed[..AEAD_PLAINTEXT.len() + 16],
         );
         sealed[20] ^= 0x01;
+        // RFC 8439 §2.8.2 expected 16-byte authentication tag.
+        assert_eq!(
+            &sealed[AEAD_PLAINTEXT.len()..AEAD_PLAINTEXT.len() + 16],
+            &[
+                0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60,
+                0x06, 0x91
+            ]
+        );
         let mut pt = [0u8; 512];
         let ok = aead_open(
             &AEAD_KEY,
