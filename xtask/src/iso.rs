@@ -2449,11 +2449,12 @@ case " $(cat /proc/cmdline) " in
       fi
     done
     # The image is read-only: `/var`, `/run` and `/tmp` are already tmpfs (mounted above). Mount a
-    # clean writable tmpfs on `/root` so `$HOME/.mozilla`, `$HOME/.cache`, and `/tmp/ff-profile`
-    # always have full POSIX locking/mmap for Firefox ESR SQLite + NSS (`cert9.db`/`key4.db`) with
-    # zero stale `.parentlock`/`lock` files or `SEC_ERROR_LIBRARY_FAILURE`.
-    mount -t tmpfs -o mode=0700,size=256M tmpfs /root 2>/dev/null || true
-    mkdir -p /root/.config /root/.mozilla /root/.cache /tmp/ff-profile /tmp/.X11-unix /run/dbus /var/log /var/lib/dbus /var/cache 2>/dev/null || true
+    # clean writable tmpfs on `/home/user` (uid/gid 1000) so `$HOME/.mozilla`, `$HOME/.cache`, and
+    # `/tmp/ff-profile` always have full POSIX locking/mmap for Firefox ESR SQLite + NSS
+    # (`cert9.db`/`key4.db`) with zero stale `.parentlock`/`lock` files or `SEC_ERROR_LIBRARY_FAILURE`.
+    mkdir -p /home/user 2>/dev/null || true
+    mount -t tmpfs -o mode=0700,uid=1000,gid=1000,size=256M tmpfs /home/user 2>/dev/null || true
+    mkdir -p /home/user/.config /home/user/.mozilla /home/user/.cache /home/user/.local/share /tmp/ff-profile /tmp/run-1000 /tmp/.X11-unix /run/dbus /var/log /var/lib/dbus /var/cache 2>/dev/null || true
     cat <<'EOF' > /tmp/ff-profile/user.js
 user_pref("browser.preferences.defaultPerformanceSettings.enabled", false);
 user_pref("dom.ipc.processCount", 1);
@@ -2461,20 +2462,15 @@ user_pref("dom.ipc.processCount.webIsolated", 1);
 user_pref("browser.cache.disk.enable", false);
 user_pref("general.smoothScroll", false);
 user_pref("toolkit.cosmeticAnimations.enabled", false);
-user_pref("security.sandbox.warn_unprivileged_namespaces", false);
 EOF
     [ -s /tmp/ff-profile/user.js ] && echo "HVOS_FF_USERJS_OK bytes=$(wc -c < /tmp/ff-profile/user.js)"
     chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true
-    chmod 0700 /root /root/.mozilla /root/.cache /tmp/ff-profile 2>/dev/null || true
     rm -f /tmp/ff-profile/.parentlock /tmp/ff-profile/lock 2>/dev/null || true
-    rm -rf /root/.mozilla/firefox/*/.parentlock /root/.mozilla/firefox/*/lock 2>/dev/null || true
-    cp -a /mnt/gui/etc/hvos/hvos-xfce-skel/. /root/ 2>/dev/null || true
-    # Deferred live-desktop fix (card 44.0): `firefox-esr` refuses to run as root when `$HOME`
-    # (`/root`) is owned by an unprivileged uid ("Running Firefox as root in a regular user's
-    # session is not supported"). Force `/root` to the root account's `0:0` ownership before the
-    # session starts; the template image is also built `0:0`-owned.
-    chown -R 0:0 /root 2>/dev/null || true
-    chmod +x /root/Desktop/*.desktop 2>/dev/null || true
+    rm -rf /home/user/.mozilla/firefox/*/.parentlock /home/user/.mozilla/firefox/*/lock 2>/dev/null || true
+    cp -a /mnt/gui/etc/hvos/hvos-xfce-skel/. /home/user/ 2>/dev/null || true
+    chown -R 1000:1000 /home/user /tmp/ff-profile /tmp/run-1000 2>/dev/null || true
+    chmod 0700 /home/user /home/user/.mozilla /home/user/.cache /tmp/ff-profile /tmp/run-1000 2>/dev/null || true
+    chmod +x /home/user/Desktop/*.desktop 2>/dev/null || true
     mount --bind /mnt/gui/usr /usr 2>/dev/null || {
       echo "HVOS_REAL_XFCE_FAIL bind=usr"
       [ $xfce_live -eq 1 ] && exec sleep 3600
@@ -2485,6 +2481,39 @@ EOF
       [ $xfce_live -eq 1 ] && exec sleep 3600
       exec poweroff -f
     }
+    # Batch 48A: create unprivileged `user` (uid/gid 1000, home /home/user, groups
+    # audio/video/input/netdev) via bind-mounted writable copies of /etc/{passwd,group,shadow}
+    # so xfce-rootfs.ext4 remains read-only.
+    cp /etc/passwd /tmp/passwd.hvos 2>/dev/null || true
+    awk -F: 'BEGIN{OFS=":"} $1=="audio"||$1=="video"||$1=="input"||$1=="netdev" { if ($4=="") $4="user"; else if (index("," $4 ",", ",user,")==0) $4=$4 ",user" } { print }' /etc/group > /tmp/group.hvos 2>/dev/null || cp /etc/group /tmp/group.hvos 2>/dev/null || true
+    cp /etc/shadow /tmp/shadow.hvos 2>/dev/null || true
+    grep -q '^user:' /tmp/passwd.hvos 2>/dev/null || echo 'user:x:1000:1000:hvOS User:/home/user:/bin/sh' >> /tmp/passwd.hvos
+    grep -q '^user:' /tmp/group.hvos 2>/dev/null || echo 'user:x:1000:' >> /tmp/group.hvos
+    grep -q '^user:' /tmp/shadow.hvos 2>/dev/null || echo 'user:!::0:::::' >> /tmp/shadow.hvos
+    chmod 0644 /tmp/passwd.hvos /tmp/group.hvos 2>/dev/null || true
+    chmod 0640 /tmp/shadow.hvos 2>/dev/null || true
+    mount --bind /tmp/passwd.hvos /etc/passwd 2>/dev/null || true
+    mount --bind /tmp/group.hvos /etc/group 2>/dev/null || true
+    mount --bind /tmp/shadow.hvos /etc/shadow 2>/dev/null || true
+    # Grant audio/video/input group access on device nodes so uid 1000 can use ALSA/evdev/DRM/fb0.
+    chgrp -R audio /dev/snd 2>/dev/null || true
+    chmod 0755 /dev/snd 2>/dev/null || true
+    chmod 0660 /dev/snd/* 2>/dev/null || true
+    chgrp -R input /dev/input 2>/dev/null || true
+    chmod 0755 /dev/input 2>/dev/null || true
+    chmod 0660 /dev/input/* 2>/dev/null || true
+    chgrp -R video /dev/dri /dev/fb0 2>/dev/null || true
+    chmod 0755 /dev/dri 2>/dev/null || true
+    chmod 0660 /dev/dri/* /dev/fb0 2>/dev/null || true
+    # Batch 48A: enable unprivileged user namespaces for Firefox ESR content/RDD sandboxing.
+    [ -w /proc/sys/kernel/unprivileged_userns_clone ] && sysctl -w kernel.unprivileged_userns_clone=1 >/dev/null 2>&1 || true
+    if [ -r /proc/sys/user/max_user_namespaces ]; then
+      max_uns=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 0)
+      [ "${max_uns:-0}" -gt 0 ] 2>/dev/null || echo 15000 > /proc/sys/user/max_user_namespaces 2>/dev/null || true
+      echo "HVOS_USERNS_OK max=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null)"
+    else
+      echo "HVOS_USERNS_MISSING"
+    fi
     # Card 45.0: the XFCE template's `/etc` is now bound over the guest `/etc` (and has no
     # `resolv.conf`). Re-write the SLIRP DNS nameserver for `hvos_live_net=1` guests and wait
     # for `eth0` (brought up in background above) so Firefox ESR / curl resolve DNS.
@@ -2496,25 +2525,18 @@ EOF
         echo "HVOS_LIVE_NET_DESK_OK dns=$(cat /etc/resolv.conf 2>/dev/null | tr -d '\n')"
         ;;
     esac
-    export HOME=/root
+    export HOME=/home/user
     export DISPLAY=:0
-    export XDG_CONFIG_HOME=/root/.config
-    export XDG_CACHE_HOME=/root/.cache
-    mkdir -p /root/.cache /tmp/runtime-root 2>/dev/null || true
-    chmod 0700 /tmp/runtime-root 2>/dev/null || true
-    export XDG_RUNTIME_DIR=/tmp/runtime-root
+    export XDG_CONFIG_HOME=/home/user/.config
+    export XDG_CACHE_HOME=/home/user/.cache
+    export XDG_RUNTIME_DIR=/tmp/run-1000
     export XDG_CURRENT_DESKTOP=XFCE
     export XDG_SESSION_TYPE=x11
     export GTK_THEME=adw-gtk3-dark
-    # Deferred live-desktop fix (card 43.2): Firefox ESR needs a writable `/dev/shm` (tmpfs)
-    # and the sandbox disabled under this L1 guest — the nested virtio/evdev environment has no
-    # namespaces/bpf for the Chromium sandbox to latch, so without these flags `firefox-esr`
-    # aborts before mapping its X11 window.
+    # Firefox ESR needs a writable `/dev/shm` (tmpfs) for IPC shared memory.
     mkdir -p /dev/shm 2>/dev/null || true
     mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
     chmod 1777 /dev/shm 2>/dev/null || true
-    export MOZ_DISABLE_CONTENT_SANDBOX=1
-    export MOZ_DISABLE_RDD_SANDBOX=1
     export SQLITE_TMPDIR=/tmp
     mkdir -p /run/dbus 2>/dev/null || true
     # `apk add --no-scripts` skips the post-install cache builders. `build-alpine-xfce`
@@ -2591,7 +2613,7 @@ EOF
       done
     }
     fallback=0
-    dbus-launch --exit-with-session startxfce4 >/tmp/xfce.log 2>&1 &
+    su -s /bin/sh user -c 'export HOME=/home/user USER=user LOGNAME=user DISPLAY=:0 XDG_CONFIG_HOME=/home/user/.config XDG_CACHE_HOME=/home/user/.cache XDG_RUNTIME_DIR=/tmp/run-1000 XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=x11 GTK_THEME=adw-gtk3-dark SQLITE_TMPDIR=/tmp; exec dbus-launch --exit-with-session startxfce4' >/tmp/xfce.log 2>&1 &
     i=0; xfce=0; panel=0; wm=0; desk=0; wm_ok=0; desk_ok=0; drawn=0; ff=0
     [ -x /usr/bin/firefox-esr ] && ff=1
     while [ $i -lt 90 ]; do
@@ -2608,13 +2630,15 @@ EOF
       if [ $i -eq 10 ] && [ $xfce -eq 0 ] && [ $fallback -eq 0 ]; then
         fallback=1
         echo "HVOS_REAL_XFCE_FALLBACK startxfce4-exited"
-        dbus-run-session -- sh -c '
-          export DISPLAY=:0 HOME=/root XDG_CONFIG_HOME=/root/.config XDG_CACHE_HOME=/root/.cache XDG_RUNTIME_DIR=/tmp/runtime-root XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=x11 GTK_THEME=adw-gtk3-dark
-          xfwm4 --replace --compositor=off --sm-client-disable >/tmp/xfwm4.log 2>&1 &
-          sleep 1
-          xfce4-panel --disable-wm-check >/tmp/xfce4-panel.log 2>&1 &
-          xfdesktop --disable-wm-check >/tmp/xfdesktop.log 2>&1 &
-          wait
+        su -s /bin/sh user -c '
+          export DISPLAY=:0 HOME=/home/user USER=user LOGNAME=user XDG_CONFIG_HOME=/home/user/.config XDG_CACHE_HOME=/home/user/.cache XDG_RUNTIME_DIR=/tmp/run-1000 XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=x11 GTK_THEME=adw-gtk3-dark SQLITE_TMPDIR=/tmp
+          exec dbus-run-session -- sh -c "
+            xfwm4 --replace --compositor=off --sm-client-disable >/tmp/xfwm4.log 2>&1 &
+            sleep 1
+            xfce4-panel --disable-wm-check >/tmp/xfce4-panel.log 2>&1 &
+            xfdesktop --disable-wm-check >/tmp/xfdesktop.log 2>&1 &
+            wait
+          "
         ' >/tmp/xfce-fallback.log 2>&1 &
       fi
       i=$((i+1)); sleep 1
@@ -2625,7 +2649,9 @@ EOF
       echo "HVOS_INPUT_POINTER_FAIL"
     fi
     if [ $xfce -eq 1 ] && [ $panel -eq 1 ] && [ $wm -eq 1 ] && [ $desk -eq 1 ] && [ $wm_ok -eq 1 ] && [ $desk_ok -eq 1 ] && [ $drawn -eq 1 ] && [ $ff -eq 1 ]; then
-      echo "HVOS_REAL_XFCE_SESSION_OK display=:0 xfce=1 panel=1 firefox=1"
+      xfce_pid=$(pidof xfce4-session 2>/dev/null | awk '{print $1}')
+      xfce_uid=$(awk '/^Uid:/{print $2}' "/proc/${xfce_pid}/status" 2>/dev/null || echo unknown)
+      echo "HVOS_REAL_XFCE_SESSION_OK display=:0 xfce=1 panel=1 firefox=1 uid=$xfce_uid"
     else
       echo "HVOS_REAL_XFCE_FAIL xfce=$xfce panel=$panel wm=$wm desk=$desk wm_ok=$wm_ok desk_ok=$desk_ok drawn=$drawn firefox=$ff"
       tail -20 /tmp/xfce.log /tmp/xfwm4.log /tmp/xfce4-panel.log /tmp/xfdesktop.log /var/log/xorg.log 2>/dev/null
@@ -2653,6 +2679,9 @@ EOF
     # Firefox ESR / CLI tools route to virtio-snd with no manual mixer setup.
     ai=0
     while [ $ai -lt 30 ] && [ ! -c /dev/snd/pcmC0D0p ]; do ai=$((ai+1)); sleep 1; done
+    chgrp -R audio /dev/snd 2>/dev/null || true
+    chmod 0755 /dev/snd 2>/dev/null || true
+    chmod 0660 /dev/snd/* 2>/dev/null || true
     if [ -c /dev/snd/pcmC0D0p ] && [ -r /etc/asound.conf ] && grep -q 'defaults.pcm.card 0' /etc/asound.conf; then
       a_ok=1
       a_tool=tool-absent
@@ -3371,6 +3400,14 @@ CONFIG_SOUND=y
 CONFIG_SND=y
 CONFIG_SND_PCM=y
 CONFIG_SND_VIRTIO=y
+CONFIG_NAMESPACES=y
+CONFIG_UTS_NS=y
+CONFIG_IPC_NS=y
+CONFIG_USER_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
 ";
 
 fn nonempty(path: &str) -> bool {
