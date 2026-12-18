@@ -196,20 +196,19 @@ pub fn clipboard_copy(
         return Err(hv_abi::Errno::Perm);
     }
 
-    // Copy from guest memory into staging buffer.
-    let mut buf = [0u8; CLIPBOARD_STAGING_MAX];
+    // Zero the slot buffer first, then copy directly from guest memory into the static slot
+    // (avoids allocating a 64 KiB array on the kernel stack).
     let len_usize = len as usize;
-    gmem::copy_from_guest(
+    slot.zero_buffer();
+    if let Err(_) = gmem::copy_from_guest(
         &dom.extents,
         &mut crate::mem3::HhdmMem { hhdm },
         buf_gpa,
-        &mut buf[..len_usize],
-    )
-    .map_err(|_| hv_abi::Errno::Fault)?;
-
-    // Zero the slot buffer first, then copy.
-    slot.zero_buffer();
-    slot.buffer[..len_usize].copy_from_slice(&buf[..len_usize]);
+        &mut slot.buffer[..len_usize],
+    ) {
+        slot.zero_buffer();
+        return Err(hv_abi::Errno::Fault);
+    }
     slot.len = len;
     slot.dom_id = src_dom_id;
     // Zone is determined by domain caps or trust zone; for now default to Work (0).

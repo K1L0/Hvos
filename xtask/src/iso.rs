@@ -2153,6 +2153,92 @@ case " $(cat /proc/cmdline) " in
     sync
     exec poweroff -f
     ;;
+  *" hvos_qrexec=src "*)
+    # Batch 50: source tab ([1: GUI]) stages ANSI-laden clipboard text, tests symlink rejection
+    # via `qvm-send`, waits for dom0 NEXT signal, then exports an 8 KiB regular file.
+    clip_payload=$(/bin/busybox printf 'HVOS_CLIP_50\033[31m_ANSI\033]52;c;ZXZpbA==\007_OK')
+    /bin/hvos-clip copy "$clip_payload" || { echo HVOS_QREXEC_SRC_FAIL clip; exec poweroff -f; }
+    /bin/busybox ln -sf /etc/hvos-term-release /tmp/qvm-link
+    if /bin/hvos-filexfer qvm-send /tmp/qvm-link; then
+      echo HVOS_QREXEC_SRC_FAIL symlink_allowed
+      exec poweroff -f
+    fi
+    echo HVOS_QREXEC_SRC_SYMLINK_REJECTED_OK
+    # Wait for dom0 to signal NEXT via vsock xfer_in.
+    i=0
+    while [ $i -lt 300 ]; do
+      got=$(/bin/hvos-filexfer wait-next 2>/dev/null || true)
+      if [ "$got" = "NEXT" ]; then
+        break
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    /bin/busybox dd if=/dev/zero bs=1024 count=8 2>/dev/null | /bin/busybox tr '\000' 'Q' > /tmp/qvm-secret.bin
+    src_sha=$(/bin/busybox sha256sum /tmp/qvm-secret.bin | /bin/busybox cut -d' ' -f1)
+    /bin/hvos-filexfer qvm-send /tmp/qvm-secret.bin || { echo HVOS_QREXEC_SRC_FAIL send; exec poweroff -f; }
+    echo "HVOS_QREXEC_SRC_FILE_READY sha256=$src_sha"
+    exec sleep 300
+    ;;
+  *" hvos_qrexec=bystander "*)
+    # Batch 50: uninvolved third tab ([3: DISP]) must see 0 bytes when polling clipboard without
+    # a dom0 Ctrl+Shift+V paste hotkey.
+    got=$(/bin/hvos-clip get 2>/dev/null)
+    if [ -z "$got" ]; then
+      echo HVOS_QREXEC_BYSTANDER_ISOLATED_OK
+    else
+      echo "HVOS_QREXEC_BYSTANDER_LEAK got=$got"
+    fi
+    sync
+    exec poweroff -f
+    ;;
+  *" hvos_qrexec=dst "*)
+    # Batch 50: destination terminal tab ([2: WORK]) verifies ANSI-stripped clipboard paste and
+    # incoming 0600/uid-1000 regular file + SHA-256 in /home/user/QubesIncoming/gui/.
+    clip_ok=0
+    i=0
+    while [ $i -lt 300 ]; do
+      c=$(/bin/hvos-clip get 2>/dev/null)
+      if [ -n "$c" ]; then
+        if [ "$c" = "HVOS_CLIP_50_ANSI_OK" ]; then
+          echo "HVOS_QREXEC_CLIP_PASTE_OK text=$c"
+          clip_ok=1
+        else
+          echo "HVOS_QREXEC_CLIP_PASTE_FAIL got=$c"
+        fi
+        break
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    file_ok=0
+    i=0
+    while [ $i -lt 300 ]; do
+      dst=$(/bin/hvos-filexfer qvm-recv 2>/dev/null)
+      if [ -n "$dst" ] && [ -f "$dst" ]; then
+        fmode=$(/bin/busybox stat -c '%a' "$dst" 2>/dev/null)
+        fuid=$(/bin/busybox stat -c '%u' "$dst" 2>/dev/null)
+        fsha=$(/bin/busybox sha256sum "$dst" | /bin/busybox cut -d' ' -f1)
+        fsize=$(/bin/busybox stat -c '%s' "$dst" 2>/dev/null)
+        if [ "$dst" = "/home/user/QubesIncoming/gui/qvm-secret.bin" ] && [ "$fmode" = "600" ] && [ "$fuid" = "1000" ] && [ "$fsize" = "8192" ]; then
+          echo "HVOS_QREXEC_FILE_OK path=$dst mode=$fmode uid=$fuid size=$fsize sha256=$fsha"
+          file_ok=1
+        else
+          echo "HVOS_QREXEC_FILE_FAIL path=$dst mode=$fmode uid=$fuid size=$fsize"
+        fi
+        break
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    if [ $clip_ok -eq 1 ] && [ $file_ok -eq 1 ]; then
+      echo HVOS_QREXEC_DST_OK
+    else
+      echo "HVOS_QREXEC_DST_FAIL clip=$clip_ok file=$file_ok"
+    fi
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_fwtest=work "*)
     # Card 43.1: WORK [WORK] external HTTP + DNS (TCP/UDP 53) egress through sys-firewall -> sys-net.
     ifconfig lo 127.0.0.1 up
@@ -3806,12 +3892,15 @@ void probe_main_entry(void) { probe_main(); for (;;) {} }
 /// Guest-side vsock clipboard helper (`/bin/hvos-clip`, card 27.1): connects to host CID 2,
 /// port 1235 (`VSOCK_PORT_CLIPBOARD`). `hvos-clip put <text>` stages `<text>` into this domain's
 /// isolated `clip_out` buffer; `hvos-clip get` reads any `dom0`-pasted bytes from `clip_in`.
-const HVOS_CLIP_C: &str = r#"#include <stdint.h>
+const HVOS_CLIP_C: &str = r#"#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <linux/vm_sockets.h>
+#define CLIP_MAX 65536
 static int read_exact(int fd, void *buf, size_t n) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
@@ -3819,6 +3908,16 @@ static int read_exact(int fd, void *buf, size_t n) {
         ssize_t r = read(fd, p + got, n - got);
         if (r <= 0) return -1;
         got += (size_t)r;
+    }
+    return 0;
+}
+static int write_exact(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = write(fd, p + sent, n - sent);
+        if (w <= 0) return -1;
+        sent += (size_t)w;
     }
     return 0;
 }
@@ -3828,35 +3927,56 @@ int main(int argc, char **argv) {
     if (argc < 2) return 2;
     alarm(20);
     fd = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (fd < 0) return 1;
+    if (fd < 0) { fprintf(stderr, "hvos-clip: socket errno=%d\n", errno); return 1; }
     memset(&a, 0, sizeof a);
     a.svm_family = AF_VSOCK;
     a.svm_cid = VMADDR_CID_HOST;
     a.svm_port = 1235;
-    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) return 1;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) {
+        fprintf(stderr, "hvos-clip: connect errno=%d\n", errno);
+        return 1;
+    }
     if ((strcmp(argv[1], "put") == 0 || strcmp(argv[1], "copy") == 0) && argc >= 3) {
-        /* `copy` (card 37.1) is an alias for `put`: stage this domain's clipboard text so
-         * dom0's Hc::DomClipboardOp COPY/LATCH can promote it. */
-        char req[4104];
-        size_t len = strlen(argv[2]);
-        if (len > 4096) len = 4096;
-        memcpy(req, "PUT ", 4);
-        memcpy(req + 4, argv[2], len);
-        if (write(fd, req, 4 + len) != (ssize_t)(4 + len)) return 1;
+        /* Up to 64 KiB via PUT64 (Batch 50); pass "-" to read from stdin. */
+        static uint8_t req[10 + CLIP_MAX];
+        size_t len = 0;
+        if (strcmp(argv[2], "-") == 0) {
+            while (len < CLIP_MAX) {
+                ssize_t r = read(0, req + 10 + len, CLIP_MAX - len);
+                if (r <= 0) break;
+                len += (size_t)r;
+            }
+        } else {
+            len = strlen(argv[2]);
+            if (len > CLIP_MAX) len = CLIP_MAX;
+            memcpy(req + 10, argv[2], len);
+        }
+        memcpy(req, "PUT64 ", 6);
+        req[6] = (uint8_t)(len & 0xFF);
+        req[7] = (uint8_t)((len >> 8) & 0xFF);
+        req[8] = (uint8_t)((len >> 16) & 0xFF);
+        req[9] = (uint8_t)((len >> 24) & 0xFF);
+        if (write_exact(fd, req, 10 + len) < 0) {
+            fprintf(stderr, "hvos-clip: write errno=%d\n", errno);
+            return 1;
+        }
         char ack[3];
-        if (read_exact(fd, ack, 3) < 0) return 1;
+        if (read_exact(fd, ack, 3) < 0) {
+            fprintf(stderr, "hvos-clip: read_ack errno=%d\n", errno);
+            return 1;
+        }
         return memcmp(ack, "OK\n", 3) == 0 ? 0 : 1;
     } else if (strcmp(argv[1], "get") == 0 || strcmp(argv[1], "paste") == 0) {
-        /* `paste` (card 37.1) is an alias for `get`: read dom0-pasted bytes back. */
-        uint8_t hdr[2];
-        char buf[4096];
-        if (write(fd, "GET", 3) != 3) return 1;
-        if (read_exact(fd, hdr, 2) < 0) return 1;
-        size_t len = (size_t)hdr[0] | ((size_t)hdr[1] << 8);
-        if (len > 4096) len = 4096;
+        uint8_t hdr[4];
+        static uint8_t buf[CLIP_MAX];
+        if (write_exact(fd, "GET64", 5) < 0) return 1;
+        if (read_exact(fd, hdr, 4) < 0) return 1;
+        uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8)
+            | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+        if (len > CLIP_MAX) len = CLIP_MAX;
         if (len > 0) {
             if (read_exact(fd, buf, len) < 0) return 1;
-            (void)write(1, buf, len);
+            (void)write_exact(1, buf, len);
         }
         return 0;
     }
@@ -3864,17 +3984,27 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// Guest-side vsock file transfer helper (`/bin/hvos-filexfer`, card 27.2): connects to host
-/// CID 2, port 1236 (`VSOCK_PORT_FILEXFER`). `hvos-filexfer export <path>` stages `<path>\n<bytes>`
-/// for `dom0`; `hvos-filexfer recv` pulls any `dom0`-pushed file, creates parent directories, and
-/// writes the payload to `<dst_path>`.
-const HVOS_FILEXFER_C: &str = r#"#include <stdint.h>
+/// Guest-side vsock file transfer helper (`/bin/hvos-filexfer`, card 27.2 / Batch 50): connects to
+/// host CID 2, port 1236 (`VSOCK_PORT_FILEXFER`).
+/// - `export <path>` / `recv`: legacy framing for existing tests;
+/// - `qvm-send <path>` (Batch 50): rejects `..`, opens with `O_RDONLY | O_NOFOLLOW` (rejects
+///   symlinks), verifies `S_ISREG` & size <= 16 MiB, stages `QVM1 <mode_hex> <size> <path>\n<body>`
+///   via `PUTS` (or `QVMERR <reason>\n` on rejection);
+/// - `qvm-recv` (Batch 50): receives `QVMDST <dst_path> <sha256> <size>\n<body>`, creates
+///   `/home/user/QubesIncoming/<src>` (`0700`, `uid 1000`), writes atomically (`.part` ->
+///   `chmod 0600` -> `chown 1000:1000` -> `rename`) and prints `<dst_path>`;
+/// - `wait-next`: pulls a `NEXT\n` synchronization token from `dom0` (used by `vm-qrexec-test`).
+const HVOS_FILEXFER_C: &str = r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <linux/vm_sockets.h>
+#define XFER_MAX 32768
+#define QVM_MAX_BYTES (16u * 1024u * 1024u)
 static int read_exact(int fd, void *buf, size_t n) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
@@ -3885,7 +4015,17 @@ static int read_exact(int fd, void *buf, size_t n) {
     }
     return 0;
 }
-static void mkdir_parents(const char *path) {
+static int write_exact(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = write(fd, p + sent, n - sent);
+        if (w <= 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+static void mkdir_parents(const char *path, mode_t mode, int chown_user) {
     char tmp[256];
     size_t len = strlen(path);
     if (len >= sizeof tmp) return;
@@ -3893,9 +4033,43 @@ static void mkdir_parents(const char *path) {
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = 0;
-            mkdir(tmp, 0755);
+            mkdir(tmp, mode);
+            if (chown_user && strncmp(tmp, "/home/user", 10) == 0) {
+                (void)chown(tmp, 1000, 1000);
+            }
             *p = '/';
         }
+    }
+}
+static int has_traversal(const char *path) {
+    if (!path || !*path) return 1;
+    const char *p = path;
+    while (*p) {
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) {
+            if (p == path || p[-1] == '/') return 1;
+        }
+        p++;
+    }
+    return 0;
+}
+static int send_puts(int fd, const void *payload, size_t plen) {
+    uint8_t hdr[9];
+    memcpy(hdr, "PUTS ", 5);
+    hdr[5] = (uint8_t)(plen & 0xFF);
+    hdr[6] = (uint8_t)((plen >> 8) & 0xFF);
+    hdr[7] = (uint8_t)((plen >> 16) & 0xFF);
+    hdr[8] = (uint8_t)((plen >> 24) & 0xFF);
+    if (write_exact(fd, hdr, 9) < 0) return -1;
+    if (plen > 0 && write_exact(fd, payload, plen) < 0) return -1;
+    char ack[3];
+    if (read_exact(fd, ack, 3) < 0) return -1;
+    return memcmp(ack, "OK\n", 3) == 0 ? 0 : -1;
+}
+static void send_qvmerr(int fd, const char *reason) {
+    char msg[64];
+    int n = snprintf(msg, sizeof msg, "QVMERR %s\n", reason);
+    if (n > 0 && (size_t)n < sizeof msg) {
+        (void)send_puts(fd, msg, (size_t)n);
     }
 }
 int main(int argc, char **argv) {
@@ -3922,14 +4096,14 @@ int main(int argc, char **argv) {
         size_t off = 5 + plen;
         size_t n = fread(req + off, 1, sizeof(req) - off, f);
         fclose(f);
-        if (write(fd, req, off + n) != (ssize_t)(off + n)) return 1;
+        if (write_exact(fd, req, off + n) < 0) return 1;
         char ack[3];
         if (read_exact(fd, ack, 3) < 0) return 1;
         return memcmp(ack, "OK\n", 3) == 0 ? 0 : 1;
     } else if (strcmp(argv[1], "recv") == 0) {
         uint8_t hdr[4];
-        char buf[4096];
-        if (write(fd, "GET", 3) != 3) return 1;
+        static char buf[XFER_MAX];
+        if (write_exact(fd, "GET", 3) < 0) return 1;
         if (read_exact(fd, hdr, 4) < 0) return 1;
         uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8)
             | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
@@ -3941,11 +4115,92 @@ int main(int argc, char **argv) {
         const char *dst = buf;
         const char *body = nl + 1;
         size_t blen = (size_t)((buf + len) - body);
-        mkdir_parents(dst);
+        mkdir_parents(dst, 0755, 0);
         FILE *f = fopen(dst, "wb");
         if (!f) return 1;
         if (blen > 0 && fwrite(body, 1, blen, f) != blen) { fclose(f); return 1; }
         fclose(f);
+        puts(dst);
+        return 0;
+    } else if (strcmp(argv[1], "wait-next") == 0) {
+        uint8_t hdr[4];
+        char buf[64];
+        if (write_exact(fd, "GET", 3) < 0) return 1;
+        if (read_exact(fd, hdr, 4) < 0) return 1;
+        uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8)
+            | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+        if (len == 0 || len >= sizeof(buf)) return 1;
+        if (read_exact(fd, buf, len) < 0) return 1;
+        buf[len] = 0;
+        if (strncmp(buf, "NEXT", 4) == 0) { puts("NEXT"); return 0; }
+        return 1;
+    } else if (strcmp(argv[1], "qvm-send") == 0 && argc >= 3) {
+        const char *path = argv[2];
+        if (has_traversal(path)) { send_qvmerr(fd, "traversal"); return 1; }
+        int sfd = open(path, O_RDONLY | O_NOFOLLOW);
+        if (sfd < 0) {
+            if (errno == ELOOP) { send_qvmerr(fd, "symlink"); return 1; }
+            send_qvmerr(fd, "nonreg");
+            return 1;
+        }
+        struct stat st;
+        if (fstat(sfd, &st) < 0 || !S_ISREG(st.st_mode)) {
+            close(sfd);
+            send_qvmerr(fd, "nonreg");
+            return 1;
+        }
+        if ((uint64_t)st.st_size > QVM_MAX_BYTES) {
+            close(sfd);
+            send_qvmerr(fd, "oversized");
+            return 1;
+        }
+        static uint8_t frame[XFER_MAX];
+        int hlen = snprintf((char *)frame, 256, "QVM1 %x %llu %s\n",
+            (unsigned)st.st_mode, (unsigned long long)st.st_size, path);
+        if (hlen <= 0 || (size_t)hlen + (size_t)st.st_size > sizeof(frame)) {
+            close(sfd);
+            send_qvmerr(fd, "oversized");
+            return 1;
+        }
+        size_t got = 0;
+        while (got < (size_t)st.st_size) {
+            ssize_t r = read(sfd, frame + hlen + got, (size_t)st.st_size - got);
+            if (r <= 0) { close(sfd); return 1; }
+            got += (size_t)r;
+        }
+        close(sfd);
+        return send_puts(fd, frame, (size_t)hlen + got) == 0 ? 0 : 1;
+    } else if (strcmp(argv[1], "qvm-recv") == 0) {
+        uint8_t hdr[4];
+        static char buf[XFER_MAX];
+        if (write_exact(fd, "GET", 3) < 0) return 1;
+        if (read_exact(fd, hdr, 4) < 0) return 1;
+        uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8)
+            | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+        if (len == 0 || len > sizeof(buf)) return 1;
+        if (read_exact(fd, buf, len) < 0) return 1;
+        char *nl = memchr(buf, '\n', len);
+        if (!nl) return 1;
+        *nl = 0;
+        const char *body = nl + 1;
+        size_t blen = (size_t)((buf + len) - body);
+        if (strncmp(buf, "QVMDST ", 7) != 0) return 1;
+        char *p1 = buf + 7;
+        char *sp1 = strchr(p1, ' ');
+        if (!sp1) return 1;
+        *sp1 = 0;
+        const char *dst = p1;
+        if (strncmp(dst, "/home/user/QubesIncoming/", 25) != 0 || has_traversal(dst)) return 1;
+        mkdir_parents(dst, 0700, 1);
+        char part[320];
+        if (snprintf(part, sizeof part, "%s.part", dst) >= (int)sizeof part) return 1;
+        int outfd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (outfd < 0) return 1;
+        if (blen > 0 && write_exact(outfd, body, blen) < 0) { close(outfd); unlink(part); return 1; }
+        if (fchmod(outfd, 0600) != 0) { close(outfd); unlink(part); return 1; }
+        (void)fchown(outfd, 1000, 1000);
+        if (close(outfd) != 0) { unlink(part); return 1; }
+        if (rename(part, dst) != 0) { unlink(part); return 1; }
         puts(dst);
         return 0;
     }

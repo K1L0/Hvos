@@ -469,11 +469,14 @@ const VSOCK_PORT_FILEXFER: u32 = 1236;
 pub const VSOCK_GUEST_CID: u64 = 3;
 /// Receive buffer space advertised to the guest (`buf_alloc`).
 const VSOCK_BUF_ALLOC: u32 = 64 * 1024;
-/// Packet header size and the largest payload the echo service handles per packet.
+/// Packet header size and largest TX/RX payload per virtio-vsock packet.
 const VSOCK_HDR: usize = 44;
-const VSOCK_MAX_PAYLOAD: usize = 4096;
+/// Linux `virtio_vsock` posts 4096-byte RX buffers, so host->guest packets stay <= 4044 B total.
+const VSOCK_MAX_RX_PAYLOAD: usize = 4000;
+/// Guest->host TX packets can carry up to a full 64 KiB `PUT64` / `PUTS` frame.
+const VSOCK_MAX_TX_PAYLOAD: usize = hv_abi::CLIPBOARD_STAGING_MAX + 64;
 /// Backlog of host->guest packets waiting for an RX buffer (further packets are dropped).
-const VSOCK_MAX_PENDING: usize = 32;
+const VSOCK_MAX_PENDING: usize = 48;
 const VSOCK_TYPE_STREAM: u16 = 1;
 const VSOCK_OP_REQUEST: u16 = 1;
 const VSOCK_OP_RESPONSE: u16 = 2;
@@ -506,12 +509,16 @@ pub struct VirtioVsock {
     pending: VecDeque<Vec<u8>>,
     /// Payload bytes received from the guest (the host's `fwd_cnt`).
     fwd_cnt: u32,
-    /// Per-domain local clipboard staged by this guest (`PUT <bytes>` on vsock port 1235).
+    /// Per-domain local clipboard staged by this guest (`PUT`/`PUT64` on vsock port 1235).
     pub clip_out: Vec<u8>,
+    /// Expected total bytes when reassembling a multi-packet `PUT64` clipboard write.
+    clip_rx_expect: usize,
     /// Per-domain paste buffer written exclusively by `dom0` (`Hc::DomClipboard` `CLIP_PUSH`).
     pub clip_in: Vec<u8>,
-    /// Per-domain exported file staging buffer (`PUT <path>\n<bytes>` on vsock port 1236).
+    /// Per-domain exported file staging buffer (`PUT`/`PUTS` on vsock port 1236).
     pub xfer_out: Vec<u8>,
+    /// Expected total bytes when reassembling a multi-packet `PUTS` file-transfer chunk.
+    xfer_rx_expect: usize,
     /// Per-domain incoming file buffer written exclusively by `dom0` (`Hc::DomFileXfer` `XFER_PUSH`).
     pub xfer_in: Vec<u8>,
 }
@@ -523,8 +530,10 @@ impl VirtioVsock {
             pending: VecDeque::new(),
             fwd_cnt: 0,
             clip_out: Vec::new(),
+            clip_rx_expect: 0,
             clip_in: Vec::new(),
             xfer_out: Vec::new(),
+            xfer_rx_expect: 0,
             xfer_in: Vec::new(),
         }
     }
@@ -600,7 +609,7 @@ impl VirtioVsock {
             // Header and payload may sit in separate device-readable descriptors.
             let mut pkt: Vec<u8> = Vec::new();
             for &(addr, len, writable) in &chain.segs {
-                let want = (len as usize).min(VSOCK_HDR + VSOCK_MAX_PAYLOAD - pkt.len());
+                let want = (len as usize).min(VSOCK_HDR + VSOCK_MAX_TX_PAYLOAD - pkt.len());
                 if writable || want == 0 {
                     continue;
                 }
@@ -633,6 +642,8 @@ impl VirtioVsock {
         match op {
             VSOCK_OP_REQUEST => {
                 self.fwd_cnt = 0;
+                self.clip_rx_expect = 0;
+                self.xfer_rx_expect = 0;
                 self.queue_reply(hdr, VSOCK_OP_RESPONSE, &[]);
             }
             VSOCK_OP_RW => {
@@ -641,36 +652,107 @@ impl VirtioVsock {
                 let data = &pkt[VSOCK_HDR..VSOCK_HDR + n];
                 let dst_port = le32(hdr, 20);
                 if dst_port == VSOCK_PORT_CLIPBOARD {
-                    if data.starts_with(b"PUT ") {
+                    if self.clip_rx_expect > 0 {
+                        let rem = self.clip_rx_expect.saturating_sub(self.clip_out.len());
+                        let take = data.len().min(rem);
+                        self.clip_out.extend_from_slice(&data[..take]);
+                        if self.clip_out.len() >= self.clip_rx_expect {
+                            self.clip_rx_expect = 0;
+                            self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
+                        }
+                    } else if data.len() >= 10 && data.starts_with(b"PUT64 ") {
+                        let want =
+                            u32::from_le_bytes([data[6], data[7], data[8], data[9]]) as usize;
+                        if want > hv_abi::CLIPBOARD_STAGING_MAX {
+                            self.queue_reply(hdr, VSOCK_OP_RW, b"ERR\n");
+                        } else {
+                            self.clip_out.fill(0);
+                            self.clip_out.clear();
+                            let body = &data[10..];
+                            let take = body.len().min(want);
+                            self.clip_out.extend_from_slice(&body[..take]);
+                            if self.clip_out.len() >= want {
+                                self.clip_rx_expect = 0;
+                                self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
+                            } else {
+                                self.clip_rx_expect = want;
+                            }
+                        }
+                    } else if data.starts_with(b"PUT ") {
                         let body = &data[4..];
-                        let take = body.len().min(hv_abi::CLIPBOARD_MAX);
+                        let take = body.len().min(hv_abi::CLIPBOARD_STAGING_MAX);
+                        self.clip_out.fill(0);
                         self.clip_out.clear();
                         self.clip_out.extend_from_slice(&body[..take]);
                         self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
+                    } else if data.starts_with(b"GET64") {
+                        let len = self.clip_in.len().min(hv_abi::CLIPBOARD_STAGING_MAX);
+                        let mut resp = Vec::with_capacity(4 + len);
+                        resp.extend_from_slice(&(len as u32).to_le_bytes());
+                        resp.extend_from_slice(&self.clip_in[..len]);
+                        self.clip_in.fill(0);
+                        self.clip_in.clear();
+                        for chunk in resp.chunks(VSOCK_MAX_RX_PAYLOAD) {
+                            self.queue_reply(hdr, VSOCK_OP_RW, chunk);
+                        }
+                        resp.fill(0);
                     } else if data.starts_with(b"GET") {
                         let len = self.clip_in.len().min(hv_abi::CLIPBOARD_MAX) as u16;
                         let mut resp = Vec::with_capacity(2 + usize::from(len));
                         resp.extend_from_slice(&len.to_le_bytes());
                         resp.extend_from_slice(&self.clip_in[..usize::from(len)]);
+                        self.clip_in.fill(0);
                         self.clip_in.clear();
                         self.queue_reply(hdr, VSOCK_OP_RW, &resp);
+                        resp.fill(0);
                     } else {
                         self.queue_reply(hdr, VSOCK_OP_RW, b"ERR\n");
                     }
                 } else if dst_port == VSOCK_PORT_FILEXFER {
-                    if data.starts_with(b"PUT ") {
+                    if self.xfer_rx_expect > 0 {
+                        let rem = self.xfer_rx_expect.saturating_sub(self.xfer_out.len());
+                        let take = data.len().min(rem);
+                        self.xfer_out.extend_from_slice(&data[..take]);
+                        if self.xfer_out.len() >= self.xfer_rx_expect {
+                            self.xfer_rx_expect = 0;
+                            self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
+                        }
+                    } else if data.len() >= 9 && data.starts_with(b"PUTS ") {
+                        let want =
+                            u32::from_le_bytes([data[5], data[6], data[7], data[8]]) as usize;
+                        if want > hv_abi::FILE_XFER_MAX {
+                            self.queue_reply(hdr, VSOCK_OP_RW, b"ERR\n");
+                        } else {
+                            self.xfer_out.fill(0);
+                            self.xfer_out.clear();
+                            let body = &data[9..];
+                            let take = body.len().min(want);
+                            self.xfer_out.extend_from_slice(&body[..take]);
+                            if self.xfer_out.len() >= want {
+                                self.xfer_rx_expect = 0;
+                                self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
+                            } else {
+                                self.xfer_rx_expect = want;
+                            }
+                        }
+                    } else if data.starts_with(b"PUT ") {
                         let body = &data[4..];
                         let take = body.len().min(hv_abi::FILE_XFER_MAX);
+                        self.xfer_out.fill(0);
                         self.xfer_out.clear();
                         self.xfer_out.extend_from_slice(&body[..take]);
                         self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
                     } else if data.starts_with(b"GET") {
-                        let len = self.xfer_in.len().min(VSOCK_MAX_PAYLOAD - 4);
+                        let len = self.xfer_in.len().min(hv_abi::FILE_XFER_MAX);
                         let mut resp = Vec::with_capacity(4 + len);
                         resp.extend_from_slice(&(len as u32).to_le_bytes());
                         resp.extend_from_slice(&self.xfer_in[..len]);
+                        self.xfer_in.fill(0);
                         self.xfer_in.clear();
-                        self.queue_reply(hdr, VSOCK_OP_RW, &resp);
+                        for chunk in resp.chunks(VSOCK_MAX_RX_PAYLOAD) {
+                            self.queue_reply(hdr, VSOCK_OP_RW, chunk);
+                        }
+                        resp.fill(0);
                     } else {
                         self.queue_reply(hdr, VSOCK_OP_RW, b"ERR\n");
                     }

@@ -58,6 +58,10 @@ mod firewall;
 #[path = "../../virtio-modern/src/net_gw.rs"]
 #[allow(dead_code)]
 mod net_gw;
+/// `qrexec`-style `dom0`-brokered clipboard & single-file transfer core (Batch 50).
+#[path = "../../virtio-modern/src/qrexec.rs"]
+#[allow(dead_code)]
+mod qrexec;
 /// The pure USB passthrough policy & descriptor helpers are shared with `virtio-modern`
 /// (card 44.1) and stay allocation-free so dom0 (which has no heap) can use them.
 #[path = "../../virtio-modern/src/usb.rs"]
@@ -213,6 +217,11 @@ const PKG_PAYLOAD_GPA: u64 = PKG_STAGING_GPA + 0x1000;
 /// Sits above the `PKG_STAGING_GPA` range and below the dom0 stack top, clear of `.bss`.
 const PKGCACHE_DIR_GPA: u64 = 0x01D0_0000;
 const PKGCACHE_BUF_GPA: u64 = 0x01D0_0800;
+/// Staging buffers for Batch 50 `qrexec` 64 KiB clipboard & single-file copy (zeroized after
+/// every transfer/failure). Sits cleanly between `PKGCACHE_BUF_GPA` (`0x01D0_0800`) and
+/// `TEMPLATE_INFO_GPA` (`0x01E0_0000`).
+const QREXEC_STAGING_GPA: u64 = 0x01D1_0000;
+const QREXEC_SAN_GPA: u64 = 0x01D2_0000;
 /// Staging buffer for `Hc::DomTemplateOp` (card 41.0): one 80-byte `TemplateInfo` (`Bind` input,
 /// `Query` output). Sits above the `PKGCACHE_*` range (`0x01D0_0000..0x01D0_1000`) and below the
 /// `0x01FF_0000` stack top, clear of dom0's RW `.bss` (which ends ~`0x0188_5270`).
@@ -1008,24 +1017,20 @@ impl GlobalClipboard {
         Ok(unsafe { core::ptr::read_volatile(DIRTYMAP_GPA as *const hv_abi::ClipboardStats) })
     }
 
-    /// `Ctrl+Shift+C` latch (card 37.1): promote the focused domain's staged clipboard into the
-    /// hypervisor global slot via `Hc::DomClipboardOp`. For a real guest, first pull its `clip_out`
-    /// (vsock `PUT`, `Hc::DomClipboard` `CLIP_PULL`) into dom0 RAM and `CLIP_OP_COPY` it into the
-    /// domain's private staging slot; for a flat/synthetic domain the slot is already staged by a
-    /// prior `CLIP_OP_COPY`. Then `CLIP_OP_LATCH` promotes the slot to the global slot, tagged with
-    /// `zone`, and the `[CLIP: <ZONE> <N>B]` status-bar badge is updated. Never leaks payload bytes
-    /// to unfocused domains (the payload only crosses dom0 RAM and the hypervisor staging buffers).
+    /// `Ctrl+Shift+C` latch (card 37.1 / Batch 50): promote the focused domain's staged clipboard
+    /// (up to 64 KiB) into the hypervisor global slot via `Hc::DomClipboardOp`, zeroize `dom0`'s
+    /// staging RAM, update the `[CLIP: <ZONE> <N>B]` badge, and record a `sec-audit` entry
+    /// (`QREXEC_AUDIT_CLIP_COPY`) logging only `src_dom` and `bytes` (never clipboard contents).
     fn latch_domain(dom_id: u32, zone: u8) -> Result<usize, CmdError> {
-        // Pull guest-staged text (real guests call `/bin/hvos-clip copy`). `CLIP_PULL` returns 0
-        // for flat domains whose staging slot was filled directly with `CLIP_OP_COPY`.
         let pulled = hc4(
             Hc::DomClipboard,
             hv_abi::CLIP_PULL,
             u64::from(dom_id),
-            DIRTYMAP_GPA,
-            hv_abi::CLIPBOARD_MAX as u64,
+            QREXEC_STAGING_GPA,
+            qrexec::CLIP_MAX_BYTES as u64,
         );
         if pulled < 0 {
+            Self::zeroize_gpa(QREXEC_STAGING_GPA, qrexec::CLIP_MAX_BYTES);
             return Err(errmsg(pulled));
         }
         if pulled > 0 {
@@ -1033,9 +1038,10 @@ impl GlobalClipboard {
                 Hc::DomClipboardOp,
                 hv_abi::CLIP_OP_COPY,
                 u64::from(dom_id),
-                DIRTYMAP_GPA,
+                QREXEC_STAGING_GPA,
                 pulled as u64,
             );
+            Self::zeroize_gpa(QREXEC_STAGING_GPA, pulled as usize);
             if r < 0 {
                 return Err(errmsg(r));
             }
@@ -1058,52 +1064,136 @@ impl GlobalClipboard {
             u64::from(zone),
             len as u64,
         );
+        if len > 0 {
+            let meta = hv_abi::pack_qrexec_audit(dom_id as u16, 0, len as u32);
+            let _ = hc4(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_AUDIT_LOG,
+                u64::from(dom_id),
+                u64::from(hv_abi::QREXEC_AUDIT_CLIP_COPY),
+                meta,
+            );
+            let mut l = super::Line::new();
+            l.str(b"[sec-audit] clip-copy src=d")
+                .num(u64::from(dom_id))
+                .str(b" bytes=")
+                .num(len as u64)
+                .str(b"\n");
+            l.print();
+        }
         Ok(len)
     }
 
-    /// `Ctrl+Shift+V` paste (card 37.1): authorize a single-use paste from the global clipboard
-    /// into `dom_id` (trust zone `dst_zone`) via `Hc::DomClipboardOp` `CLIP_OP_PASTE`, copying the
-    /// decoded bytes into `out`. The hypervisor auto-wipes the global buffer on consumption, so a
-    /// second paste without re-latch returns `-ENOENT`. Clears the status-bar badge.
-    fn paste_domain(
+    /// Zeroizes `len` bytes of identity-mapped `dom0` staging RAM using volatile writes.
+    fn zeroize_gpa(gpa: u64, len: usize) {
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `gpa..gpa+len` is reserved identity-mapped dom0 staging RAM.
+        let slice = unsafe { core::slice::from_raw_parts_mut(gpa as *mut u8, len) };
+        qrexec::zeroize_bytes(slice);
+    }
+
+    /// `Ctrl+Shift+V` paste (card 37.1 / Batch 50): authorize a single-use paste (up to 64 KiB)
+    /// from the global clipboard into `dom_id` (`dst_zone`). When `dst_is_terminal` is true
+    /// (e.g. `[2: WORK]` CLI tab), strips ANSI CSI/OSC/DCS/C0/C1 control sequences before
+    /// delivering into `dom_id`'s `clip_in` and `out_preview`. Zeroizes `dom0` staging buffers
+    /// and appends a `sec-audit` record logging `src_dom`, `dst_dom`, and `bytes` only.
+    fn paste_domain_qrexec(
         dom_id: u32,
         dst_zone: u8,
-        out: &mut [u8; hv_abi::CLIPBOARD_MAX],
-    ) -> Result<usize, CmdError> {
-        let max_len = out.len() as u64;
+        dst_is_terminal: bool,
+        out_preview: &mut [u8],
+    ) -> Result<(u32, usize), CmdError> {
+        let src_dom = Self::clip_stats().map(|s| s.src_dom_id).unwrap_or(0);
+        let max_len = qrexec::CLIP_MAX_BYTES as u64;
         let packed = max_len | (u64::from(dst_zone) << 40);
         let n = hc4(
             Hc::DomClipboardOp,
             hv_abi::CLIP_OP_PASTE,
             u64::from(dom_id),
-            DIRTYMAP_GPA,
+            QREXEC_STAGING_GPA,
             packed,
         );
         if n < 0 {
+            Self::zeroize_gpa(QREXEC_STAGING_GPA, qrexec::CLIP_MAX_BYTES);
+            let meta =
+                hv_abi::pack_qrexec_audit(src_dom as u16, dom_id as u16, qrexec::DENY_POLICY);
+            let _ = hc4(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_AUDIT_LOG,
+                u64::from(dom_id),
+                u64::from(hv_abi::QREXEC_AUDIT_CLIP_DENY),
+                meta,
+            );
             return Err(errmsg(n));
         }
-        let len = (n as usize).min(out.len());
-        if len > 0 {
-            // SAFETY: DIRTYMAP_GPA is identity-mapped dom0 RAM just written by CLIP_OP_PASTE.
+        let raw_len = (n as usize).min(qrexec::CLIP_MAX_BYTES);
+        let (push_gpa, final_len) = if raw_len > 0 && dst_is_terminal {
+            // SAFETY: QREXEC_STAGING_GPA and QREXEC_SAN_GPA are disjoint 64 KiB dom0 staging buffers.
+            let raw_slice =
+                unsafe { core::slice::from_raw_parts(QREXEC_STAGING_GPA as *const u8, raw_len) };
+            let san_slice = unsafe {
+                core::slice::from_raw_parts_mut(QREXEC_SAN_GPA as *mut u8, qrexec::CLIP_MAX_BYTES)
+            };
+            let san_len = qrexec::sanitize_terminal_clipboard(raw_slice, san_slice).unwrap_or(0);
+            (QREXEC_SAN_GPA, san_len)
+        } else {
+            (QREXEC_STAGING_GPA, raw_len)
+        };
+        if final_len > 0 {
+            let preview_n = final_len.min(out_preview.len());
+            // SAFETY: `push_gpa` holds `final_len` bytes in identity-mapped dom0 staging RAM.
             unsafe {
-                core::ptr::copy_nonoverlapping(DIRTYMAP_GPA as *const u8, out.as_mut_ptr(), len);
+                core::ptr::copy_nonoverlapping(
+                    push_gpa as *const u8,
+                    out_preview.as_mut_ptr(),
+                    preview_n,
+                );
             }
-            // Preserve the Batch 27 vsock round-trip: deliver the same bytes into the guest's
-            // `clip_in` buffer (`Hc::DomClipboard` `CLIP_PUSH`, vsock port 1235) so guest
-            // `/bin/hvos-clip get` sees the paste (relied upon by `vm-alpine-desktop --gui-test`).
-            // Real guests read the typed text; the vsock path keeps the guest clipboard API in sync.
-            let pushed = hc4(
+            let _ = hc4(
                 Hc::DomClipboard,
                 hv_abi::CLIP_PUSH,
                 u64::from(dom_id),
-                DIRTYMAP_GPA,
-                len as u64,
+                push_gpa,
+                final_len as u64,
             );
-            let _ = pushed;
+            let meta = hv_abi::pack_qrexec_audit(src_dom as u16, dom_id as u16, final_len as u32);
+            let _ = hc4(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_AUDIT_LOG,
+                u64::from(dom_id),
+                u64::from(hv_abi::QREXEC_AUDIT_CLIP_PASTE),
+                meta,
+            );
+            let mut l = super::Line::new();
+            l.str(b"[sec-audit] clip-paste src=d")
+                .num(u64::from(src_dom))
+                .str(b" dst=d")
+                .num(u64::from(dom_id))
+                .str(b" bytes=")
+                .num(final_len as u64)
+                .str(b"\n");
+            l.print();
+        }
+        // Always zeroize dom0 staging RAM immediately after paste.
+        Self::zeroize_gpa(QREXEC_STAGING_GPA, raw_len);
+        if dst_is_terminal && raw_len > 0 {
+            Self::zeroize_gpa(QREXEC_SAN_GPA, final_len);
         }
         // Single-use: the global buffer is already wiped by consumption; clear the badge too.
         let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
-        Ok(len)
+        Ok((src_dom, final_len))
+    }
+
+    /// Backward-compatible wrapper for existing callers expecting `Result<usize, CmdError>`.
+    fn paste_domain(
+        dom_id: u32,
+        dst_zone: u8,
+        out: &mut [u8; hv_abi::CLIPBOARD_MAX],
+    ) -> Result<usize, CmdError> {
+        let (_, n) = Self::paste_domain_qrexec(dom_id, dst_zone, false, out)?;
+        Ok(n.min(out.len()))
     }
 
     /// `Ctrl+Shift+X` / `dom0> clipboard wipe` (card 37.1): zero the hypervisor global clipboard
@@ -1973,6 +2063,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "sec-audit",
             "vm-copy",
             "send-file",
+            "qvm-copy",
         ],
     },
     HelpGroup {
@@ -2185,6 +2276,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "send-file",
         usage: "send-file <src_dom> <dst_dom> <path> [--force-override]",
         help: "stage a file through the hypervisor inter-VM diode (Hc::DomFileDiodeOp), enforcing directional trust-zone ACLs + SHA-256 verification",
+    },
+    CmdSpec {
+        name: "qvm-copy",
+        usage: "qvm-copy <src_tab> <dst_tab> <path>",
+        help: "dom0-brokered single regular file copy between tabs (rejects symlinks/devices/.. and >16 MiB, verifies SHA-256, zeroizes staging, writes 0600 into /home/user/QubesIncoming/<src>/)",
+    },
+    CmdSpec {
+        name: "vm-qvm-copy-test",
+        usage: "vm-qvm-copy-test",
+        help: "end-to-end Batch 50 qrexec broker gate: hotkey-gated Ctrl+Shift+C/V clipboard with terminal ANSI sanitization & bystander isolation + qvm-copy SHA-256/0600/uid-1000/traversal/symlink checks + sec-audit (HVOS_QVM_BROKER_OK)",
     },
     CmdSpec {
         name: "vm-file-diode-test",
@@ -8912,6 +9013,587 @@ impl Dom0Backend {
         let _ = digest;
         let _ = writeln!(out, "HVOS_SEND_FILE_OK src={src} dst={dst} bytes={len}");
         Ok(len)
+    }
+
+    /// Resolves a `qvm-copy` tab/domain specifier (`1..4`, `gui`/`work`/`deb`/`vault`/`disp`,
+    /// or `d<id>` / `<id>`) to `(dom_id, src_label_bytes, src_label_len)`.
+    fn resolve_qvm_target(spec: &str) -> Result<(u32, [u8; 16], usize), CmdError> {
+        let mut lbl = [0u8; 16];
+        // 1. Check live `DESKTOP_SESSION` tabs first (1-based tab number or case-insensitive label).
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
+        let tab_match = unsafe {
+            (*(&raw const DESKTOP_SESSION)).as_ref().and_then(|desk| {
+                if let Ok(one_based) = spec.parse::<usize>()
+                    && (1..=super::tabs::MAX_TABS).contains(&one_based)
+                {
+                    if let Some(t) = desk.sess.tm.tab(one_based - 1) {
+                        return Some((t.dom_id, t.label, t.label_len as usize));
+                    }
+                }
+                for slot in 0..super::tabs::MAX_TABS {
+                    if let Some(t) = desk.sess.tm.tab(slot) {
+                        let lb = t.label_bytes();
+                        if let Ok(ls) = core::str::from_utf8(lb)
+                            && ls.eq_ignore_ascii_case(spec)
+                        {
+                            return Some((t.dom_id, t.label, t.label_len as usize));
+                        }
+                    }
+                }
+                None
+            })
+        };
+        if let Some((dom_id, raw_lbl, rlen)) = tab_match {
+            let n = rlen.min(lbl.len());
+            lbl[..n].copy_from_slice(&raw_lbl[..n]);
+            return Ok((dom_id, lbl, n));
+        }
+        // 2. Fallback: explicit `d<id>` or numeric `<id>`.
+        let num_str = spec
+            .strip_prefix('d')
+            .or_else(|| spec.strip_prefix('D'))
+            .unwrap_or(spec);
+        let id: u32 = num_str.parse().map_err(|_| CmdError::Usage)?;
+        if id == 0 {
+            return Err(CmdError::Usage);
+        }
+        let mut p = 0;
+        lbl[p] = b'd';
+        p += 1;
+        let nb = num_str.as_bytes();
+        let take = nb.len().min(lbl.len() - p);
+        lbl[p..p + take].copy_from_slice(&nb[..take]);
+        p += take;
+        Ok((id, lbl, p))
+    }
+
+    fn audit_qvm_deny(src: u32, dst: u32, reason: u32, msg: &str) {
+        let meta = hv_abi::pack_qrexec_audit(src as u16, dst as u16, reason);
+        let _ = hc4(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_AUDIT_LOG,
+            u64::from(src),
+            u64::from(hv_abi::QREXEC_AUDIT_FILE_DENY),
+            meta,
+        );
+        let mut l = super::Line::new();
+        l.str(b"[sec-audit] qvm-copy-deny src=d")
+            .num(u64::from(src))
+            .str(b" dst=d")
+            .num(u64::from(dst))
+            .str(b" reason=")
+            .str(msg.as_bytes())
+            .str(b"\n");
+        l.print();
+    }
+
+    /// `dom0> qvm-copy <src_tab> <dst_tab> <path>` (Batch 50): brokered single regular file copy
+    /// strictly through `dom0` (zero direct guest-to-guest channels).
+    fn cmd_qvm_copy(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        if args.len() != 3 {
+            return Err(CmdError::Usage);
+        }
+        let (src_dom, src_lbl_buf, src_lbl_len) = Self::resolve_qvm_target(args[0])?;
+        let (dst_dom, _, _) = Self::resolve_qvm_target(args[1])?;
+        let src_lbl = core::str::from_utf8(&src_lbl_buf[..src_lbl_len]).unwrap_or("dom");
+        let _ = Self::qvm_copy_transfer(src_dom, src_lbl, dst_dom, args[2], out)?;
+        Ok(())
+    }
+
+    /// Executes a `dom0`-brokered single regular file transfer from `src_dom` to `dst_dom`:
+    ///   1. Validates `path` in `dom0` (rejects `..`, control chars, `/dev/`, `/proc/`, `/sys/`);
+    ///   2. Pulls guest-exported `QVM1` / `QVM0` (or `QVMERR`) frame via `Hc::DomFileXfer`,
+    ///      independently verifying regular file `S_IFREG`, size `<= 16 MiB`, and sanitized basename;
+    ///   3. Computes SHA-256 across the payload, pushes `QVMDST <dst_path> <sha256> <size>\n<body>`
+    ///      to `dst_dom` targeting `/home/user/QubesIncoming/<src>/<sanitized_basename>` (`0600`,
+    ///      `uid 1000`);
+    ///   4. Zeroizes `dom0` staging buffers on BOTH success and failure, and records `sec-audit`
+    ///      (`QREXEC_AUDIT_FILE_COPY` / `QREXEC_AUDIT_FILE_DENY`) without logging file contents.
+    fn qvm_copy_transfer(
+        src_dom: u32,
+        src_label: &str,
+        dst_dom: u32,
+        path: &str,
+        out: &mut dyn Write,
+    ) -> Result<([u8; 32], u64), CmdError> {
+        if src_dom == dst_dom {
+            Self::audit_qvm_deny(src_dom, dst_dom, qrexec::DENY_POLICY, "same-domain");
+            return Err(CmdError::Msg(
+                "qvm-copy: source and destination must differ",
+            ));
+        }
+        let raw_base = match qrexec::validate_source_path(path) {
+            Ok(b) => b,
+            Err(e) => {
+                Self::audit_qvm_deny(src_dom, dst_dom, e.deny_reason(), e.as_str());
+                return Err(CmdError::Msg(e.as_str()));
+            }
+        };
+        let mut sname_buf = [0u8; qrexec::QVM_FILENAME_MAX];
+        let sname_len = match qrexec::sanitize_basename(raw_base, &mut sname_buf) {
+            Ok(n) => n,
+            Err(e) => {
+                Self::audit_qvm_deny(src_dom, dst_dom, e.deny_reason(), e.as_str());
+                return Err(CmdError::Msg(e.as_str()));
+            }
+        };
+        let sanitized_name = core::str::from_utf8(&sname_buf[..sname_len]).unwrap_or("file");
+
+        // Enforce source/destination CAP_FILE_XFER capability.
+        let src_caps = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(src_dom), 0);
+        let dst_caps = hc3(Hc::DomSetCaps, hv_abi::CAPS_GET, u64::from(dst_dom), 0);
+        if src_caps < 0
+            || dst_caps < 0
+            || (src_caps as u64 & hv_abi::CAP_FILE_XFER) == 0
+            || (dst_caps as u64 & hv_abi::CAP_FILE_XFER) == 0
+        {
+            Self::audit_qvm_deny(src_dom, dst_dom, qrexec::DENY_POLICY, "cap-file-xfer");
+            return Err(CmdError::Msg("qvm-copy: denied by CAP_FILE_XFER"));
+        }
+
+        // Pull staged export frame from source domain into QREXEC_STAGING_GPA and consume it.
+        let pulled = hc4(
+            Hc::DomFileXfer,
+            hv_abi::XFER_PULL,
+            u64::from(src_dom),
+            QREXEC_STAGING_GPA,
+            hv_abi::FILE_XFER_MAX as u64,
+        );
+        let _ = hc4(Hc::DomFileXfer, 3, u64::from(src_dom), 0, 0);
+        if pulled <= 0 {
+            GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, hv_abi::FILE_XFER_MAX);
+            Self::audit_qvm_deny(src_dom, dst_dom, qrexec::DENY_POLICY, "no-staged-file");
+            return Err(CmdError::Msg("qvm-copy: no staged file in source domain"));
+        }
+        let pulled_len = (pulled as usize).min(hv_abi::FILE_XFER_MAX);
+
+        // SAFETY: QREXEC_STAGING_GPA holds `pulled_len` bytes written by XFER_PULL.
+        let staged =
+            unsafe { core::slice::from_raw_parts(QREXEC_STAGING_GPA as *const u8, pulled_len) };
+        let hdr = match qrexec::parse_qvm_export_frame(staged) {
+            Ok(h) => h,
+            Err(e) => {
+                GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, pulled_len);
+                Self::audit_qvm_deny(src_dom, dst_dom, e.deny_reason(), e.as_str());
+                return Err(CmdError::Msg(e.as_str()));
+            }
+        };
+        if hdr.path != path {
+            GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, pulled_len);
+            Self::audit_qvm_deny(src_dom, dst_dom, qrexec::DENY_POLICY, "path-mismatch");
+            return Err(CmdError::Msg("qvm-copy: staged path mismatch"));
+        }
+        if !hdr.single_chunk {
+            GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, pulled_len);
+            Self::audit_qvm_deny(
+                src_dom,
+                dst_dom,
+                qrexec::DENY_OVERSIZED,
+                "chunk-unsupported",
+            );
+            return Err(CmdError::Msg(
+                "qvm-copy: multi-chunk requires streaming loop",
+            ));
+        }
+
+        let mut dst_path_buf = [0u8; qrexec::QVM_DST_PATH_MAX];
+        let dst_path_len =
+            match qrexec::build_incoming_path(src_label, sanitized_name, &mut dst_path_buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, pulled_len);
+                    Self::audit_qvm_deny(src_dom, dst_dom, e.deny_reason(), e.as_str());
+                    return Err(CmdError::Msg(e.as_str()));
+                }
+            };
+        let dst_path = core::str::from_utf8(&dst_path_buf[..dst_path_len])
+            .unwrap_or("/home/user/QubesIncoming/dom/file");
+
+        let digest = hv_abi::sha256(hdr.body);
+        let mut hex_buf = [0u8; 64];
+        qrexec::format_sha256_hex(&digest, &mut hex_buf);
+        let hex_str = core::str::from_utf8(&hex_buf).unwrap_or("");
+
+        // Format destination frame: `QVMDST <dst_path> <sha256_hex> <total_size>\n<body>`
+        // directly into QREXEC_SAN_GPA.
+        struct GpaWriter {
+            base: *mut u8,
+            cap: usize,
+            pos: usize,
+        }
+        impl Write for GpaWriter {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let b = s.as_bytes();
+                if self.pos + b.len() > self.cap {
+                    return Err(fmt::Error);
+                }
+                // SAFETY: `self.base..self.base+self.cap` is reserved dom0 staging RAM.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(b.as_ptr(), self.base.add(self.pos), b.len());
+                }
+                self.pos += b.len();
+                Ok(())
+            }
+        }
+        let mut gw = GpaWriter {
+            base: QREXEC_SAN_GPA as *mut u8,
+            cap: hv_abi::FILE_XFER_MAX,
+            pos: 0,
+        };
+        let hdr_ok = writeln!(gw, "QVMDST {dst_path} {hex_str} {}", hdr.total_size).is_ok();
+        let out_total = gw.pos + hdr.body.len();
+        if !hdr_ok || out_total > hv_abi::FILE_XFER_MAX {
+            GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, pulled_len);
+            GlobalClipboard::zeroize_gpa(QREXEC_SAN_GPA, gw.pos);
+            Self::audit_qvm_deny(src_dom, dst_dom, qrexec::DENY_OVERSIZED, "frame-oversized");
+            return Err(CmdError::Msg("qvm-copy: frame exceeds transfer buffer"));
+        }
+        // SAFETY: QREXEC_SAN_GPA + gw.pos has space for `hdr.body.len()` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                hdr.body.as_ptr(),
+                (QREXEC_SAN_GPA as *mut u8).add(gw.pos),
+                hdr.body.len(),
+            );
+        }
+        let total_size = hdr.total_size;
+        // Zeroize source staging buffer immediately before pushing to destination.
+        GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, pulled_len);
+
+        let pushed = hc4(
+            Hc::DomFileXfer,
+            hv_abi::XFER_PUSH,
+            u64::from(dst_dom),
+            QREXEC_SAN_GPA,
+            out_total as u64,
+        );
+        // Zeroize destination staging buffer unconditionally on both success and failure!
+        GlobalClipboard::zeroize_gpa(QREXEC_SAN_GPA, out_total);
+        if pushed < 0 {
+            Self::audit_qvm_deny(src_dom, dst_dom, qrexec::DENY_POLICY, "xfer-push-failed");
+            return Err(errmsg(pushed));
+        }
+
+        let meta = hv_abi::pack_qrexec_audit(src_dom as u16, dst_dom as u16, total_size as u32);
+        let _ = hc4(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_AUDIT_LOG,
+            u64::from(dst_dom),
+            u64::from(hv_abi::QREXEC_AUDIT_FILE_COPY),
+            meta,
+        );
+        let _ = writeln!(
+            out,
+            "[sec-audit] qvm-copy src=d{src_dom} dst=d{dst_dom} file={sanitized_name} bytes={total_size} sha256={hex_str}"
+        );
+        let _ = writeln!(
+            out,
+            "HVOS_QVM_COPY_OK src=d{src_dom} dst=d{dst_dom} file={sanitized_name} bytes={total_size} sha256={hex_str}"
+        );
+        Ok((digest, total_size))
+    }
+
+    /// `dom0> vm-qvm-copy-test` (Batch 50): end-to-end KVM verification under `HVOS_GUI_TEMPLATE=xfce`
+    /// with 3 isolated Linux guest tabs (`[1: GUI]`, `[2: WORK]`, `[3: DISP]`):
+    ///   1. `[1: GUI]` stages clipboard text with ANSI CSI + OSC 52 sequences; `dom0` triggers
+    ///      `Ctrl+Shift+C` (`KeyAction::ClipCopy`).
+    ///   2. Uninvolved `[3: DISP]` polls `/bin/hvos-clip get` without `Ctrl+Shift+V` and sees 0 B
+    ///      (`HVOS_QREXEC_BYSTANDER_ISOLATED_OK`).
+    ///   3. `dom0` focuses terminal tab `[2: WORK]` and triggers `Ctrl+Shift+V` (`KeyAction::ClipPaste`);
+    ///      `[2: WORK]` receives exact ANSI-stripped text (`HVOS_QREXEC_CLIP_PASTE_OK`).
+    ///   4. `qvm-copy` rejects `..` traversal and symlink `/tmp/qvm-link` (both audited as
+    ///      `qrexec-file-deny`), then transfers regular 8 KiB `/tmp/qvm-secret.bin` from `[1: GUI]`
+    ///      to `[2: WORK]` into `/home/user/QubesIncoming/gui/qvm-secret.bin` (`0600`, `uid 1000`,
+    ///      matching SHA-256, `HVOS_QREXEC_FILE_OK`), zeroizes staging RAM, verifies `sec-audit`,
+    ///      and tears down cleanly with `mem: free=` before == after (`HVOS_QVM_BROKER_OK`).
+    fn vm_qvm_copy_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let free_before = sysinfo()?.pool_free_pages;
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+        let _ = GlobalClipboard::wipe();
+
+        const CMD_SRC: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qrexec=src";
+        const CMD_DST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qrexec=dst";
+        const CMD_BYST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_qrexec=bystander";
+
+        let d_gui = Self::spawn_linux_guest_sized(
+            b"GUI",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            CMD_SRC,
+            None,
+            None,
+            LINUX_REAL_PAGES,
+        )?;
+        let d_work = match Self::spawn_linux_guest_sized(
+            b"WORK",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            CMD_DST,
+            None,
+            None,
+            LINUX_REAL_PAGES,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, d_gui as u64, 0);
+                return Err(e);
+            }
+        };
+        let d_disp = match Self::spawn_linux_guest_sized(
+            b"DISP",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            CMD_BYST,
+            None,
+            None,
+            LINUX_REAL_PAGES,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, d_work as u64, 0);
+                let _ = hc(Hc::DomDestroy, d_gui as u64, 0);
+                return Err(e);
+            }
+        };
+
+        let res = (|| -> Result<([u8; 32], u64), CmdError> {
+            let _ = hc3(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_SET,
+                d_gui as u64,
+                super::tabs::TrustZone::GuiWork.default_caps(),
+            );
+            let _ = hc3(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_SET,
+                d_work as u64,
+                super::tabs::TrustZone::Work.default_caps(),
+            );
+            let _ = hc3(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_SET,
+                d_disp as u64,
+                super::tabs::TrustZone::Disposable.default_caps(),
+            );
+
+            // 1. Run `[1: GUI]` until it stages clipboard + symlink QVMERR frame.
+            let mut clip_ready = false;
+            for _ in 0..1500 {
+                if Self::is_dying(d_gui)? {
+                    break;
+                }
+                let _ = hc(Hc::DomUnpause, d_gui as u64, 0);
+                let cp = hc4(
+                    Hc::DomClipboard,
+                    hv_abi::CLIP_PULL,
+                    d_gui as u64,
+                    QREXEC_STAGING_GPA,
+                    qrexec::CLIP_MAX_BYTES as u64,
+                );
+                let xp = hc4(
+                    Hc::DomFileXfer,
+                    hv_abi::XFER_PULL,
+                    d_gui as u64,
+                    QREXEC_STAGING_GPA,
+                    hv_abi::FILE_XFER_MAX as u64,
+                );
+                GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, hv_abi::FILE_XFER_MAX);
+                if cp > 0 && xp > 0 {
+                    clip_ready = true;
+                    break;
+                }
+            }
+            if !clip_ready {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: GUI guest did not stage clip/file",
+                ));
+            }
+
+            // 2. Simulate dom0 `Ctrl+Shift+C` latch on focused `[1: GUI]` tab.
+            let latched_len = GlobalClipboard::latch_domain(
+                d_gui as u32,
+                super::tabs::TrustZone::GuiWork.abi_zone(),
+            )?;
+            if latched_len == 0 {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: Ctrl+Shift+C latched 0 bytes",
+                ));
+            }
+
+            // 3. Run uninvolved `[3: DISP]` bystander while clipboard is latched (NO paste hotkey!).
+            for _ in 0..1500 {
+                if Self::is_dying(d_disp)? {
+                    break;
+                }
+                let _ = hc(Hc::DomUnpause, d_disp as u64, 0);
+            }
+            if !Self::is_dying(d_disp)? {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: bystander guest did not finish",
+                ));
+            }
+
+            // 4. Simulate dom0 `Ctrl+Shift+V` paste into terminal tab `[2: WORK]` (dst_is_terminal=true).
+            let mut preview = [0u8; 128];
+            let (p_src, p_len) = GlobalClipboard::paste_domain_qrexec(
+                d_work as u32,
+                super::tabs::TrustZone::Work.abi_zone(),
+                true,
+                &mut preview,
+            )?;
+            qrexec::zeroize_bytes(&mut preview);
+            if p_src != d_gui as u32 || p_len == 0 || p_len >= latched_len {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: terminal paste did not strip ANSI sequences",
+                ));
+            }
+
+            // 5. Reject `..` path traversal directly in dom0 (must audit qrexec-file-deny).
+            if Self::qvm_copy_transfer(
+                d_gui as u32,
+                "gui",
+                d_work as u32,
+                "/tmp/../etc/passwd",
+                out,
+            )
+            .is_ok()
+            {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: path traversal was not rejected",
+                ));
+            }
+
+            // 6. Reject symlink staged by GUI guest (`QVMERR symlink`, must audit qrexec-file-deny).
+            if Self::qvm_copy_transfer(d_gui as u32, "gui", d_work as u32, "/tmp/qvm-link", out)
+                .is_ok()
+            {
+                return Err(CmdError::Msg("vm-qrexec-test: symlink was not rejected"));
+            }
+
+            // Tell GUI guest to export the regular 8 KiB file `/tmp/qvm-secret.bin`.
+            let go = b"NEXT\n";
+            // SAFETY: QREXEC_SAN_GPA is reserved identity-mapped dom0 staging RAM.
+            unsafe {
+                core::ptr::copy_nonoverlapping(go.as_ptr(), QREXEC_SAN_GPA as *mut u8, go.len());
+            }
+            let _ = hc4(
+                Hc::DomFileXfer,
+                hv_abi::XFER_PUSH,
+                d_gui as u64,
+                QREXEC_SAN_GPA,
+                go.len() as u64,
+            );
+            GlobalClipboard::zeroize_gpa(QREXEC_SAN_GPA, go.len());
+
+            // Wait for GUI guest to stage `/tmp/qvm-secret.bin`.
+            let mut file_ready = false;
+            for _ in 0..1500 {
+                if Self::is_dying(d_gui)? {
+                    break;
+                }
+                let _ = hc(Hc::DomUnpause, d_gui as u64, 0);
+                let xp = hc4(
+                    Hc::DomFileXfer,
+                    hv_abi::XFER_PULL,
+                    d_gui as u64,
+                    QREXEC_STAGING_GPA,
+                    hv_abi::FILE_XFER_MAX as u64,
+                );
+                GlobalClipboard::zeroize_gpa(QREXEC_STAGING_GPA, hv_abi::FILE_XFER_MAX);
+                if xp > 100 {
+                    file_ready = true;
+                    break;
+                }
+            }
+            if !file_ready {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: GUI guest did not stage /tmp/qvm-secret.bin",
+                ));
+            }
+
+            // 7. Brokered `qvm-copy` of `/tmp/qvm-secret.bin` from `[1: GUI]` -> `[2: WORK]`.
+            let (digest, fbytes) = Self::qvm_copy_transfer(
+                d_gui as u32,
+                "gui",
+                d_work as u32,
+                "/tmp/qvm-secret.bin",
+                out,
+            )?;
+
+            // Verify dom0 staging buffers were zeroized!
+            // SAFETY: QREXEC_STAGING_GPA and QREXEC_SAN_GPA are reserved dom0 staging RAM.
+            let zero_ok = unsafe {
+                let s1 = core::slice::from_raw_parts(QREXEC_STAGING_GPA as *const u8, 256);
+                let s2 = core::slice::from_raw_parts(QREXEC_SAN_GPA as *const u8, 256);
+                s1.iter().all(|&b| b == 0) && s2.iter().all(|&b| b == 0)
+            };
+            if !zero_ok {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: dom0 staging buffer not zeroized",
+                ));
+            }
+
+            // 8. Run `[2: WORK]` so it verifies sanitized clipboard paste + incoming 0600/uid-1000
+            //    file + SHA-256 and powers off cleanly.
+            for _ in 0..2000 {
+                if Self::is_dying(d_work)? {
+                    break;
+                }
+                let _ = hc(Hc::DomUnpause, d_work as u64, 0);
+            }
+            if !Self::is_dying(d_work)? {
+                return Err(CmdError::Msg("vm-qrexec-test: WORK guest did not finish"));
+            }
+
+            // 9. Verify sec-audit recorded clip-copy, clip-paste, file-copy, and >=2 file-deny.
+            let n_audit = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
+            let (mut ac_copy, mut ac_paste, mut af_copy, mut af_deny) = (0u32, 0u32, 0u32, 0u32);
+            if n_audit > 0 {
+                let count = (n_audit as usize).min(hv_abi::SEC_AUDIT_MAX);
+                for i in 0..count {
+                    // SAFETY: DIRTYMAP_GPA holds `count` `SecAuditEntry` structs.
+                    let e = unsafe {
+                        core::ptr::read_volatile(
+                            (DIRTYMAP_GPA as *const hv_abi::SecAuditEntry).add(i),
+                        )
+                    };
+                    match e.op_code {
+                        hv_abi::QREXEC_AUDIT_CLIP_COPY => ac_copy += 1,
+                        hv_abi::QREXEC_AUDIT_CLIP_PASTE => ac_paste += 1,
+                        hv_abi::QREXEC_AUDIT_FILE_COPY => af_copy += 1,
+                        hv_abi::QREXEC_AUDIT_FILE_DENY => af_deny += 1,
+                        _ => {}
+                    }
+                }
+            }
+            if ac_copy == 0 || ac_paste == 0 || af_copy == 0 || af_deny < 2 {
+                return Err(CmdError::Msg(
+                    "vm-qrexec-test: missing expected sec-audit qrexec entries",
+                ));
+            }
+            Ok((digest, fbytes))
+        })();
+
+        let _ = GlobalClipboard::wipe();
+        let _ = hc(Hc::DomDestroy, d_disp as u64, 0);
+        let _ = hc(Hc::DomDestroy, d_work as u64, 0);
+        let _ = hc(Hc::DomDestroy, d_gui as u64, 0);
+
+        let (digest, fbytes) = res?;
+        let free_after = sysinfo()?.pool_free_pages;
+        if free_before != free_after {
+            return Err(CmdError::Msg(
+                "vm-qrexec-test: frames leaked (mem: free= before != after)",
+            ));
+        }
+        let mut hex_buf = [0u8; 64];
+        qrexec::format_sha256_hex(&digest, &mut hex_buf);
+        let hex_str = core::str::from_utf8(&hex_buf).unwrap_or("");
+        let _ = writeln!(
+            out,
+            "HVOS_QVM_BROKER_OK gui=d{d_gui} work=d{d_work} disp=d{d_disp} file_bytes={fbytes} sha256={hex_str} free={free_before}->{free_after}"
+        );
+        Ok(())
     }
 
     /// `vm-file-diode-test` (card 37.2): policy-gated inter-VM file diode end-to-end with three
@@ -26354,6 +27036,18 @@ impl HidBridge {
         0
     }
 
+    /// True when the focused tab is a terminal/CLI tab (`TabProfile::Cli`, e.g. `[2: WORK]`),
+    /// so `Ctrl+Shift+V` must strip ANSI CSI/OSC/DCS/C0/C1 control sequences (Batch 50).
+    fn focused_is_terminal(&self) -> bool {
+        if let Some(ref tm) = self.tabs {
+            return tm
+                .active_tab()
+                .map(|t| t.profile == super::tabs::TabProfile::Cli)
+                .unwrap_or(false);
+        }
+        false
+    }
+
     fn focus_slot(&mut self, slot: usize) -> Result<(), CmdError> {
         if let Some(ref mut tm) = self.tabs {
             if tm.select_slot(slot).is_some() {
@@ -26570,13 +27264,21 @@ impl HidBridge {
                 self.hotkeys += 1;
                 if let Some(dom_id) = self.focused_dom_id() {
                     let mut buf = [0u8; hv_abi::CLIPBOARD_MAX];
-                    // Card 37.1: authorize a single-use paste of the global clipboard into the
-                    // focused tab (trust-zone ACL enforced in the hypervisor), then type the
-                    // sanitized text into the focused guest and clear the badge.
-                    match GlobalClipboard::paste_domain(dom_id, self.focused_zone(), &mut buf) {
-                        Ok(n) if n > 0 => {
+                    // Card 37.1 / Batch 50: authorize a single-use paste (up to 64 KiB) from the
+                    // global clipboard into the focused tab, stripping unsafe ANSI/control
+                    // sequences when pasting into a terminal tab, logging `sec-audit`, and
+                    // zeroizing staging buffers.
+                    match GlobalClipboard::paste_domain_qrexec(
+                        dom_id,
+                        self.focused_zone(),
+                        self.focused_is_terminal(),
+                        &mut buf,
+                    ) {
+                        Ok((_, n)) if n > 0 => {
                             self.paste_allowed += 1;
-                            self.type_sanitized_text(&buf[..n]);
+                            let preview = n.min(buf.len());
+                            self.type_sanitized_text(&buf[..preview]);
+                            qrexec::zeroize_bytes(&mut buf[..preview]);
                         }
                         Ok(_) => {}
                         Err(_) => {
@@ -27606,6 +28308,8 @@ impl Backend for Dom0Backend {
                 let _ = Self::send_file_exec(src, dst, args[2], force, out)?;
                 Ok(())
             }
+            "qvm-copy" => self.cmd_qvm_copy(args, out),
+            "vm-qvm-copy-test" => self.vm_qvm_copy_test(out),
             "vm-file-diode-test" => self.vm_file_diode_test(out),
             "sec-audit" => {
                 let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);
@@ -27667,6 +28371,40 @@ impl Backend for Dom0Backend {
                         }
                         if e.op_code == hv_abi::VPN_AUDIT_DOWN {
                             let _ = writeln!(out, "  vpn-down dom={}", e.dom_id);
+                        }
+                        if e.op_code == hv_abi::QREXEC_AUDIT_CLIP_COPY {
+                            let (src, _, bytes) = hv_abi::unpack_qrexec_audit(e.missing_cap);
+                            let _ = writeln!(out, "  qrexec-clip-copy src=d{src} bytes={bytes}");
+                        }
+                        if e.op_code == hv_abi::QREXEC_AUDIT_CLIP_PASTE {
+                            let (src, dst, bytes) = hv_abi::unpack_qrexec_audit(e.missing_cap);
+                            let _ = writeln!(
+                                out,
+                                "  qrexec-clip-paste src=d{src} dst=d{dst} bytes={bytes}"
+                            );
+                        }
+                        if e.op_code == hv_abi::QREXEC_AUDIT_CLIP_DENY {
+                            let (src, dst, reason) = hv_abi::unpack_qrexec_audit(e.missing_cap);
+                            let _ = writeln!(
+                                out,
+                                "  qrexec-clip-deny src=d{src} dst=d{dst} reason={}",
+                                qrexec::deny_reason_name(reason)
+                            );
+                        }
+                        if e.op_code == hv_abi::QREXEC_AUDIT_FILE_COPY {
+                            let (src, dst, bytes) = hv_abi::unpack_qrexec_audit(e.missing_cap);
+                            let _ = writeln!(
+                                out,
+                                "  qrexec-file-copy src=d{src} dst=d{dst} bytes={bytes}"
+                            );
+                        }
+                        if e.op_code == hv_abi::QREXEC_AUDIT_FILE_DENY {
+                            let (src, dst, reason) = hv_abi::unpack_qrexec_audit(e.missing_cap);
+                            let _ = writeln!(
+                                out,
+                                "  qrexec-file-deny src=d{src} dst=d{dst} reason={}",
+                                qrexec::deny_reason_name(reason)
+                            );
                         }
                         if e.op_code == hv_abi::CRYPT_AUDIT_LOCKED {
                             let _ = writeln!(

@@ -879,3 +879,26 @@
   `hvchan` Ring A/B backpressure. Upgraded `xtask/src/qemu.rs`'s `UdpTunnelTerminator` to run
   `wg::WgResponder` (real `Noise_IKpsk2` responder + 2048-bit replay window + Type 4 IPv4+UDP
   reply) with 20ms socket read timeout instead of 2ms polling sleeps.
+- 50 (`qrexec`-style `dom0`-brokered clipboard & single-file copy): added pure `#![no_std]`,
+  zero-`alloc` `crates/virtio-modern/src/qrexec.rs` (shared by `#[path]` into `dom0-rt`, 4 host
+  unit tests) implementing 64 KiB clipboard enforcement (`CLIP_MAX_BYTES`), terminal ANSI/control
+  sequence stripping (`sanitize_terminal_clipboard`: CSI/OSC/DCS/APC/PM/SOS/ESC/C0/C1/UTF-8-C1),
+  strict path validation (`validate_source_path`: rejects `..`, NUL, control bytes), `S_IFREG`-only
+  stat & 16 MiB size cap validation (`validate_file_stat`), basename sanitization
+  (`sanitize_basename`), quarantined incoming path builder (`/home/user/QubesIncoming/<src>/<file>`),
+  `QVM1`/`QVMERR` export frame parsing, volatile staging zeroization (`zeroize_bytes`), and
+  `QrexecBroker` hotkey state machine. Added `QREXEC_AUDIT_*` opcodes (`0x5001..=0x5011`) and
+  `pack_qrexec_audit`/`unpack_qrexec_audit` to `crates/hv-abi/src/lib.rs` (zero ABI struct size
+  change; logs `src_dom`, `dst_dom`, bytes/reason only — never clipboard or file contents).
+- 50 (vsock 64 KiB clipboard / 32 KiB xfer framing & `dom0` wiring): upgraded `VirtioVsock` in
+  `crates/kernel/src/virtio.rs` with `PUT64`/`GET64` (port 1235, up to 64 KiB) and `PUTS`
+  multi-packet TX / `VSOCK_MAX_RX_PAYLOAD = 4000` RX chunking (port 1236, up to 32 KiB) while
+  keeping legacy `PUT`/`GET` backward compatible and zeroizing per-domain `clip_out`/`clip_in`/
+  `xfer_out`/`xfer_in` buffers on overwrite and consume; upgraded `dom_clipboard`, `dom_file_xfer`,
+  and `clipboard_copy` to support 64 KiB without large stack buffers and added `XFER_CONSUME`
+  (op 3). Wired `dom0-rt` `GlobalClipboard` (`QREXEC_STAGING_GPA = 0x01D1_0000`,
+  `QREXEC_SAN_GPA = 0x01D2_0000`), `HidBridge::focused_is_terminal()` for hotkey-gated
+  `Ctrl+Shift+C`/`Ctrl+Shift+V` clipboard transfer with terminal sanitization, `dom0> qvm-copy
+  <src_tab> <dst_tab> <path>` (plus `vm-qvm-copy-test`), and `sec-audit` decoders; updated guest
+  `/bin/hvos-clip` and `/bin/hvos-filexfer` (`qvm-send` with `O_NOFOLLOW` + `fstat(S_ISREG)`,
+  `qvm-recv` atomic `.part` -> `fchmod 0600` -> `fchown 1000:1000` -> `rename`).

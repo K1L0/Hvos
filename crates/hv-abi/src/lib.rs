@@ -1596,6 +1596,28 @@ pub const TAB_HUD_CRYPT_OPEN: u32 = 1 << 30;
 pub const VPN_AUDIT_UP: u32 = 0x4520;
 pub const VPN_AUDIT_DOWN: u32 = 0x4521;
 
+/// `sec-audit` op codes for `dom0`-brokered `qrexec` clipboard & single-file copy (Batch 50).
+/// `SecAuditEntry.missing_cap` carries `pack_qrexec_audit(src_dom, dst_dom, bytes_or_reason)`.
+pub const QREXEC_AUDIT_CLIP_COPY: u32 = 0x5001;
+pub const QREXEC_AUDIT_CLIP_PASTE: u32 = 0x5002;
+pub const QREXEC_AUDIT_CLIP_DENY: u32 = 0x5003;
+pub const QREXEC_AUDIT_FILE_COPY: u32 = 0x5010;
+pub const QREXEC_AUDIT_FILE_DENY: u32 = 0x5011;
+
+/// Packs `(src_dom, dst_dom, bytes_or_reason)` into `SecAuditEntry.missing_cap` (Batch 50).
+pub const fn pack_qrexec_audit(src_dom: u16, dst_dom: u16, bytes_or_reason: u32) -> u64 {
+    ((src_dom as u64) << 48) | ((dst_dom as u64) << 32) | (bytes_or_reason as u64)
+}
+
+/// Unpacks `(src_dom, dst_dom, bytes_or_reason)` from `SecAuditEntry.missing_cap` (Batch 50).
+pub const fn unpack_qrexec_audit(meta: u64) -> (u16, u16, u32) {
+    (
+        ((meta >> 48) & 0xFFFF) as u16,
+        ((meta >> 32) & 0xFFFF) as u16,
+        (meta & 0xFFFF_FFFF) as u32,
+    )
+}
+
 /// Pack live compositor HUD telemetry into `TabBarReq.hud_telemetry` (card 34.0).
 pub const fn pack_tab_hud(active_vcpus: u8, free_ram_mib: u16, audio_on: bool) -> u32 {
     TAB_HUD_VALID
@@ -2260,6 +2282,13 @@ mod linux_abi_tests {
         assert_eq!(TRACE_DIODE, 9);
         assert_eq!(VPN_AUDIT_UP, 0x4520);
         assert_eq!(VPN_AUDIT_DOWN, 0x4521);
+        assert_eq!(QREXEC_AUDIT_CLIP_COPY, 0x5001);
+        assert_eq!(QREXEC_AUDIT_CLIP_PASTE, 0x5002);
+        assert_eq!(QREXEC_AUDIT_CLIP_DENY, 0x5003);
+        assert_eq!(QREXEC_AUDIT_FILE_COPY, 0x5010);
+        assert_eq!(QREXEC_AUDIT_FILE_DENY, 0x5011);
+        let packed = pack_qrexec_audit(2, 5, 65_536);
+        assert_eq!(unpack_qrexec_audit(packed), (2, 5, 65_536));
         let legacy = pack_tab_hud(2, 1024, true);
         assert_eq!(unpack_tab_hud(legacy), Some((2, 1024, true)));
         assert_eq!(unpack_tab_hud_comp(legacy), None);

@@ -1776,7 +1776,7 @@ fn dom_file_xfer(hhdm: u64, dom: &mut Domain) -> HvResult {
     match op {
         hv_abi::XFER_PULL => {
             let id = domid_arg(id_raw)?;
-            let data = {
+            let mut data = {
                 let t = TABLE.lock();
                 let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
                 if d.caps & hv_abi::CAP_FILE_XFER == 0 {
@@ -1787,11 +1787,16 @@ fn dom_file_xfer(hhdm: u64, dom: &mut Domain) -> HvResult {
                 let n = d.virtio.vsock.xfer_out.len().min(hv_abi::FILE_XFER_MAX);
                 d.virtio.vsock.xfer_out[..n].to_vec()
             };
-            if !data.is_empty() {
+            let out_len = data.len() as u64;
+            let res = if !data.is_empty() {
                 gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, &data)
-                    .map_err(|_| Errno::Fault)?;
-            }
-            Ok(data.len() as u64)
+                    .map_err(|_| Errno::Fault)
+            } else {
+                Ok(())
+            };
+            data.fill(0);
+            res?;
+            Ok(out_len)
         }
         hv_abi::XFER_PUSH => {
             let id = domid_arg(id_raw)?;
@@ -1800,23 +1805,39 @@ fn dom_file_xfer(hhdm: u64, dom: &mut Domain) -> HvResult {
                 return Err(Errno::Inval);
             }
             let mut buf = alloc::vec![0u8; n];
-            if n > 0 {
-                gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, arg, &mut buf)
-                    .map_err(|_| Errno::Fault)?;
+            if n > 0
+                && gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, arg, &mut buf).is_err()
+            {
+                buf.fill(0);
+                return Err(Errno::Fault);
             }
             let mut t = TABLE.lock();
-            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or_else(|| {
+                buf.fill(0);
+                Errno::NoEnt
+            })?;
             if d.caps & hv_abi::CAP_FILE_XFER == 0 {
                 drop(t);
+                buf.fill(0);
                 audit_deny(id, Hc::DomFileXfer as u32, hv_abi::CAP_FILE_XFER);
                 return Err(Errno::Perm);
             }
+            d.virtio.vsock.xfer_in.fill(0);
             d.virtio.vsock.xfer_in = buf;
             Ok(n as u64)
         }
         hv_abi::XFER_AUDIT_POLICY => {
             let id = domid_arg(id_raw)?;
             audit_deny(id, Hc::DomFileXfer as u32, hv_abi::CAP_FILE_XFER);
+            Ok(0)
+        }
+        // `op == 3`: consume & zeroize `xfer_out` for domain `rsi` (Batch 50 `qvm-copy`).
+        3 => {
+            let id = domid_arg(id_raw)?;
+            let mut t = TABLE.lock();
+            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            d.virtio.vsock.xfer_out.fill(0);
+            d.virtio.vsock.xfer_out.clear();
             Ok(0)
         }
         _ => Err(Errno::Inval),
@@ -1836,8 +1857,10 @@ fn dom_clipboard(hhdm: u64, dom: &mut Domain) -> HvResult {
     match op {
         hv_abi::CLIP_PULL => {
             let id = domid_arg(id_raw)?;
-            let mut buf = [0u8; hv_abi::CLIPBOARD_MAX];
-            let n = {
+            let cap = usize::try_from(len_arg)
+                .unwrap_or(hv_abi::CLIPBOARD_MAX)
+                .min(hv_abi::CLIPBOARD_STAGING_MAX);
+            let mut buf = {
                 let t = TABLE.lock();
                 let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
                 if d.caps & hv_abi::CAP_CLIPBOARD_OUT == 0 {
@@ -1845,41 +1868,51 @@ fn dom_clipboard(hhdm: u64, dom: &mut Domain) -> HvResult {
                     audit_deny(id, Hc::DomClipboard as u32, hv_abi::CAP_CLIPBOARD_OUT);
                     return Err(Errno::Perm);
                 }
-                let n = d.virtio.vsock.clip_out.len().min(hv_abi::CLIPBOARD_MAX);
-                buf[..n].copy_from_slice(&d.virtio.vsock.clip_out[..n]);
-                n
+                let n = d.virtio.vsock.clip_out.len().min(cap);
+                d.virtio.vsock.clip_out[..n].to_vec()
             };
-            if n > 0 {
-                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, &buf[..n])
-                    .map_err(|_| Errno::Fault)?;
-            }
+            let n = buf.len();
+            let res = if n > 0 {
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, &buf)
+                    .map_err(|_| Errno::Fault)
+            } else {
+                Ok(())
+            };
+            buf.fill(0);
+            res?;
             Ok(n as u64)
         }
         hv_abi::CLIP_PUSH => {
             let id = domid_arg(id_raw)?;
             let n = usize::try_from(len_arg).map_err(|_| Errno::Inval)?;
-            if n > hv_abi::CLIPBOARD_MAX {
+            if n > hv_abi::CLIPBOARD_STAGING_MAX {
                 return Err(Errno::Inval);
             }
-            let mut buf = [0u8; hv_abi::CLIPBOARD_MAX];
-            if n > 0 {
-                gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, arg, &mut buf[..n])
-                    .map_err(|_| Errno::Fault)?;
+            let mut buf = alloc::vec![0u8; n];
+            if n > 0
+                && gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, arg, &mut buf).is_err()
+            {
+                buf.fill(0);
+                return Err(Errno::Fault);
             }
             let mut t = TABLE.lock();
-            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or_else(|| {
+                buf.fill(0);
+                Errno::NoEnt
+            })?;
             if d.caps & hv_abi::CAP_CLIPBOARD_IN == 0 {
                 drop(t);
+                buf.fill(0);
                 audit_deny(id, Hc::DomClipboard as u32, hv_abi::CAP_CLIPBOARD_IN);
                 return Err(Errno::Perm);
             }
-            d.virtio.vsock.clip_in.clear();
-            d.virtio.vsock.clip_in.extend_from_slice(&buf[..n]);
+            d.virtio.vsock.clip_in.fill(0);
+            d.virtio.vsock.clip_in = buf;
             Ok(n as u64)
         }
         hv_abi::CLIP_BAR_SET => {
             let src_id = id_raw & 0xFFFF_FFFF;
-            let bytes = arg.min(hv_abi::CLIPBOARD_MAX as u64);
+            let bytes = arg.min(hv_abi::CLIPBOARD_STAGING_MAX as u64);
             let packed = if bytes > 0 { (src_id << 32) | bytes } else { 0 };
             CLIP_BAR_INFO.store(packed, Ordering::Relaxed);
             Ok(0)
