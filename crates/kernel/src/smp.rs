@@ -96,6 +96,7 @@ pub struct PerCpu {
     /// Logical CPU index (`0` = BSP, `1..MAX_CPUS` = APs). Must stay at offset 0 for `gs:[0]`.
     pub cpu_id: u32,
     pub apic_id: AtomicU32,
+    pub core_key: AtomicU32,
     pub online: AtomicBool,
     pub svm_enabled: AtomicBool,
     pub hsave_pa: AtomicU64,
@@ -111,6 +112,7 @@ impl PerCpu {
         Self {
             cpu_id,
             apic_id: AtomicU32::new(0),
+            core_key: AtomicU32::new(0),
             online: AtomicBool::new(false),
             svm_enabled: AtomicBool::new(false),
             hsave_pa: AtomicU64::new(0),
@@ -261,6 +263,9 @@ extern "C" fn ap_entry_rust(cpu_id: u64) -> ! {
     PER_CPU[id]
         .apic_id
         .store(u32::from(apic_id), Ordering::Relaxed);
+    let (_, core_key) = crate::sec::probe_this_cpu_smt(u32::from(apic_id));
+    PER_CPU[id].core_key.store(core_key, Ordering::Relaxed);
+    crate::sec::apply_this_cpu();
     let gs_ptr = &PER_CPU[id] as *const PerCpu as u64;
     // SAFETY: IA32_GS_BASE (0xC000_0101) exists on all x86-64 CPUs; `PER_CPU[id]` is `'static`.
     unsafe {
@@ -346,6 +351,8 @@ pub fn init(hhdm: u64, rsdp_addr: Option<u64>) {
     PER_CPU[0]
         .apic_id
         .store(u32::from(bsp_apic), Ordering::Relaxed);
+    let (_, bsp_core_key) = crate::sec::probe_this_cpu_smt(u32::from(bsp_apic));
+    PER_CPU[0].core_key.store(bsp_core_key, Ordering::Relaxed);
     let gs0 = &PER_CPU[0] as *const PerCpu as u64;
     // SAFETY: IA32_GS_BASE (0xC000_0101) exists on all x86-64 CPUs; `PER_CPU[0]` is `'static`.
     unsafe {
@@ -516,6 +523,12 @@ pub fn register_bsp_svm(hsave_pa: u64, max_asids: u32, flush_by_asid: bool) {
         part.guest_first,
         part.guest_last()
     );
+    let mut core_keys = [0u32; MAX_CPUS];
+    let n = (svm_cpus as usize).min(MAX_CPUS);
+    for (dst, cpu) in core_keys[..n].iter_mut().zip(PER_CPU[..n].iter()) {
+        *dst = cpu.core_key.load(Ordering::Relaxed);
+    }
+    crate::sec::check_smt_partition(&part, &core_keys[..n]);
 }
 
 /// Active static core-pinning partition resolved from the contiguous online SVM-capable CPUs.

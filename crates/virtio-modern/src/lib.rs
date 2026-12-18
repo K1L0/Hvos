@@ -21,6 +21,7 @@ pub mod net_gw;
 pub mod topbar;
 pub mod usb;
 pub mod vpn;
+pub mod vring;
 
 /// Feature bit 32: the device follows the VirtIO 1.0 specification.
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;

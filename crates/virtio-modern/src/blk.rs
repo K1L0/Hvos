@@ -121,6 +121,10 @@ impl VirtioBlk {
         if segs.len() < 2 {
             return (VIRTIO_BLK_S_IOERR, 0);
         }
+        let (_, slen, swritable) = segs[segs.len() - 1];
+        if !swritable || slen < 1 {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
         let (haddr, hlen, hwritable) = segs[0];
         let mut h = [0u8; 16];
         if hwritable || hlen < 16 || mem.read(haddr, &mut h).is_none() {
@@ -138,7 +142,16 @@ impl VirtioBlk {
             VIRTIO_BLK_T_FLUSH => return (VIRTIO_BLK_S_UNSUPP, 0),
             _ => return (VIRTIO_BLK_S_UNSUPP, 0),
         };
-        let total: u64 = data.iter().map(|s| u64::from(s.1)).sum();
+        let Some(total) = data
+            .iter()
+            .try_fold(0u64, |acc, s| acc.checked_add(u64::from(s.1)))
+        else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
+        // Reserve room for the trailing 1-byte status written by the caller (`written + 1`).
+        if total > u64::from(u32::MAX - 1) {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
         let Some(start) = sector.checked_mul(SECTOR_SIZE as u64) else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
@@ -193,14 +206,17 @@ mod tests {
     impl BlkMem for Ram {
         fn read(&self, gpa: u64, out: &mut [u8]) -> Option<()> {
             let m = self.0.borrow();
-            let s = m.get(gpa as usize..gpa as usize + out.len())?;
+            let start = usize::try_from(gpa).ok()?;
+            let end = start.checked_add(out.len())?;
+            let s = m.get(start..end)?;
             out.copy_from_slice(s);
             Some(())
         }
         fn write(&self, gpa: u64, data: &[u8]) -> Option<()> {
             let mut m = self.0.borrow_mut();
-            m.get_mut(gpa as usize..gpa as usize + data.len())?
-                .copy_from_slice(data);
+            let start = usize::try_from(gpa).ok()?;
+            let end = start.checked_add(data.len())?;
+            m.get_mut(start..end)?.copy_from_slice(data);
             Some(())
         }
     }

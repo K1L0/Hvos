@@ -579,9 +579,11 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
         }
         // SAFETY: SVM enabled, VMCB consistent, CPL 0. Host IF=1 is required for
         // V_INTR_MASKING to allow physical LAPIC timer preemption (VMEXIT_INTR).
+        // Untrusted guest exits issue CPUID-gated IBPB before returning to host Rust code.
+        let do_ibpb = !d.privileged && crate::sec::ibpb_enabled();
         unsafe {
             core::arch::asm!("sti", options(nomem, nostack));
-            d.vcpu.run();
+            d.vcpu.run_with_ibpb(do_ibpb);
             core::arch::asm!("cli", options(nomem, nostack));
         }
         let (code, info1, info2) = d.vcpu.exit_info();
@@ -1599,9 +1601,11 @@ pub(crate) fn run_ap_vcpu_parallel(hhdm: u64, dom_ptr: usize, ap_idx: usize) {
             v.set_u32(svm_defs::OFF_TLB_CTL, tlb_ctl);
         }
         // SAFETY: SVM enabled on this AP with its own `VM_HSAVE_PA`, VMCB consistent, CPL 0.
+        // Untrusted guest exits issue CPUID-gated IBPB before returning to host Rust code.
+        let do_ibpb = !dom.privileged && crate::sec::ibpb_enabled();
         unsafe {
             core::arch::asm!("sti", options(nomem, nostack));
-            ap.vcpu.run();
+            ap.vcpu.run_with_ibpb(do_ibpb);
             core::arch::asm!("cli", options(nomem, nostack));
         }
         let (code, info1, info2) = ap.vcpu.exit_info();

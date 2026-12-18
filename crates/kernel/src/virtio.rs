@@ -427,13 +427,16 @@ impl VirtioBlk {
         };
         let vq = self.regs.queues[0].as_mut()?;
         let mut done = false;
-        while let Some(chain) = next_chain(vq, ram) {
+        for _ in 0..=QUEUE_SIZE {
+            let Some(chain) = next_chain(vq, ram) else {
+                break;
+            };
             let (status, written) = self.engine.serve(disk, ram, &chain.segs);
             // The status byte is the last descriptor of the chain.
             let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
                 writable && len >= 1 && ram.write(addr, &[status]).is_some()
             });
-            let written = if ok { written + 1 } else { 0 };
+            let written = if ok { written.saturating_add(1) } else { 0 };
             if vq.push_used(ram, chain.head, written).is_some() {
                 done = true;
             }
@@ -1343,24 +1346,12 @@ impl VirtioNet {
                 break;
             };
             let mut buf = [0u8; net::BUF_MAX];
-            let mut len = 0usize;
-            let mut ok = true;
-            for &(addr, l, writable) in &segs[..n] {
-                let l = l as usize;
-                if writable
-                    || len + l > buf.len()
-                    || ram.read(addr, &mut buf[len..len + l]).is_none()
-                {
-                    ok = false;
-                    break;
+            match vm::vring::gather_net_tx(ram, &segs[..n], &mut buf) {
+                None => core.stats.tx_dropped += 1,
+                Some(len) => {
+                    // Malformed frames are counted inside; the ring has room (checked above).
+                    let _ = core.guest_transmit(&buf[..len]);
                 }
-                len += l;
-            }
-            if !ok {
-                core.stats.tx_dropped += 1;
-            } else {
-                // Malformed frames are counted inside; the ring has room (checked above).
-                let _ = core.guest_transmit(&buf[..len]);
             }
             if vq.push_used(ram, head, 0).is_some() {
                 done = true;
@@ -1386,23 +1377,9 @@ impl VirtioNet {
             let Some((head, n)) = next_chain_into(vq, ram, &mut segs) else {
                 break; // no buffer armed: the frame waits for the next rxq kick
             };
-            // Scatter header + frame over the device-writable segments.
-            let mut off = 0usize;
-            for &(addr, l, writable) in &segs[..n] {
-                if !writable || off == total {
-                    break;
-                }
-                let k = (l as usize).min(total - off);
-                if ram.write(addr, &buf[off..off + k]).is_none() {
-                    break;
-                }
-                off += k;
-            }
-            let delivered = off == total;
-            if vq
-                .push_used(ram, head, if delivered { total as u32 } else { 0 })
-                .is_some()
-            {
+            let written = vm::vring::scatter_net_rx(ram, &segs[..n], &buf[..total]);
+            let delivered = written.is_some();
+            if vq.push_used(ram, head, written.unwrap_or(0)).is_some() {
                 done = true;
             }
             core.rx_complete(delivered);
@@ -1517,13 +1494,16 @@ impl VirtioBlkRo {
         let mut done = false;
         let mut tmp = [0u8; 4096];
         let use_debian = self.use_debian;
-        while let Some(chain) = next_chain(vq, ram) {
+        for _ in 0..=QUEUE_SIZE {
+            let Some(chain) = next_chain(vq, ram) else {
+                break;
+            };
             let (status, written) =
                 Self::serve_chain(sectors, use_debian, ram, &chain.segs, &mut tmp);
             let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
                 writable && len >= 1 && ram.write(addr, &[status]).is_some()
             });
-            let written = if ok { written + 1 } else { 0 };
+            let written = if ok { written.saturating_add(1) } else { 0 };
             if vq.push_used(ram, chain.head, written).is_some() {
                 done = true;
             }
@@ -1547,6 +1527,10 @@ impl VirtioBlkRo {
         const S_IOERR: u8 = 1;
         const S_UNSUPP: u8 = 2;
         if segs.len() < 2 {
+            return (S_IOERR, 0);
+        }
+        let (_, status_len, status_w) = segs[segs.len() - 1];
+        if !status_w || status_len < 1 {
             return (S_IOERR, 0);
         }
         let (hdr_addr, hdr_len, hdr_w) = segs[0];
@@ -1577,6 +1561,12 @@ impl VirtioBlkRo {
                         if sector.checked_add(n_sec).is_none_or(|end| end > sectors) {
                             return (S_IOERR, written);
                         }
+                        let Some(dst_gpa) = addr.checked_add(off as u64) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(next_written) = written.checked_add(chunk as u32) else {
+                            return (S_IOERR, written);
+                        };
                         let res = if use_debian {
                             crate::host_blk::debian_read(sector, &mut tmp[..chunk])
                         } else {
@@ -1585,12 +1575,12 @@ impl VirtioBlkRo {
                         if res.is_err() {
                             return (S_IOERR, written);
                         }
-                        if ram.write(addr + off as u64, &tmp[..chunk]).is_none() {
+                        if ram.write(dst_gpa, &tmp[..chunk]).is_none() {
                             return (S_IOERR, written);
                         }
                         sector += n_sec;
                         off += chunk;
-                        written += chunk as u32;
+                        written = next_written;
                     }
                 }
                 (S_OK, written)
@@ -1672,12 +1662,15 @@ impl VirtioBlkSlice {
         let vq = self.regs.queues[0].as_mut()?;
         let mut done = false;
         let mut tmp = [0u8; 4096];
-        while let Some(chain) = next_chain(vq, ram) {
+        for _ in 0..=QUEUE_SIZE {
+            let Some(chain) = next_chain(vq, ram) else {
+                break;
+            };
             let (status, written) = Self::serve_chain(base, sectors, ram, &chain.segs, &mut tmp);
             let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
                 writable && len >= 1 && ram.write(addr, &[status]).is_some()
             });
-            let written = if ok { written + 1 } else { 0 };
+            let written = if ok { written.saturating_add(1) } else { 0 };
             if vq.push_used(ram, chain.head, written).is_some() {
                 done = true;
             }
@@ -1701,6 +1694,10 @@ impl VirtioBlkSlice {
         const S_IOERR: u8 = 1;
         const S_UNSUPP: u8 = 2;
         if segs.len() < 2 {
+            return (S_IOERR, 0);
+        }
+        let (_, status_len, status_w) = segs[segs.len() - 1];
+        if !status_w || status_len < 1 {
             return (S_IOERR, 0);
         }
         let (hdr_addr, hdr_len, hdr_w) = segs[0];
@@ -1731,21 +1728,28 @@ impl VirtioBlkSlice {
                         if sector.checked_add(n_sec).is_none_or(|end| end > sectors) {
                             return (S_IOERR, written);
                         }
-                        if crate::host_blk::read(base + sector, &mut tmp[..chunk]).is_err() {
+                        let Some(lba) = base.checked_add(sector) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(dst_gpa) = addr.checked_add(off as u64) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(next_written) = written.checked_add(chunk as u32) else {
+                            return (S_IOERR, written);
+                        };
+                        if crate::host_blk::read(lba, &mut tmp[..chunk]).is_err() {
                             return (S_IOERR, written);
                         }
                         // Card 44.2: decrypt encrypted persist0 slices on read (locked -> I/O error).
-                        if let Err(()) =
-                            crate::crypt::slice_prepare_read(base + sector, &mut tmp[..chunk])
-                        {
+                        if let Err(()) = crate::crypt::slice_prepare_read(lba, &mut tmp[..chunk]) {
                             return (S_IOERR, written);
                         }
-                        if ram.write(addr + off as u64, &tmp[..chunk]).is_none() {
+                        if ram.write(dst_gpa, &tmp[..chunk]).is_none() {
                             return (S_IOERR, written);
                         }
                         sector += n_sec;
                         off += chunk;
-                        written += chunk as u32;
+                        written = next_written;
                     }
                 }
                 (S_OK, written)
@@ -1765,21 +1769,28 @@ impl VirtioBlkSlice {
                         if sector.checked_add(n_sec).is_none_or(|end| end > sectors) {
                             return (S_IOERR, written);
                         }
-                        if ram.read(addr + off as u64, &mut tmp[..chunk]).is_none() {
+                        let Some(lba) = base.checked_add(sector) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(src_gpa) = addr.checked_add(off as u64) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(next_written) = written.checked_add(chunk as u32) else {
+                            return (S_IOERR, written);
+                        };
+                        if ram.read(src_gpa, &mut tmp[..chunk]).is_none() {
                             return (S_IOERR, written);
                         }
                         // Card 44.2: encrypt encrypted persist0 slices before writing.
-                        if let Err(()) =
-                            crate::crypt::slice_prepare_write(base + sector, &mut tmp[..chunk])
-                        {
+                        if let Err(()) = crate::crypt::slice_prepare_write(lba, &mut tmp[..chunk]) {
                             return (S_IOERR, written);
                         }
-                        if crate::host_blk::write(base + sector, &tmp[..chunk]).is_err() {
+                        if crate::host_blk::write(lba, &tmp[..chunk]).is_err() {
                             return (S_IOERR, written);
                         }
                         sector += n_sec;
                         off += chunk;
-                        written += chunk as u32;
+                        written = next_written;
                     }
                 }
                 (S_OK, written)

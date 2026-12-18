@@ -9,7 +9,7 @@
 use super::vmcb::{GuestRegs, SvmVcpu};
 
 unsafe extern "C" {
-    fn svm_vmrun(regs: *mut GuestRegs, guest_vmcb_pa: u64, host_save_pa: u64);
+    fn svm_vmrun(regs: *mut GuestRegs, guest_vmcb_pa: u64, host_save_pa: u64, ibpb_on_exit: u64);
 }
 core::arch::global_asm!(
     r#"
@@ -21,6 +21,7 @@ svm_vmrun:
     push r13
     push r14
     push r15
+    push rcx
     push rdx
     push rdi
     mov  rax, rdx
@@ -63,8 +64,16 @@ svm_vmrun:
     mov  [rdi + 32], rax
     mov  rax, [rsp + 8]
     vmload rax
+    mov  rcx, [rsp + 16]
+    test rcx, rcx
+    jz   2f
+    mov  ecx, 0x49
+    mov  eax, 1
+    xor  edx, edx
+    wrmsr
+2:
     stgi
-    add  rsp, 16
+    add  rsp, 24
     pop  r15
     pop  r14
     pop  r13
@@ -89,12 +98,31 @@ impl SvmVcpu {
     /// that we are at CPL 0 on the CPU that built it. `VMRUN` is a privileged
     /// SVM instruction that faults otherwise.
     pub unsafe fn run(&mut self) -> u64 {
+        // SAFETY: forwarded directly to `run_with_ibpb(false)` under the same preconditions.
+        unsafe { self.run_with_ibpb(false) }
+    }
+
+    /// Run the guest once via `VMRUN` and, when `ibpb` is true, issue
+    /// `WRMSR IA32_PRED_CMD (0x49) = 1` (`IBPB`) immediately after `#VMEXIT`
+    /// while `GIF=0` and before returning into host Rust code (Batch 48B).
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::run`]; additionally, the caller must only
+    /// pass `ibpb = true` when host CPUID confirmed `IA32_PRED_CMD` / `IBPB`
+    /// support (otherwise `wrmsr 0x49` raises `#GP`).
+    pub unsafe fn run_with_ibpb(&mut self, ibpb: bool) -> u64 {
         // SAFETY: we are at CPL 0 with SVM enabled; `self.vmcb.pa` and
         // `self.host_save.pa` are valid, 4 KiB-aligned frames we allocated,
-        // and `self.regs` is a valid `GuestRegs` buffer. `svm_vmrun` executes
-        // `VMRUN` and returns with the host state restored.
+        // `self.regs` is a valid `GuestRegs` buffer, and `ibpb` is gated on
+        // host CPUID `IBPB` support by the caller.
         unsafe {
-            svm_vmrun(&mut self.regs, self.vmcb.pa, self.host_save.pa);
+            svm_vmrun(
+                &mut self.regs,
+                self.vmcb.pa,
+                self.host_save.pa,
+                u64::from(ibpb),
+            );
         }
         svm_defs::normalize_exit_code(self.view().u64_at(svm_defs::OFF_EXIT_CODE))
     }

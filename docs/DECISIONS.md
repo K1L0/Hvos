@@ -816,3 +816,37 @@
   Verified under KVM (`HVOS_GUI_TEMPLATE=xfce HVOS_SLIRP_EXT=1`): `nslookup example.com 10.0.2.3`
   0.39s, `wget http://104.20.23.154` 0.11s (577 B), `wget http://example.com` 0.11s (577 B),
   `IRQ 15` 0/31 on CPU0/CPU1, `gate-47.0.sh` PASS.
+- 48A (non-root XFCE/Firefox & sandbox): enabled `CONFIG_NAMESPACES`, `CONFIG_UTS_NS`,
+  `CONFIG_IPC_NS`, `CONFIG_USER_NS`, `CONFIG_PID_NS`, `CONFIG_NET_NS`, `CONFIG_SECCOMP`, and
+  `CONFIG_SECCOMP_FILTER` in `xtask/src/iso.rs`'s `LINUX_CONFIG` (rebuilt `bzImage-real`);
+  created `user` (uid/gid `1000`, `/home/user`, groups `audio,video,input,netdev`) via
+  bind-mounted writable copies of `/etc/{passwd,group,shadow}` so `xfce-rootfs.ext4` stays RO;
+  launched `startxfce4` / `firefox-esr` as `uid 1000` with `XDG_RUNTIME_DIR=/tmp/run-1000` and
+  removed `MOZ_DISABLE_CONTENT_SANDBOX`, `MOZ_DISABLE_RDD_SANDBOX`, and
+  `security.sandbox.warn_unprivileged_namespaces`.
+- 48B (AMD Zen 4 side-channel mitigations, SMT sibling boundary & virtio vring hardening):
+  added pure host-tested `hv_abi::spec` (`SpecCaps`, CPUID `0x8000_0008`/`0x8000_0021`/
+  `0x8000_001E`/`0x0B` decoders, `find_smt_conflicts`, guest CPUID strip masks) and
+  `crates/kernel/src/sec.rs`. Every MSR write (`EFER.AutoIBRS` bit 21 on AMD, `IA32_SPEC_CTRL.STIBP`
+  bit 1 on SMT-capable CPUs while clearing `SPEC_CTRL.IBRS` when `AutoIBRS` is active, and
+  `WRMSR IA32_PRED_CMD (0x49) = 1` inside `svm_vmrun` while `GIF=0` before `stgi`/`ret` on
+  untrusted `!d.privileged` guest VM-exits) is strictly CPUID-gated so QEMU TCG/KVM without those
+  flags never `#GP`s. Guest CPUID emulation (`crates/kernel/src/cpuid.rs`) strips host-only
+  speculation/MSR control bits from leaves `0x07.0` EDX (and zeros subleaves > 0), `0x8000_0008`
+  EBX, `0x8000_0021` EAX (`AUTO_IBRS`), and zeros `0x8000_001E`.
+- 48B (SMT sibling boundary): `CorePartition` (Card 47.2) assigns logical CPU IDs in MADT
+  enumeration order (`dom0=0`, `service=1`, `guests=2..N`). On SMT-capable hardware whose ACPI
+  MADT enumerates thread 0 of every core before thread 1 (or in 2-CPU SMT fallback), a guest vCPU
+  can share a physical core's execution units, L1/L2 caches, and branch predictors with `dom0` or
+  `sys-*`. Enabling `IA32_SPEC_CTRL.STIBP` isolates indirect branch predictions across siblings,
+  but does not eliminate L1/execution-port contention; `sec::check_smt_partition` therefore logs
+  a `[sec] smt: warning:` whenever a guest core shares a physical core with `dom0` or `service`
+  (operators on bare-metal Zen 4 should prefer interleaved MADT/SMT-off in BIOS for strict
+  physical-core isolation).
+- 48B (virtio vring hardening & fuzz harness): moved `SplitVirtqueue` into host-tested
+  `crates/virtio-modern/src/vring.rs` (`VringMem` trait implemented for `GuestRam`), adding full
+  `u64` checked address arithmetic, `avail_idx.wrapping_sub(last_avail_idx) <= size` DoS guard,
+  `u64` visited-bitmask cycle detection, `VIRTQ_DESC_F_INDIRECT` rejection, status-descriptor
+  validation before disk mutation in `VirtioBlk`/`VirtioBlkRo`/`VirtioBlkSlice`, `checked_add`
+  in `gather_net_tx`/`scatter_net_rx`/`serve_chain`, and a deterministic 4,000-iteration fuzz &
+  property harness under `cargo test -p virtio-modern`.

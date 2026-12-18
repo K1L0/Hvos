@@ -4,6 +4,8 @@
 pub mod affinity;
 /// Pure CMOS RTC register decoding shared with `dom0-rt` (card 45.0).
 pub mod rtc;
+/// Pure AMD Zen 4 side-channel mitigation decoding and SMT sibling checks (Batch 48B).
+pub mod spec;
 
 pub const ABI_VERSION: u32 = 1;
 pub const HV_VERSION: u32 = 1;

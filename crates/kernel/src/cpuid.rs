@@ -281,33 +281,73 @@ pub fn emulate(leaf: u32, subleaf: u32) -> CpuidResult {
             r.edx |= 1 << 8;
             r
         }
+        0x8000_0008 => {
+            // SAFETY: as above.
+            let mut r = unsafe { __cpuid(0x8000_0008) };
+            // Strip host-only speculation/MSR control bits (IBPB/IBRS/STIBP/SSBD/etc.) so
+            // guests never attempt unemulated speculation MSR writes (Batch 48B).
+            r.ebx &= !hv_abi::spec::GUEST_STRIP_EXT8_EBX;
+            r
+        }
+        0x8000_001E => CpuidResult {
+            eax: 0,
+            ebx: 0,
+            ecx: 0,
+            edx: 0,
+        },
+        0x8000_0021 => {
+            // SAFETY: as above; only query leaf 0x8000_0021 if host advertises it.
+            let max_ext = unsafe { __cpuid(0x8000_0000) }.eax;
+            if max_ext < 0x8000_0021 {
+                return CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                };
+            }
+            // SAFETY: `max_ext >= 0x8000_0021`.
+            let r = unsafe { __cpuid(0x8000_0021) };
+            // Strip AUTO_IBRS (bit 8) and all host-only MSR flags; keep only safe behavioral bits.
+            CpuidResult {
+                eax: r.eax & hv_abi::spec::GUEST_ALLOW_EXT21_EAX,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            }
+        }
         7 => {
+            if subleaf != 0 {
+                return CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                };
+            }
             // SAFETY: as above (CPUID is always available on SVM-capable CPUs).
-            let mut r = unsafe { __cpuid_count(7, subleaf) };
-            if subleaf == 0 {
-                r.ebx &= !(1 << 9); // ERMS
-                r.edx &= !(1 << 4); // FSRM
-                // No AVX-512 / PKU: XCR0 only ever holds x87, SSE and AVX.
-                r.ebx &= !((1 << 16)
-                    | (1 << 17)
-                    | (1 << 21)
-                    | (1 << 26)
-                    | (1 << 27)
-                    | (1 << 28)
-                    | (1 << 30)
-                    | (1 << 31));
-                r.ecx &= !((1 << 1)
-                    | (1 << 3)
-                    | (1 << 4)
-                    | (1 << 6)
-                    | (1 << 11)
-                    | (1 << 12)
-                    | (1 << 14));
-                r.edx &= !((1 << 2) | (1 << 3) | (1 << 8) | (1 << 23));
-                if host_xcr0() & 0b100 == 0 {
-                    r.ebx &= !(1 << 5); // AVX2
-                    r.ecx &= !((1 << 9) | (1 << 10)); // VAES, VPCLMULQDQ
-                }
+            let mut r = unsafe { __cpuid_count(7, 0) };
+            r.eax = 0; // only subleaf 0 is exposed
+            r.ebx &= !(1 << 9); // ERMS
+            r.edx &= !(1 << 4); // FSRM
+            // Strip host-only speculation/MSR control flags (MD_CLEAR, IBRS_IBPB, STIBP,
+            // L1D_FLUSH, ARCH_CAP, CORE_CAP, SSBD) (Batch 48B).
+            r.edx &= !hv_abi::spec::GUEST_STRIP_LEAF7_EDX;
+            // No AVX-512 / PKU: XCR0 only ever holds x87, SSE and AVX.
+            r.ebx &= !((1 << 16)
+                | (1 << 17)
+                | (1 << 21)
+                | (1 << 26)
+                | (1 << 27)
+                | (1 << 28)
+                | (1 << 30)
+                | (1 << 31));
+            r.ecx &=
+                !((1 << 1) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14));
+            r.edx &= !((1 << 2) | (1 << 3) | (1 << 8) | (1 << 23));
+            if host_xcr0() & 0b100 == 0 {
+                r.ebx &= !(1 << 5); // AVX2
+                r.ecx &= !((1 << 9) | (1 << 10)); // VAES, VPCLMULQDQ
             }
             r
         }
@@ -696,5 +736,28 @@ mod tests {
             assert_eq!(p.handle_io(port, false, 0), 0);
             assert_eq!(p.handle_io(port, true, 0xFF), 0);
         }
+    }
+
+    #[test]
+    fn cpuid_strips_host_speculation_flags_from_guests() {
+        let l7 = emulate(7, 0);
+        assert_eq!(l7.eax, 0);
+        assert_eq!(l7.edx & hv_abi::spec::GUEST_STRIP_LEAF7_EDX, 0);
+        let l7_sub2 = emulate(7, 2);
+        assert_eq!(
+            (l7_sub2.eax, l7_sub2.ebx, l7_sub2.ecx, l7_sub2.edx),
+            (0, 0, 0, 0)
+        );
+
+        let ext8 = emulate(0x8000_0008, 0);
+        assert_eq!(ext8.ebx & hv_abi::spec::GUEST_STRIP_EXT8_EBX, 0);
+
+        let ext1e = emulate(0x8000_001E, 0);
+        assert_eq!((ext1e.eax, ext1e.ebx, ext1e.ecx, ext1e.edx), (0, 0, 0, 0));
+
+        let ext21 = emulate(0x8000_0021, 0);
+        assert_eq!(ext21.eax & !hv_abi::spec::GUEST_ALLOW_EXT21_EAX, 0);
+        assert_eq!(ext21.eax & hv_abi::spec::EXT21_EAX_AUTO_IBRS, 0);
+        assert_eq!((ext21.ebx, ext21.ecx, ext21.edx), (0, 0, 0));
     }
 }
