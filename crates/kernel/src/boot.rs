@@ -3,7 +3,10 @@
 //! The statics are placed in the `.requests` section (bounded by the start/end
 //! markers) so Limine can find and fill them in before jumping to `_start`.
 
-use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, RsdpRequest};
+use limine::request::{
+    ExecutableCmdlineRequest, ExecutableFileRequest, FramebufferRequest, HhdmRequest,
+    MemmapRequest, RsdpRequest,
+};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 /// Request base revision 6 (the crate's `MAX_SUPPORTED`).
@@ -46,6 +49,32 @@ pub static MODULES: limine::request::ModulesRequest = limine::request::ModulesRe
 #[used]
 #[unsafe(link_section = ".requests")]
 pub static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
+
+/// Request the kernel command line supplied by `limine.conf` (`cmdline:`).
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static EXECUTABLE_CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
+
+/// Request the loaded executable file descriptor (fallback source for `cmdline()`).
+#[used]
+#[unsafe(link_section = ".requests")]
+pub static EXECUTABLE_FILE: ExecutableFileRequest = ExecutableFileRequest::new();
+
+/// Return the Limine kernel command line string, or `""` if none was provided.
+pub fn cmdline() -> &'static str {
+    if let Some(resp) = EXECUTABLE_CMDLINE.response() {
+        return resp.cmdline();
+    }
+    if let Some(resp) = EXECUTABLE_FILE.response() {
+        return resp.executable_file().cmdline();
+    }
+    ""
+}
+
+/// Parse bare-metal safety flags from the Limine kernel command line.
+pub fn boot_flags() -> hv_abi::boot_policy::BootFlags {
+    hv_abi::boot_policy::BootFlags::parse(cmdline())
+}
 
 /// Limine must ignore requests before this marker.
 #[used]

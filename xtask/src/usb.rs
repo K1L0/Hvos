@@ -194,7 +194,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    let limine_conf = b"timeout: 2\nserial: yes\nverbose: yes\n\n/hvOS\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    kaslr: no\n".to_vec();
+    let limine_conf = b"timeout: 2\nserial: yes\nverbose: yes\n\n/hvOS\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    kaslr: no\n\n/hvOS (Bare-Metal Safe / No NVMe)\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    cmdline: hvos_no_nvme=1 hvos_safe_ro=1\n    kaslr: no\n".to_vec();
 
     let mut files: Vec<(&str, Vec<u8>)> = vec![
         ("EFI/BOOT/BOOTX64.EFI", bootx64),

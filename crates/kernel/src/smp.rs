@@ -497,6 +497,13 @@ pub fn init(hhdm: u64, rsdp_addr: Option<u64>) {
         bsp_apic,
         svm_cpus
     );
+    crate::fb::early_log_args(format_args!(
+        "[smp] {} of {} CPUs online (bsp apic={}, ap_svm={})",
+        online_cpus(),
+        topo.count,
+        bsp_apic,
+        svm_cpus
+    ));
 }
 
 /// Record BSP's SVM host-save region and ASID capabilities once `hv::phase2` enables SVM,
@@ -523,6 +530,15 @@ pub fn register_bsp_svm(hsave_pa: u64, max_asids: u32, flush_by_asid: bool) {
         part.guest_first,
         part.guest_last()
     );
+    crate::fb::early_log_args(format_args!(
+        "[smp] pin layout: mode={} cpus={} dom0={} svc={} guests={}..={}",
+        part.mode_str(),
+        part.online_cpus,
+        part.dom0_cpu,
+        part.service_cpu,
+        part.guest_first,
+        part.guest_last()
+    ));
     let mut core_keys = [0u32; MAX_CPUS];
     let n = (svm_cpus as usize).min(MAX_CPUS);
     for (dst, cpu) in core_keys[..n].iter_mut().zip(PER_CPU[..n].iter()) {

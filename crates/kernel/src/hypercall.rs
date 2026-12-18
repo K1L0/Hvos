@@ -1207,7 +1207,15 @@ fn i8042_init() {
     // SAFETY: ports 0x60/0x64 are the host's i8042; the hypervisor owns them (guests only see
     // emulated ports) and these are the standard controller commands.
     unsafe {
-        while inb(I8042_CMD) & 1 != 0 {
+        if inb(I8042_CMD) == 0xFF {
+            // Bare-metal motherboards without an i8042/legacy USB emulator float port 0x64 at 0xFF.
+            return;
+        }
+        for _ in 0..64 {
+            let st = inb(I8042_CMD);
+            if st == 0xFF || st & 1 == 0 {
+                break;
+            }
             let _ = inb(I8042_DATA);
         }
         i8042_wait_write();
@@ -1217,7 +1225,11 @@ fn i8042_init() {
         i8042_wait_write();
         outb(I8042_DATA, 0xF4); // enable data reporting
         for _ in 0..100_000 {
-            if inb(I8042_CMD) & 1 != 0 {
+            let st = inb(I8042_CMD);
+            if st == 0xFF {
+                break;
+            }
+            if st & 1 != 0 {
                 let _ = inb(I8042_DATA); // 0xFA ack
                 break;
             }
@@ -1234,7 +1246,7 @@ fn i8042_poll() -> Option<u64> {
     // SAFETY: see `i8042_init`; reading the data port pops the controller's output buffer.
     let (st, b) = unsafe {
         let st = inb(I8042_CMD);
-        if st & 1 == 0 {
+        if st == 0xFF || st & 1 == 0 {
             return None;
         }
         (st, inb(I8042_DATA))

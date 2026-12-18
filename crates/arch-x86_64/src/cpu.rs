@@ -244,6 +244,11 @@ pub fn brand(buf: &mut [u8; 48]) -> Option<&str> {
     Some(core::str::from_utf8(&buf[..len]).unwrap_or("<invalid>"))
 }
 
+/// True when `CPUID 0x1 ECX[31]` advertises a hypervisor (QEMU/KVM/etc.); `false` on bare metal.
+pub fn is_hypervisor() -> bool {
+    bit(cpuid(1).ecx, 31)
+}
+
 /// Print the CPU vendor, brand, feature flags, and (if present) SVM/VMX details.
 pub fn report() {
     // Vendor: leaf 0, EBX:EDX:ECX order (12 chars).
@@ -357,10 +362,14 @@ pub fn acpi_s5_poweroff() -> ! {
 ///
 /// QEMU reports the exit status as `(code << 1) | 1`.
 pub fn qemu_exit(code: u8) -> ! {
+    // SAFETY: writing to QEMU's `isa-debug-exit` port 0xF4 exits QEMU; on bare metal it is a
+    // no-op and `cli; hlt` freezes the CPU cleanly so the GOP panic banner remains readable.
     unsafe {
         outb(0xf4, code);
+        asm!("cli", options(nomem, nostack));
     }
     loop {
+        // SAFETY: halting the CPU at CPL 0 has no memory side effects.
         unsafe {
             asm!("hlt", options(nomem, nostack));
         }

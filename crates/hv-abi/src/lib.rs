@@ -2,6 +2,8 @@
 
 /// Pure static asymmetric core-pinning policy (card 47.2).
 pub mod affinity;
+/// Pure bare-metal boot-cmdline flag parsing and NVMe safety policy (Batch 51).
+pub mod boot_policy;
 /// Pure CMOS RTC register decoding shared with `dom0-rt` (card 45.0).
 pub mod rtc;
 /// Pure AMD Zen 4 side-channel mitigation decoding and SMT sibling checks (Batch 48B).

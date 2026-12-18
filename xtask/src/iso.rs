@@ -198,17 +198,35 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("error: {e}");
         return 1;
     }
-    let mut conf = match fs::read_to_string("boot/limine.conf") {
+    let raw_conf = match fs::read_to_string("boot/limine.conf") {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: failed to read boot/limine.conf: {e}");
             return 1;
         }
     };
-    if !conf.ends_with('\n') {
+    let extra_cmdline = std::env::var("HVOS_LIMINE_CMDLINE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut conf = String::with_capacity(raw_conf.len() + 256);
+    let mut first_entry = true;
+    for line in raw_conf.lines() {
+        if extra_cmdline.is_some() && line.trim_start().starts_with("timeout:") {
+            conf.push_str("timeout: 0\n");
+            continue;
+        }
+        conf.push_str(line);
         conf.push('\n');
+        if line.trim() == "path: boot():/boot/hvos-kernel" {
+            conf.push_str("    module_path: boot():/boot/dom0.elf\n");
+            if first_entry {
+                if let Some(ref cmd) = extra_cmdline {
+                    conf.push_str(&format!("    cmdline: {}\n", cmd.trim()));
+                }
+                first_entry = false;
+            }
+        }
     }
-    conf.push_str("    module_path: boot():/boot/dom0.elf\n");
     if let Err(e) = fs::write(format!("{ISO_ROOT}/boot/limine/limine.conf"), conf) {
         eprintln!("error: failed to write limine.conf: {e}");
         return 1;

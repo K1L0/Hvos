@@ -101,9 +101,11 @@ struct NvmeCtrl {
     lba_bytes: usize,
     /// Namespace 1 capacity expressed in 512-byte sectors.
     sectors_512: u64,
-    /// Safe-probe read-only guard (card 35.0): blocks writes with `-EPERM` unless LBA 0 carries
-    /// `HVOSNVME` magic (or was explicitly unlocked).
+    /// Safe-probe read-only guard (card 35.0 / Batch 51): blocks writes with `-EPERM` unless
+    /// unlocked; always defaults `true` on bare metal (`hypervisor=false`).
     safe_ro: bool,
+    /// Hard read-only lock (`hvos_safe_ro=1` cmdline): also refuses runtime format/unlock.
+    hard_locked_ro: bool,
     /// Whether LBA 0 carries the `HVOSNVME` signature header.
     has_hvos_magic: bool,
     admin: QueuePair,
@@ -170,10 +172,15 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
     c.check(sector, buf.len())?;
     if c.safe_ro {
         arch_x86_64::serial_println!(
-            "[nvme] HVOS_NVME_SAFEGUARD_BLOCKED lba={} count={} (safe_ro=1; run nvme-format-hvos --confirm)",
+            "[nvme] blocked write (safe_ro=1) lba={} count={} (HVOS_NVME_SAFEGUARD_BLOCKED; run nvme-format-hvos --confirm)",
             sector,
             buf.len() / SECTOR
         );
+        crate::fb::early_log_warn(format_args!(
+            "[nvme] blocked write (safe_ro=1) lba={} count={}",
+            sector,
+            buf.len() / SECTOR
+        ));
         return Err(Errno::Perm);
     }
     c.write_raw(sector, buf)
@@ -197,6 +204,12 @@ pub fn safeguard_status() -> Option<u64> {
 pub fn format_hvos() -> Result<(), Errno> {
     let mut g = NVME.lock();
     let c = g.as_mut().ok_or(Errno::NoSys)?;
+    if c.hard_locked_ro {
+        arch_x86_64::serial_println!(
+            "[nvme] blocked write (safe_ro=1) format refused (cmdline hvos_safe_ro=1)"
+        );
+        return Err(Errno::Perm);
+    }
     let mut hdr = [0u8; SECTOR];
     hdr[0..8].copy_from_slice(&hv_abi::HVOS_NVME_MAGIC);
     hdr[8..12].copy_from_slice(&1u32.to_le_bytes()); // format version 1
@@ -209,13 +222,21 @@ pub fn format_hvos() -> Result<(), Errno> {
     }
     hdr[24..32].copy_from_slice(&hash.to_le_bytes());
 
-    c.write_raw(0, &hdr)?;
+    let prev_ro = c.safe_ro;
+    c.safe_ro = false;
+    if let Err(e) = c.write_raw(0, &hdr) {
+        c.safe_ro = prev_ro;
+        return Err(e);
+    }
     let sqe = NvmeSqe {
         cdw0: u32::from(NVM_FLUSH),
         nsid: 1,
         ..Default::default()
     };
-    c.submit_io(sqe)?;
+    if let Err(e) = c.submit_io(sqe) {
+        c.safe_ro = prev_ro;
+        return Err(e);
+    }
     c.has_hvos_magic = true;
     c.safe_ro = false;
     arch_x86_64::serial_println!(
@@ -226,13 +247,20 @@ pub fn format_hvos() -> Result<(), Errno> {
 }
 
 /// Toggle `safe_ro` on the NVMe namespace. Clearing `safe_ro` requires either the `HVOSNVME`
-/// signature on LBA 0 or an explicit `unsafe_override` (`--unsafe-nvme`).
+/// signature on LBA 0 or an explicit `unsafe_override` (`--unsafe-nvme`), and is always refused
+/// when `hvos_safe_ro=1` was passed on the kernel command line.
 pub fn set_safe_ro(enable: bool, unsafe_override: bool) -> Result<(), Errno> {
     let mut g = NVME.lock();
     let c = g.as_mut().ok_or(Errno::NoSys)?;
     if enable {
         c.safe_ro = true;
         return Ok(());
+    }
+    if c.hard_locked_ro {
+        arch_x86_64::serial_println!(
+            "[nvme] blocked write (safe_ro=1) unlock refused (cmdline hvos_safe_ro=1)"
+        );
+        return Err(Errno::Perm);
     }
     if c.has_hvos_magic || unsafe_override {
         c.safe_ro = false;
@@ -345,6 +373,10 @@ impl NvmeCtrl {
     }
 
     fn submit_io(&mut self, sqe: NvmeSqe) -> Result<(), Errno> {
+        if (sqe.cdw0 & 0xFF) == u32::from(NVM_WRITE) && self.safe_ro {
+            arch_x86_64::serial_println!("[nvme] blocked write (safe_ro=1)");
+            return Err(Errno::Perm);
+        }
         Self::submit_on(self.bar0_va, self.dstrd_bytes, &mut self.io, sqe)?;
         Ok(())
     }
@@ -402,6 +434,16 @@ impl NvmeCtrl {
 /// Probe PCI configuration space for a bare-metal NVMe controller (`01:08:02`) and initialize it.
 /// Returns `true` if an NVMe controller was found and brought online.
 pub fn init(hhdm: u64) -> bool {
+    let flags = crate::boot::boot_flags();
+    if flags.no_nvme {
+        arch_x86_64::serial_println!(
+            "[nvme] skipped (cmdline hvos_no_nvme=1): host NVMe probing disabled"
+        );
+        crate::fb::early_log_warn(format_args!(
+            "[nvme] skipped (cmdline hvos_no_nvme=1) safe_ro=1"
+        ));
+        return false;
+    }
     let Some((bus, dev, func, bar0_pa)) = find_nvme() else {
         return false;
     };
@@ -443,6 +485,7 @@ pub fn init(hhdm: u64) -> bool {
         lba_bytes: SECTOR,
         sectors_512: 0,
         safe_ro: true,
+        hard_locked_ro: flags.force_safe_ro,
         has_hvos_magic: false,
         admin: QueuePair {
             qid: 0,
@@ -584,24 +627,42 @@ pub fn init(hhdm: u64) -> bool {
         return false;
     }
 
-    // 7. Physical NVMe Safe-Probe Guard (card 35.0): inspect LBA 0 for `HVOSNVME` signature.
+    // 7. Physical NVMe Safe-Probe Guard (card 35.0 / Batch 51):
+    //    Inspect LBA 0 read-only and apply the host-tested `boot_policy::decide_nvme_policy`
+    //    (bare metal `hypervisor=false` always defaults `safe_ro=1`).
     let mut lba0 = [0u8; SECTOR];
+    let mut has_hvos_magic = false;
+    let mut is_qemu_ci = false;
     if ctrl.read_lba0_raw(&mut lba0).is_ok() {
-        if lba0[0..8] == hv_abi::HVOS_NVME_MAGIC {
-            ctrl.has_hvos_magic = true;
-            ctrl.safe_ro = false;
-        } else {
-            let is_qemu_ci = ctrl_mn.starts_with(b"QEMU NVMe")
-                && ctrl_sn.starts_with(b"hvos")
-                && lba0.iter().all(|&b| b == 0);
-            if is_qemu_ci {
-                ctrl.has_hvos_magic = false;
-                ctrl.safe_ro = false;
-            } else {
-                ctrl.has_hvos_magic = false;
-                ctrl.safe_ro = true;
+        has_hvos_magic = lba0[0..8] == hv_abi::HVOS_NVME_MAGIC;
+        is_qemu_ci = ctrl_mn.starts_with(b"QEMU NVMe")
+            && ctrl_sn.starts_with(b"hvos")
+            && lba0.iter().all(|&b| b == 0);
+    }
+    ctrl.has_hvos_magic = has_hvos_magic;
+    let hypervisor = arch_x86_64::cpu::is_hypervisor();
+    match hv_abi::boot_policy::decide_nvme_policy(hv_abi::boot_policy::NvmePolicyInput {
+        hypervisor,
+        has_hvos_magic,
+        is_qemu_ci,
+        flags,
+    }) {
+        hv_abi::boot_policy::NvmeProbeAction::Skip => {
+            ctrl.safe_ro = true;
+            ctrl.hard_locked_ro = true;
+            return false;
+        }
+        hv_abi::boot_policy::NvmeProbeAction::Bind {
+            safe_ro,
+            hard_locked_ro,
+            reason,
+        } => {
+            ctrl.safe_ro = safe_ro;
+            ctrl.hard_locked_ro = hard_locked_ro;
+            if safe_ro {
                 arch_x86_64::serial_println!(
-                    "[nvme] safe-probe guard active (no HVOSNVME magic on LBA 0): mounted read-only (safe_ro=1)"
+                    "[nvme] safe-probe guard active ({}): mounted read-only (safe_ro=1)",
+                    reason
                 );
             }
         }
@@ -619,6 +680,15 @@ pub fn init(hhdm: u64) -> bool {
         ctrl.sectors_512,
         u8::from(ctrl.safe_ro)
     );
+    crate::fb::early_log_args(format_args!(
+        "[nvme] safe_ro={} {:02x}:{:02x}.{} sectors={} magic={}",
+        u8::from(ctrl.safe_ro),
+        bus,
+        dev,
+        func,
+        ctrl.sectors_512,
+        u8::from(ctrl.has_hvos_magic),
+    ));
     *NVME.lock() = Some(ctrl);
     true
 }

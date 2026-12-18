@@ -244,6 +244,25 @@ pub extern "C" fn _start() -> ! {
 
     // CPU feature report (Intel + AMD) and ACPI table listing.
     arch_x86_64::cpu::report();
+    let boot_cmd = boot::cmdline();
+    let boot_flags = boot::boot_flags();
+    let hypervisor = arch_x86_64::cpu::is_hypervisor();
+    if !boot_cmd.is_empty() {
+        arch_x86_64::serial_println!(
+            "[hvos] cmdline=\"{}\" hypervisor={} no_nvme={} safe_ro={}",
+            boot_cmd,
+            hypervisor,
+            u8::from(boot_flags.no_nvme),
+            u8::from(boot_flags.force_safe_ro || !hypervisor),
+        );
+    }
+    fb::early_log_args(format_args!(
+        "[hvos] hypervisor={} serial={} no_nvme={} safe_ro={}",
+        hypervisor,
+        arch_x86_64::serial::is_present(),
+        u8::from(boot_flags.no_nvme),
+        u8::from(boot_flags.force_safe_ro || !hypervisor),
+    ));
     let rsdp_opt = boot::RSDP.response().map(|r| r.address as u64);
     match rsdp_opt {
         Some(rsdp_addr) => {
@@ -301,9 +320,15 @@ pub extern "C" fn _start() -> ! {
     host_net::init(hhdm.offset);
     host_blk::init(hhdm.offset);
     host_audio::init(hhdm.offset);
+    if boot_flags.panic_test {
+        panic!("HVOS_PANIC_FB_SMOKE_TEST: intentional bare-metal GOP panic check");
+    }
     hv::phase3(hhdm.offset);
     #[cfg(feature = "dom0")]
-    hv::boot_dom0(hhdm.offset);
+    {
+        fb::disable_early_log();
+        hv::boot_dom0(hhdm.offset);
+    }
     #[cfg(feature = "selftest-cpl")]
     hv::selftest_cpl(hhdm.offset);
     #[cfg(feature = "selftest-domhc")]

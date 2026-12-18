@@ -86,6 +86,13 @@ pub fn init_bsp() {
         u8::from(caps.enable_stibp()),
         u8::from(caps.smt),
     );
+    crate::fb::early_log_args(format_args!(
+        "[sec] spec: ibpb={} auto_ibrs={} stibp={} smt={}",
+        u8::from(caps.enable_ibpb()),
+        u8::from(caps.enable_auto_ibrs()),
+        u8::from(caps.enable_stibp()),
+        u8::from(caps.smt),
+    ));
 }
 
 /// Apply CPUID-guarded speculation mitigations (`EFER.AutoIBRS` and `IA32_SPEC_CTRL.STIBP`) on
@@ -147,5 +154,13 @@ pub fn check_smt_partition(part: &CorePartition, core_keys: &[u32]) {
             c.guest_cpu,
             stibp,
         );
+        crate::fb::early_log_warn(format_args!(
+            "[sec] smt: warning: {} cpu={} shares core {} with guest cpu={} (stibp={})",
+            c.role.as_str(),
+            c.trusted_cpu,
+            c.physical_core,
+            c.guest_cpu,
+            stibp,
+        ));
     }
 }

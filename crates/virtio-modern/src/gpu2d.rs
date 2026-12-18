@@ -1935,6 +1935,252 @@ pub fn render_tab_launcher(fb: &mut HostFb, selected: Option<usize>) -> u32 {
     p.written
 }
 
+/// Allocation-free GOP framebuffer painter for early boot diagnostics and panic banners (Batch 51).
+struct GopPainter<'a, 'b> {
+    fb: &'a mut HostFb<'b>,
+    written: u32,
+}
+
+impl GopPainter<'_, '_> {
+    #[inline]
+    fn put(&mut self, x: u32, y: u32, rgb: u32) {
+        if x >= self.fb.width || y >= self.fb.height {
+            return;
+        }
+        let off = y as usize * self.fb.pitch as usize + x as usize * 4;
+        if let Some(px) = self.fb.pixels.get_mut(off..off + 4) {
+            px.copy_from_slice(&rgb.to_le_bytes());
+            if rgb != 0 {
+                self.written = self.written.saturating_add(1);
+            }
+        }
+    }
+
+    fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgb: u32) {
+        let y_end = y.saturating_add(h).min(self.fb.height);
+        let x_end = x.saturating_add(w).min(self.fb.width);
+        for yy in y..y_end {
+            for xx in x..x_end {
+                self.put(xx, yy, rgb);
+            }
+        }
+    }
+
+    fn draw_char(&mut self, x: u32, y: u32, ch: u8, fg: u32, bg: u32) {
+        let bits_arr = glyph(ch);
+        for (row, &bits) in bits_arr.iter().enumerate() {
+            let py = y.saturating_add(row as u32);
+            if py >= self.fb.height {
+                break;
+            }
+            for col in 0..FONT_W {
+                let px = x.saturating_add(col);
+                if px >= self.fb.width {
+                    break;
+                }
+                let rgb = if bits & (0x80 >> col) != 0 { fg } else { bg };
+                self.put(px, py, rgb);
+            }
+        }
+    }
+
+    /// Draw wrapped text starting at `(margin_x, start_y)`, honoring `\n`, returning the next `y`.
+    fn draw_wrapped(
+        &mut self,
+        margin_x: u32,
+        mut y: u32,
+        line_h: u32,
+        max_y: u32,
+        text: &[u8],
+        fg: u32,
+        bg: u32,
+    ) -> u32 {
+        let usable_w = self.fb.width.saturating_sub(margin_x.saturating_mul(2));
+        let max_cols = (usable_w / FONT_W).max(1);
+        let mut col = 0u32;
+        for &b in text {
+            if y.saturating_add(FONT_H) > max_y {
+                break;
+            }
+            if b == b'\r' {
+                continue;
+            }
+            if b == b'\n' {
+                col = 0;
+                y = y.saturating_add(line_h);
+                continue;
+            }
+            if col >= max_cols {
+                col = 0;
+                y = y.saturating_add(line_h);
+                if y.saturating_add(FONT_H) > max_y {
+                    break;
+                }
+            }
+            let ch = if (0x20..=0x7E).contains(&b) { b } else { b'?' };
+            self.draw_char(margin_x + col * FONT_W, y, ch, fg, bg);
+            col += 1;
+        }
+        if col > 0 {
+            y = y.saturating_add(line_h);
+        }
+        y
+    }
+}
+
+/// High-contrast `#![no_std]` allocation-free kernel panic banner rendered directly onto the
+/// Limine GOP framebuffer (Batch 51) so panics before `dom0` launches are readable without serial.
+///
+/// Returns the number of non-zero pixels painted.
+pub fn render_panic_banner(
+    fb: &mut HostFb,
+    title: &str,
+    location: Option<&str>,
+    message: &str,
+    footer: &str,
+) -> u32 {
+    const HDR_BG: u32 = 0x008B_0000; // dark crimson header
+    const BODY_BG: u32 = 0x0014_141C; // high-contrast dark slate body
+    const BORDER: u32 = 0x00EF_4444; // bright red separator
+    const TEXT_WHITE: u32 = 0x00FF_FFFF;
+    const TEXT_YELLOW: u32 = 0x00FA_CC15;
+    const TEXT_MUTED: u32 = 0x00CB_D5E1;
+
+    if fb.width < FONT_W * 8 || fb.height < FONT_H * 4 {
+        return 0;
+    }
+    let mut p = GopPainter { fb, written: 0 };
+    let hdr_h = 40u32.min(p.fb.height / 4).max(FONT_H + 8);
+    let fb_w = p.fb.width;
+    let fb_h = p.fb.height;
+
+    p.fill_rect(0, 0, fb_w, hdr_h, HDR_BG);
+    p.fill_rect(0, hdr_h, fb_w, 3, BORDER);
+    p.fill_rect(0, hdr_h + 3, fb_w, fb_h.saturating_sub(hdr_h + 3), BODY_BG);
+
+    let title_y = hdr_h.saturating_sub(FONT_H) / 2;
+    p.draw_wrapped(
+        16,
+        title_y,
+        FONT_H + 2,
+        hdr_h,
+        title.as_bytes(),
+        TEXT_WHITE,
+        HDR_BG,
+    );
+
+    let mut y = hdr_h.saturating_add(16);
+    let body_max_y = fb_h.saturating_sub(FONT_H + 24);
+    if let Some(loc) = location {
+        y = p.draw_wrapped(
+            16,
+            y,
+            FONT_H + 4,
+            body_max_y,
+            loc.as_bytes(),
+            TEXT_YELLOW,
+            BODY_BG,
+        );
+        y = y.saturating_add(6);
+    }
+    let _ = p.draw_wrapped(
+        16,
+        y,
+        FONT_H + 4,
+        body_max_y,
+        message.as_bytes(),
+        TEXT_WHITE,
+        BODY_BG,
+    );
+
+    if fb_h >= hdr_h + FONT_H * 3 {
+        let foot_y = fb_h.saturating_sub(FONT_H + 10);
+        p.fill_rect(0, foot_y.saturating_sub(6), fb_w, 1, BORDER);
+        p.draw_wrapped(
+            16,
+            foot_y,
+            FONT_H + 2,
+            fb_h,
+            footer.as_bytes(),
+            TEXT_MUTED,
+            BODY_BG,
+        );
+    }
+    p.written
+}
+
+/// Minimal `#![no_std]` allocation-free early-boot GOP text console (Batch 51) that mirrors
+/// concise boot diagnostics (`[sec]`, `[nvme]`, `[smp]`, `[hvos]`) directly to the Limine
+/// framebuffer below the top status bar before `dom0` launches its desktop compositor.
+pub struct EarlyFbConsole {
+    next_y: u32,
+    header_drawn: bool,
+}
+
+impl EarlyFbConsole {
+    pub const fn new() -> Self {
+        Self {
+            next_y: BAR_H + 12,
+            header_drawn: false,
+        }
+    }
+
+    /// Append one diagnostic line to the GOP framebuffer. Returns non-zero pixels painted.
+    pub fn write_line(&mut self, fb: &mut HostFb, line: &str, fg: u32) -> u32 {
+        const BG: u32 = 0x000D_1117;
+        const HDR_BG: u32 = 0x0016_2133;
+        const HDR_FG: u32 = 0x0038_BDF8;
+        const LINE_H: u32 = FONT_H + 4;
+
+        if fb.width < FONT_W * 16 || fb.height < BAR_H + LINE_H * 3 {
+            return 0;
+        }
+        let fb_w = fb.width;
+        let fb_h = fb.height;
+        let mut p = GopPainter { fb, written: 0 };
+
+        if !self.header_drawn {
+            p.fill_rect(0, BAR_H, fb_w, fb_h.saturating_sub(BAR_H), BG);
+            p.fill_rect(0, BAR_H, fb_w, LINE_H + 4, HDR_BG);
+            p.draw_wrapped(
+                12,
+                BAR_H + 4,
+                LINE_H,
+                BAR_H + LINE_H + 4,
+                b"hvOS early boot diagnostics (GOP)",
+                HDR_FG,
+                HDR_BG,
+            );
+            self.next_y = BAR_H + LINE_H + 10;
+            self.header_drawn = true;
+        }
+
+        if self.next_y.saturating_add(LINE_H) > fb_h.saturating_sub(8) {
+            self.next_y = BAR_H + LINE_H + 10;
+            p.fill_rect(0, self.next_y, fb_w, fb_h.saturating_sub(self.next_y), BG);
+        }
+
+        let start_y = self.next_y;
+        p.fill_rect(0, start_y, fb_w, LINE_H, BG);
+        self.next_y = p.draw_wrapped(
+            12,
+            start_y,
+            LINE_H,
+            fb_h.saturating_sub(8),
+            line.as_bytes(),
+            fg,
+            BG,
+        );
+        p.written
+    }
+}
+
+impl Default for EarlyFbConsole {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// FNV-1a over the pixel bytes of rows `y0..height` (visible `width` pixels per row); lets a
 /// caller prove a region was not touched. Folded to 32 bits.
 pub fn checksum_rows(fb: &HostFb, y0: u32) -> u32 {
@@ -3151,5 +3397,63 @@ mod tests {
         assert_eq!(g.coalesce_flush(&bad_rect, &mut out), HDR_LEN);
         assert_eq!(u32_at(&out, 0), RESP_ERR_INVALID_PARAMETER);
         assert_eq!(g.stats.flushes, 0);
+    }
+
+    #[test]
+    fn render_panic_banner_paints_header_and_wrapped_text() {
+        let mut pixels = vec![0u8; 640 * 240 * 4];
+        let mut fb = HostFb {
+            pixels: &mut pixels,
+            width: 640,
+            height: 240,
+            pitch: 640 * 4,
+        };
+        let written = render_panic_banner(
+            &mut fb,
+            "=== HVOS KERNEL PANIC ===",
+            Some("at crates/kernel/src/main.rs:300:5"),
+            "HVOS_PANIC_FB_SMOKE_TEST: intentional panic\nsecond line of details",
+            "System halted. Serial COM1 + flight recorder dumped if attached.",
+        );
+        assert!(
+            written > 10_000,
+            "expected full panic banner pixels, got {written}"
+        );
+        // Top-left header pixel must be dark crimson (0x008B_0000 in little-endian BGRX).
+        assert_eq!(&pixels[0..4], &0x008B_0000u32.to_le_bytes());
+        // Check that bright white text pixels (0x00FF_FFFF) were painted inside the header and body.
+        let white_px = pixels
+            .chunks_exact(4)
+            .filter(|px| *px == 0x00FF_FFFFu32.to_le_bytes())
+            .count();
+        assert!(
+            white_px > 200,
+            "expected white glyph pixels, got {white_px}"
+        );
+    }
+
+    #[test]
+    fn early_fb_console_mirrors_lines_below_status_bar() {
+        let mut pixels = vec![0u8; 640 * 240 * 4];
+        let mut fb = HostFb {
+            pixels: &mut pixels,
+            width: 640,
+            height: 240,
+            pitch: 640 * 4,
+        };
+        let mut con = EarlyFbConsole::new();
+        let w1 = con.write_line(
+            &mut fb,
+            "[sec] spec: ibpb=1 auto_ibrs=1 stibp=1 smt=1",
+            0x00E2_E8F0,
+        );
+        let w2 = con.write_line(
+            &mut fb,
+            "[nvme] skipped (cmdline hvos_no_nvme=1)",
+            0x00FA_CC15,
+        );
+        assert!(w1 > 1000 && w2 > 100);
+        // Top status bar region (row 0..BAR_H) must remain untouched (still zero).
+        assert!(pixels[..(BAR_H as usize * 640 * 4)].iter().all(|&b| b == 0));
     }
 }

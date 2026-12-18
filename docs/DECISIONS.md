@@ -902,3 +902,46 @@
   <src_tab> <dst_tab> <path>` (plus `vm-qvm-copy-test`), and `sec-audit` decoders; updated guest
   `/bin/hvos-clip` and `/bin/hvos-filexfer` (`qvm-send` with `O_NOFOLLOW` + `fstat(S_ISREG)`,
   `qvm-recv` atomic `.part` -> `fchmod 0600` -> `fchown 1000:1000` -> `rename`).
+- 51 (bare-metal NVMe write protection & skip policy): added pure `#![no_std]`
+  `crates/hv-abi/src/boot_policy.rs` (`BootFlags`, `NvmePolicyInput`, `NvmeProbeAction`,
+  `decide_nvme_policy`, 4 host unit tests) and `arch_x86_64::cpu::is_hypervisor()` (`CPUID 0x1
+  ECX[31]`). On bare metal (`hypervisor=false`), `decide_nvme_policy` unconditionally defaults
+  `safe_ro=1` even if LBA 0 contains `HVOSNVME` magic (requiring explicit opt-in `hvos_nvme_rw=1`
+  plus `HVOSNVME` magic to mount RW at boot). Under a hypervisor (`hypervisor=true`, QEMU/KVM),
+  existing gate behavior is preserved (`gate-35.0.sh` unformatted NVMe starts `safe_ro=1`; QEMU
+  CI `serial=hvos*` blank NVMe or `HVOSNVME`-formatted NVMe mounts `safe_ro=0`) unless
+  `hvos_no_nvme=1` or `hvos_safe_ro=1` is passed. `hvos_no_nvme=1` bypasses host PCIe NVMe
+  probing/binding completely before touching BAR0; `hvos_safe_ro=1` hard-locks `safe_ro=1` and
+  also refuses runtime `nvme-format-hvos` / `set_safe_ro(false)`. Every refused write (in both
+  `nvme::write` and `NvmeCtrl::submit_io` defense-in-depth) logs `[nvme] blocked write (safe_ro=1)`.
+- 51 (Limine 11.4.1 / `limine 0.6.5` cmdline API & hybrid boot menu): verified real crate API in
+  `limine-0.6.5/src/request.rs`: `ExecutableCmdlineRequest` (`response().map(|r| r.cmdline())`)
+  and `ExecutableFileRequest` (`response().map(|r| r.executable_file().cmdline())`), populated by
+  `cmdline:` in `limine.conf`. Added `/hvOS (Bare-Metal Safe / No NVMe)` (`cmdline: hvos_no_nvme=1
+  hvos_safe_ro=1`, `timeout: 2`) to both `boot/limine.conf` (with `xtask/src/iso.rs` injecting
+  `module_path: boot():/boot/dom0.elf` into every kernel entry) and `xtask/src/usb.rs`.
+- 51 (early GOP boot diagnostics & lock-free panic banner): added allocation-free
+  `render_panic_banner` and `EarlyFbConsole` in `crates/virtio-modern/src/gpu2d.rs` (reusing the
+  built-in 8x16 IBM VGA bitmap font, 2 host unit tests); wired `crates/kernel/src/fb.rs` +
+  `crates/kernel/src/panic.rs` using a one-shot atomic claim (`PANIC_FB_CLAIMED`) and stack
+  formatting (`StackBuf`) so panics render a crimson/white diagnostic banner directly onto the
+  Limine GOP framebuffer even if the panic happened while holding `CURSOR` or without COM1, and
+  `qemu_exit` executes `cli; hlt` so bare-metal hosts hold the panic screen. Mirrored `[hvos]`,
+  `[sec] spec:`, `[sec] smt:`, `[smp]`, and `[nvme]` summary lines to GOP before `dom0` launches
+  (`fb::disable_early_log()`).
+- 51 (xHCI / USB HID keyboard read-only audit — bare-metal Ryzen 9 7900X):
+  - **Finding:** There is **no** host xHCI, EHCI, UHCI, OHCI, or USB HID keyboard/mouse driver in
+    `crates/kernel/` or `crates/dom0-rt/`. `crates/kernel/src/usb.rs` (`Hc::DomUsbOp`) is a
+    metadata-only registry/policy table for `sys-usb` and never touches PCI class `0x0C:0x03`
+    host controllers.
+  - **Input paths today:** `dom0>` shell (`Hc::ConsoleRead`) reads exclusively from legacy 16550
+    COM1 (`0x3F8`, `arch_x86_64::serial::try_read_byte()`); desktop HID (`Hc::Focus(FOCUS_POLL_HID)`)
+    polls exclusively legacy PS/2 i8042 ports `0x60`/`0x64` (`crates/kernel/src/hypercall.rs::i8042_poll`,
+    now guarded against floating `0xFF` on i8042-less AM5 boards so it never hangs).
+  - **Bare-metal impact:** On a Ryzen 9 7900X AM5 desktop with a USB keyboard and no physical
+    RS-232 COM1 cable, the user **can** navigate the Limine boot menu (UEFI firmware drives USB
+    HID via `EFI_SIMPLE_TEXT_INPUT_PROTOCOL` before `ExitBootServices`) and **will** see early
+    `[sec]`/`[smp]`/`[nvme]` diagnostics and any panic banner on the GOP monitor, but **cannot**
+    type at `dom0>` yet. A dedicated follow-up **USB/xHCI HID mini-batch** (polling host xHCI
+    boot-protocol HID keyboard/mouse and wiring input to `dom0>` + `FOCUS_POLL_HID`) is required
+    after the initial live-USB boot test.
