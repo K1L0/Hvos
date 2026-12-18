@@ -32,9 +32,17 @@ SECTIONS
         *(COMMON)
     } :data
 
+    .got : {
+        *(.got .got.*)
+    } :data
+
+    _dom0_end = .;
+
     /DISCARD/ : {
         *(.eh_frame*)
         *(.note .note.*)
         *(.comment)
     }
 }
+
+ASSERT(_dom0_end <= 0x01A00000, "dom0 ELF image overlaps staging GPAs starting at 0x01A00000");

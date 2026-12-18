@@ -21,7 +21,65 @@ const LIMINE_DIR: &str = "third_party/limine";
 const ISO_ROOT: &str = "target/iso_root";
 const ISO_OUT: &str = "target/hvos.iso";
 const DOM0_ELF: &str = "target/x86_64-unknown-none/release/dom0-rt";
+/// Lowest staging buffer GPA in dom0's 32 MiB RAM (`SNAP_IMG_GPA`). Every loadable ELF segment
+/// (`.text`, `.rodata`, `.data`, `.bss`, `.got`) of `dom0-rt` must finish at or below this GPA
+/// so hypercall staging writes (notably 32 KiB `DISK_DIRTY_BITMAP` -> `DIRTYMAP_GPA`) can never
+/// corrupt `.bss` or `.got`. Must match `ASSERT(. <= 0x01A00000, ...)` in `crates/dom0-rt/linker.ld`.
+pub const DOM0_STAGING_MIN_GPA: u64 = 0x01A0_0000;
 const DEFAULT_KERNEL: &str = "target/x86_64-unknown-none/release/hvos-kernel";
+
+/// Verify that every `PT_LOAD` segment of a 64-bit little-endian ELF image finishes at or below
+/// `min_staging_gpa`. Returns the highest loaded virtual address (`max(p_vaddr + p_memsz)`).
+pub fn check_dom0_elf_staging_bounds(elf: &[u8], min_staging_gpa: u64) -> Result<u64, String> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return Err("dom0 ELF: invalid ELF64 little-endian header".into());
+    }
+    let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+    if e_phentsize < 56 || e_phnum == 0 {
+        return Err("dom0 ELF: missing or malformed program header table".into());
+    }
+    let table_end = e_phoff
+        .checked_add(
+            e_phentsize
+                .checked_mul(e_phnum)
+                .ok_or_else(|| "dom0 ELF: phdr size overflow".to_string())?,
+        )
+        .ok_or_else(|| "dom0 ELF: phdr offset overflow".to_string())?;
+    if table_end > elf.len() {
+        return Err("dom0 ELF: program header table truncated".into());
+    }
+    let mut max_end = 0u64;
+    let mut saw_load = false;
+    for i in 0..e_phnum {
+        let off = e_phoff + i * e_phentsize;
+        let p_type = u32::from_le_bytes(elf[off..off + 4].try_into().unwrap());
+        if p_type != 1 {
+            continue; // PT_LOAD = 1
+        }
+        saw_load = true;
+        let p_vaddr = u64::from_le_bytes(elf[off + 16..off + 24].try_into().unwrap());
+        let p_memsz = u64::from_le_bytes(elf[off + 40..off + 48].try_into().unwrap());
+        let seg_end = p_vaddr
+            .checked_add(p_memsz)
+            .ok_or_else(|| format!("dom0 ELF: PT_LOAD[{i}] vaddr+memsz overflow"))?;
+        if seg_end > max_end {
+            max_end = seg_end;
+        }
+        if seg_end > min_staging_gpa {
+            return Err(format!(
+                "dom0 ELF PT_LOAD[{i}] ({p_vaddr:#x}..{seg_end:#x}) overlaps staging GPAs \
+                 starting at {min_staging_gpa:#x} (overflow by {} bytes)",
+                seg_end - min_staging_gpa
+            ));
+        }
+    }
+    if !saw_load {
+        return Err("dom0 ELF: no PT_LOAD segments".into());
+    }
+    Ok(max_end)
+}
 
 /// Run a command, capturing output. Returns Ok(()) on success, or a clear
 /// error string (with stdout/stderr) on any non-zero exit / spawn failure.
@@ -193,6 +251,24 @@ pub fn run(args: &[String]) -> i32 {
     if let Err(e) = run_cmd("cargo", &dom0_args) {
         eprintln!("error: dom0-rt build failed: {e}");
         return 1;
+    }
+    match fs::read(DOM0_ELF).map_err(|e| format!("failed to read {DOM0_ELF}: {e}")) {
+        Ok(bytes) => match check_dom0_elf_staging_bounds(&bytes, DOM0_STAGING_MIN_GPA) {
+            Ok(end) => {
+                eprintln!(
+                    "dom0-rt layout ok: ELF ends at {end:#x} ({} KiB headroom before {DOM0_STAGING_MIN_GPA:#x})",
+                    (DOM0_STAGING_MIN_GPA - end) / 1024
+                );
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        },
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
     }
     if let Err(e) = copy_or_fail(DOM0_ELF, &format!("{ISO_ROOT}/boot/dom0.elf")) {
         eprintln!("error: {e}");
@@ -6606,4 +6682,102 @@ fn build_linux_guest_inner(force: bool) -> Result<(), String> {
     build_term_rootfs(&term, &term_head)?;
     println!("build-linux-guest: wrote {bz}, {rd} and {disk}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DOM0_ELF, DOM0_STAGING_MIN_GPA, check_dom0_elf_staging_bounds};
+
+    fn synthetic_elf64(loads: &[(u64, u64)]) -> Vec<u8> {
+        let phoff = 64u64;
+        let phentsize = 56u16;
+        let mut buf = vec![0u8; 64 + loads.len() * 56];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+        buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
+        buf[56..58].copy_from_slice(&(loads.len() as u16).to_le_bytes());
+        for (i, &(vaddr, memsz)) in loads.iter().enumerate() {
+            let off = 64 + i * 56;
+            buf[off..off + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            buf[off + 16..off + 24].copy_from_slice(&vaddr.to_le_bytes());
+            buf[off + 40..off + 48].copy_from_slice(&memsz.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn dom0_elf_bounds_accepts_clean_layout() {
+        let elf = synthetic_elf64(&[(0x10000, 0xA6000), (0x0190_A000, 0x16000)]);
+        assert_eq!(
+            check_dom0_elf_staging_bounds(&elf, DOM0_STAGING_MIN_GPA),
+            Ok(0x0192_0000)
+        );
+    }
+
+    #[test]
+    fn dom0_elf_bounds_rejects_got_overlap() {
+        // Reproduces the exit 0x46 bug where .bss/.got ended at 0x0191_FF10 and
+        // overlapped staging GPAs starting at 0x0191_0000 (DIRTYMAP_GPA zeroed .got).
+        let elf = synthetic_elf64(&[(0x10000, 0xA6000), (0x0190_A000, 0x15F10)]);
+        let err = check_dom0_elf_staging_bounds(&elf, 0x0191_0000).unwrap_err();
+        assert!(
+            err.contains("overlaps staging GPAs"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn dom0_elf_bounds_rejects_invalid_header() {
+        assert!(check_dom0_elf_staging_bounds(b"not an elf", DOM0_STAGING_MIN_GPA).is_err());
+    }
+
+    #[test]
+    fn dom0_staging_gpas_clear_of_elf_and_stack() {
+        // Every hardcoded 0x01xx_xxxx staging GPA in dom0-rt must lie in
+        // [DOM0_STAGING_MIN_GPA, 0x01F0_0000) so it can never overlap the ELF image
+        // (<= 0x01A0_0000) or the stack (top 0x01FF_0000).
+        const STACK_SAFE_FLOOR: u64 = 0x01F0_0000;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let mut checked = 0usize;
+        for rel in ["crates/dom0-rt/src/main.rs", "crates/dom0-rt/src/shell.rs"] {
+            let src = std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            for (lineno, line) in src.lines().enumerate() {
+                let t = line.trim();
+                if t.starts_with("//") || !t.contains("_GPA: u64 = 0x01") {
+                    continue;
+                }
+                let rhs = t
+                    .split("= 0x")
+                    .nth(1)
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .replace('_', "");
+                let val = u64::from_str_radix(&rhs, 16)
+                    .unwrap_or_else(|e| panic!("{rel}:{}: bad hex {rhs}: {e}", lineno + 1));
+                assert!(
+                    val >= DOM0_STAGING_MIN_GPA && val < STACK_SAFE_FLOOR,
+                    "{rel}:{}: staging GPA {val:#x} outside [{DOM0_STAGING_MIN_GPA:#x}, {STACK_SAFE_FLOOR:#x})",
+                    lineno + 1
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 35,
+            "expected >=35 staging GPA constants, found {checked}"
+        );
+
+        let elf_path = root.join(DOM0_ELF);
+        if let Ok(bytes) = std::fs::read(&elf_path) {
+            check_dom0_elf_staging_bounds(&bytes, DOM0_STAGING_MIN_GPA)
+                .unwrap_or_else(|e| panic!("built dom0-rt failed staging bounds check: {e}"));
+        }
+    }
 }

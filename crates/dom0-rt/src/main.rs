@@ -29,9 +29,11 @@ mod tabs;
 pub mod topbar;
 
 /// Staging buffers inside dom0's 32 MiB of RAM (see docs/DOM0.md).
-const SYSINFO_GPA: u64 = 0x0191_0000;
-const DOMCREATE_GPA: u64 = 0x0191_1000;
-const DOMBUILD_GPA: u64 = 0x0191_1100;
+/// All staging GPAs sit at `>= 0x01A0_0000` (clear of the ELF image, enforced by `linker.ld`
+/// and `xtask/src/iso.rs`) and well below the stack top (`0x01FF_0000`).
+const SYSINFO_GPA: u64 = 0x01E2_0000;
+const DOMCREATE_GPA: u64 = 0x01E2_1000;
+const DOMBUILD_GPA: u64 = 0x01E2_1100;
 /// Where a flat child image is loaded inside the child.
 const CHILD_LOAD_GPA: u64 = 0x1000;
 

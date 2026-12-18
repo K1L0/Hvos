@@ -945,3 +945,19 @@
     type at `dom0>` yet. A dedicated follow-up **USB/xHCI HID mini-batch** (polling host xHCI
     boot-protocol HID keyboard/mouse and wiring input to `dom0>` + `FOCUS_POLL_HID`) is required
     after the initial live-USB boot test.
+- Fix `d1` (`dom0`) `[p3] unexpected exit 0x46` (`#UD`) after `HVOS_ASYNC_NET_OK`:
+  - **Root cause:** Batch 49 (`vpn-conf`/`wg.rs`) and Batch 50 (`qrexec`/`GLOBAL_CLIP`) grew
+    `dom0-rt`'s ELF image so `.rodata` ended at `0x0190_923a`, `.data+.bss` spanned
+    `0x0190_a000..0x0191_fe31`, and `.got` sat at `0x0191_fe38..0x0191_ff10`, overlapping the
+    `0x0190_0000..0x0192_1000` staging GPAs (`USBLIST_GPA`, `USBQUERY_GPA`, `SYSINFO_GPA`..
+    `DIRTYMAP_GPA`). On GUI session teardown with a >= 128 MiB persist/NVMe disk,
+    `Dom0Backend::nvme_flush_domain_slot` invoked `DISK_DIRTY_BITMAP` into `DIRTYMAP_GPA`
+    (`0x0191_9000..0x0192_1000`, 32 KiB), zeroing `.got`; the immediately following `memcpy`
+    call (`call *0x191fe40`) jumped to `0x0`, slid through zeroed RAM to `0x2000` (PML4 entry
+    `0x3027`, opcode `0x27` = `DAA`), and faulted with `#UD` (`exit 0x46`).
+  - **Fix & guard:** Relocated all `0x0190_xxxx..0x0197_xxxx` dom0 staging GPAs to
+    `0x01E1_0000..0x01E9_3000` (so `DOM0_STAGING_MIN_GPA = 0x01A0_0000` leaves ~896 KiB of ELF
+    headroom above `.got` and ~1.36 MiB of stack headroom below `0x01FF_0000`), enforced the
+    `<= 0x01A0_0000` bound in both `crates/dom0-rt/linker.ld` (`ASSERT`) and `xtask/src/iso.rs`
+    (`check_dom0_elf_staging_bounds` + host unit tests), and added `rip`/`rsp`/`[rsp]`/`insn`
+    logging to `crates/kernel/src/sched.rs` unexpected-exit reporting.

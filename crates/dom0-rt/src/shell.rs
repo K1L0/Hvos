@@ -83,8 +83,8 @@ use hvsh::{Backend, CmdError, CmdSpec, Feed, HelpGroup, LineEditor, Outcome};
 use super::{CHILD_LOAD_GPA, DOMBUILD_GPA, DOMCREATE_GPA, SYSINFO_GPA, hc, hello_end, hello_start};
 
 /// Staging buffers in dom0 RAM, after the ones used by main.rs (see docs/DOM0.md).
-const DOMLIST_GPA: u64 = 0x0191_2000;
-const READ_GPA: u64 = 0x0191_3000;
+const DOMLIST_GPA: u64 = 0x01E2_2000;
+const READ_GPA: u64 = 0x01E2_3000;
 const MAX_DOMS: usize = 8;
 const CHILD_PAGES: u64 = 256;
 /// RAM of the real Linux guest (64 MiB = `LINUX_GUEST_RAM_BYTES`) as ONE contiguous extent,
@@ -126,35 +126,36 @@ fn hc6(n: Hc, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
 /// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
 const CHUNK: usize = 128;
 /// Request struct for `Hc::GrantMap`, in dom0 RAM after the other staging buffers.
-pub(super) const GRANTREQ_GPA: u64 = 0x0191_4000;
+pub(super) const GRANTREQ_GPA: u64 = 0x01E2_4000;
 /// Request struct for `Hc::DomLoadLinux`.
 /// Staging buffer for `Hc::DomSetViewport` requests.
-const VIEWPORT_GPA: u64 = 0x0191_6000;
+const VIEWPORT_GPA: u64 = 0x01E2_6000;
 /// Staging buffers for `Hc::DomNetIo`: one Ethernet frame (`NET_FRAME_MAX` bytes) and a `NetStats`.
-const NETFRAME_GPA: u64 = 0x0191_7000;
-const NETSTATS_GPA: u64 = 0x0191_8000;
-/// Staging buffers for `host-blk-sync-test` (card 22.2): the 16 KiB dirty bitset (four pages, 64 MiB disks) and two
+const NETFRAME_GPA: u64 = 0x01E2_7000;
+const NETSTATS_GPA: u64 = 0x01E2_8000;
+/// Staging buffers for `host-blk-sync-test` (card 22.2) and `nvme_flush_domain_slot`: the 32 KiB
+/// dirty bitset (`DISK_DIRTY_BITMAP_BYTES`, eight pages, `0x01E2_9000..0x01E3_1000`) and two
 /// 512-byte sector buffers (guest copy / host read-back).
-const DIRTYMAP_GPA: u64 = 0x0191_9000;
-const SECTOR_A_GPA: u64 = 0x0192_1000;
-const SECTOR_B_GPA: u64 = 0x0192_2000;
-const TABBAR_GPA: u64 = 0x0192_3000;
+const DIRTYMAP_GPA: u64 = 0x01E2_9000;
+const SECTOR_A_GPA: u64 = 0x01E3_1000;
+const SECTOR_B_GPA: u64 = 0x01E3_2000;
+const TABBAR_GPA: u64 = 0x01E3_3000;
 /// Staging buffers for `Hc::DomSetVcpus` (`VcpuInfo` + guest ACPI MADT read-back, card 31.0).
-const VCPU_INFO_GPA: u64 = 0x0192_4000;
-const MADT_BUF_GPA: u64 = 0x0192_4100;
+const VCPU_INFO_GPA: u64 = 0x01E3_4000;
+const MADT_BUF_GPA: u64 = 0x01E3_4100;
 /// Staging buffer for `Hc::DomSetFocus(FOCUS_PERF_STATS)` (`PerfStats`, card 34.1).
-const PERF_STATS_GPA: u64 = 0x0192_5000;
+const PERF_STATS_GPA: u64 = 0x01E3_5000;
 /// Staging buffer for `Hc::DomSetFocus(FOCUS_DRAW_SPLASH)` (`SplashReq`, card 38.3). Free between
-/// `PERF_STATS_GPA` (0x0192_5000) and `HwInfo` (0x0192_6000), clear of `.rodata`/`.bss`/`.got`.
-const SPLASH_GPA: u64 = 0x0192_5800;
+/// `PERF_STATS_GPA` (0x01E3_5000) and `HwInfo` (0x01E3_6000), clear of `.rodata`/`.bss`/`.got`.
+const SPLASH_GPA: u64 = 0x01E3_5800;
 /// Staging for `Hc::DomSetFocus(FOCUS_BLIT_RECT)` (`FocusBlitRect`, card 42.1).
-const DIRTY_RECT_GPA: u64 = 0x0192_5900;
+const DIRTY_RECT_GPA: u64 = 0x01E3_5900;
 /// Staging for `Hc::DomSetFocus(FOCUS_TAKE_DIRTY_RECT)` (`DirtyBounds`, card 42.1).
-const DIRTY_BOUNDS_GPA: u64 = 0x0192_5A00;
+const DIRTY_BOUNDS_GPA: u64 = 0x01E3_5A00;
 /// Staging for `Hc::DomUsbOp(UsbList)` (`USB_MAX_DEVICES` x 300-byte `UsbDevice`, card 44.1).
-const USBLIST_GPA: u64 = 0x0190_0000;
+const USBLIST_GPA: u64 = 0x01E1_0000;
 /// Single `UsbDevice` snapshot for `Hc::DomUsbOp(UsbQuery)` (card 44.1).
-const USBQUERY_GPA: u64 = 0x0190_4000;
+const USBQUERY_GPA: u64 = 0x01E1_4000;
 
 /// One visible tab's rendered `Booting [...]` splash: the exact request currently painted on the
 /// host framebuffer, so a compositor tick can tell "unchanged" from "needs a repaint".
@@ -183,25 +184,23 @@ impl SplashTracker {
 }
 /// Staging buffers for the inter-VM file diode (`Hc::DomFileDiodeOp`, card 37.2): a 168-byte
 /// `DiodeStageReq` and a payload receive buffer (up to `DIODE_STAGING_MAX` = 256 KiB). Both sit
-/// above the documented `0x0181_6000` `HwInfo` staging page and far below the dom0 stack top
-/// (`0x01FF_0000`), leaving ~7 MiB of contiguous headroom.
-const DIODE_REQ_GPA: u64 = 0x0192_7000;
-const DIODE_PAYLOAD_GPA: u64 = 0x0193_0000;
+/// above `HwInfo` (`0x01E3_6000`) and well below the dom0 stack top (`0x01FF_0000`).
+const DIODE_REQ_GPA: u64 = 0x01E3_7000;
+const DIODE_PAYLOAD_GPA: u64 = 0x01E4_0000;
 /// Staging buffer for `Hc::DomSnapshotOp` (`SnapshotStatus`, card 38.0). Sits above the 256 KiB
-/// `DIODE_PAYLOAD_GPA` range (`0x0193_0000..=0x0197_0000`) and below `SNAP_IMG_GPA`.
-const SNAPSHOT_STAGING_GPA: u64 = 0x0197_1000;
+/// `DIODE_PAYLOAD_GPA` range (`0x01E4_0000..0x01E8_0000`) and well below the stack top.
+const SNAPSHOT_STAGING_GPA: u64 = 0x01E8_1000;
 /// Snapshot image buffer (`Hc::DomSnapshotOp` `SnapCapture`/`SnapRestore`, card 38.1). A flat
 /// 1024 KiB (`CHILD_PAGES` = 256 pages) domain image = header (88 B) + one `VcpuSnapshotState`
-/// (288 B) + 1 MiB RAM ≈ 1 MiB + 376 B. Must sit ABOVE dom0's loaded ELF image (its RW `.bss`
-/// segment ends at ~`0x018f_1270` — the 12.48 MiB `alpine-rootfs.head` is embedded in `.rodata`)
-/// and below the dom0 stack top (`0x01FF_0000`), leaving ~5.5 MiB of genuinely free headroom.
+/// (288 B) + 1 MiB RAM ≈ 1 MiB + 376 B. Lowest staging buffer (`DOM0_STAGING_MIN_GPA = 0x01A0_0000`),
+/// enforced above dom0's loaded ELF image by `linker.ld` and `xtask/src/iso.rs`.
 const SNAP_IMG_GPA: u64 = 0x01A0_0000;
 const SNAP_IMG_CAP: u64 = 1_200_000;
 /// Dirty-page bitmap staging buffer (`SnapDirtySync` writes one bit per guest page here, card
-/// 38.2). 256 pages = 32 bytes; sized for up to 64 KiB (a full 256 MiB domain's bitset).
-const SNAPSHOT_DIRTY_BITMAP_GPA: u64 = 0x0197_2000;
+/// 38.2). 256 pages = 32 bytes; sized for up to 64 KiB (`0x01E8_2000..0x01E9_2000`).
+const SNAPSHOT_DIRTY_BITMAP_GPA: u64 = 0x01E8_2000;
 /// Staging page for a persistent snapshot store entry (superblock directory, card 38.2).
-const SNAPSTORE_DIR_GPA: u64 = 0x0197_3000;
+const SNAPSTORE_DIR_GPA: u64 = 0x01E9_2000;
 /// Staging page for `Hc::DomPkgOp` (card 39.0): the 104-byte `PkgHeader` at +0x000, a 32-byte
 /// `hvpkg` name at +0x100, a 96-byte `PkgInfo` at +0x200, a 32-byte `PkgAudit` at +0x300 and a
 /// 512-byte manifest payload at +0x1000. Above dom0's RW `.bss` (ends ~`0x0188_5270`) and above
@@ -409,7 +408,7 @@ const GUI_RIGHT_FOCUS_ARGB: u32 = 0x0066_FFB8;
 const PTR_PACKET_EVENTS: i64 = 4;
 /// Events in the synthetic key sequence (press, sync, release, sync).
 const KEY_SEQUENCE_EVENTS: i64 = 4;
-const LINUXREQ_GPA: u64 = 0x0191_5000;
+const LINUXREQ_GPA: u64 = 0x01E2_5000;
 /// Guest boot artifacts generated by `cargo xtask iso --dom0-shell` (card 10.4); they live in
 /// dom0's identity-mapped RAM, so their addresses are GPAs.
 static LINUX_BZIMAGE: &[u8] = include_bytes!("../../../target/linux-guest/bzImage");
@@ -7346,7 +7345,7 @@ impl Dom0Backend {
 
     /// Query global audio mixer mute state (`AUDIO_MIX_OP_QUERY`, card 45.2).
     fn query_audio_muted() -> bool {
-        const MIX_STATS_GPA: u64 = 0x0192_4400;
+        const MIX_STATS_GPA: u64 = 0x01E3_4400;
         let r = hc6(
             Hc::DomSetDisk,
             u64::from(FOCUS_NONE),
@@ -16740,8 +16739,8 @@ impl Dom0Backend {
     /// (`HVOS_VIRTIO_SND_PCM_OK`), and tears down with zero leaked frames.
     fn vm_snd_pcm_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
-        const SND_STATS_GPA: u64 = 0x0192_4200;
-        const SND_DRAIN_GPA: u64 = 0x0192_5000;
+        const SND_STATS_GPA: u64 = 0x01E3_4200;
+        const SND_DRAIN_GPA: u64 = 0x01E3_8000;
         const SND_DRAIN_LEN: u64 = 4096;
 
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
@@ -16863,7 +16862,7 @@ impl Dom0Backend {
     /// (`muted_bg_samples > 0`), prints `HVOS_VIRTIO_SND_ALSA_OK`, and tears down cleanly.
     fn vm_snd_alsa_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
-        const HOST_AUDIO_STATS_GPA: u64 = 0x0192_4300;
+        const HOST_AUDIO_STATS_GPA: u64 = 0x01E3_4300;
 
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
         let (fw, fh) = if info == ERR_NOENT || info < 0 {
@@ -22469,7 +22468,7 @@ impl Dom0Backend {
     /// non-zero PCM audio bytes (`HVOS_DOOM_AUDIO_OK`), closes via `Ctrl+W`, and asserts zero leaks.
     fn vm_audio_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::ViewMode;
-        const HOST_AUDIO_STATS_GPA: u64 = 0x0192_4300;
+        const HOST_AUDIO_STATS_GPA: u64 = 0x01E3_4300;
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
         let (fw, fh) = if info == ERR_NOENT || info < 0 {
             DESK_BASE_FB
@@ -22669,9 +22668,9 @@ impl Dom0Backend {
     ///   4. Tears down with zero leaked frames and prints `HVOS_AUDIO_TABS_OK ...`.
     fn vm_audio_tabs_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
-        const HOST_AUDIO_STATS_GPA: u64 = 0x0192_4300;
-        const SND_STATS_GPA: u64 = 0x0192_4200;
-        const MIX_STATS_GPA: u64 = 0x0192_4400;
+        const HOST_AUDIO_STATS_GPA: u64 = 0x01E3_4300;
+        const SND_STATS_GPA: u64 = 0x01E3_4200;
+        const MIX_STATS_GPA: u64 = 0x01E3_4400;
         if !Self::gui_workstation_available() {
             return Err(CmdError::Msg(
                 "vm-audio-tabs-test: requires persist0 + a read-only GUI template disk \
@@ -23884,7 +23883,7 @@ impl Dom0Backend {
     /// with non-zero drained PCM samples, and tears down with zero leaked frames.
     fn vm_fbdoom_soak_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::tabs::ViewMode;
-        const HOST_AUDIO_STATS_GPA: u64 = 0x0192_4300;
+        const HOST_AUDIO_STATS_GPA: u64 = 0x01E3_4300;
         const SOAK_SLICES: u32 = 1250; // ~25s at ~20ms/slice (50 Hz)
 
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
@@ -27857,7 +27856,7 @@ impl Backend for Dom0Backend {
                 if !args.is_empty() {
                     return Err(CmdError::Usage);
                 }
-                const HWINFO_GPA: u64 = 0x0192_6000;
+                const HWINFO_GPA: u64 = 0x01E3_6000;
                 // SAFETY: HWINFO_GPA is identity-mapped 4 KiB dom0 scratch RAM.
                 unsafe {
                     core::ptr::write_bytes(
@@ -27948,7 +27947,7 @@ impl Backend for Dom0Backend {
                 if !args.is_empty() {
                     return Err(CmdError::Usage);
                 }
-                const HWREPORT_GPA: u64 = 0x0192_6000;
+                const HWREPORT_GPA: u64 = 0x01E3_6000;
                 let si = sysinfo()?;
                 // SAFETY: HWREPORT_GPA is identity-mapped 4 KiB dom0 scratch RAM.
                 unsafe {

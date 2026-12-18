@@ -887,7 +887,21 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 return Outcome::Fatal;
             }
             _ => {
-                arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
+                let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
+                let rsp = d.vcpu.view().u64_at(svm_defs::OFF_RSP);
+                let bytes = fetch_insn(hhdm, d, rip).unwrap_or([0u8; 15]);
+                let ret_addr = fetch_insn(hhdm, d, rsp)
+                    .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                    .unwrap_or(0);
+                arch_x86_64::serial_println!(
+                    "[p3] unexpected exit {:#x} d{} rip={:#x} rsp={:#x} [rsp]={:#x} insn={:02x?}",
+                    code,
+                    d.id,
+                    rip,
+                    rsp,
+                    ret_addr,
+                    &bytes[..8]
+                );
                 return Outcome::Fatal;
             }
         }
