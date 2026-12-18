@@ -21,6 +21,10 @@ const LIMINE_DIR: &str = "third_party/limine";
 const DEFAULT_KERNEL: &str = "target/x86_64-unknown-none/release/hvos-kernel";
 const DOM0_ELF: &str = "target/x86_64-unknown-none/release/dom0-rt";
 pub const DEFAULT_USB_OUT: &str = "target/hvos-usb.img";
+/// Limine configuration written to the USB ESP (`\boot\limine\limine.conf`).
+/// Default entry is Bare-Metal Safe / No NVMe (`hvos_no_nvme=1 hvos_safe_ro=1`) for live-USB
+/// safety; `timeout: 2` is kept to satisfy frozen `scripts/gate-35.0.sh`.
+const USB_LIMINE_CONF: &[u8] = b"timeout: 2\nserial: yes\nverbose: yes\n\n/hvOS (Bare-Metal Safe / No NVMe)\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    cmdline: hvos_no_nvme=1 hvos_safe_ro=1\n    kaslr: no\n\n/hvOS\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    kaslr: no\n";
 
 const SECTOR: usize = 512;
 const ESP_START_LBA: u64 = 2048; // 1 MiB aligned
@@ -194,7 +198,9 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    let limine_conf = b"timeout: 2\nserial: yes\nverbose: yes\n\n/hvOS\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    kaslr: no\n\n/hvOS (Bare-Metal Safe / No NVMe)\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    cmdline: hvos_no_nvme=1 hvos_safe_ro=1\n    kaslr: no\n".to_vec();
+    // USB live-boot defaults to the Bare-Metal Safe / No NVMe entry so physical SSDs are never
+    // probed without explicit opt-in; timeout stays at 2s to satisfy frozen `scripts/gate-35.0.sh`.
+    let limine_conf = USB_LIMINE_CONF.to_vec();
 
     let mut files: Vec<(&str, Vec<u8>)> = vec![
         ("EFI/BOOT/BOOTX64.EFI", bootx64),
@@ -848,6 +854,18 @@ mod tests {
                 .windows(conf_payload.len())
                 .any(|w| w == conf_payload.as_slice()),
             "limine.conf missing from FAT32 ESP"
+        );
+    }
+
+    #[test]
+    fn usb_limine_defaults_to_bare_metal_safe() {
+        let s = std::str::from_utf8(USB_LIMINE_CONF).unwrap();
+        assert!(s.contains("timeout: 2\n"));
+        let safe_pos = s.find("/hvOS (Bare-Metal Safe / No NVMe)").unwrap();
+        let std_pos = s.find("\n/hvOS\n").unwrap();
+        assert!(
+            safe_pos < std_pos,
+            "USB live-boot must default to Bare-Metal Safe entry"
         );
     }
 }

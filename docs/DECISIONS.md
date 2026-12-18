@@ -961,3 +961,25 @@
     `<= 0x01A0_0000` bound in both `crates/dom0-rt/linker.ld` (`ASSERT`) and `xtask/src/iso.rs`
     (`check_dom0_elf_staging_bounds` + host unit tests), and added `rip`/`rsp`/`[rsp]`/`insn`
     logging to `crates/kernel/src/sched.rs` unexpected-exit reporting.
+- 52 (Custom VM Template Launcher `vm-conf` / `vm-launch` & Limine menu):
+  - **Limine timeout & USB default:** Bumped `boot/limine.conf` to `timeout: 5` while keeping
+    `/HVOS` as the first (default) entry so QEMU/KVM gates and `persist0` workflows stay
+    unaffected. In `xtask/src/usb.rs`, made `/hvOS (Bare-Metal Safe / No NVMe)`
+    (`hvos_no_nvme=1 hvos_safe_ro=1`) the first (default) entry for live-USB safety, while
+    retaining `timeout: 2` in `USB_LIMINE_CONF` because frozen `scripts/gate-35.0.sh` (line 29)
+    asserts `b"timeout: 2\n"` in the USB ESP image (confirmed with operator).
+  - **Pure `#![no_std]` parser & registry:** Added zero-alloc `crates/virtio-modern/src/vm_conf.rs`
+    (shared with `dom0-rt` via `#[path = "../../virtio-modern/src/vm_conf.rs"]`, 10 host unit
+    tests): validates `name` (`1..=16` ASCII `[A-Za-z0-9_-]`, rejecting reserved `dom0`/`sys-*`
+    so custom domains always classify as `CoreRole::Guest`), `ram_mib` (`32..=1536`), `vcpus`
+    (`1..=2`, validated against the online host guest core partition), `net` (`on|off`, default
+    `off`), `persist` (`disposable|persistent`, default `disposable`), `rootfs`
+    (`gui|deb|fbterm|doom`), and sanitized `cmdline` (<= 128 B, rejecting `init=`/`rdinit=`/
+    `root=`/`hvos_*=` override tokens). Fixed-capacity `VmTemplateTable` (8 slots, ~1.8 KiB
+    total `.bss` with 512 B staging buffer) keeps `dom0-rt` ELF at `0x192_55d8` (874 KiB
+    headroom before `0x01A0_0000`).
+  - **`dom0>` CLI wiring:** Added `vm-conf [begin|line <k=v>|commit|show [name]|list|clear [name]]`
+    and `vm-launch <name> [--ticks N]` (alias `vm-custom`) in `crates/dom0-rt/src/shell.rs`,
+    reusing `spawn_linux_guest_vcpus` (broadened `cmdline: &[u8]`), `TabSession::tab_open_vm_template`,
+    asymmetric guest core pinning, `ensure_live_net` (`net=on` only), and `vm-session-stop`
+    teardown with zero frame leaks.

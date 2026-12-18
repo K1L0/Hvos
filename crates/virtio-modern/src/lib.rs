@@ -21,6 +21,7 @@ pub mod net_gw;
 pub mod qrexec;
 pub mod topbar;
 pub mod usb;
+pub mod vm_conf;
 pub mod vpn;
 pub mod vring;
 pub mod wg;

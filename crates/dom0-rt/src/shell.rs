@@ -67,6 +67,10 @@ mod qrexec;
 #[path = "../../virtio-modern/src/usb.rs"]
 #[allow(dead_code)]
 mod usb;
+/// Pure `#![no_std]` Custom VM Template specification & parser (Batch 52).
+#[path = "../../virtio-modern/src/vm_conf.rs"]
+#[allow(dead_code)]
+mod vm_conf;
 /// The pure WireGuard-style tunnel framing + ChaCha20-Poly1305 primitives are shared with
 /// `virtio-modern` (card 43.2) and stay allocation-free so dom0 (which has no heap) can use them.
 #[path = "../../virtio-modern/src/vpn.rs"]
@@ -2083,6 +2087,9 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "sys-firewall-restart",
             "vpn-status",
             "vpn-conf",
+            "vm-conf",
+            "vm-launch",
+            "vm-custom",
             "vpn-up",
             "vpn-down",
             "sys-vpn-restart",
@@ -2185,6 +2192,21 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vpn-conf",
         usage: "vpn-conf [show|clear|begin|line <text>|commit]",
         help: "load, inspect (redacted), or clear a standard WireGuard .conf peer profile for sys-vpn",
+    },
+    CmdSpec {
+        name: "vm-conf",
+        usage: "vm-conf [begin|line <k=v>|commit|show [name]|list|clear [name]]",
+        help: "stage, validate, list, inspect, or clear custom VM templates (name, ram_mib, vcpus, net, persist, rootfs, cmdline)",
+    },
+    CmdSpec {
+        name: "vm-launch",
+        usage: "vm-launch <name> [--ticks N]",
+        help: "launch a committed custom VM template as a live guest domain with asymmetric core pinning and vm-session-stop teardown",
+    },
+    CmdSpec {
+        name: "vm-custom",
+        usage: "vm-custom <name> [--ticks N]",
+        help: "alias for vm-launch: instantiate a committed vm-conf template as a live guest domain",
     },
     CmdSpec {
         name: "vpn-up",
@@ -11057,6 +11079,329 @@ impl Dom0Backend {
             wg::zeroize(&mut *(&raw mut SHELL_WG_STAGE));
             *(&raw mut SHELL_WG_STAGE_LEN) = 0;
         }
+    }
+
+    /// `vm-conf [begin|line <k=v>|commit|show [name]|list|clear [name]]` (Batch 52):
+    /// stage, validate, list, inspect, or clear custom VM templates without editing Rust.
+    fn cmd_vm_conf(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        let sub = args.first().copied().unwrap_or("list");
+        match sub {
+            "list" => {
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_TEMPLATES`.
+                let tbl = unsafe { &*(&raw const SHELL_VM_TEMPLATES) };
+                if tbl.is_empty() {
+                    let _ = writeln!(out, "vm-conf: none");
+                } else {
+                    for tpl in tbl.iter() {
+                        let _ = write!(out, "vm-conf: ");
+                        let _ = tpl.fmt_summary(out);
+                        let _ = writeln!(out);
+                    }
+                }
+                Ok(())
+            }
+            "show" => {
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_*`.
+                let tbl = unsafe { &*(&raw const SHELL_VM_TEMPLATES) };
+                if let Some(&name) = args.get(1) {
+                    if let Some(tpl) = tbl.get(name) {
+                        let _ = write!(out, "vm-conf: ");
+                        let _ = tpl.fmt_summary(out);
+                        let _ = writeln!(out);
+                        Ok(())
+                    } else {
+                        Err(CmdError::Msg("vm-conf: template not found"))
+                    }
+                } else {
+                    if tbl.is_empty() {
+                        let _ = writeln!(out, "vm-conf: none");
+                    } else {
+                        for tpl in tbl.iter() {
+                            let _ = write!(out, "vm-conf: ");
+                            let _ = tpl.fmt_summary(out);
+                            let _ = writeln!(out);
+                        }
+                    }
+                    // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_STAGE_LEN`.
+                    let stage_len = unsafe { *(&raw const SHELL_VM_STAGE_LEN) };
+                    if stage_len > 0 {
+                        let _ = writeln!(out, "vm-conf: staged bytes={stage_len}");
+                    }
+                    Ok(())
+                }
+            }
+            "clear" => {
+                if let Some(&name) = args.get(1) {
+                    // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_TEMPLATES`.
+                    let removed = unsafe { (*(&raw mut SHELL_VM_TEMPLATES)).remove(name) };
+                    if removed {
+                        let _ = writeln!(out, "vm-conf: removed {name}");
+                        Ok(())
+                    } else {
+                        Err(CmdError::Msg("vm-conf: template not found"))
+                    }
+                } else {
+                    // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_*`.
+                    unsafe {
+                        (*(&raw mut SHELL_VM_TEMPLATES)).clear();
+                        (*(&raw mut SHELL_VM_STAGE)).fill(0);
+                        *(&raw mut SHELL_VM_STAGE_LEN) = 0;
+                    }
+                    let _ = writeln!(out, "vm-conf: cleared");
+                    Ok(())
+                }
+            }
+            "begin" => {
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_STAGE*`.
+                unsafe {
+                    (*(&raw mut SHELL_VM_STAGE)).fill(0);
+                    *(&raw mut SHELL_VM_STAGE_LEN) = 0;
+                }
+                let _ = writeln!(out, "vm-conf: staging started");
+                Ok(())
+            }
+            "line" => {
+                if args.len() < 2 {
+                    return Err(CmdError::Usage);
+                }
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_STAGE*`.
+                let new_len = unsafe {
+                    let buf = &mut *(&raw mut SHELL_VM_STAGE);
+                    let len = &mut *(&raw mut SHELL_VM_STAGE_LEN);
+                    for (idx, tok) in args[1..].iter().enumerate() {
+                        if idx > 0 {
+                            if *len >= buf.len() {
+                                return Err(CmdError::Msg("vm-conf: staging buffer full"));
+                            }
+                            buf[*len] = b' ';
+                            *len += 1;
+                        }
+                        let tb = tok.as_bytes();
+                        if *len + tb.len() + 1 > buf.len() {
+                            return Err(CmdError::Msg("vm-conf: staging buffer full"));
+                        }
+                        buf[*len..*len + tb.len()].copy_from_slice(tb);
+                        *len += tb.len();
+                    }
+                    buf[*len] = b'\n';
+                    *len += 1;
+                    *len
+                };
+                let _ = writeln!(out, "vm-conf: staged bytes={new_len}");
+                Ok(())
+            }
+            "commit" => {
+                // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_STAGE*`.
+                let parsed = unsafe {
+                    let buf = &mut *(&raw mut SHELL_VM_STAGE);
+                    let len = *(&raw const SHELL_VM_STAGE_LEN);
+                    let res = core::str::from_utf8(&buf[..len])
+                        .map_err(|_| vm_conf::VmConfError::MalformedLine)
+                        .and_then(vm_conf::parse_vm_conf);
+                    buf.fill(0);
+                    *(&raw mut SHELL_VM_STAGE_LEN) = 0;
+                    res
+                };
+                match parsed {
+                    Ok(tpl) => {
+                        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_TEMPLATES`.
+                        let ins = unsafe { (*(&raw mut SHELL_VM_TEMPLATES)).insert(tpl) };
+                        match ins {
+                            Ok(()) => {
+                                let _ = write!(out, "vm-conf: committed ");
+                                let _ = tpl.fmt_summary(out);
+                                let _ = writeln!(out);
+                                Ok(())
+                            }
+                            Err(e) => {
+                                let _ = writeln!(out, "vm-conf: error: {}", e.as_str());
+                                Err(CmdError::Msg(e.as_str()))
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "vm-conf: error: {}", e.as_str());
+                        Err(CmdError::Msg(e.as_str()))
+                    }
+                }
+            }
+            _ => Err(CmdError::Usage),
+        }
+    }
+
+    /// `vm-launch <name> [--ticks N]` / `vm-custom <name> [--ticks N]` (Batch 52):
+    /// instantiate a committed `vm-conf` template as a live guest domain reusing asymmetric core
+    /// pinning, lock ordering, `hvchan` service networking (`net=on`), and `vm-session-stop`
+    /// teardown.
+    fn cmd_vm_launch(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::ViewMode;
+        let Some(&name) = args.first() else {
+            return Err(CmdError::Usage);
+        };
+        let mut ticks: Option<u32> = None;
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i] {
+                "--ticks" => {
+                    i += 1;
+                    match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                        Some(v) => ticks = Some(v),
+                        None => return Err(CmdError::Usage),
+                    }
+                }
+                _ => return Err(CmdError::Usage),
+            }
+            i += 1;
+        }
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VM_TEMPLATES`.
+        let tpl = unsafe {
+            (*(&raw const SHELL_VM_TEMPLATES))
+                .get(name)
+                .copied()
+                .ok_or(CmdError::Msg("vm-launch: unknown template"))?
+        };
+        let si = sysinfo()?;
+        if let Err(e) = vm_conf::validate_vcpus_for_host(tpl.vcpus, si.nr_cpus) {
+            let _ = writeln!(
+                out,
+                "vm-launch: error: {} (requested={} host_cpus={})",
+                e.as_str(),
+                tpl.vcpus,
+                si.nr_cpus
+            );
+            return Err(CmdError::Msg(e.as_str()));
+        }
+        let (disk, disk_cap_mib): (&'static [u8], u32) = match tpl.rootfs {
+            vm_conf::VmRootfs::Gui | vm_conf::VmRootfs::Doom => {
+                if hc4(Hc::HostBlkIo, HOST_BLK_GUI_INFO, 0, 0, 0) <= 0 {
+                    return Err(CmdError::Msg(
+                        "vm-launch: rootfs=gui/doom requires gui0 attached (HVOS_GUI_TEMPLATE=xfce)",
+                    ));
+                }
+                (LINUX_DISK_ALPINE, ALPINE_DISK_MIB)
+            }
+            vm_conf::VmRootfs::Deb => (LINUX_DISK_TERM, TERM_DISK_MIB),
+            vm_conf::VmRootfs::Fbterm => (LINUX_DISK_TERM, TERM_DISK_MIB),
+        };
+        let disk_pages = u64::from(disk_cap_mib) * 256;
+        let svc_pages = if tpl.net && !Self::desktop_session_present() {
+            2048
+        } else {
+            0
+        };
+        if let Err(e) =
+            vm_conf::validate_ram_budget(tpl.ram_mib, disk_pages + svc_pages, si.pool_free_pages)
+        {
+            let _ = writeln!(
+                out,
+                "vm-launch: error: {} (ram_mib={} free_pages={})",
+                e.as_str(),
+                tpl.ram_mib,
+                si.pool_free_pages
+            );
+            return Err(CmdError::Msg(e.as_str()));
+        }
+
+        let base_cmd: &[u8] = match (tpl.rootfs, tpl.net, tpl.persist) {
+            (vm_conf::VmRootfs::Gui, true, _) => LINUX_CMDLINE_XFCE_LIVE_NET,
+            (vm_conf::VmRootfs::Gui, false, _) => LINUX_CMDLINE_XFCE_LIVE,
+            (vm_conf::VmRootfs::Deb, true, _) => LINUX_CMDLINE_DEBIAN_TAB,
+            (vm_conf::VmRootfs::Deb, false, _) => {
+                b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile hvos_cow_phase=shell hvos_tpl=debian"
+            }
+            (vm_conf::VmRootfs::Doom, _, _) => LINUX_CMDLINE_GUI_DOOM_LIVE,
+            (vm_conf::VmRootfs::Fbterm, true, vm_conf::VmPersist::Persistent) => {
+                LINUX_CMDLINE_TERM_NET_LIVE
+            }
+            (vm_conf::VmRootfs::Fbterm, true, vm_conf::VmPersist::Disposable) => {
+                b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1 hvos_live_net=1 hvos_net_ip=16"
+            }
+            (vm_conf::VmRootfs::Fbterm, false, vm_conf::VmPersist::Persistent) => {
+                LINUX_CMDLINE_TERM_PERSIST
+            }
+            (vm_conf::VmRootfs::Fbterm, false, vm_conf::VmPersist::Disposable) => {
+                LINUX_CMDLINE_TERM_DESKTOP
+            }
+        };
+        let mut cmd_buf = [0u8; 448];
+        let mut cmd_len = base_cmd.len();
+        cmd_buf[..cmd_len].copy_from_slice(base_cmd);
+        let extra = tpl.cmdline().as_bytes();
+        if !extra.is_empty() {
+            if cmd_len + 1 + extra.len() > cmd_buf.len() {
+                return Err(CmdError::Msg("vm-launch: combined cmdline too long"));
+            }
+            cmd_buf[cmd_len] = b' ';
+            cmd_len += 1;
+            cmd_buf[cmd_len..cmd_len + extra.len()].copy_from_slice(extra);
+            cmd_len += extra.len();
+        }
+        let cmd_slice = &cmd_buf[..cmd_len];
+
+        let dom_id = if Self::desktop_session_present() {
+            // Attach as a new tab inside the active/detached desktop session.
+            // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
+            let ds = unsafe { (*(&raw mut DESKTOP_SESSION)).as_mut().unwrap() };
+            if tpl.net && !ds.sess.live_net_active {
+                let mut next_ref = self.next_ref;
+                let r = ds.sess.ensure_live_net(&mut next_ref);
+                self.next_ref = next_ref;
+                r?;
+            }
+            let (_idx, id, _port) =
+                ds.sess
+                    .tab_open_vm_template(&tpl, cmd_slice, disk, disk_cap_mib)?;
+            id
+        } else {
+            let _ = Self::close_shell_tabs_if_any();
+            let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+            let (fw, fh) = if info == ERR_NOENT || info < 0 {
+                DESK_BASE_FB
+            } else {
+                ((info as u64 >> 32) as u32, info as u32)
+            };
+            let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
+            if tpl.net {
+                let mut next_ref = self.next_ref;
+                let r = sess.ensure_live_net(&mut next_ref);
+                self.next_ref = next_ref;
+                if let Err(e) = r {
+                    let _ = sess.close_all();
+                    return Err(e);
+                }
+            }
+            let spawned = sess.tab_open_vm_template(&tpl, cmd_slice, disk, disk_cap_mib);
+            let (_idx, id, _port) = match spawned {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = sess.close_all();
+                    return Err(e);
+                }
+            };
+            let is_disp = tpl.persist == vm_conf::VmPersist::Disposable;
+            // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION`.
+            unsafe {
+                *(&raw mut DESKTOP_SESSION) = Some(DesktopSession {
+                    sess,
+                    gui_dom: id as i64,
+                    vault_dom: 0,
+                    disp_dom: if is_disp { Some(id as i64) } else { None },
+                });
+            }
+            id
+        };
+
+        let _ = write!(out, "vm-launch: started d{dom_id} ");
+        let _ = tpl.fmt_summary(out);
+        let _ = writeln!(out);
+
+        let end = if ticks.is_some() {
+            TickEnd::Detach
+        } else {
+            TickEnd::Shutdown
+        };
+        Self::desktop_session_run(ticks, end, out)?;
+        Ok(())
     }
 
     /// `vpn-up` (card 43.2): start the unprivileged `sys-vpn` tunnel compartment.
@@ -25382,7 +25727,7 @@ impl Dom0Backend {
         dom_name: &[u8],
         disk: &'static [u8],
         disk_cap_mib: u32,
-        cmdline: &'static [u8],
+        cmdline: &[u8],
         viewport: Option<((u32, u32, u32, u32), u32)>,
         mode: Option<(u32, u32)>,
         mem_pages: u64,
@@ -25394,7 +25739,8 @@ impl Dom0Backend {
             ));
         }
         let mut name = [0u8; 16];
-        name[..dom_name.len()].copy_from_slice(dom_name);
+        let nlen = dom_name.len().min(16);
+        name[..nlen].copy_from_slice(&dom_name[..nlen]);
         let req = DomCreate {
             abi: ABI_VERSION,
             flags: 0,
@@ -25922,6 +26268,11 @@ static mut SHELL_WG_CONF: Option<wg::WgConfig> = None;
 /// Temporary multi-line staging buffer for `vpn-conf begin|line|commit` (zeroized on commit/clear).
 static mut SHELL_WG_STAGE: [u8; 1024] = [0u8; 1024];
 static mut SHELL_WG_STAGE_LEN: usize = 0;
+/// Committed custom VM templates managed by `dom0> vm-conf` and launched by `vm-launch` (Batch 52).
+static mut SHELL_VM_TEMPLATES: vm_conf::VmTemplateTable = vm_conf::VmTemplateTable::new();
+/// Temporary multi-line staging buffer for `vm-conf begin|line|commit`.
+static mut SHELL_VM_STAGE: [u8; vm_conf::VM_STAGE_MAX] = [0u8; vm_conf::VM_STAGE_MAX];
+static mut SHELL_VM_STAGE_LEN: usize = 0;
 /// Interactive `dom0>` shell `sys-usb` compartment backing `usb-ls`/`usb-attach`/`sys-usb-restart`
 /// (card 44.1). Lazily started by `usb-ls` (or `sys-usb-restart`), torn down by
 /// `sys-usb-restart` / `vm-session-stop`.
@@ -26273,6 +26624,136 @@ impl TabSession {
         if let Some(d) = pd {
             self.persist[port as usize] = Some(d);
         }
+        let _ = Dom0Backend::apply_tab_layout(&self.tm)?;
+        Ok((idx, id as u32, port))
+    }
+
+    /// Spawn a validated custom [`vm_conf::VmTemplate`] as a tab in this session (Batch 52).
+    /// Disposable templates never bind a `PersistDisk` slot and never flush to NVMe/persist0;
+    /// `net=off` templates skip `Hc::NetAttach` and `NetFabric::bind` so they stay air-gapped.
+    fn tab_open_vm_template(
+        &mut self,
+        tpl: &vm_conf::VmTemplate,
+        cmdline: &[u8],
+        disk: &'static [u8],
+        disk_cap_mib: u32,
+    ) -> Result<(usize, u32, u8), CmdError> {
+        use super::tabs::{TabProfile, TrustZone};
+        let port = self
+            .tm
+            .alloc_free_net_port()
+            .ok_or(CmdError::Msg("vm-launch: max 4 tabs reached"))?;
+        let is_disp = tpl.persist == vm_conf::VmPersist::Disposable;
+        let mut pd = if !is_disp {
+            Some(PersistDisk::open(u64::from(port))?)
+        } else {
+            None
+        };
+        let zone = match (tpl.rootfs, tpl.net, is_disp) {
+            (vm_conf::VmRootfs::Gui, _, false) => TrustZone::GuiWork,
+            (_, false, true) => TrustZone::Disposable,
+            (_, false, false) => TrustZone::Vault,
+            (_, true, _) => TrustZone::Work,
+        };
+        let (_, _, tw, th) = self.tm.tabbed_rect();
+        let id = Dom0Backend::spawn_linux_guest_vcpus(
+            tpl.name_bytes(),
+            disk,
+            disk_cap_mib,
+            cmdline,
+            None,
+            Some((tw, th)),
+            tpl.ram_pages(),
+            u32::from(tpl.vcpus),
+        )?;
+        let cap_r = hc3(
+            Hc::DomSetCaps,
+            hv_abi::CAPS_SET,
+            id as u64,
+            zone.default_caps(),
+        );
+        if cap_r < 0 {
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(errmsg(cap_r));
+        }
+        match tpl.rootfs {
+            vm_conf::VmRootfs::Gui | vm_conf::VmRootfs::Doom => {
+                let gr = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
+                if gr < 0 {
+                    let _ = hc(Hc::DomDestroy, id as u64, 0);
+                    return Err(errmsg(gr));
+                }
+                let _ = hc4(Hc::DomSetDisk, id as u64, SND_ATTACH, 0, 0);
+            }
+            vm_conf::VmRootfs::Deb => {
+                let dr = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 1, 0);
+                if dr < 0 {
+                    let _ = hc(Hc::DomDestroy, id as u64, 0);
+                    return Err(CmdError::Msg(
+                        "vm-launch: rootfs=deb requires deb0 attached (HVOS_ATTACH_DEBIAN=1)",
+                    ));
+                }
+            }
+            vm_conf::VmRootfs::Fbterm => {}
+        }
+        if tpl.net {
+            if self.live_net_active {
+                let nr = hc(Hc::NetAttach, id as u64, 0);
+                if nr < 0 {
+                    let _ = hc(Hc::DomDestroy, id as u64, 0);
+                    return Err(errmsg(nr));
+                }
+            }
+            if let Err(e) = self.net.bind(port as usize, id) {
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(e);
+            }
+            self.net.set_zone(port as usize, Self::fw_zone(zone));
+        }
+        if let Some(ref mut d) = pd {
+            let r = Dom0Backend::attach_persist(d, id);
+            if r < 0 {
+                if tpl.net {
+                    self.net.unbind(port as usize);
+                }
+                let _ = hc(Hc::DomDestroy, id as u64, 0);
+                return Err(errmsg(r));
+            }
+        }
+        let slot_opt = if is_disp { None } else { Some(port) };
+        let Some(idx) = self.tm.add_tab_with_port(
+            id as u32,
+            tpl.name_bytes(),
+            zone,
+            slot_opt,
+            port,
+            is_disp,
+            true,
+        ) else {
+            if tpl.net {
+                self.net.unbind(port as usize);
+            }
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("vm-launch: tab table full"));
+        };
+        self.tm
+            .set_tab_budget(idx, u32::from(tpl.ram_mib), u32::from(tpl.vcpus));
+        match tpl.rootfs {
+            vm_conf::VmRootfs::Doom => {
+                self.tm.set_tab_profile(idx, TabProfile::Doom);
+                self.tm.set_tab_audio(idx, true);
+            }
+            vm_conf::VmRootfs::Gui => {
+                self.tm.set_tab_audio(idx, true);
+            }
+            vm_conf::VmRootfs::Deb | vm_conf::VmRootfs::Fbterm => {
+                self.tm.set_tab_audio(idx, false);
+            }
+        }
+        if let Some(d) = pd {
+            self.persist[port as usize] = Some(d);
+        }
+        let _ = self.tm.select_tab((idx + 1) as u8);
         let _ = Dom0Backend::apply_tab_layout(&self.tm)?;
         Ok((idx, id as u32, port))
     }
@@ -28166,6 +28647,8 @@ impl Backend for Dom0Backend {
             "vm-live-net-test" => self.vm_live_net_test(out),
             "vpn-status" => self.cmd_vpn_status(out),
             "vpn-conf" => self.cmd_vpn_conf(args, out),
+            "vm-conf" => self.cmd_vm_conf(args, out),
+            "vm-launch" | "vm-custom" => self.cmd_vm_launch(args, out),
             "vpn-up" => self.cmd_vpn_up(out),
             "vpn-down" => self.cmd_vpn_down(out),
             "sys-vpn-restart" => self.cmd_sys_vpn_restart(out),
