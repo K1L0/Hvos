@@ -1968,9 +1968,22 @@ impl GopPainter<'_, '_> {
     fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgb: u32) {
         let y_end = y.saturating_add(h).min(self.fb.height);
         let x_end = x.saturating_add(w).min(self.fb.width);
+        if x >= x_end || y >= y_end {
+            return;
+        }
+        let px_bytes = rgb.to_le_bytes();
+        let row_px = (x_end - x) as usize;
+        let byte_start_col = x as usize * 4;
+        let byte_len = row_px * 4;
         for yy in y..y_end {
-            for xx in x..x_end {
-                self.put(xx, yy, rgb);
+            let off = yy as usize * self.fb.pitch as usize + byte_start_col;
+            if let Some(row) = self.fb.pixels.get_mut(off..off + byte_len) {
+                for px in row.chunks_exact_mut(4) {
+                    px.copy_from_slice(&px_bytes);
+                }
+                if rgb != 0 {
+                    self.written = self.written.saturating_add(row_px as u32);
+                }
             }
         }
     }
@@ -2118,68 +2131,315 @@ pub fn render_panic_banner(
     p.written
 }
 
-/// Minimal `#![no_std]` allocation-free early-boot GOP text console (Batch 51) that mirrors
-/// concise boot diagnostics (`[sec]`, `[nvme]`, `[smp]`, `[hvos]`) directly to the Limine
-/// framebuffer below the top status bar before `dom0` launches its desktop compositor.
+/// Maximum character columns buffered by [`EarlyFbConsole`] (160 cols = 1280 px at 8 px/glyph).
+pub const EARLY_CON_MAX_COLS: usize = 160;
+/// Maximum text rows buffered by [`EarlyFbConsole`] (64 rows = 1280 px at 20 px/row).
+pub const EARLY_CON_MAX_ROWS: usize = 64;
+
+/// Allocation-free, `#![no_std]` scrolling GOP text console that mirrors early boot diagnostics
+/// (`[hvos]`, `[sec]`, `[smp]`, `[nvme]`, `[xhci]`) and `dom0>` (`Hc::ConsoleWrite`) onto the
+/// Limine framebuffer below the top status bar whenever no graphical guest owns the display.
+///
+/// Backed by a small RAM character grid so scrolling and full repaints (after leaving a graphical
+/// desktop session) are strictly write-only to the GOP framebuffer (zero VRAM reads).
 pub struct EarlyFbConsole {
-    next_y: u32,
+    cells: [[u8; EARLY_CON_MAX_COLS]; EARLY_CON_MAX_ROWS],
+    row_len: [u16; EARLY_CON_MAX_ROWS],
+    drawn_len: [u16; EARLY_CON_MAX_ROWS],
+    row_fg: [u32; EARLY_CON_MAX_ROWS],
+    row: usize,
+    col: usize,
+    drawn_cursor: Option<(usize, usize)>,
     header_drawn: bool,
+    needs_full_repaint: bool,
+    scroll_count: u32,
 }
 
 impl EarlyFbConsole {
+    const BG: u32 = 0x000D_1117;
+    const HDR_BG: u32 = 0x0016_2133;
+    const HDR_FG: u32 = 0x0038_BDF8;
+    const CURSOR_FG: u32 = 0x0038_BDF8;
+    const MARGIN_X: u32 = 12;
+    const LINE_H: u32 = FONT_H + 4;
+    const HDR_H: u32 = Self::LINE_H + 4;
+    const BODY_TOP: u32 = BAR_H + Self::HDR_H + 6;
+    const BOTTOM_PAD: u32 = 8;
+
     pub const fn new() -> Self {
         Self {
-            next_y: BAR_H + 12,
+            cells: [[0u8; EARLY_CON_MAX_COLS]; EARLY_CON_MAX_ROWS],
+            row_len: [0u16; EARLY_CON_MAX_ROWS],
+            drawn_len: [0u16; EARLY_CON_MAX_ROWS],
+            row_fg: [0u32; EARLY_CON_MAX_ROWS],
+            row: 0,
+            col: 0,
+            drawn_cursor: None,
             header_drawn: false,
+            needs_full_repaint: false,
+            scroll_count: 0,
         }
     }
 
-    /// Append one diagnostic line to the GOP framebuffer. Returns non-zero pixels painted.
-    pub fn write_line(&mut self, fb: &mut HostFb, line: &str, fg: u32) -> u32 {
-        const BG: u32 = 0x000D_1117;
-        const HDR_BG: u32 = 0x0016_2133;
-        const HDR_FG: u32 = 0x0038_BDF8;
-        const LINE_H: u32 = FONT_H + 4;
+    /// Mark the framebuffer contents stale (e.g. after a graphical guest or compositor owned the
+    /// screen) so the next console write cleanly redraws the background, header, and buffered rows.
+    pub fn invalidate(&mut self) {
+        self.needs_full_repaint = true;
+        self.drawn_cursor = None;
+    }
 
-        if fb.width < FONT_W * 16 || fb.height < BAR_H + LINE_H * 3 {
+    /// Current cursor `(row, col)` in text cell coordinates.
+    pub const fn cursor_pos(&self) -> (usize, usize) {
+        (self.row, self.col)
+    }
+
+    /// Number of upward scroll steps performed so far.
+    pub const fn scroll_count(&self) -> u32 {
+        self.scroll_count
+    }
+
+    /// Active text bytes stored on `row` (up to its current length).
+    pub fn row_text(&self, row: usize) -> &[u8] {
+        if row >= EARLY_CON_MAX_ROWS {
+            return &[];
+        }
+        let len = (self.row_len[row] as usize).min(EARLY_CON_MAX_COLS);
+        &self.cells[row][..len]
+    }
+
+    /// Force a full repaint of the buffered console onto `fb`. Returns non-zero pixels painted.
+    pub fn repaint(&mut self, fb: &mut HostFb) -> u32 {
+        self.invalidate();
+        self.write_bytes(fb, b"", 0x00E2_E8F0)
+    }
+
+    /// Append one diagnostic line (terminated with a newline) to the GOP console. If the cursor is
+    /// mid-line (e.g. after a `dom0> ` prompt), advances to a fresh line first.
+    pub fn write_line(&mut self, fb: &mut HostFb, line: &str, fg: u32) -> u32 {
+        let Some((vis_cols, vis_rows)) = Self::geometry(fb) else {
+            return 0;
+        };
+        if self.row >= vis_rows {
+            self.row = vis_rows - 1;
+        }
+        let mut dirty_min_col = [u16::MAX; EARLY_CON_MAX_ROWS];
+        let mut scrolled = false;
+        if self.col > 0 {
+            self.advance_line(vis_rows, fg, &mut scrolled);
+        }
+        self.feed_bytes(
+            line.as_bytes(),
+            fg,
+            vis_cols,
+            vis_rows,
+            &mut dirty_min_col,
+            &mut scrolled,
+        );
+        self.advance_line(vis_rows, fg, &mut scrolled);
+        self.flush_to_fb(fb, vis_cols, vis_rows, &dirty_min_col, scrolled)
+    }
+
+    /// Stream console bytes (`\r`, `\n`, `\x08`, `\t`, printable ASCII) to the GOP console,
+    /// scrolling upward smoothly when full. Returns non-zero pixels painted.
+    pub fn write_bytes(&mut self, fb: &mut HostFb, bytes: &[u8], fg: u32) -> u32 {
+        if bytes.is_empty() && self.header_drawn && !self.needs_full_repaint {
             return 0;
         }
+        let Some((vis_cols, vis_rows)) = Self::geometry(fb) else {
+            return 0;
+        };
+        if self.row >= vis_rows {
+            self.row = vis_rows - 1;
+        }
+        let mut dirty_min_col = [u16::MAX; EARLY_CON_MAX_ROWS];
+        let mut scrolled = false;
+        self.feed_bytes(
+            bytes,
+            fg,
+            vis_cols,
+            vis_rows,
+            &mut dirty_min_col,
+            &mut scrolled,
+        );
+        self.flush_to_fb(fb, vis_cols, vis_rows, &dirty_min_col, scrolled)
+    }
+
+    fn geometry(fb: &HostFb) -> Option<(usize, usize)> {
+        if fb.width < FONT_W * 16 || fb.height < BAR_H + Self::LINE_H * 3 {
+            return None;
+        }
+        let vis_cols = ((fb.width.saturating_sub(Self::MARGIN_X * 2) / FONT_W) as usize)
+            .clamp(1, EARLY_CON_MAX_COLS);
+        let vis_rows =
+            ((fb.height.saturating_sub(Self::BODY_TOP + Self::BOTTOM_PAD) / Self::LINE_H) as usize)
+                .clamp(1, EARLY_CON_MAX_ROWS);
+        Some((vis_cols, vis_rows))
+    }
+
+    fn advance_line(&mut self, vis_rows: usize, fg: u32, scrolled: &mut bool) {
+        self.col = 0;
+        if self.row + 1 < vis_rows {
+            self.row += 1;
+        } else {
+            for r in 0..vis_rows.saturating_sub(1) {
+                self.cells[r] = self.cells[r + 1];
+                self.row_len[r] = self.row_len[r + 1];
+                self.row_fg[r] = self.row_fg[r + 1];
+            }
+            let last = vis_rows - 1;
+            self.cells[last] = [0u8; EARLY_CON_MAX_COLS];
+            self.row_len[last] = 0;
+            self.row_fg[last] = fg;
+            self.row = last;
+            self.scroll_count = self.scroll_count.saturating_add(1);
+            *scrolled = true;
+        }
+    }
+
+    fn put_cell(
+        &mut self,
+        ch: u8,
+        fg: u32,
+        vis_cols: usize,
+        vis_rows: usize,
+        dirty_min_col: &mut [u16; EARLY_CON_MAX_ROWS],
+        scrolled: &mut bool,
+    ) {
+        if self.col >= vis_cols {
+            self.advance_line(vis_rows, fg, scrolled);
+        }
+        let r = self.row;
+        let c = self.col;
+        if self.row_len[r] == 0 || c == 0 {
+            self.row_fg[r] = fg;
+        }
+        self.cells[r][c] = ch;
+        if (c as u16) < dirty_min_col[r] {
+            dirty_min_col[r] = c as u16;
+        }
+        let new_len = (c + 1) as u16;
+        if new_len > self.row_len[r] {
+            self.row_len[r] = new_len;
+        }
+        self.col = c + 1;
+    }
+
+    fn feed_bytes(
+        &mut self,
+        bytes: &[u8],
+        fg: u32,
+        vis_cols: usize,
+        vis_rows: usize,
+        dirty_min_col: &mut [u16; EARLY_CON_MAX_ROWS],
+        scrolled: &mut bool,
+    ) {
+        for &b in bytes {
+            match b {
+                b'\r' => {
+                    self.col = 0;
+                }
+                b'\n' => {
+                    self.advance_line(vis_rows, fg, scrolled);
+                }
+                0x08 => {
+                    self.col = self.col.saturating_sub(1);
+                }
+                b'\t' => {
+                    let spaces = 4 - (self.col % 4);
+                    for _ in 0..spaces {
+                        self.put_cell(b' ', fg, vis_cols, vis_rows, dirty_min_col, scrolled);
+                    }
+                }
+                0x00 | 0x07 => {}
+                _ => {
+                    let ch = if (0x20..=0x7E).contains(&b) { b } else { b'?' };
+                    self.put_cell(ch, fg, vis_cols, vis_rows, dirty_min_col, scrolled);
+                }
+            }
+        }
+    }
+
+    fn flush_to_fb(
+        &mut self,
+        fb: &mut HostFb,
+        vis_cols: usize,
+        vis_rows: usize,
+        dirty_min_col: &[u16; EARLY_CON_MAX_ROWS],
+        mut scrolled: bool,
+    ) -> u32 {
         let fb_w = fb.width;
         let fb_h = fb.height;
         let mut p = GopPainter { fb, written: 0 };
 
-        if !self.header_drawn {
-            p.fill_rect(0, BAR_H, fb_w, fb_h.saturating_sub(BAR_H), BG);
-            p.fill_rect(0, BAR_H, fb_w, LINE_H + 4, HDR_BG);
+        if !self.header_drawn || self.needs_full_repaint {
+            p.fill_rect(0, BAR_H, fb_w, fb_h.saturating_sub(BAR_H), Self::BG);
+            p.fill_rect(0, BAR_H, fb_w, Self::HDR_H, Self::HDR_BG);
             p.draw_wrapped(
-                12,
+                Self::MARGIN_X,
                 BAR_H + 4,
-                LINE_H,
-                BAR_H + LINE_H + 4,
-                b"hvOS early boot diagnostics (GOP)",
-                HDR_FG,
-                HDR_BG,
+                Self::LINE_H,
+                BAR_H + Self::HDR_H,
+                b"hvOS console (GOP)",
+                Self::HDR_FG,
+                Self::HDR_BG,
             );
-            self.next_y = BAR_H + LINE_H + 10;
             self.header_drawn = true;
+            self.needs_full_repaint = false;
+            self.drawn_cursor = None;
+            self.drawn_len = [0u16; EARLY_CON_MAX_ROWS];
+            scrolled = true;
         }
 
-        if self.next_y.saturating_add(LINE_H) > fb_h.saturating_sub(8) {
-            self.next_y = BAR_H + LINE_H + 10;
-            p.fill_rect(0, self.next_y, fb_w, fb_h.saturating_sub(self.next_y), BG);
+        if let Some((cr, cc)) = self.drawn_cursor.take() {
+            if cr < vis_rows && cc < vis_cols {
+                let cx = Self::MARGIN_X + cc as u32 * FONT_W;
+                let cy = Self::BODY_TOP + cr as u32 * Self::LINE_H + FONT_H;
+                p.fill_rect(cx, cy, FONT_W, 2, Self::BG);
+            }
         }
 
-        let start_y = self.next_y;
-        p.fill_rect(0, start_y, fb_w, LINE_H, BG);
-        self.next_y = p.draw_wrapped(
-            12,
-            start_y,
-            LINE_H,
-            fb_h.saturating_sub(8),
-            line.as_bytes(),
-            fg,
-            BG,
-        );
+        for r in 0..vis_rows {
+            let start_col = if scrolled {
+                0usize
+            } else if dirty_min_col[r] == u16::MAX {
+                continue;
+            } else {
+                dirty_min_col[r] as usize
+            };
+            let cur_len = (self.row_len[r] as usize).min(vis_cols);
+            let prev_len = (self.drawn_len[r] as usize).min(vis_cols);
+            let end_col = cur_len.max(prev_len);
+            if start_col >= end_col {
+                self.drawn_len[r] = cur_len as u16;
+                continue;
+            }
+            let y = Self::BODY_TOP + r as u32 * Self::LINE_H;
+            let row_fg = if self.row_fg[r] != 0 {
+                self.row_fg[r]
+            } else {
+                0x00E2_E8F0
+            };
+            for c in start_col..cur_len {
+                let raw = self.cells[r][c];
+                let ch = if raw == 0 { b' ' } else { raw };
+                p.draw_char(Self::MARGIN_X + c as u32 * FONT_W, y, ch, row_fg, Self::BG);
+            }
+            if cur_len < prev_len {
+                let clear_start = cur_len.max(start_col);
+                let clear_x = Self::MARGIN_X + clear_start as u32 * FONT_W;
+                let clear_cols = prev_len - clear_start;
+                p.fill_rect(clear_x, y, clear_cols as u32 * FONT_W, FONT_H, Self::BG);
+            }
+            self.drawn_len[r] = cur_len as u16;
+        }
+
+        let cur_c = self.col.min(vis_cols - 1);
+        let cur_r = self.row.min(vis_rows - 1);
+        let cx = Self::MARGIN_X + cur_c as u32 * FONT_W;
+        let cy = Self::BODY_TOP + cur_r as u32 * Self::LINE_H + FONT_H;
+        p.fill_rect(cx, cy, FONT_W, 2, Self::CURSOR_FG);
+        self.drawn_cursor = Some((cur_r, cur_c));
+
         p.written
     }
 }
@@ -3464,5 +3724,103 @@ mod tests {
         assert!(w1 > 1000 && w2 > 100);
         // Top status bar region (row 0..BAR_H) must remain untouched (still zero).
         assert!(pixels[..(BAR_H as usize * 640 * 4)].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn early_fb_console_streams_dom0_echo_backspace_and_scrolls() {
+        // 640x240 -> vis_cols = (640-24)/8 = 77, vis_rows = (240-70)/20 = 8.
+        let mut pixels = vec![0u8; 640 * 240 * 4];
+        let mut fb = HostFb {
+            pixels: &mut pixels,
+            width: 640,
+            height: 240,
+            pitch: 640 * 4,
+        };
+        let mut con = EarlyFbConsole::new();
+        con.write_line(&mut fb, "[xhci] kbd slot=1 port=5", 0x00E2_E8F0);
+        assert_eq!(con.cursor_pos(), (1, 0));
+
+        // Stream prompt + single-char USB HID echo + backspace ("\x08 \x08") + Enter.
+        let w_prompt = con.write_bytes(&mut fb, b"dom0> ", 0x00F8_FAFC);
+        assert!(w_prompt > 0);
+        assert_eq!(con.cursor_pos(), (1, 6));
+        con.write_bytes(&mut fb, b"m", 0x00F8_FAFC);
+        con.write_bytes(&mut fb, b"e", 0x00F8_FAFC);
+        con.write_bytes(&mut fb, b"x", 0x00F8_FAFC);
+        con.write_bytes(&mut fb, b"\x08 \x08", 0x00F8_FAFC);
+        con.write_bytes(&mut fb, b"m", 0x00F8_FAFC);
+        assert_eq!(con.row_text(1), b"dom0> mem");
+        assert_eq!(con.cursor_pos(), (1, 9));
+
+        con.write_bytes(&mut fb, b"\r\nmem: free=12345 total=67890\n", 0x00F8_FAFC);
+        assert_eq!(con.row_text(2), b"mem: free=12345 total=67890");
+        assert_eq!(con.cursor_pos(), (3, 0));
+
+        // Push enough lines to force smooth upward scrolling past vis_rows = 8.
+        for i in 0..10u32 {
+            let line = alloc::format!("line-{i:02} padding-text-for-scroll-clear");
+            con.write_line(&mut fb, &line, 0x00E2_E8F0);
+        }
+        assert!(con.scroll_count() >= 5);
+        // Latest line must sit on row 6 (row 7 is the fresh prompt/cursor row).
+        assert_eq!(con.cursor_pos(), (7, 0));
+        assert_eq!(con.row_text(6), b"line-09 padding-text-for-scroll-clear");
+        // Verify shorter line after scroll erases previous trailing pixels cleanly.
+        con.write_bytes(&mut fb, b"dom0> ", 0x00F8_FAFC);
+        assert_eq!(con.row_text(7), b"dom0> ");
+        // Top status bar region must remain untouched across scrolling.
+        assert!(pixels[..(BAR_H as usize * 640 * 4)].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn early_fb_console_invalidate_repaints_after_guest_graphics() {
+        let mut pixels = vec![0u8; 640 * 240 * 4];
+        let mut fb = HostFb {
+            pixels: &mut pixels,
+            width: 640,
+            height: 240,
+            pitch: 640 * 4,
+        };
+        let mut con = EarlyFbConsole::new();
+        con.write_bytes(&mut fb, b"dom0> sys-info\r\n", 0x00F8_FAFC);
+        let sum_before = checksum_rows(&fb, BAR_H);
+
+        // Simulate a graphical guest painting bright green across y >= BAR_H.
+        for px in fb.pixels[(BAR_H as usize * 640 * 4)..].chunks_exact_mut(4) {
+            px.copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        }
+        assert_ne!(checksum_rows(&fb, BAR_H), sum_before);
+
+        // Returning to dom0 invalidates and repaints the exact console view.
+        con.invalidate();
+        let repainted = con.write_bytes(&mut fb, b"", 0x00F8_FAFC);
+        assert!(repainted > 10_000);
+        assert_eq!(checksum_rows(&fb, BAR_H), sum_before);
+        // Top bar rows 0..BAR_H remain untouched.
+        assert!(pixels[..(BAR_H as usize * 640 * 4)].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn early_fb_console_deferred_wrap_and_midline_write_line() {
+        // 320x160 -> vis_cols = (320-24)/8 = 37, vis_rows = (160-70)/20 = 4.
+        let mut pixels = vec![0u8; 320 * 160 * 4];
+        let mut fb = HostFb {
+            pixels: &mut pixels,
+            width: 320,
+            height: 160,
+            pitch: 320 * 4,
+        };
+        let mut con = EarlyFbConsole::new();
+        // Exact 37-char line followed by '\n' must NOT insert an extra blank line.
+        let exact = [b'A'; 37];
+        con.write_bytes(&mut fb, &exact, 0x00F8_FAFC);
+        con.write_bytes(&mut fb, b"\nB", 0x00F8_FAFC);
+        assert_eq!(con.row_text(0), &exact);
+        assert_eq!(con.row_text(1), b"B");
+        // Calling write_line while cursor is mid-line (col > 0) must advance to a fresh row.
+        con.write_line(&mut fb, "[nvme] warn", 0x00FA_CC15);
+        assert_eq!(con.row_text(1), b"B");
+        assert_eq!(con.row_text(2), b"[nvme] warn");
+        assert_eq!(con.cursor_pos(), (3, 0));
     }
 }

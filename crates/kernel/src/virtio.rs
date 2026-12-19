@@ -1014,6 +1014,7 @@ impl VirtioGpu {
                 g2d.coalesce_flush(&req, &mut resp)
             } else if gpu2d::ctrl_uses_host_fb(cmd_ty) {
                 blitted_this_kick += 1;
+                crate::fb::yield_to_graphics();
                 // Card 47.1: the pixel copy runs with host interrupts enabled so the LAPIC
                 // timer is not masked across a full-viewport blit. Only this domain's
                 // `DevLock::Gpu` (plain spin lock) and the fb `CURSOR` lock are held, neither

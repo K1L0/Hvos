@@ -1041,3 +1041,21 @@
     `FOCUS_POLL_HID` while a guest tab is focused (`FOCUSED_DOM != FOCUS_NONE`), and clears queues
     on `FOCUS_SET` transitions so zero keystrokes duplicate or leak across shell/desktop boundaries.
     Zero changes to `dom0-rt` (ELF stays at `0x192a5d8`, 854 KiB headroom below `0x01A0_0000`).
+- 54.1 (GOP Framebuffer Console Mirroring for `dom0>` on Bare-Metal Boots):
+  - **Write-only scrolling RAM-grid `EarlyFbConsole` (`crates/virtio-modern/src/gpu2d.rs`):**
+    Upgraded `EarlyFbConsole` from a single-pass wrap-and-wipe logger to a `#![no_std]` zero-`alloc`
+    scrolling text console (`EARLY_CON_MAX_COLS = 160`, `EARLY_CON_MAX_ROWS = 64`, all-zero `.bss`
+    init) with streaming `write_bytes` (`\r`, `\n`, `\x08`, `\t`, deferred right-margin wrap,
+    non-overlapping 2 px cyan underline cursor below `FONT_H`), `write_line`, and `invalidate`/`repaint`.
+    Keeping the text grid in cached RAM ensures upward scrolling and full repaints after graphical
+    sessions perform zero reads from write-combining/uncached bare-metal UEFI GOP VRAM, while
+    preserving rows `0..BAR_H` untouched for top-bar tests (`win-bar`, `win-cursor-test`).
+  - **Display ownership handoff & `Hc::ConsoleWrite` mirroring (`crates/kernel/src/{fb,hypercall,virtio,hv,main}.rs`):**
+    Removed the unconditional `fb::disable_early_log()` call before `hv::boot_dom0` and mirrored
+    `boot_dom0` startup/error diagnostics + `Hc::ConsoleWrite` to both COM1 (unchanged `[hc] (dN) `
+    format) and the GOP console (`dom0` clean without `[hc] (d1) `, domU tagged `[d<id>] `).
+    Added lock-free atomic `fb::yield_to_graphics()` / `fb::release_graphics()` wired to
+    `VirtioGpu::process_ctrl` (host-fb flushes), `FOCUS_SET`, `FOCUS_BLIT_{SURFACE,RECT}`,
+    `FOCUS_DRAW_{LAUNCHER,SPLASH}`, and `dom_destroy` so graphical guests and `fbterm` own the
+    screen with zero console overdraw, and returning to `dom0>` cleanly repaints the GOP console.
+    Zero changes to `dom0-rt` (`ELF ends at 0x192a5d8`, 854 KiB headroom below `0x01A0_0000`).

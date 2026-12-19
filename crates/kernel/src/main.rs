@@ -328,10 +328,7 @@ pub extern "C" fn _start() -> ! {
     }
     hv::phase3(hhdm.offset);
     #[cfg(feature = "dom0")]
-    {
-        fb::disable_early_log();
-        hv::boot_dom0(hhdm.offset);
-    }
+    hv::boot_dom0(hhdm.offset);
     #[cfg(feature = "selftest-cpl")]
     hv::selftest_cpl(hhdm.offset);
     #[cfg(feature = "selftest-domhc")]

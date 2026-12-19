@@ -299,20 +299,24 @@ pub fn boot_dom0(hhdm: u64) {
         .and_then(|r| r.modules().iter().find(|f| f.path().ends_with("dom0.elf")));
     let Some(module) = module else {
         arch_x86_64::serial_println!("[hvos] dom0 module missing");
+        crate::fb::early_log_warn(format_args!("[hvos] dom0 module missing"));
         return;
     };
     let image = module.data();
     arch_x86_64::serial_println!("[hvos] dom0 module found ({} bytes)", image.len());
+    crate::fb::early_log_args(format_args!("[hvos] dom0 starting ({} bytes)", image.len()));
     let caps = match svm::probe() {
         Ok(c) if c.npt && c.nrips => c,
         _ => {
             arch_x86_64::serial_println!("[npt] unsupported, skipping dom0");
+            crate::fb::early_log_warn(format_args!("[npt] unsupported, skipping dom0"));
             return;
         }
     };
     let mut src = KernelFrames;
     if let Err(e) = svm::enable(&mut src) {
         arch_x86_64::serial_println!("[svm] dom0 enable failed: {:?}", e);
+        crate::fb::early_log_warn(format_args!("[svm] dom0 enable failed: {:?}", e));
         return;
     }
     let Some(mut dom) = crate::domain::Domain::try_create_empty(
@@ -323,6 +327,7 @@ pub fn boot_dom0(hhdm: u64) {
         8192,
     ) else {
         arch_x86_64::serial_println!("[hvos] dom0 out of memory");
+        crate::fb::early_log_warn(format_args!("[hvos] dom0 out of memory"));
         svm::disable();
         return;
     };
@@ -342,7 +347,10 @@ pub fn boot_dom0(hhdm: u64) {
             dom.state = hv_abi::DomState::Running;
             crate::sched::run_to_end(hhdm, &mut dom, None);
         }
-        _ => arch_x86_64::serial_println!("[hvos] dom0 image load failed"),
+        _ => {
+            arch_x86_64::serial_println!("[hvos] dom0 image load failed");
+            crate::fb::early_log_warn(format_args!("[hvos] dom0 image load failed"));
+        }
     }
     // Tear down anything dom0 left behind, then dom0 itself.
     let left: alloc::vec::Vec<_> = crate::domain::TABLE.lock().doms.drain(..).collect();

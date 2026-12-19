@@ -198,6 +198,7 @@ fn console_write(hhdm: u64, dom: &mut Domain) -> HvResult {
         }
         LINE_START.store(chunk.last() == Some(&b'\n'), Ordering::Relaxed);
     }
+    crate::fb::console_write(dom.id, dom.privileged, buf);
     Ok(len)
 }
 
@@ -828,6 +829,18 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 return Err(Errno::NoEnt);
             }
             let prev = crate::virtio::FOCUSED_DOM.swap(id, Ordering::Relaxed);
+            if id != hv_abi::FOCUS_NONE {
+                crate::fb::yield_to_graphics();
+            } else {
+                let any_gpu = crate::domain::TABLE
+                    .lock()
+                    .doms
+                    .iter()
+                    .any(|d| d.virtio.gpu.g2d.stats.flushes > 0);
+                if !any_gpu {
+                    crate::fb::release_graphics();
+                }
+            }
             if prev != id {
                 crate::host_audio::stop();
                 crate::xhci::clear_queues();
@@ -1017,6 +1030,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
         hv_abi::FOCUS_BLIT_SURFACE => {
             let id = domid_arg(arg)?;
             let force_full = dom.vcpu.regs.rdx != 0;
+            crate::fb::yield_to_graphics();
             let mut t = crate::domain::TABLE.lock();
             let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
             let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
@@ -1040,6 +1054,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             if req.width == 0 || req.height == 0 {
                 return Err(Errno::Inval);
             }
+            crate::fb::yield_to_graphics();
             let id = req.dom_id;
             let blit = |d: &mut Domain| -> Result<Option<Result<u64, Errno>>, Errno> {
                 let g2d = &mut d.virtio.gpu.g2d;
@@ -1140,6 +1155,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             Ok(0)
         }
         hv_abi::FOCUS_DRAW_LAUNCHER => {
+            crate::fb::yield_to_graphics();
             let sel = if arg <= 3 { Some(arg as usize) } else { None };
             crate::fb::with_host_fb(|fb| fb.map(|fb| gpu2d::render_tab_launcher(fb, sel)))
                 .map(u64::from)
@@ -1147,6 +1163,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
         }
         hv_abi::FOCUS_DRAW_SPLASH => {
             let req = read_struct::<hv_abi::SplashReq>(hhdm, dom, dom.vcpu.regs.rdi)?;
+            crate::fb::yield_to_graphics();
             let label_len = (req.label_len as usize).min(req.label.len());
             let halted = req.halted != 0;
             crate::fb::with_host_fb(|fb| {
@@ -2380,10 +2397,12 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
     crate::snapshot::cleanup_dirty_domain(id);
     crate::pkg::cleanup_domain(id);
     crate::template::cleanup_domain(id);
-    let victim = {
+    let (victim, any_gpu_left) = {
         let mut t = TABLE.lock();
         let pos = t.doms.iter().position(|d| d.id == id).ok_or(Errno::NoEnt)?;
-        t.doms.remove(pos)
+        let victim = t.doms.remove(pos);
+        let any_gpu = t.doms.iter().any(|d| d.virtio.gpu.g2d.stats.flushes > 0);
+        (victim, any_gpu)
     };
     victim.destroy();
     // A destroyed domain cannot keep the compositor focus or active AC97 DMA stream.
@@ -2394,6 +2413,9 @@ fn dom_destroy(hhdm: u64, dom: &mut Domain) -> HvResult {
         crate::host_audio::stop();
     } else {
         crate::host_audio::stop_for_dom(id);
+    }
+    if !any_gpu_left && crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed) == hv_abi::FOCUS_NONE {
+        crate::fb::release_graphics();
     }
     Ok(0)
 }

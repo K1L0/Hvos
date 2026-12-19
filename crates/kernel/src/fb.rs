@@ -12,9 +12,33 @@ use virtio_modern::gpu2d::{CursorOverlay, EarlyFbConsole, HostFb};
 /// (card 47.1). Never acquired from IRQ context.
 static CURSOR: spin::Mutex<CursorOverlay> = spin::Mutex::new(CursorOverlay::new());
 
-/// Early-boot GOP text console state; mirrored until `disable_early_log()` before `dom0` starts.
-static EARLY_CONSOLE: spin::Mutex<EarlyFbConsole> = spin::Mutex::new(EarlyFbConsole::new());
+/// GOP text console state (RAM cell grid + line-boundary domain tracking) serialized under
+/// `CURSOR -> EARLY_CONSOLE`.
+struct FbConsoleState {
+    con: EarlyFbConsole,
+    last_dom: u32,
+    line_start: bool,
+}
+
+impl FbConsoleState {
+    const fn new() -> Self {
+        Self {
+            con: EarlyFbConsole::new(),
+            last_dom: 0,
+            line_start: true,
+        }
+    }
+}
+
+/// Early-boot and `dom0>` GOP text console state; active whenever no graphical guest or
+/// compositor view owns the framebuffer.
+static EARLY_CONSOLE: spin::Mutex<FbConsoleState> = spin::Mutex::new(FbConsoleState::new());
 static EARLY_LOG_ENABLED: AtomicBool = AtomicBool::new(true);
+/// True while a graphical guest (`virtio-gpu` scanout / `fbterm`), focused tab, or compositor
+/// modal owns the display below `BAR_H`.
+static GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set whenever graphics take over so returning to `dom0>` repaints the GOP console cleanly.
+static CONSOLE_NEEDS_REPAINT: AtomicBool = AtomicBool::new(false);
 
 /// One-shot claim preventing concurrent panicking CPUs from aliasing the framebuffer.
 static PANIC_FB_CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -49,14 +73,77 @@ impl<const N: usize> fmt::Write for StackBuf<N> {
     }
 }
 
-/// Stop mirroring early kernel boot lines to the GOP framebuffer (called before `dom0` launches
-/// so the desktop compositor owns the display cleanly).
+/// Stop mirroring early kernel boot lines to the GOP framebuffer.
+#[allow(dead_code)]
 pub fn disable_early_log() {
     EARLY_LOG_ENABLED.store(false, Ordering::Release);
 }
 
+/// True when the GOP text console owns the display (no graphical guest or focused tab active).
+#[inline]
+pub fn console_active() -> bool {
+    !GRAPHICS_ACTIVE.load(Ordering::Acquire)
+        && crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed) == hv_abi::FOCUS_NONE
+}
+
+/// Hand display ownership below `BAR_H` to a graphical guest (`virtio-gpu` / `fbterm`) or
+/// compositor modal. Lock-free and safe on hot scanout blit paths.
+#[inline]
+pub fn yield_to_graphics() {
+    GRAPHICS_ACTIVE.store(true, Ordering::Release);
+    CONSOLE_NEEDS_REPAINT.store(true, Ordering::Release);
+}
+
+/// Return display ownership to the GOP text console once no graphical guest owns the screen;
+/// the next console write repaints cleanly over any stale desktop pixels.
+#[inline]
+pub fn release_graphics() {
+    GRAPHICS_ACTIVE.store(false, Ordering::Release);
+}
+
+/// Mirror `Hc::ConsoleWrite` bytes onto the GOP text console whenever no graphical guest owns
+/// the screen. `dom0` (`privileged == true`) prints cleanly without the serial `[hc] (d1) `
+/// prefix; unprivileged domU output is tagged `[d<id>] `.
+pub fn console_write(dom_id: u32, privileged: bool, bytes: &[u8]) {
+    if bytes.is_empty() || !console_active() {
+        return;
+    }
+    with_host_fb(|opt| {
+        let Some(fb) = opt else { return };
+        let mut st = EARLY_CONSOLE.lock();
+        if CONSOLE_NEEDS_REPAINT.swap(false, Ordering::AcqRel) {
+            st.con.invalidate();
+        }
+        let fg = if privileged { 0x00F8_FAFC } else { 0x0093_C5FD };
+        if privileged {
+            if st.last_dom != 0 && st.last_dom != dom_id && !st.line_start {
+                st.con.write_bytes(fb, b"\n", fg);
+            }
+            st.con.write_bytes(fb, bytes, fg);
+            st.last_dom = dom_id;
+            st.line_start = bytes.last() == Some(&b'\n');
+        } else {
+            for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+                let switched = st.last_dom != 0 && st.last_dom != dom_id;
+                if switched && !st.line_start {
+                    st.con.write_bytes(fb, b"\n", fg);
+                    st.line_start = true;
+                }
+                if st.line_start || switched {
+                    let mut tag = StackBuf::<24>::new();
+                    let _ = write!(tag, "[d{}] ", dom_id);
+                    st.con.write_bytes(fb, tag.as_str().as_bytes(), fg);
+                }
+                st.con.write_bytes(fb, chunk, fg);
+                st.last_dom = dom_id;
+                st.line_start = chunk.last() == Some(&b'\n');
+            }
+        }
+    });
+}
+
 /// Mirror a concise early-boot diagnostic line onto the Limine GOP framebuffer (no-op once
-/// `dom0` takes over or when no 32-bpp framebuffer is present).
+/// a graphical guest takes over or when no 32-bpp framebuffer is present).
 pub fn early_log_args(args: fmt::Arguments<'_>) {
     early_log_colored(args, 0x00E2_E8F0);
 }
@@ -67,15 +154,20 @@ pub fn early_log_warn(args: fmt::Arguments<'_>) {
 }
 
 fn early_log_colored(args: fmt::Arguments<'_>, fg: u32) {
-    if !EARLY_LOG_ENABLED.load(Ordering::Acquire) {
+    if !EARLY_LOG_ENABLED.load(Ordering::Acquire) || !console_active() {
         return;
     }
     let mut line = StackBuf::<256>::new();
     let _ = line.write_fmt(args);
-    with_host_fb_raw(|opt| {
+    with_host_fb(|opt| {
         if let Some(fb) = opt {
-            let mut con = EARLY_CONSOLE.lock();
-            con.write_line(fb, line.as_str(), fg);
+            let mut st = EARLY_CONSOLE.lock();
+            if CONSOLE_NEEDS_REPAINT.swap(false, Ordering::AcqRel) {
+                st.con.invalidate();
+            }
+            st.con.write_line(fb, line.as_str(), fg);
+            st.last_dom = 0;
+            st.line_start = true;
         }
     });
 }
