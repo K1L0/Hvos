@@ -1692,37 +1692,46 @@ pub fn render_status_bar_tabs(fb: &mut HostFb, st: &TabBarState, clip: Option<(u
         }
     }
 
-    // Card 38.3: compact hotkey hints, drawn last (lowest right-side priority) so they are the
-    // first element to drop when the bar is narrow and the telemetry HUD / clipboard badge
-    // already occupy the right edge. Anchored just left of the existing right-side elements.
-    if let Some((src_id, bytes)) = clip
-        && bytes > 0
-    {
-        let mut l = Line::new();
-        l.s(b"[CLIP: ");
-        match trust_zone_label(src_id) {
-            Some(z) => l.s(z),
-            None => {
-                l.s(b"dom");
-                l.num(src_id);
+    // Card 38.3 / Batch 53: clipboard indicator badge (`[CLIP: <ZONE> <N>B]` or `[CLIP: CLEARED]`),
+    // never showing clipboard contents.
+    if let Some((src_id, bytes)) = clip {
+        if bytes > 0 {
+            let mut l = Line::new();
+            l.s(b"[CLIP: ");
+            match trust_zone_label(src_id) {
+                Some(z) => l.s(z),
+                None => {
+                    l.s(b"dom");
+                    l.num(src_id);
+                }
             }
-        }
-        l.s(b" ");
-        l.num(bytes);
-        l.s(b"B]");
-        let w = 12 + l.len as u32 * FONT_W;
-        let cx = right_edge.saturating_sub(w);
-        if cx > left_end.saturating_add(6) {
-            p.rect(cx, 3, w, 26, BAR_BADGE_BG);
-            p.text(cx + 6, 8, l.bytes(), BAR_TEXT);
-            p.outline(cx, 3, w, 26, 2, HUD_AMBER);
-            right_edge = cx.saturating_sub(8);
+            l.s(b" ");
+            l.num(bytes);
+            l.s(b"B]");
+            let w = 12 + l.len as u32 * FONT_W;
+            let cx = right_edge.saturating_sub(w);
+            if cx > left_end.saturating_add(6) {
+                p.rect(cx, 3, w, 26, BAR_BADGE_BG);
+                p.text(cx + 6, 8, l.bytes(), BAR_TEXT);
+                p.outline(cx, 3, w, 26, 2, HUD_AMBER);
+                right_edge = cx.saturating_sub(8);
+            }
+        } else if src_id == 0xFFFF_FFFF {
+            const CLEARED: &[u8] = b"[CLIP: CLEARED]";
+            let w = 12 + CLEARED.len() as u32 * FONT_W;
+            let cx = right_edge.saturating_sub(w);
+            if cx > left_end.saturating_add(6) {
+                p.rect(cx, 3, w, 26, BAR_BADGE_BG);
+                p.text(cx + 6, 8, CLEARED, BAR_TEXT);
+                p.outline(cx, 3, w, 26, 2, HUD_GREEN);
+                right_edge = cx.saturating_sub(8);
+            }
         }
     }
 
-    // Card 38.3: compact hotkey hints, right-aligned to the left of the telemetry/CLIP badges.
+    // Card 38.3 / Batch 53: compact hotkey hints, right-aligned to the left of the telemetry/CLIP badges.
     // Deliberately short so they coexist with the telemetry HUD and clipboard badge on 1280px.
-    const HINTS: &[u8] = b"Ctrl+1..3 | Ctrl+Shift+D | Ctrl+Shift+C/V | Ctrl+Shift+Q";
+    const HINTS: &[u8] = b"Ctrl+1..3 | Ctrl+Shift+D | Ctrl+Shift+C/V/X | Ctrl+Shift+Q";
     let hint_w = 12 + HINTS.len() as u32 * FONT_W;
     let hint_x = right_edge.saturating_sub(hint_w);
     if hint_x > left_end.saturating_add(6) {

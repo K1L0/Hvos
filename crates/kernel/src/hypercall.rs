@@ -985,8 +985,10 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 comp,
             };
             let packed = CLIP_BAR_INFO.load(Ordering::Relaxed);
-            let clip = if (packed & 0xFFFF_FFFF) > 0 {
-                Some(((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32))
+            let src_id = (packed >> 32) as u32;
+            let bytes = (packed & 0xFFFF_FFFF) as u32;
+            let clip = if bytes > 0 || src_id == hv_abi::CLIP_BAR_CLEARED as u32 {
+                Some((src_id, bytes))
             } else {
                 None
             };
@@ -1925,9 +1927,36 @@ fn dom_clipboard(hhdm: u64, dom: &mut Domain) -> HvResult {
         hv_abi::CLIP_BAR_SET => {
             let src_id = id_raw & 0xFFFF_FFFF;
             let bytes = arg.min(hv_abi::CLIPBOARD_STAGING_MAX as u64);
-            let packed = if bytes > 0 { (src_id << 32) | bytes } else { 0 };
+            let packed = if bytes > 0 || src_id == hv_abi::CLIP_BAR_CLEARED {
+                (src_id << 32) | bytes
+            } else {
+                0
+            };
             CLIP_BAR_INFO.store(packed, Ordering::Relaxed);
             Ok(0)
+        }
+        hv_abi::CLIP_REQ_PULL | hv_abi::CLIP_REQ_PUSH => {
+            let id = domid_arg(id_raw)?;
+            let cmd: &[u8] = if op == hv_abi::CLIP_REQ_PULL {
+                b"GRAB\n"
+            } else {
+                b"LOAD\n"
+            };
+            let mut t = TABLE.lock();
+            let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+            let (signaled, raise) = d.virtio.vsock.notify_clip_cmd(cmd, &ram);
+            if raise {
+                d.raise_gsi(hhdm, crate::pci::VSOCK_GSI);
+                d.halted = false;
+            }
+            Ok(u64::from(signaled))
+        }
+        hv_abi::CLIP_POLL_READY => {
+            let id = domid_arg(id_raw)?;
+            let t = TABLE.lock();
+            let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            Ok(u64::from(d.virtio.vsock.clip_pull_done))
         }
         _ => Err(Errno::Inval),
     }
@@ -1957,6 +1986,7 @@ fn dom_clipboard_op(hhdm: u64, dom: &mut Domain) -> HvResult {
             let max_len = (len_arg & 0xFFFF_FFFF) as u32;
             let dst_zone = ((len_arg >> 40) & 0xFF) as u8;
             let override_flag = ((len_arg >> 48) & 1) != 0;
+            let keep_latched = (len_arg & hv_abi::CLIP_PASTE_KEEP) != 0;
             crate::clipboard::clipboard_paste(
                 hhdm,
                 dom,
@@ -1965,9 +1995,10 @@ fn dom_clipboard_op(hhdm: u64, dom: &mut Domain) -> HvResult {
                 max_len,
                 dst_zone,
                 override_flag,
+                keep_latched,
             )
         }
-        Some(ClipboardOp::ClipboardWipe) => crate::clipboard::clipboard_wipe(),
+        Some(ClipboardOp::ClipboardWipe) => crate::clipboard::clipboard_wipe(hhdm),
         Some(ClipboardOp::ClipboardStats) => crate::clipboard::clipboard_stats(hhdm, dom, arg),
         _ => Err(Errno::Inval),
     }

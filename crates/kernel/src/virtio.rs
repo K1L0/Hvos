@@ -515,6 +515,10 @@ pub struct VirtioVsock {
     clip_rx_expect: usize,
     /// Per-domain paste buffer written exclusively by `dom0` (`Hc::DomClipboard` `CLIP_PUSH`).
     pub clip_in: Vec<u8>,
+    /// Saved vsock request header for a parked guest `hvos-xclip` `WAIT` listener (Batch 53).
+    clip_wait_hdr: Option<[u8; VSOCK_HDR]>,
+    /// Set to `true` when the guest completes a `CLIP_REQ_PULL` grab (`PUT64` or `GRAB_EMPTY`).
+    pub clip_pull_done: bool,
     /// Per-domain exported file staging buffer (`PUT`/`PUTS` on vsock port 1236).
     pub xfer_out: Vec<u8>,
     /// Expected total bytes when reassembling a multi-packet `PUTS` file-transfer chunk.
@@ -532,6 +536,8 @@ impl VirtioVsock {
             clip_out: Vec::new(),
             clip_rx_expect: 0,
             clip_in: Vec::new(),
+            clip_wait_hdr: None,
+            clip_pull_done: false,
             xfer_out: Vec::new(),
             xfer_rx_expect: 0,
             xfer_in: Vec::new(),
@@ -557,6 +563,8 @@ impl VirtioVsock {
         if was_reset {
             self.pending.clear();
             self.fwd_cnt = 0;
+            self.clip_wait_hdr = None;
+            self.clip_pull_done = false;
         }
         let mut raised = false;
         match queue {
@@ -658,8 +666,16 @@ impl VirtioVsock {
                         self.clip_out.extend_from_slice(&data[..take]);
                         if self.clip_out.len() >= self.clip_rx_expect {
                             self.clip_rx_expect = 0;
+                            self.clip_pull_done = true;
                             self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
                         }
+                    } else if data.starts_with(b"WAIT") {
+                        let mut saved = [0u8; VSOCK_HDR];
+                        saved.copy_from_slice(hdr);
+                        self.clip_wait_hdr = Some(saved);
+                    } else if data.starts_with(b"GRAB_EMPTY") {
+                        self.clip_pull_done = true;
+                        self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
                     } else if data.len() >= 10 && data.starts_with(b"PUT64 ") {
                         let want =
                             u32::from_le_bytes([data[6], data[7], data[8], data[9]]) as usize;
@@ -673,6 +689,7 @@ impl VirtioVsock {
                             self.clip_out.extend_from_slice(&body[..take]);
                             if self.clip_out.len() >= want {
                                 self.clip_rx_expect = 0;
+                                self.clip_pull_done = true;
                                 self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
                             } else {
                                 self.clip_rx_expect = want;
@@ -684,6 +701,7 @@ impl VirtioVsock {
                         self.clip_out.fill(0);
                         self.clip_out.clear();
                         self.clip_out.extend_from_slice(&body[..take]);
+                        self.clip_pull_done = true;
                         self.queue_reply(hdr, VSOCK_OP_RW, b"OK\n");
                     } else if data.starts_with(b"GET64") {
                         let len = self.clip_in.len().min(hv_abi::CLIPBOARD_STAGING_MAX);
@@ -761,8 +779,24 @@ impl VirtioVsock {
                 }
             }
             VSOCK_OP_CREDIT_REQUEST => self.queue_reply(hdr, VSOCK_OP_CREDIT_UPDATE, &[]),
-            VSOCK_OP_SHUTDOWN => self.queue_reply(hdr, VSOCK_OP_RST, &[]),
-            VSOCK_OP_CREDIT_UPDATE | VSOCK_OP_RST => {}
+            VSOCK_OP_SHUTDOWN => {
+                if let Some(ref w) = self.clip_wait_hdr
+                    && w[16..20] == hdr[16..20]
+                    && w[20..24] == hdr[20..24]
+                {
+                    self.clip_wait_hdr = None;
+                }
+                self.queue_reply(hdr, VSOCK_OP_RST, &[]);
+            }
+            VSOCK_OP_CREDIT_UPDATE => {}
+            VSOCK_OP_RST => {
+                if let Some(ref w) = self.clip_wait_hdr
+                    && w[16..20] == hdr[16..20]
+                    && w[20..24] == hdr[20..24]
+                {
+                    self.clip_wait_hdr = None;
+                }
+            }
             _ => self.queue_reply(hdr, VSOCK_OP_RST, &[]),
         }
     }
@@ -802,6 +836,33 @@ impl VirtioVsock {
             self.pending.pop_front();
         }
         done
+    }
+
+    /// Wake a parked guest `hvos-xclip` `WAIT` listener on port 1235 with a command (`GRAB\n`,
+    /// `LOAD\n`, or `WIPE\n`). Returns `(signaled, raise_irq)` (Batch 53).
+    pub fn notify_clip_cmd(&mut self, cmd: &[u8], ram: &GuestRam) -> (bool, bool) {
+        let Some(hdr) = self.clip_wait_hdr.take() else {
+            return (false, false);
+        };
+        if cmd == b"GRAB\n" {
+            self.clip_pull_done = false;
+        }
+        self.queue_reply(&hdr, VSOCK_OP_RW, cmd);
+        let raised = self.flush_rx(ram);
+        if raised {
+            self.regs.isr_status |= 1;
+        }
+        (true, raised)
+    }
+
+    /// Zeroize and clear per-domain vsock clipboard buffers (Batch 53).
+    pub fn clear_clip_buffers(&mut self) {
+        self.clip_out.fill(0);
+        self.clip_out.clear();
+        self.clip_rx_expect = 0;
+        self.clip_in.fill(0);
+        self.clip_in.clear();
+        self.clip_pull_done = false;
     }
 }
 

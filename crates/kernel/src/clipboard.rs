@@ -250,10 +250,11 @@ pub fn clipboard_latch(src_dom_id: u32, src_zone: u8, _flags: u64) -> hv_abi::Hv
 }
 
 /// `CLIP_OP_PASTE`: Copies global clipboard into target domain's receive buffer
-/// only if dom0 granted a single-use paste token for (src_zone -> dst_zone).
-/// Clears global buffer immediately on consumption.
+/// only if allowed by trust-zone policy. Clears global buffer on consumption unless
+/// `keep_latched` (`CLIP_PASTE_KEEP`, Batch 53) is set.
 /// `rdi` = op, `rsi` = dst_dom_id, `rdx` = buffer GPA,
-/// `r10` = len (max, low 32 bits) | (dst_zone << 40) | (override << 48).
+/// `r10` = len (max, low 32 bits) | (dst_zone << 40) | (override << 48) | (keep_latched << 49).
+#[allow(clippy::too_many_arguments)]
 pub fn clipboard_paste(
     hhdm: u64,
     dom: &mut crate::domain::Domain,
@@ -262,10 +263,12 @@ pub fn clipboard_paste(
     max_len: u32,
     dst_zone: u8,
     override_flag: bool,
+    keep_latched: bool,
 ) -> hv_abi::HvResult {
     let mut global = GLOBAL_CLIPBOARD.lock();
 
     if global.len == 0 {
+        global.deny_count += 1;
         record_clipboard(
             CLIP_OP_PASTE as u16,
             global.src_dom_id as u16,
@@ -273,6 +276,17 @@ pub fn clipboard_paste(
             -2,
         );
         return Err(hv_abi::Errno::NoEnt);
+    }
+
+    if global.len > max_len || (global.len as usize) > CLIPBOARD_STAGING_MAX {
+        global.deny_count += 1;
+        record_clipboard(
+            CLIP_OP_PASTE as u16,
+            global.src_dom_id as u16,
+            dst_dom_id as u16,
+            -22,
+        );
+        return Err(hv_abi::Errno::Inval);
     }
 
     let src_zone = global.src_zone;
@@ -317,30 +331,33 @@ pub fn clipboard_paste(
     )
     .map_err(|_| hv_abi::Errno::Fault)?;
 
-    // Consume: zero global buffer and clear metadata.
-    global.zero_buffer();
+    // Consume unless `keep_latched` (`CLIP_PASTE_KEEP`) is requested for multi-tab pastes.
+    let src_dom_id = global.src_dom_id;
+    if !keep_latched {
+        global.zero_buffer();
+    }
     global.paste_count += 1;
     global.token = None; // Single-use token consumed.
 
     record_clipboard(
         CLIP_OP_PASTE as u16,
-        global.src_dom_id as u16,
+        src_dom_id as u16,
         dst_dom_id as u16,
         0,
     );
     Ok(copy_len as u64)
 }
 
-/// `CLIP_OP_WIPE`: dom0-only zeroes both the global clipboard slot and per-domain staging buffers.
-/// `rdi` = op, `rsi` = ignored, `rdx` = ignored, `r10` = ignored.
-pub fn clipboard_wipe() -> hv_abi::HvResult {
-    // Zero global clipboard.
-    let mut global = GLOBAL_CLIPBOARD.lock();
-    global.zero_buffer();
-    global.latch_count = 0;
-    global.paste_count = 0;
-    global.deny_count = 0;
-    global.token = None;
+/// `CLIP_OP_WIPE`: dom0-only zeroes the global clipboard slot, all per-domain staging slots,
+/// and every live domain's vsock `clip_out`/`clip_in` buffers (Batch 53), while preserving
+/// session `latch_count`/`paste_count`/`deny_count` telemetry for `clipboard status`.
+pub fn clipboard_wipe(hhdm: u64) -> hv_abi::HvResult {
+    // Zero global clipboard (preserving cumulative audit counters).
+    {
+        let mut global = GLOBAL_CLIPBOARD.lock();
+        global.zero_buffer();
+        global.token = None;
+    }
 
     // Zero all per-domain slots.
     for slot_lock in DOMAIN_SLOTS.iter() {
@@ -349,6 +366,20 @@ pub fn clipboard_wipe() -> hv_abi::HvResult {
         slot.dom_id = 0;
         slot.zone = 0;
         slot.latched = false;
+    }
+
+    // Zero per-domain vsock clipboard buffers and notify any parked guest X11 bridge (`WIPE\n`).
+    {
+        let mut t = crate::domain::TABLE.lock();
+        for d in t.doms.iter_mut() {
+            d.virtio.vsock.clear_clip_buffers();
+            let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
+            let (_, raise) = d.virtio.vsock.notify_clip_cmd(b"WIPE\n", &ram);
+            if raise {
+                d.raise_gsi(hhdm, crate::pci::VSOCK_GSI);
+                d.halted = false;
+            }
+        }
     }
 
     record_clipboard(CLIP_OP_WIPE as u16, 0, 0, 0);

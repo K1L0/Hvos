@@ -2333,6 +2333,25 @@ case " $(cat /proc/cmdline) " in
     sync
     exec poweroff -f
     ;;
+  *" hvos_xclip_dst=1 "*)
+    # Batch 53: terminal tab ([2: WORK]) receives ANSI/OSC-stripped clipboard paste from [1: GUI].
+    i=0
+    while [ $i -lt 300 ]; do
+      c=$(/bin/hvos-clip get 2>/dev/null)
+      if [ -n "$c" ]; then
+        if [ "$c" = "HVOS_X11_CLIP_53_ANSI_OK" ]; then
+          echo "HVOS_XCLIP_DST_OK text=$c"
+        else
+          echo "HVOS_XCLIP_DST_FAIL got=$c"
+        fi
+        break
+      fi
+      i=$((i+1))
+      sleep 1
+    done
+    sync
+    exec poweroff -f
+    ;;
   *" hvos_fwtest=work "*)
     # Card 43.1: WORK [WORK] external HTTP + DNS (TCP/UDP 53) egress through sys-firewall -> sys-net.
     ifconfig lo 127.0.0.1 up
@@ -2757,6 +2776,19 @@ EOF
     # Paint the Cyber-Druid midnight root before the session starts so the whole framebuffer is
     # flushed (xfdesktop repaints it afterwards with `~/Desktop` icons).
     xsetroot -display :0 -solid '#0B0F17' 2>/dev/null || true
+    # Batch 53: start hotkey-triggered X11 <-> vsock:1235 clipboard bridge (zero background sync).
+    [ -x /bin/hvos-clip ] && /bin/hvos-clip x11-daemon >/tmp/hvos-xclip.log 2>&1 &
+    case " $(cat /proc/cmdline) " in
+      *" hvos_xclip_test=1 "*)
+        sleep 1
+        /bin/hvos-clip x11-set-primary "$(printf 'HVOS_X11_CLIP_53\033[31m_ANSI\033]52;c;ZHVtbXk=\007_OK')" >/tmp/hvos-xclip-src.log 2>&1 &
+        sleep 1
+        printf 'XCLIP_READY\n' >/tmp/xclip-ready.txt
+        /bin/hvos-filexfer export /tmp/xclip-ready.txt >/dev/null 2>&1 || true
+        echo HVOS_XCLIP_SRC_READY
+        exec sleep 300
+        ;;
+    esac
     # True when the root window contains more than one pixel value (i.e. the XFCE panel and/or
     # desktop icons actually rendered, not just the solid xsetroot fill). Reads an `xwd` dump of
     # the live root window; the XWD pixel data starts after `header_size + ncolors * 12`.
@@ -2968,6 +3000,8 @@ EOF
       fi
       # Paint Cyber-Druid midnight #0B0F17 root background immediately (card 34.0).
       [ -x /usr/bin/xsetroot ] && /usr/bin/xsetroot -display :0 -solid '#0B0F17' >>/tmp/xorg-apps.log 2>&1 || true
+      # Batch 53: start hotkey-triggered X11 <-> vsock:1235 clipboard bridge (zero background sync).
+      [ -x /bin/hvos-clip ] && /bin/hvos-clip x11-daemon >/tmp/hvos-xclip.log 2>&1 &
       ob_rc="/root/.config/openbox/rc.xml"
       [ -r "$ob_rc" ] || ob_rc="/etc/xdg/openbox/rc.xml"
       /usr/bin/openbox --config-file "$ob_rc" --startup /root/.config/openbox/autostart >/var/log/openbox.log 2>&1 &
@@ -3983,18 +4017,33 @@ __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n and $-16,%rsp\n call probe_mai
 void probe_main_entry(void) { probe_main(); for (;;) {} }
 "#;
 
-/// Guest-side vsock clipboard helper (`/bin/hvos-clip`, card 27.1): connects to host CID 2,
-/// port 1235 (`VSOCK_PORT_CLIPBOARD`). `hvos-clip put <text>` stages `<text>` into this domain's
-/// isolated `clip_out` buffer; `hvos-clip get` reads any `dom0`-pasted bytes from `clip_in`.
+/// Guest-side vsock clipboard helper & X11 selection bridge (`/bin/hvos-clip`, card 27.1 /
+/// Batch 50 / Batch 53): connects to host CID 2, port 1235 (`VSOCK_PORT_CLIPBOARD`).
+/// - `hvos-clip put|copy <text|->`: stages `<text>` (up to 64 KiB via `PUT64`) into `clip_out`;
+/// - `hvos-clip get|paste`: reads `dom0`-pasted bytes from `clip_in` (`GET64`);
+/// - `hvos-clip x11-daemon`: zero-background-sync X11 ICCCM bridge over `/tmp/.X11-unix/X0` +
+///   vsock `WAIT`; grabs `CLIPBOARD` (fallback `PRIMARY`) only on `dom0` `Ctrl+Shift+C` (`GRAB`),
+///   loads `CLIPBOARD` on `Ctrl+Shift+V` (`LOAD`), and clears on `Ctrl+Shift+X` (`WIPE`);
+/// - `hvos-clip x11-set-clipboard|x11-set-primary <text>` / `x11-get-clipboard`: CLI helpers.
 const HVOS_CLIP_C: &str = r#"#include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <linux/vm_sockets.h>
 #define CLIP_MAX 65536
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
 static int read_exact(int fd, void *buf, size_t n) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
@@ -4015,63 +4064,383 @@ static int write_exact(int fd, const void *buf, size_t n) {
     }
     return 0;
 }
-int main(int argc, char **argv) {
+static int vsock_connect_clip(void) {
     struct sockaddr_vm a;
-    int fd;
-    if (argc < 2) return 2;
-    alarm(20);
-    fd = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (fd < 0) { fprintf(stderr, "hvos-clip: socket errno=%d\n", errno); return 1; }
+    int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
     memset(&a, 0, sizeof a);
     a.svm_family = AF_VSOCK;
     a.svm_cid = VMADDR_CID_HOST;
     a.svm_port = 1235;
-    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) {
-        fprintf(stderr, "hvos-clip: connect errno=%d\n", errno);
-        return 1;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { close(fd); return -1; }
+    return fd;
+}
+static int vsock_put64(const uint8_t *data, size_t len) {
+    static uint8_t req[10 + CLIP_MAX];
+    char ack[3];
+    if (len > CLIP_MAX) len = CLIP_MAX;
+    int fd = vsock_connect_clip();
+    if (fd < 0) return -1;
+    memcpy(req, "PUT64 ", 6);
+    wr32(req + 6, (uint32_t)len);
+    if (len > 0) memcpy(req + 10, data, len);
+    int ok = (write_exact(fd, req, 10 + len) == 0 && read_exact(fd, ack, 3) == 0 && memcmp(ack, "OK\n", 3) == 0);
+    close(fd);
+    return ok ? 0 : -1;
+}
+static int vsock_grab_empty(void) {
+    char ack[3];
+    int fd = vsock_connect_clip();
+    if (fd < 0) return -1;
+    int ok = (write_exact(fd, "GRAB_EMPTY\n", 11) == 0 && read_exact(fd, ack, 3) == 0);
+    close(fd);
+    return ok ? 0 : -1;
+}
+static ssize_t vsock_get64(uint8_t *buf) {
+    uint8_t hdr[4];
+    int fd = vsock_connect_clip();
+    if (fd < 0) return -1;
+    if (write_exact(fd, "GET64", 5) < 0 || read_exact(fd, hdr, 4) < 0) { close(fd); return -1; }
+    uint32_t len = rd32(hdr);
+    if (len > CLIP_MAX) len = CLIP_MAX;
+    if (len > 0 && read_exact(fd, buf, len) < 0) { close(fd); return -1; }
+    close(fd);
+    return (ssize_t)len;
+}
+
+/* Minimal zero-dependency X11 ICCCM client over /tmp/.X11-unix/X0 (Batch 53). */
+struct x11_ctx {
+    int fd;
+    uint32_t root;
+    uint32_t wid;
+    uint32_t atom_clipboard;
+    uint32_t atom_utf8;
+    uint32_t atom_targets;
+    uint32_t atom_prop;
+    uint16_t seq;
+    uint8_t owned[CLIP_MAX];
+    size_t owned_len;
+    uint32_t owned_sel;
+};
+static void x11_discard(int fd, size_t n) {
+    uint8_t tmp[256];
+    while (n > 0) {
+        size_t take = n > sizeof tmp ? sizeof tmp : n;
+        if (read_exact(fd, tmp, take) < 0) return;
+        n -= take;
     }
+}
+static void x11_serve_request(struct x11_ctx *x, const uint8_t *ev) {
+    uint32_t time = rd32(ev + 4);
+    uint32_t requestor = rd32(ev + 12);
+    uint32_t selection = rd32(ev + 16);
+    uint32_t target = rd32(ev + 20);
+    uint32_t prop = rd32(ev + 24);
+    if (prop == 0) prop = target;
+    uint32_t notify_prop = 0;
+    if (x->owned_len > 0 && selection == x->owned_sel) {
+        if (target == x->atom_targets) {
+            uint8_t req[24 + 12];
+            memset(req, 0, sizeof req);
+            req[0] = 18; req[1] = 0; wr16(req + 2, (uint16_t)(sizeof req / 4));
+            wr32(req + 4, requestor); wr32(req + 8, prop);
+            wr32(req + 12, 4 /* ATOM */); req[16] = 32; wr32(req + 20, 3);
+            wr32(req + 24, x->atom_targets);
+            wr32(req + 28, x->atom_utf8);
+            wr32(req + 32, 31 /* STRING */);
+            (void)write_exact(x->fd, req, sizeof req);
+            x->seq++;
+            notify_prop = prop;
+        } else if (target == x->atom_utf8 || target == 31 /* STRING */) {
+            static uint8_t req[24 + CLIP_MAX + 4];
+            size_t len = x->owned_len;
+            size_t pad = (4 - (len & 3)) & 3;
+            size_t tot = 24 + len + pad;
+            memset(req, 0, 24);
+            req[0] = 18; req[1] = 0; wr16(req + 2, (uint16_t)(tot / 4));
+            wr32(req + 4, requestor); wr32(req + 8, prop);
+            wr32(req + 12, target); req[16] = 8; wr32(req + 20, (uint32_t)len);
+            memcpy(req + 24, x->owned, len);
+            if (pad) memset(req + 24 + len, 0, pad);
+            (void)write_exact(x->fd, req, tot);
+            x->seq++;
+            notify_prop = prop;
+        }
+    }
+    uint8_t send_req[44];
+    memset(send_req, 0, sizeof send_req);
+    send_req[0] = 25; send_req[1] = 0; wr16(send_req + 2, 11);
+    wr32(send_req + 4, requestor); wr32(send_req + 8, 0);
+    send_req[12] = 31; /* SelectionNotify */
+    wr32(send_req + 16, time);
+    wr32(send_req + 20, requestor);
+    wr32(send_req + 24, selection);
+    wr32(send_req + 28, target);
+    wr32(send_req + 32, notify_prop);
+    (void)write_exact(x->fd, send_req, sizeof send_req);
+    x->seq++;
+}
+static int x11_wait_reply(struct x11_ctx *x, uint16_t want_seq, uint8_t hdr[32]) {
+    for (;;) {
+        struct pollfd p = { .fd = x->fd, .events = POLLIN };
+        if (poll(&p, 1, 500) <= 0) return -1;
+        if (read_exact(x->fd, hdr, 32) < 0) return -1;
+        uint8_t kind = hdr[0] & 0x7F;
+        if (hdr[0] == 1) { /* Reply */
+            uint16_t rseq = rd16(hdr + 2);
+            if (rseq == want_seq) return 0;
+            x11_discard(x->fd, (size_t)rd32(hdr + 4) * 4);
+        } else if (hdr[0] == 0) { /* Error */
+            if (rd16(hdr + 2) == want_seq) return -1;
+        } else if (kind == 30) { /* SelectionRequest */
+            x11_serve_request(x, hdr);
+        } else if (kind == 29) { /* SelectionClear */
+            memset(x->owned, 0, x->owned_len);
+            x->owned_len = 0;
+        }
+    }
+}
+static uint32_t x11_intern(struct x11_ctx *x, const char *name) {
+    size_t n = strlen(name);
+    size_t pad = (4 - (n & 3)) & 3;
+    uint8_t req[64];
+    memset(req, 0, sizeof req);
+    req[0] = 16; req[1] = 0;
+    wr16(req + 2, (uint16_t)((8 + n + pad) / 4));
+    wr16(req + 4, (uint16_t)n);
+    memcpy(req + 8, name, n);
+    if (write_exact(x->fd, req, 8 + n + pad) < 0) return 0;
+    x->seq++;
+    uint8_t rep[32];
+    if (x11_wait_reply(x, x->seq, rep) < 0) return 0;
+    return rd32(rep + 8);
+}
+static int x11_connect(struct x11_ctx *x) {
+    struct sockaddr_un sa;
+    memset(x, 0, sizeof *x);
+    x->fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (x->fd < 0) return -1;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    strcpy(sa.sun_path, "/tmp/.X11-unix/X0");
+    if (connect(x->fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(x->fd); x->fd = -1; return -1; }
+    uint8_t setup[12] = {'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (write_exact(x->fd, setup, 12) < 0) { close(x->fd); x->fd = -1; return -1; }
+    uint8_t shdr[8];
+    if (read_exact(x->fd, shdr, 8) < 0 || shdr[0] != 1) { close(x->fd); x->fd = -1; return -1; }
+    size_t body_len = (size_t)rd16(shdr + 6) * 4;
+    uint8_t *body = (uint8_t *)malloc(body_len);
+    if (!body || read_exact(x->fd, body, body_len) < 0) { free(body); close(x->fd); x->fd = -1; return -1; }
+    uint32_t base = rd32(body + 4);
+    uint16_t vlen = rd16(body + 16);
+    uint8_t nfmt = body[21];
+    size_t screen_off = 32 + ((vlen + 3) & ~3u) + (size_t)nfmt * 8;
+    if (screen_off + 4 > body_len) { free(body); close(x->fd); x->fd = -1; return -1; }
+    x->root = rd32(body + screen_off);
+    x->wid = base | 1;
+    free(body);
+    /* Create 1x1 InputOnly helper window (opcode 1). */
+    uint8_t cw[32];
+    memset(cw, 0, sizeof cw);
+    cw[0] = 1; wr16(cw + 2, 8);
+    wr32(cw + 4, x->wid); wr32(cw + 8, x->root);
+    wr16(cw + 16, 1); wr16(cw + 18, 1); wr16(cw + 22, 2 /* InputOnly */);
+    if (write_exact(x->fd, cw, 32) < 0) { close(x->fd); x->fd = -1; return -1; }
+    x->seq = 1;
+    x->atom_clipboard = x11_intern(x, "CLIPBOARD");
+    x->atom_utf8 = x11_intern(x, "UTF8_STRING");
+    x->atom_targets = x11_intern(x, "TARGETS");
+    x->atom_prop = x11_intern(x, "HVOS_CLIP_PROP");
+    return (x->atom_clipboard && x->atom_utf8 && x->atom_prop) ? 0 : -1;
+}
+static uint32_t x11_get_owner(struct x11_ctx *x, uint32_t sel) {
+    uint8_t req[8] = {23, 0, 2, 0, 0, 0, 0, 0};
+    wr32(req + 4, sel);
+    if (write_exact(x->fd, req, 8) < 0) return 0;
+    x->seq++;
+    uint8_t rep[32];
+    if (x11_wait_reply(x, x->seq, rep) < 0) return 0;
+    return rd32(rep + 8);
+}
+static size_t x11_grab_target(struct x11_ctx *x, uint32_t sel, uint32_t target, uint8_t *out) {
+    uint8_t cs[24];
+    memset(cs, 0, sizeof cs);
+    cs[0] = 24; wr16(cs + 2, 6);
+    wr32(cs + 4, x->wid); wr32(cs + 8, sel);
+    wr32(cs + 12, target); wr32(cs + 16, x->atom_prop); wr32(cs + 20, 0);
+    if (write_exact(x->fd, cs, 24) < 0) return 0;
+    x->seq++;
+    uint32_t got_prop = 0;
+    for (int tries = 0; tries < 32; tries++) {
+        struct pollfd p = { .fd = x->fd, .events = POLLIN };
+        if (poll(&p, 1, 300) <= 0) return 0;
+        uint8_t ev[32];
+        if (read_exact(x->fd, ev, 32) < 0) return 0;
+        uint8_t kind = ev[0] & 0x7F;
+        if (ev[0] == 1) {
+            x11_discard(x->fd, (size_t)rd32(ev + 4) * 4);
+        } else if (kind == 30) {
+            x11_serve_request(x, ev);
+        } else if (kind == 31) { /* SelectionNotify */
+            got_prop = rd32(ev + 20);
+            break;
+        }
+    }
+    if (got_prop == 0) return 0;
+    uint8_t gp[24];
+    memset(gp, 0, sizeof gp);
+    gp[0] = 20; gp[1] = 1 /* delete */; wr16(gp + 2, 6);
+    wr32(gp + 4, x->wid); wr32(gp + 8, got_prop);
+    wr32(gp + 12, 0 /* AnyPropertyType */); wr32(gp + 16, 0); wr32(gp + 20, CLIP_MAX / 4);
+    if (write_exact(x->fd, gp, 24) < 0) return 0;
+    x->seq++;
+    uint8_t rep[32];
+    if (x11_wait_reply(x, x->seq, rep) < 0) return 0;
+    size_t extra = (size_t)rd32(rep + 4) * 4;
+    uint8_t fmt = rep[1];
+    uint32_t vlen = rd32(rep + 16);
+    if (fmt != 8 || vlen == 0 || extra == 0) { x11_discard(x->fd, extra); return 0; }
+    size_t take = vlen;
+    if (take > CLIP_MAX) take = CLIP_MAX;
+    if (take > extra) take = extra;
+    if (read_exact(x->fd, out, take) < 0) return 0;
+    if (extra > take) x11_discard(x->fd, extra - take);
+    return take;
+}
+static size_t x11_grab_selection(struct x11_ctx *x, uint32_t sel, uint8_t *out) {
+    uint32_t owner = x11_get_owner(x, sel);
+    if (owner == 0) return 0;
+    if (owner == x->wid && x->owned_sel == sel) {
+        memcpy(out, x->owned, x->owned_len);
+        return x->owned_len;
+    }
+    size_t n = x11_grab_target(x, sel, x->atom_utf8, out);
+    if (n == 0) n = x11_grab_target(x, sel, 31 /* STRING */, out);
+    return n;
+}
+static void x11_set_owner(struct x11_ctx *x, uint32_t sel, uint32_t owner) {
+    uint8_t req[16];
+    memset(req, 0, sizeof req);
+    req[0] = 22; wr16(req + 2, 4);
+    wr32(req + 4, owner); wr32(req + 8, sel); wr32(req + 12, 0);
+    (void)write_exact(x->fd, req, 16);
+    x->seq++;
+}
+static int run_x11_daemon(void) {
+    static struct x11_ctx x;
+    static uint8_t buf[CLIP_MAX];
+    for (int i = 0; i < 60; i++) {
+        if (x11_connect(&x) == 0) break;
+        usleep(250000);
+    }
+    if (x.fd < 0) return 1;
+    int vfd = -1;
+    for (;;) {
+        if (vfd < 0) {
+            vfd = vsock_connect_clip();
+            if (vfd < 0) { usleep(250000); continue; }
+            if (write_exact(vfd, "WAIT\n", 5) < 0) { close(vfd); vfd = -1; continue; }
+        }
+        struct pollfd pfds[2] = {
+            { .fd = vfd, .events = POLLIN },
+            { .fd = x.fd, .events = POLLIN }
+        };
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pfds[1].revents & POLLIN) {
+            uint8_t ev[32];
+            if (read_exact(x.fd, ev, 32) < 0) break;
+            uint8_t kind = ev[0] & 0x7F;
+            if (ev[0] == 1) x11_discard(x.fd, (size_t)rd32(ev + 4) * 4);
+            else if (kind == 30) x11_serve_request(&x, ev);
+            else if (kind == 29) { memset(x.owned, 0, x.owned_len); x.owned_len = 0; }
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char cmd[16];
+            ssize_t r = read(vfd, cmd, sizeof cmd - 1);
+            if (r <= 0) { close(vfd); vfd = -1; continue; }
+            cmd[r] = '\0';
+            if (strncmp(cmd, "GRAB", 4) == 0) {
+                size_t n = x11_grab_selection(&x, x.atom_clipboard, buf);
+                if (n == 0) n = x11_grab_selection(&x, 1 /* PRIMARY */, buf);
+                if (n > 0) (void)vsock_put64(buf, n);
+                else (void)vsock_grab_empty();
+                memset(buf, 0, n);
+            } else if (strncmp(cmd, "LOAD", 4) == 0) {
+                ssize_t n = vsock_get64(buf);
+                if (n > 0) {
+                    memcpy(x.owned, buf, (size_t)n);
+                    x.owned_len = (size_t)n;
+                    x.owned_sel = x.atom_clipboard;
+                    x11_set_owner(&x, x.atom_clipboard, x.wid);
+                    memset(buf, 0, (size_t)n);
+                }
+            } else if (strncmp(cmd, "WIPE", 4) == 0) {
+                memset(x.owned, 0, x.owned_len);
+                x.owned_len = 0;
+                x11_set_owner(&x, x.atom_clipboard, 0);
+            }
+            if (write_exact(vfd, "WAIT\n", 5) < 0) { close(vfd); vfd = -1; }
+        }
+    }
+    if (vfd >= 0) close(vfd);
+    if (x.fd >= 0) close(x.fd);
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (strcmp(argv[1], "x11-daemon") == 0) return run_x11_daemon();
+    if ((strcmp(argv[1], "x11-set-clipboard") == 0 || strcmp(argv[1], "x11-set-primary") == 0) && argc >= 3) {
+        static struct x11_ctx x;
+        if (x11_connect(&x) < 0) return 1;
+        size_t len = strlen(argv[2]);
+        if (len > CLIP_MAX) len = CLIP_MAX;
+        memcpy(x.owned, argv[2], len);
+        x.owned_len = len;
+        x.owned_sel = (strcmp(argv[1], "x11-set-primary") == 0) ? 1u : x.atom_clipboard;
+        x11_set_owner(&x, x.owned_sel, x.wid);
+        /* Serve SelectionRequest until SelectionClear or parent kills us. */
+        for (;;) {
+            struct pollfd p = { .fd = x.fd, .events = POLLIN };
+            if (poll(&p, 1, -1) <= 0) break;
+            uint8_t ev[32];
+            if (read_exact(x.fd, ev, 32) < 0) break;
+            uint8_t kind = ev[0] & 0x7F;
+            if (ev[0] == 1) x11_discard(x.fd, (size_t)rd32(ev + 4) * 4);
+            else if (kind == 30) x11_serve_request(&x, ev);
+            else if (kind == 29) break;
+        }
+        return 0;
+    }
+    if (strcmp(argv[1], "x11-get-clipboard") == 0) {
+        static struct x11_ctx x;
+        static uint8_t buf[CLIP_MAX];
+        if (x11_connect(&x) < 0) return 1;
+        size_t n = x11_grab_selection(&x, x.atom_clipboard, buf);
+        if (n > 0) (void)write_exact(1, buf, n);
+        return 0;
+    }
+    alarm(20);
     if ((strcmp(argv[1], "put") == 0 || strcmp(argv[1], "copy") == 0) && argc >= 3) {
-        /* Up to 64 KiB via PUT64 (Batch 50); pass "-" to read from stdin. */
-        static uint8_t req[10 + CLIP_MAX];
+        static uint8_t buf[CLIP_MAX];
         size_t len = 0;
         if (strcmp(argv[2], "-") == 0) {
             while (len < CLIP_MAX) {
-                ssize_t r = read(0, req + 10 + len, CLIP_MAX - len);
+                ssize_t r = read(0, buf + len, CLIP_MAX - len);
                 if (r <= 0) break;
                 len += (size_t)r;
             }
         } else {
             len = strlen(argv[2]);
             if (len > CLIP_MAX) len = CLIP_MAX;
-            memcpy(req + 10, argv[2], len);
+            memcpy(buf, argv[2], len);
         }
-        memcpy(req, "PUT64 ", 6);
-        req[6] = (uint8_t)(len & 0xFF);
-        req[7] = (uint8_t)((len >> 8) & 0xFF);
-        req[8] = (uint8_t)((len >> 16) & 0xFF);
-        req[9] = (uint8_t)((len >> 24) & 0xFF);
-        if (write_exact(fd, req, 10 + len) < 0) {
-            fprintf(stderr, "hvos-clip: write errno=%d\n", errno);
-            return 1;
-        }
-        char ack[3];
-        if (read_exact(fd, ack, 3) < 0) {
-            fprintf(stderr, "hvos-clip: read_ack errno=%d\n", errno);
-            return 1;
-        }
-        return memcmp(ack, "OK\n", 3) == 0 ? 0 : 1;
+        return vsock_put64(buf, len) == 0 ? 0 : 1;
     } else if (strcmp(argv[1], "get") == 0 || strcmp(argv[1], "paste") == 0) {
-        uint8_t hdr[4];
         static uint8_t buf[CLIP_MAX];
-        if (write_exact(fd, "GET64", 5) < 0) return 1;
-        if (read_exact(fd, hdr, 4) < 0) return 1;
-        uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8)
-            | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
-        if (len > CLIP_MAX) len = CLIP_MAX;
-        if (len > 0) {
-            if (read_exact(fd, buf, len) < 0) return 1;
-            (void)write_exact(1, buf, len);
-        }
+        ssize_t len = vsock_get64(buf);
+        if (len < 0) return 1;
+        if (len > 0) (void)write_exact(1, buf, (size_t)len);
         return 0;
     }
     return 2;

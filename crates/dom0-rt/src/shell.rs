@@ -1097,11 +1097,42 @@ impl GlobalClipboard {
         qrexec::zeroize_bytes(slice);
     }
 
-    /// `Ctrl+Shift+V` paste (card 37.1 / Batch 50): authorize a single-use paste (up to 64 KiB)
-    /// from the global clipboard into `dom_id` (`dst_zone`). When `dst_is_terminal` is true
-    /// (e.g. `[2: WORK]` CLI tab), strips ANSI CSI/OSC/DCS/C0/C1 control sequences before
-    /// delivering into `dom_id`'s `clip_in` and `out_preview`. Zeroizes `dom0` staging buffers
-    /// and appends a `sec-audit` record logging `src_dom`, `dst_dom`, and `bytes` only.
+    /// Signal a graphical guest's `hvos-xclip` bridge on vsock port 1235 to grab its X11
+    /// `CLIPBOARD` (fallback `PRIMARY`) selection and push via `PUT64` (Batch 53).
+    /// Returns immediately when no bridge is connected.
+    fn pull_x11_bridge(dom_id: u32) {
+        let signaled = hc4(
+            Hc::DomClipboard,
+            hv_abi::CLIP_REQ_PULL,
+            u64::from(dom_id),
+            0,
+            0,
+        );
+        if signaled != 1 {
+            return;
+        }
+        for _ in 0..48 {
+            let _ = hc(Hc::DomUnpause, u64::from(dom_id), 0);
+            if hc4(
+                Hc::DomClipboard,
+                hv_abi::CLIP_POLL_READY,
+                u64::from(dom_id),
+                0,
+                0,
+            ) == 1
+            {
+                break;
+            }
+        }
+    }
+
+    /// `Ctrl+Shift+V` paste (card 37.1 / Batch 50 / Batch 53): authorize a paste (up to 64 KiB)
+    /// from the global clipboard into `dom_id` (`dst_zone`) without auto-wiping the global slot
+    /// (multi-tab pastes stay available until `Ctrl+Shift+X` / `clipboard wipe`). When
+    /// `dst_is_terminal` is true (e.g. `[2: WORK]` CLI tab), strips ANSI CSI/OSC/DCS/C0/C1 control
+    /// sequences before delivering into `dom_id`'s `clip_in` and `out_preview`. Zeroizes `dom0`
+    /// staging buffers and records explicit `sec-audit` deny reasons (`empty`, `zone_policy`,
+    /// `cap_missing`, `too_large`).
     fn paste_domain_qrexec(
         dom_id: u32,
         dst_zone: u8,
@@ -1110,7 +1141,7 @@ impl GlobalClipboard {
     ) -> Result<(u32, usize), CmdError> {
         let src_dom = Self::clip_stats().map(|s| s.src_dom_id).unwrap_or(0);
         let max_len = qrexec::CLIP_MAX_BYTES as u64;
-        let packed = max_len | (u64::from(dst_zone) << 40);
+        let packed = max_len | (u64::from(dst_zone) << 40) | hv_abi::CLIP_PASTE_KEEP;
         let n = hc4(
             Hc::DomClipboardOp,
             hv_abi::CLIP_OP_PASTE,
@@ -1120,8 +1151,8 @@ impl GlobalClipboard {
         );
         if n < 0 {
             Self::zeroize_gpa(QREXEC_STAGING_GPA, qrexec::CLIP_MAX_BYTES);
-            let meta =
-                hv_abi::pack_qrexec_audit(src_dom as u16, dom_id as u16, qrexec::DENY_POLICY);
+            let reason = qrexec::classify_clip_deny_reason(src_dom, n, false);
+            let meta = hv_abi::pack_qrexec_audit(src_dom as u16, dom_id as u16, reason);
             let _ = hc4(
                 Hc::DomSetCaps,
                 hv_abi::CAPS_AUDIT_LOG,
@@ -1129,6 +1160,15 @@ impl GlobalClipboard {
                 u64::from(hv_abi::QREXEC_AUDIT_CLIP_DENY),
                 meta,
             );
+            let mut l = super::Line::new();
+            l.str(b"[clip] denied src=d")
+                .num(u64::from(src_dom))
+                .str(b" dst=d")
+                .num(u64::from(dom_id))
+                .str(b" reason=")
+                .str(qrexec::deny_reason_name(reason).as_bytes())
+                .str(b"\n");
+            l.print();
             return Err(errmsg(n));
         }
         let raw_len = (n as usize).min(qrexec::CLIP_MAX_BYTES);
@@ -1145,6 +1185,39 @@ impl GlobalClipboard {
             (QREXEC_STAGING_GPA, raw_len)
         };
         if final_len > 0 {
+            let push_r = hc4(
+                Hc::DomClipboard,
+                hv_abi::CLIP_PUSH,
+                u64::from(dom_id),
+                push_gpa,
+                final_len as u64,
+            );
+            if push_r < 0 {
+                Self::zeroize_gpa(QREXEC_STAGING_GPA, raw_len);
+                if dst_is_terminal && raw_len > 0 {
+                    Self::zeroize_gpa(QREXEC_SAN_GPA, final_len);
+                }
+                let cap_missing = push_r == -(hv_abi::Errno::Perm as i64);
+                let reason = qrexec::classify_clip_deny_reason(src_dom, push_r, cap_missing);
+                let meta = hv_abi::pack_qrexec_audit(src_dom as u16, dom_id as u16, reason);
+                let _ = hc4(
+                    Hc::DomSetCaps,
+                    hv_abi::CAPS_AUDIT_LOG,
+                    u64::from(dom_id),
+                    u64::from(hv_abi::QREXEC_AUDIT_CLIP_DENY),
+                    meta,
+                );
+                let mut l = super::Line::new();
+                l.str(b"[clip] denied src=d")
+                    .num(u64::from(src_dom))
+                    .str(b" dst=d")
+                    .num(u64::from(dom_id))
+                    .str(b" reason=")
+                    .str(qrexec::deny_reason_name(reason).as_bytes())
+                    .str(b"\n");
+                l.print();
+                return Err(errmsg(push_r));
+            }
             let preview_n = final_len.min(out_preview.len());
             // SAFETY: `push_gpa` holds `final_len` bytes in identity-mapped dom0 staging RAM.
             unsafe {
@@ -1154,13 +1227,6 @@ impl GlobalClipboard {
                     preview_n,
                 );
             }
-            let _ = hc4(
-                Hc::DomClipboard,
-                hv_abi::CLIP_PUSH,
-                u64::from(dom_id),
-                push_gpa,
-                final_len as u64,
-            );
             let meta = hv_abi::pack_qrexec_audit(src_dom as u16, dom_id as u16, final_len as u32);
             let _ = hc4(
                 Hc::DomSetCaps,
@@ -1184,8 +1250,6 @@ impl GlobalClipboard {
         if dst_is_terminal && raw_len > 0 {
             Self::zeroize_gpa(QREXEC_SAN_GPA, final_len);
         }
-        // Single-use: the global buffer is already wiped by consumption; clear the badge too.
-        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
         Ok((src_dom, final_len))
     }
 
@@ -1199,15 +1263,34 @@ impl GlobalClipboard {
         Ok(n.min(out.len()))
     }
 
-    /// `Ctrl+Shift+X` / `dom0> clipboard wipe` (card 37.1): zero the hypervisor global clipboard
-    /// and every per-domain staging buffer, and reset the status-bar badge.
-    fn wipe() -> Result<(), CmdError> {
+    /// `Ctrl+Shift+X` / `dom0> clipboard wipe` (card 37.1 / Batch 53): zeroize the legacy dom0
+    /// staging buffer, hypervisor global clipboard, every per-domain staging slot, and every
+    /// domain's vsock clip buffers. When `flash_cleared` is true, flashes `[CLIP: CLEARED]` in the
+    /// top bar.
+    fn wipe_with_flash(flash_cleared: bool) -> Result<(), CmdError> {
+        // SAFETY: single-threaded dom0 exclusively accesses `GLOBAL_CLIP`.
+        unsafe {
+            let gc = &mut *(&raw mut GLOBAL_CLIP);
+            qrexec::zeroize_bytes(&mut gc.data);
+            gc.len = 0;
+            gc.source_dom_id = None;
+        }
         let r = hc4(Hc::DomClipboardOp, hv_abi::CLIP_OP_WIPE, 0, 0, 0);
         if r < 0 {
             return Err(errmsg(r));
         }
-        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
+        let badge_src = if flash_cleared {
+            hv_abi::CLIP_BAR_CLEARED
+        } else {
+            0
+        };
+        let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, badge_src, 0);
         Ok(())
+    }
+
+    /// Wipe all clipboard buffers and clear the status-bar badge.
+    fn wipe() -> Result<(), CmdError> {
+        Self::wipe_with_flash(false)
     }
 }
 
@@ -2307,6 +2390,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "vm-qvm-copy-test",
         usage: "vm-qvm-copy-test",
         help: "end-to-end Batch 50 qrexec broker gate: hotkey-gated Ctrl+Shift+C/V clipboard with terminal ANSI sanitization & bystander isolation + qvm-copy SHA-256/0600/uid-1000/traversal/symlink checks + sec-audit (HVOS_QVM_BROKER_OK)",
+    },
+    CmdSpec {
+        name: "vm-clip-ux-test",
+        usage: "vm-clip-ux-test",
+        help: "end-to-end Batch 53 clipboard UX gate: X11 PRIMARY/CLIPBOARD bridge on Ctrl+Shift+C/V, multi-tab retention, Ctrl+Shift+X wipe, and explicit sec-audit deny reasons (HVOS_CLIP_UX_OK)",
     },
     CmdSpec {
         name: "vm-file-diode-test",
@@ -9617,6 +9705,173 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `dom0> vm-clip-ux-test` (Batch 53): end-to-end KVM verification under `HVOS_GUI_TEMPLATE=xfce`:
+    ///   1. `[1: GUI]` boots real `Xorg :0` with `/bin/hvos-clip x11-daemon` and sets X11 `PRIMARY`
+    ///      (containing ANSI CSI + OSC 52) with zero manual `hvos-clip put`.
+    ///   2. `dom0` presses `Ctrl+Shift+C` -> `x11-daemon` grabs `PRIMARY` and pushes `PUT64` ->
+    ///      `dom0` latches it.
+    ///   3. `dom0` switches to `[2: WORK]` (`Ctrl+2`) and presses `Ctrl+Shift+V` -> ANSI/OSC stripped
+    ///      text arrives in `[2: WORK]` (`HVOS_XCLIP_DST_OK`), global buffer stays latched.
+    ///   4. `dom0` presses `Ctrl+Shift+X` -> global & per-domain buffers wiped, `[CLIP: CLEARED]`
+    ///      flashed; pressing `Ctrl+Shift+V` again logs `qrexec-clip-deny` with `reason=empty`.
+    fn vm_clip_ux_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::tabs::{TabManager, TrustZone, ViewMode};
+
+        let free_before = sysinfo()?.pool_free_pages;
+        let _ = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_CLEAR, 0, 0);
+        let _ = GlobalClipboard::wipe();
+
+        const CMD_GUI: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_gui=xfce hvos_xclip_test=1";
+        const CMD_WORK: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_xclip_dst=1";
+
+        let d_gui = Self::spawn_linux_guest_sized(
+            b"GUI",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            CMD_GUI,
+            None,
+            None,
+            (256u64 * 1024 * 1024) / 4096,
+        )?;
+        let _ = hc4(
+            Hc::DomSetDisk,
+            d_gui as u64,
+            hv_abi::DISK_ATTACH_GUI_RO,
+            0,
+            0,
+        );
+        let d_work = match Self::spawn_linux_guest_sized(
+            b"WORK",
+            LINUX_DISK_TERM,
+            TERM_DISK_MIB,
+            CMD_WORK,
+            None,
+            None,
+            LINUX_REAL_PAGES,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = hc(Hc::DomDestroy, d_gui as u64, 0);
+                return Err(e);
+            }
+        };
+
+        let res = (|| -> Result<(), CmdError> {
+            let _ = hc3(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_SET,
+                d_gui as u64,
+                TrustZone::GuiWork.default_caps(),
+            );
+            let _ = hc3(
+                Hc::DomSetCaps,
+                hv_abi::CAPS_SET,
+                d_work as u64,
+                TrustZone::Work.default_caps(),
+            );
+
+            let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
+            let (fb_w, fb_h) = if info == ERR_NOENT || info < 0 {
+                DESK_BASE_FB
+            } else {
+                ((info as u64 >> 32) as u32, info as u32)
+            };
+            let mut tm = TabManager::new(fb_w, fb_h, ViewMode::Tabbed);
+            tm.add_tab(d_gui as u32, b"GUI", TrustZone::GuiWork, None, false);
+            tm.add_tab(d_work as u32, b"WORK", TrustZone::Work, None, false);
+            tm.select_tab(1);
+            let mut br = HidBridge::new_tabbed(tm);
+            let _ = br.sync_tab_focus_and_layout();
+
+            // 1. Wait for `[1: GUI]` Xorg :0 + x11-daemon + x11-set-primary (`XCLIP_READY` via xfer).
+            let mut ready = false;
+            for _ in 0..4000 {
+                let _ = hc(Hc::DomUnpause, d_gui as u64, 0);
+                let got = hc4(
+                    Hc::DomFileXfer,
+                    hv_abi::XFER_PULL,
+                    d_gui as u64,
+                    QREXEC_STAGING_GPA,
+                    64,
+                );
+                if got > 0 {
+                    ready = true;
+                    break;
+                }
+                if Self::is_dying(d_gui)? {
+                    return Err(CmdError::Msg("vm-clip-ux-test: GUI guest exited early"));
+                }
+            }
+            if !ready {
+                return Err(CmdError::Msg("vm-clip-ux-test: GUI X11 bridge not ready"));
+            }
+
+            // 2. Press Ctrl+Shift+C on `[1: GUI]` (no manual `hvos-clip put`).
+            for b in [0x1Du8, 0x2Au8, 0x2Eu8, 0xAEu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let st_latch = GlobalClipboard::clip_stats()?;
+            if st_latch.byte_len == 0
+                || st_latch.src_dom_id != d_gui as u32
+                || st_latch.latch_count == 0
+            {
+                return Err(CmdError::Msg(
+                    "vm-clip-ux-test: Ctrl+Shift+C did not latch X11 selection",
+                ));
+            }
+
+            // 3. Switch to `[2: WORK]` (Ctrl+2) and press Ctrl+Shift+V.
+            for b in [0x1Du8, 0x03u8, 0x83u8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let st_paste = GlobalClipboard::clip_stats()?;
+            if st_paste.byte_len == 0 || st_paste.paste_count == 0 {
+                return Err(CmdError::Msg(
+                    "vm-clip-ux-test: paste failed or auto-wiped buffer",
+                ));
+            }
+
+            // Run `[2: WORK]` so it consumes `clip_in`, verifies ANSI/OSC stripping, and powers off.
+            for _ in 0..2000 {
+                let _ = hc(Hc::DomUnpause, d_work as u64, 0);
+                if Self::is_dying(d_work)? {
+                    break;
+                }
+            }
+
+            // 4. Press Ctrl+Shift+X (wipe) and then Ctrl+Shift+V again -> denied with reason=empty.
+            for b in [0x1Du8, 0x2Au8, 0x2Du8, 0xADu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let st_wiped = GlobalClipboard::clip_stats()?;
+            if st_wiped.byte_len != 0 || st_wiped.src_dom_id != 0 {
+                return Err(CmdError::Msg("vm-clip-ux-test: Ctrl+Shift+X did not wipe"));
+            }
+            for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
+                br.feed(b, false)?;
+            }
+            let st_final = GlobalClipboard::clip_stats()?;
+            if st_final.deny_count == 0 || st_final.latch_count == 0 || st_final.paste_count == 0 {
+                return Err(CmdError::Msg(
+                    "vm-clip-ux-test: clipboard stats counters mismatch",
+                ));
+            }
+            Ok(())
+        })();
+
+        let _ = hc(Hc::DomDestroy, d_work as u64, 0);
+        let _ = hc(Hc::DomDestroy, d_gui as u64, 0);
+        res?;
+        if free_before != sysinfo()?.pool_free_pages {
+            return Err(CmdError::Msg("vm-clip-ux-test: frame leak"));
+        }
+        let _ = writeln!(out, "HVOS_CLIP_UX_OK");
+        Ok(())
+    }
+
     /// `vm-file-diode-test` (card 37.2): policy-gated inter-VM file diode end-to-end with three
     /// tiny flat domains (`[WORK]`, `[VAULT]`, `[DISP]`), mirroring `clipboard-policy-test` so it
     /// fits comfortably under `-m 512M`. Verifies:
@@ -10016,24 +10271,24 @@ impl Dom0Backend {
             for b in [0x1Du8, 0x2Au8, 0x2Fu8, 0xAFu8, 0xAAu8, 0x9Du8] {
                 br.feed(b, false)?;
             }
-            // The paste delivered bytes to dom0's receive buffer and consumed the global slot.
+            // The paste delivered bytes to dom0's receive buffer and kept the global slot latched
+            // for multi-tab pastes (Batch 53) until explicit Ctrl+Shift+X wipe.
             let st = GlobalClipboard::clip_stats()?;
-            if st.byte_len != 0 {
+            if st.byte_len as usize != SENTINEL.len() {
                 return Err(CmdError::Msg(
-                    "hotkey-test: global buffer not auto-wiped after paste",
+                    "hotkey-test: global buffer should stay latched after paste",
                 ));
             }
-            if st.paste_count != 1 {
+            if st.paste_count < 1 {
                 return Err(CmdError::Msg("hotkey-test: paste counter did not advance"));
             }
 
-            // 5. Ctrl+Shift+X immediately wipes everything (resets counters).
+            // 5. Ctrl+Shift+X immediately wipes the global & per-domain buffers (preserving stats).
             for b in [0x1Du8, 0x2Au8, 0x2Du8, 0xADu8, 0xAAu8, 0x9Du8] {
                 br.feed(b, false)?; // Ctrl+Shift+X (X = Set-1 0x2D)
             }
             let st = GlobalClipboard::clip_stats()?;
-            if st.byte_len != 0 || st.latch_count != 0 || st.paste_count != 0 || st.deny_count != 0
-            {
+            if st.byte_len != 0 || st.src_dom_id != 0 {
                 return Err(CmdError::Msg("hotkey-test: Ctrl+Shift+X did not wipe"));
             }
 
@@ -13082,6 +13337,7 @@ impl Dom0Backend {
                 sess.pump_net()?;
                 let focused_dom = sess.tm.active_tab().map(|t| t.dom_id).unwrap_or(FOCUS_NONE);
                 let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
+                br.tick_clip_flash();
             }
             exited_info = Some((d1, d2, br.hotkeys));
             Ok(())
@@ -13361,6 +13617,7 @@ impl Dom0Backend {
                     .map(|t| t.dom_id)
                     .unwrap_or(FOCUS_NONE);
                 let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
+                br.tick_clip_flash();
                 // Pace the compositor so early HLT yields cannot spin CPU 0 in a tight poll loop.
                 let min_cycles = u64::from(tsc_khz) * 4;
                 let elapsed = Self::host_tsc().wrapping_sub(tick_start);
@@ -27062,6 +27319,8 @@ struct HidBridge {
     ptr_buttons: u8,
     /// Buttons currently held down in the focused guest's relative pointer device.
     guest_ptr_buttons: u8,
+    /// Remaining ticks to display the `[CLIP: CLEARED]` top-bar flash indicator (Batch 53).
+    clip_flash_ticks: u16,
 }
 
 /// `Errno::NoEnt` as returned by a hypercall.
@@ -27104,6 +27363,7 @@ impl HidBridge {
             paste_chars: 0,
             ptr_buttons: 0,
             guest_ptr_buttons: 0,
+            clip_flash_ticks: 0,
         }
     }
 
@@ -27144,6 +27404,20 @@ impl HidBridge {
             paste_chars: 0,
             ptr_buttons: 0,
             guest_ptr_buttons: 0,
+            clip_flash_ticks: 0,
+        }
+    }
+
+    /// Decay the `[CLIP: CLEARED]` top-bar flash indicator and clear it when expired (Batch 53).
+    fn tick_clip_flash(&mut self) {
+        if self.clip_flash_ticks > 0 {
+            self.clip_flash_ticks -= 1;
+            if self.clip_flash_ticks == 0 {
+                let _ = hc3(Hc::DomClipboard, hv_abi::CLIP_BAR_SET, 0, 0);
+                if let Some(ref tm) = self.tabs {
+                    let _ = Dom0Backend::draw_tab_bar(tm);
+                }
+            }
         }
     }
 
@@ -27171,13 +27445,39 @@ impl HidBridge {
                 }
                 b'1'..=b'9' => (2 + u16::from(b - b'1'), false),
                 b'0' => (11, false),
+                b'!' => (2, true),
+                b'@' => (3, true),
+                b'#' => (4, true),
+                b'$' => (5, true),
+                b'%' => (6, true),
+                b'^' => (7, true),
+                b'&' => (8, true),
+                b'*' => (9, true),
+                b'(' => (10, true),
+                b')' => (11, true),
                 b' ' => (57, false),
                 b'-' => (12, false),
                 b'_' => (12, true),
                 b'=' => (13, false),
-                b'.' => (52, false),
-                b'/' => (53, false),
+                b'+' => (13, true),
+                b'[' => (26, false),
+                b'{' => (26, true),
+                b']' => (27, false),
+                b'}' => (27, true),
+                b'\\' => (43, false),
+                b'|' => (43, true),
+                b';' => (39, false),
                 b':' => (39, true),
+                b'\'' => (40, false),
+                b'"' => (40, true),
+                b'`' => (41, false),
+                b'~' => (41, true),
+                b',' => (51, false),
+                b'<' => (51, true),
+                b'.' => (52, false),
+                b'>' => (52, true),
+                b'/' => (53, false),
+                b'?' => (53, true),
                 b'\n' => (28, false),
                 b'\t' => (15, false),
                 _ => continue,
@@ -27717,9 +28017,15 @@ impl HidBridge {
             KeyAction::ClipCopy => {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
+                self.clip_flash_ticks = 0;
                 if let Some(dom_id) = self.focused_dom_id() {
-                    // Card 37.1: latch the focused tab's staged clipboard into the hypervisor
-                    // global slot (Hc::DomClipboardOp) with trust-zone metadata; badge shows
+                    // Batch 53: on graphical tabs, trigger the guest X11 selection bridge
+                    // (`CLIPBOARD`, fallback `PRIMARY`) to push into `vsock:1235` before latching.
+                    if !self.focused_is_terminal() {
+                        GlobalClipboard::pull_x11_bridge(dom_id);
+                    }
+                    // Card 37.1 / Batch 53: latch the focused tab's staged clipboard into the
+                    // hypervisor global slot with trust-zone metadata; badge shows
                     // `[CLIP: <ZONE> <N>B]`. Never forwards payload bytes to unfocused domains.
                     match GlobalClipboard::latch_domain(dom_id, self.focused_zone()) {
                         Ok(len) if len > 0 => {
@@ -27734,8 +28040,15 @@ impl HidBridge {
                             l.print();
                         }
                         Ok(_) | Err(_) => {
-                            // Empty staging slot (nothing to latch) or denied: no-op.
+                            let mut l = super::Line::new();
+                            l.str(b"[clip] empty dom=")
+                                .num(u64::from(dom_id))
+                                .str(b"\n");
+                            l.print();
                         }
+                    }
+                    if let Some(ref tm) = self.tabs {
+                        let _ = Dom0Backend::draw_tab_bar(tm);
                     }
                 }
             }
@@ -27744,20 +28057,36 @@ impl HidBridge {
                 self.hotkeys += 1;
                 if let Some(dom_id) = self.focused_dom_id() {
                     let mut buf = [0u8; hv_abi::CLIPBOARD_MAX];
-                    // Card 37.1 / Batch 50: authorize a single-use paste (up to 64 KiB) from the
-                    // global clipboard into the focused tab, stripping unsafe ANSI/control
-                    // sequences when pasting into a terminal tab, logging `sec-audit`, and
-                    // zeroizing staging buffers.
+                    let is_term = self.focused_is_terminal();
+                    // Card 37.1 / Batch 50 / Batch 53: authorize paste (up to 64 KiB) from the
+                    // global clipboard into the focused tab without auto-wiping, stripping unsafe
+                    // ANSI/control sequences when pasting into a terminal tab, logging `sec-audit`
+                    // with explicit deny reasons, and zeroizing staging buffers.
                     match GlobalClipboard::paste_domain_qrexec(
                         dom_id,
                         self.focused_zone(),
-                        self.focused_is_terminal(),
+                        is_term,
                         &mut buf,
                     ) {
                         Ok((_, n)) if n > 0 => {
                             self.paste_allowed += 1;
                             let preview = n.min(buf.len());
-                            self.type_sanitized_text(&buf[..preview]);
+                            if is_term {
+                                self.type_sanitized_text(&buf[..preview]);
+                            } else {
+                                // Graphical tab: load into X11 `CLIPBOARD` via `hvos-xclip`; fall
+                                // back to typing if no X11 bridge is connected.
+                                let pushed = hc4(
+                                    Hc::DomClipboard,
+                                    hv_abi::CLIP_REQ_PUSH,
+                                    u64::from(dom_id),
+                                    0,
+                                    0,
+                                );
+                                if pushed != 1 {
+                                    self.type_sanitized_text(&buf[..preview]);
+                                }
+                            }
                             qrexec::zeroize_bytes(&mut buf[..preview]);
                         }
                         Ok(_) => {}
@@ -27770,8 +28099,16 @@ impl HidBridge {
             KeyAction::ClipWipe => {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
-                // Card 37.1: immediately zero the hypervisor global clipboard + staging buffers.
-                let _ = GlobalClipboard::wipe();
+                // Card 37.1 / Batch 53: immediately zeroize the hypervisor global clipboard,
+                // per-domain staging slots, and vsock buffers, and flash `[CLIP: CLEARED]`.
+                let _ = GlobalClipboard::wipe_with_flash(true);
+                self.clip_flash_ticks = 60;
+                if let Some(ref tm) = self.tabs {
+                    let _ = Dom0Backend::draw_tab_bar(tm);
+                }
+                let mut l = super::Line::new();
+                l.str(b"[clip] wiped\n");
+                l.print();
             }
             KeyAction::Swallow => {}
         }
@@ -28792,6 +29129,7 @@ impl Backend for Dom0Backend {
             }
             "qvm-copy" => self.cmd_qvm_copy(args, out),
             "vm-qvm-copy-test" => self.vm_qvm_copy_test(out),
+            "vm-clip-ux-test" => self.vm_clip_ux_test(out),
             "vm-file-diode-test" => self.vm_file_diode_test(out),
             "sec-audit" => {
                 let n = hc3(Hc::DomSetCaps, hv_abi::CAPS_AUDIT_READ, 0, DIRTYMAP_GPA);

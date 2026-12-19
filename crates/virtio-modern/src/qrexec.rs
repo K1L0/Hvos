@@ -45,6 +45,11 @@ pub const DENY_OVERSIZED: u32 = 4;
 pub const DENY_BAD_FILENAME: u32 = 5;
 pub const DENY_POLICY: u32 = 6;
 pub const DENY_SHA_MISMATCH: u32 = 7;
+/// Batch 53: explicit clipboard paste deny reasons for `QREXEC_AUDIT_CLIP_DENY`.
+pub const DENY_CLIP_EMPTY: u32 = 8;
+pub const DENY_CLIP_ZONE_POLICY: u32 = 9;
+pub const DENY_CLIP_CAP_MISSING: u32 = 10;
+pub const DENY_CLIP_TOO_LARGE: u32 = 11;
 
 /// Errors returned by `qrexec` clipboard and single-file copy validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +97,9 @@ impl QrexecError {
             Self::PathTraversal | Self::PathUnsafeChars => DENY_PATH_TRAVERSAL,
             Self::SymlinkRejected => DENY_SYMLINK,
             Self::NotRegularFile | Self::PathSystemDevice => DENY_NON_REGULAR,
-            Self::FileTooLarge | Self::ClipboardTooLarge => DENY_OVERSIZED,
+            Self::FileTooLarge => DENY_OVERSIZED,
+            Self::ClipboardTooLarge => DENY_CLIP_TOO_LARGE,
+            Self::ClipboardEmpty => DENY_CLIP_EMPTY,
             Self::PathEmpty | Self::BadFilename => DENY_BAD_FILENAME,
             Self::ShaMismatch => DENY_SHA_MISMATCH,
             _ => DENY_POLICY,
@@ -110,7 +117,31 @@ pub const fn deny_reason_name(code: u32) -> &'static str {
         DENY_BAD_FILENAME => "bad-filename",
         DENY_POLICY => "policy",
         DENY_SHA_MISMATCH => "sha256-mismatch",
+        DENY_CLIP_EMPTY => "empty",
+        DENY_CLIP_ZONE_POLICY => "zone_policy",
+        DENY_CLIP_CAP_MISSING => "cap_missing",
+        DENY_CLIP_TOO_LARGE => "too_large",
         _ => "denied",
+    }
+}
+
+/// Classify a clipboard paste denial into an explicit `DENY_CLIP_*` reason code (Batch 53):
+/// - `cap_missing` (target domain lacks `CAP_CLIPBOARD_IN`) -> `DENY_CLIP_CAP_MISSING` (`"cap_missing"`)
+/// - `paste_errno == -2` (`Errno::NoEnt`) or `src_dom == 0` -> `DENY_CLIP_EMPTY` (`"empty"`)
+/// - `paste_errno == -22` (`Errno::Inval`) -> `DENY_CLIP_TOO_LARGE` (`"too_large"`)
+/// - `paste_errno == -1` (`Errno::Perm`) -> `DENY_CLIP_ZONE_POLICY` (`"zone_policy"`)
+/// - anything else -> `DENY_POLICY` (`"policy"`)
+pub const fn classify_clip_deny_reason(src_dom: u32, paste_errno: i64, cap_missing: bool) -> u32 {
+    if cap_missing {
+        DENY_CLIP_CAP_MISSING
+    } else if paste_errno == -2 || src_dom == 0 {
+        DENY_CLIP_EMPTY
+    } else if paste_errno == -22 {
+        DENY_CLIP_TOO_LARGE
+    } else if paste_errno == -1 {
+        DENY_CLIP_ZONE_POLICY
+    } else {
+        DENY_POLICY
     }
 }
 
@@ -673,9 +704,9 @@ impl QrexecBroker {
         Err(QrexecError::NotAuthorized)
     }
 
-    /// Hotkey-triggered `Ctrl+Shift+V`: pastes into `dst_dom` (sanitizing ANSI/control sequences
-    /// when `dst_is_terminal` is true), returns `(src_dom, pasted_len)`, and immediately wipes
-    /// and zeroizes the global buffer (single-use).
+    /// Hotkey-triggered `Ctrl+Shift+V` (Batch 53): pastes into `dst_dom` (sanitizing ANSI/control
+    /// sequences when `dst_is_terminal` is true), returns `(src_dom, pasted_len)`, and keeps the
+    /// global buffer latched for multi-tab pastes until explicit `wipe_clipboard()` (`Ctrl+Shift+X`).
     pub fn paste_to(
         &mut self,
         _dst_dom: u32,
@@ -683,6 +714,7 @@ impl QrexecBroker {
         out: &mut [u8],
     ) -> Result<(u32, usize), QrexecError> {
         if self.clip_len == 0 {
+            self.clip_denies += 1;
             return Err(QrexecError::ClipboardEmpty);
         }
         let src = self.clip_src_dom;
@@ -694,8 +726,6 @@ impl QrexecBroker {
             out[..self.clip_len].copy_from_slice(&self.clip_buf[..self.clip_len]);
             Ok(self.clip_len)
         };
-        // Single-use & fail-closed: always zeroize global staging buffer on consume.
-        self.wipe_clipboard();
         match res {
             Ok(n) => {
                 self.clip_pastes += 1;
@@ -997,19 +1027,33 @@ mod tests {
         // Buffer remains latched until paste hotkey or wipe.
         assert_eq!(broker.clip_state(), (2, secret.len()));
 
-        // Paste into terminal tab (dom 3) sanitizes ANSI sequence and auto-wipes global buffer.
+        // Paste into terminal tab (dom 3) sanitizes ANSI sequence and keeps buffer latched
+        // (Batch 53) so multi-tab pastes work without re-latching.
         let mut pasted = [0u8; 64];
         let (src, n) = broker.paste_to(3, true, &mut pasted).unwrap();
         assert_eq!(src, 2);
         assert_eq!(&pasted[..n], b"TOP_SECRET_CLIP!");
+        assert_eq!(broker.clip_state(), (2, secret.len()));
+
+        // Second paste into another tab (dom 4, graphical) succeeds without re-latching.
+        let (src2, n2) = broker.paste_to(4, false, &mut pasted).unwrap();
+        assert_eq!(src2, 2);
+        assert_eq!(&pasted[..n2], secret);
+
+        // Explicit Ctrl+Shift+X wipe zeroizes the buffer and clears state.
+        broker.wipe_clipboard();
         assert_eq!(broker.clip_state(), (0, 0));
         assert!(broker.clip_buf[..secret.len()].iter().all(|&b| b == 0));
 
-        // Second paste without re-copy fails closed (ClipboardEmpty).
+        // Paste after wipe fails closed (ClipboardEmpty) and increments clip_denies.
+        let denies_before = broker.clip_denies;
         assert_eq!(
             broker.paste_to(4, false, &mut pasted),
             Err(QrexecError::ClipboardEmpty)
         );
+        assert_eq!(broker.clip_denies, denies_before + 1);
+        assert_eq!(broker.clip_copies, 1);
+        assert_eq!(broker.clip_pastes, 2);
 
         // Audit formatting never contains clipboard payload.
         let mut audit = StackStr::<128>::new();
@@ -1045,6 +1089,79 @@ mod tests {
         assert_eq!(
             parse_qvm_export_frame(b"QVMERR symlink\n"),
             Err(QrexecError::SymlinkRejected)
+        );
+    }
+
+    #[test]
+    fn explicit_clip_deny_reason_encoding_and_decoding() {
+        assert_eq!(deny_reason_name(DENY_CLIP_EMPTY), "empty");
+        assert_eq!(deny_reason_name(DENY_CLIP_ZONE_POLICY), "zone_policy");
+        assert_eq!(deny_reason_name(DENY_CLIP_CAP_MISSING), "cap_missing");
+        assert_eq!(deny_reason_name(DENY_CLIP_TOO_LARGE), "too_large");
+
+        // Empty clipboard (`src_dom == 0` or `-ENOENT`) -> `empty`.
+        assert_eq!(classify_clip_deny_reason(0, -2, false), DENY_CLIP_EMPTY);
+        assert_eq!(classify_clip_deny_reason(2, -2, false), DENY_CLIP_EMPTY);
+        assert_eq!(classify_clip_deny_reason(0, -1, false), DENY_CLIP_EMPTY);
+
+        // Cross-zone ACL denial (`-EPERM` with valid source) -> `zone_policy`.
+        assert_eq!(
+            classify_clip_deny_reason(4, -1, false),
+            DENY_CLIP_ZONE_POLICY
+        );
+
+        // Missing `CAP_CLIPBOARD_IN` -> `cap_missing`.
+        assert_eq!(
+            classify_clip_deny_reason(2, -1, true),
+            DENY_CLIP_CAP_MISSING
+        );
+
+        // Oversized payload (`-EINVAL`) -> `too_large`.
+        assert_eq!(
+            classify_clip_deny_reason(2, -22, false),
+            DENY_CLIP_TOO_LARGE
+        );
+
+        assert_eq!(QrexecError::ClipboardEmpty.deny_reason(), DENY_CLIP_EMPTY);
+        assert_eq!(
+            QrexecError::ClipboardTooLarge.deny_reason(),
+            DENY_CLIP_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_x_hotkey_wipe_state_transitions() {
+        use crate::input::{Hotkeys, KeyAction, KeyEvent};
+        let mut hk = Hotkeys::new();
+        // Press LCtrl (29), LShift (42), X (45) -> KeyAction::ClipWipe.
+        assert!(matches!(
+            hk.on_key(KeyEvent {
+                code: 29,
+                down: true
+            }),
+            KeyAction::Forward(_)
+        ));
+        assert!(matches!(
+            hk.on_key(KeyEvent {
+                code: 42,
+                down: true
+            }),
+            KeyAction::Forward(_)
+        ));
+        assert_eq!(
+            hk.on_key(KeyEvent {
+                code: 45,
+                down: true
+            }),
+            KeyAction::ClipWipe
+        );
+        // Release X -> Swallowed (never leaked to guest).
+        assert_eq!(
+            hk.on_key(KeyEvent {
+                code: 45,
+                down: false
+            }),
+            KeyAction::Swallow
         );
     }
 }

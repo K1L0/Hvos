@@ -2064,8 +2064,23 @@ pub const CLIP_PULL: u64 = 0;
 /// `clip_in` buffer (checking `CAP_CLIPBOARD_IN`). Returns byte count pushed.
 pub const CLIP_PUSH: u64 = 1;
 /// `Hc::DomClipboard` (`rdi`) op: update the status bar `[CLIP: dom<rsi> <rdx>B]` indicator
-/// (`rdx = 0` clears the indicator).
+/// (`rdx = 0` clears the indicator; `rsi = CLIP_BAR_CLEARED, rdx = 0` flashes `[CLIP: CLEARED]`).
 pub const CLIP_BAR_SET: u64 = 2;
+/// `Hc::DomClipboard` (`rdi`) op (Batch 53): signal domain `rsi`'s guest X11 clipboard bridge
+/// (`hvos-xclip` on vsock port 1235) to grab `CLIPBOARD`/`PRIMARY` and push via `PUT64`.
+/// Returns `1` if a listener was signaled, `0` otherwise.
+pub const CLIP_REQ_PULL: u64 = 3;
+/// `Hc::DomClipboard` (`rdi`) op (Batch 53): signal domain `rsi`'s guest X11 clipboard bridge
+/// to pull `clip_in` via `GET64` and load it into X11 `CLIPBOARD`. Returns `1` if signaled, `0` otherwise.
+pub const CLIP_REQ_PUSH: u64 = 4;
+/// `Hc::DomClipboard` (`rdi`) op (Batch 53): poll whether domain `rsi` completed the pending
+/// `CLIP_REQ_PULL` grab (`1` = ready, `0` = pending).
+pub const CLIP_POLL_READY: u64 = 5;
+/// Sentinel `src_id` for `CLIP_BAR_SET` with `bytes = 0` to flash `[CLIP: CLEARED]` (Batch 53).
+pub const CLIP_BAR_CLEARED: u64 = 0xFFFF_FFFF;
+/// Flag bit in `CLIP_OP_PASTE` `r10` (Batch 53): keep the global clipboard latched after paste
+/// so multi-tab pastes work without re-latching until `Ctrl+Shift+X` / `clipboard wipe`.
+pub const CLIP_PASTE_KEEP: u64 = 1 << 49;
 
 /// Maximum `dom0`-brokered file transfer payload size (32 KiB, fits in `DIRTYMAP_GPA`).
 pub const FILE_XFER_MAX: usize = 32768;
@@ -2289,6 +2304,12 @@ mod linux_abi_tests {
         assert_eq!(QREXEC_AUDIT_CLIP_DENY, 0x5003);
         assert_eq!(QREXEC_AUDIT_FILE_COPY, 0x5010);
         assert_eq!(QREXEC_AUDIT_FILE_DENY, 0x5011);
+        assert_eq!(CLIP_REQ_PULL, 3);
+        assert_eq!(CLIP_REQ_PUSH, 4);
+        assert_eq!(CLIP_POLL_READY, 5);
+        assert_eq!(CLIP_BAR_CLEARED, 0xFFFF_FFFF);
+        assert_eq!(CLIP_PASTE_KEEP, 1 << 49);
+        assert_eq!(unpack_qrexec_audit(pack_qrexec_audit(0, 14, 8)), (0, 14, 8));
         let packed = pack_qrexec_audit(2, 5, 65_536);
         assert_eq!(unpack_qrexec_audit(packed), (2, 5, 65_536));
         let legacy = pack_tab_hud(2, 1024, true);

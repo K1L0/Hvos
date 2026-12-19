@@ -983,3 +983,33 @@
     reusing `spawn_linux_guest_vcpus` (broadened `cmdline: &[u8]`), `TabSession::tab_open_vm_template`,
     asymmetric guest core pinning, `ensure_live_net` (`net=on` only), and `vm-session-stop`
     teardown with zero frame leaks.
+- 53 (Clipboard UX Polish: X11/XFCE selection bridge, `Ctrl+Shift+X` wipe, and explicit deny reasons):
+  - **Zero-dependency X11 ICCCM bridge (`/bin/hvos-clip x11-daemon`):** Audited `xfce-rootfs.ext4`
+    (contains `libX11.so.6` / `xprop` / `xsetroot`, no `xclip`/`xsel`). Extended the existing
+    static `/bin/hvos-clip` binary (`HVOS_CLIP_C` in `xtask/src/iso.rs`) with a raw X11 ICCCM
+    Unix-socket (`/tmp/.X11-unix/X0`) client (`x11-daemon`, `x11-set-clipboard`, `x11-set-primary`,
+    `x11-get-clipboard`) so zero ext4 rootfs rebuilds and zero extra 700 KiB static binaries are
+    needed. Launched automatically after `Xorg :0` starts in both `hvos_gui=xfce` and `hvos_gui=xorg`.
+  - **Zero-background-sync hotkey protocol (`vsock:1235` + `Hc::DomClipboard`):** Added
+    `CLIP_REQ_PULL = 3`, `CLIP_REQ_PUSH = 4`, `CLIP_POLL_READY = 5`, `CLIP_BAR_CLEARED = 0xFFFF_FFFF`,
+    and `CLIP_PASTE_KEEP = 1 << 49` to `crates/hv-abi/src/lib.rs` (zero ABI struct size change).
+    `x11-daemon` parks on `vsock:1235` (`WAIT\n`) with zero polling. On `dom0` `Ctrl+Shift+C` in
+    a graphical tab, `CLIP_REQ_PULL` wakes `x11-daemon` (`GRAB\n`) to read `CLIPBOARD` (fallback
+    `PRIMARY`, `UTF8_STRING` fallback `STRING`) and push via `PUT64` (or `GRAB_EMPTY\n` without
+    clobbering manual `/bin/hvos-clip put`) before `dom0` latches. On `Ctrl+Shift+V`, `CLIP_PASTE_KEEP`
+    retains the global buffer for multi-tab pastes (legacy callers without bit 49 preserve single-use
+    auto-wipe for `clipboard-policy-test`); graphical targets receive `CLIP_REQ_PUSH` (`LOAD\n`) to
+    own X11 `CLIPBOARD` (falling back to typing if no bridge is connected), while terminal targets
+    run `sanitize_terminal_clipboard` and expanded US-QWERTY keystroke injection.
+  - **`Ctrl+Shift+X` wipe & top-bar flash:** `CLIP_OP_WIPE` zeroes global buffer, all `DOMAIN_SLOTS`,
+    and every live domain's `virtio.vsock.{clip_out,clip_in}` (plus `WIPE\n` to parked `x11-daemon`),
+    while preserving cumulative `latch_count`/`paste_count`/`deny_count` for `clipboard status`;
+    `Ctrl+Shift+X` flashes `[CLIP: CLEARED]` in `gpu2d::render_status_bar_tabs` for 60 ticks and
+    logs `[clip] wiped` (never payload contents).
+  - **Explicit `sec-audit` deny reasons & `[VAULT]`/`d14` diagnosis:** Added `DENY_CLIP_EMPTY` (`8`
+    = `empty`), `DENY_CLIP_ZONE_POLICY` (`9` = `zone_policy`), `DENY_CLIP_CAP_MISSING` (`10` =
+    `cap_missing`), and `DENY_CLIP_TOO_LARGE` (`11` = `too_large`) + `classify_clip_deny_reason`
+    in `crates/virtio-modern/src/qrexec.rs` and wired `CLIP_PUSH` error checks in `paste_domain_qrexec`.
+    Confirmed `op=20483 cap=0xe00000006` decoded as `(src=0, dst=14, reason=6)` — pasting into
+    `[VAULT]` when the global clipboard was empty (either unlatched or previously auto-wiped),
+    which now reports `reason=empty` clearly. Documented default zone policy in `docs/USAGE.md`.
