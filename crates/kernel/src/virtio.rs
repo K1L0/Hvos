@@ -335,6 +335,10 @@ pub struct VirtioBlk {
     disk: Option<Box<[u8]>>,
     /// Writable frame-backed image (cards 13.3/14.2): `(ptr, len)`; replaces the ramdisk.
     image: Option<(*mut u8, usize)>,
+    /// Direct host-disk LBA window (`(start_lba, sector_count, read_only)`) bound from an
+    /// `HVOSCAT1` catalog image; serves guest `/dev/vda` directly from AHCI without copying the
+    /// image into guest/host RAM.
+    host_window: Option<(u64, u64, bool)>,
     /// Request engine (card 22.0): read-only/writable mode and the dirty-sector bitset.
     engine: BlkEngine,
 }
@@ -345,8 +349,17 @@ impl VirtioBlk {
             regs: Regs::new(),
             disk: None,
             image: None,
+            host_window: None,
             engine: BlkEngine::new(true),
         }
+    }
+
+    /// Bind this device directly to a bounded host block LBA window `[start_lba, start_lba +
+    /// sector_count)`. When `read_only` is true, `VIRTIO_BLK_F_RO` is advertised and every
+    /// `VIRTIO_BLK_T_OUT` request is rejected without touching the host disk.
+    pub fn set_host_window(&mut self, start_lba: u64, sector_count: u64, read_only: bool) {
+        self.host_window = Some((start_lba, sector_count, read_only));
+        self.engine.set_writable(!read_only);
     }
 
     /// Switch between writable (default; no `VIRTIO_BLK_F_RO`) and read-only mode (card 22.0).
@@ -405,9 +418,12 @@ impl VirtioBlk {
                 };
                 return (f & mask, None);
             }
-            let sectors = self
-                .image
-                .map_or(DISK_SECTORS, |(_, l)| (l / SECTOR_SIZE) as u64);
+            let sectors = if let Some((_, s, _)) = self.host_window {
+                s
+            } else {
+                self.image
+                    .map_or(DISK_SECTORS, |(_, l)| (l / SECTOR_SIZE) as u64)
+            };
             let cfg = sectors.to_le_bytes();
             return (self.regs.read(off, size, &cfg), None);
         }
@@ -418,6 +434,38 @@ impl VirtioBlk {
     }
 
     fn process_req(&mut self, ram: &GuestRam) -> Option<u8> {
+        if let Some((base, sectors, read_only)) = self.host_window {
+            let vq = self.regs.queues[0].as_mut()?;
+            let mut done = false;
+            let mut tmp = [0u8; 4096];
+            for _ in 0..=QUEUE_SIZE {
+                let Some(chain) = next_chain(vq, ram) else {
+                    break;
+                };
+                let (status, written) = Self::serve_window_chain(
+                    base,
+                    sectors,
+                    read_only,
+                    &mut self.engine,
+                    ram,
+                    &chain.segs,
+                    &mut tmp,
+                );
+                let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
+                    writable && len >= 1 && ram.write(addr, &[status]).is_some()
+                });
+                let written = if ok { written.saturating_add(1) } else { 0 };
+                if vq.push_used(ram, chain.head, written).is_some() {
+                    done = true;
+                }
+            }
+            return if done {
+                self.regs.isr_status |= 1;
+                Some(BLK_IRQ)
+            } else {
+                None
+            };
+        }
         let disk: &mut [u8] = match self.image {
             // SAFETY: guaranteed by `set_readonly_disk`'s contract.
             Some((ptr, len)) => unsafe { core::slice::from_raw_parts_mut(ptr, len) },
@@ -446,6 +494,133 @@ impl VirtioBlk {
             Some(BLK_IRQ)
         } else {
             None
+        }
+    }
+
+    fn serve_window_chain(
+        base: u64,
+        sectors: u64,
+        read_only: bool,
+        engine: &mut BlkEngine,
+        ram: &GuestRam,
+        segs: &[(u64, u32, bool)],
+        tmp: &mut [u8; 4096],
+    ) -> (u8, u32) {
+        const S_OK: u8 = 0;
+        const S_IOERR: u8 = 1;
+        const S_UNSUPP: u8 = 2;
+        if segs.len() < 2 {
+            return (S_IOERR, 0);
+        }
+        let (_, status_len, status_w) = segs[segs.len() - 1];
+        if !status_w || status_len < 1 {
+            return (S_IOERR, 0);
+        }
+        let (hdr_addr, hdr_len, hdr_w) = segs[0];
+        if hdr_w || hdr_len < 16 {
+            return (S_IOERR, 0);
+        }
+        let mut hdr = [0u8; 16];
+        if ram.read(hdr_addr, &mut hdr).is_none() {
+            return (S_IOERR, 0);
+        }
+        let req_type = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let mut sector = u64::from_le_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        match req_type {
+            0 => {
+                // VIRTIO_BLK_T_IN (bounded read from [base, base + sectors)).
+                let mut written = 0u32;
+                for &(addr, len, writable) in &segs[1..segs.len() - 1] {
+                    let len_usize = len as usize;
+                    if !writable || len_usize % SECTOR_SIZE != 0 {
+                        return (S_IOERR, written);
+                    }
+                    let mut off = 0usize;
+                    while off < len_usize {
+                        let chunk = (len_usize - off).min(tmp.len());
+                        let n_sec = (chunk / SECTOR_SIZE) as u64;
+                        if sector.checked_add(n_sec).is_none_or(|end| end > sectors) {
+                            return (S_IOERR, written);
+                        }
+                        let Some(lba) = base.checked_add(sector) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(dst_gpa) = addr.checked_add(off as u64) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(next_written) = written.checked_add(chunk as u32) else {
+                            return (S_IOERR, written);
+                        };
+                        if crate::host_blk::read(lba, &mut tmp[..chunk]).is_err() {
+                            return (S_IOERR, written);
+                        }
+                        if ram.write(dst_gpa, &tmp[..chunk]).is_none() {
+                            return (S_IOERR, written);
+                        }
+                        sector += n_sec;
+                        off += chunk;
+                        written = next_written;
+                    }
+                }
+                (S_OK, written)
+            }
+            1 => {
+                // VIRTIO_BLK_T_OUT (strictly refused when RO; bounded write when RW).
+                if read_only {
+                    arch_x86_64::serial_println!(
+                        "[virtio-blk] blocked write on RO catalog window base={} sector={}",
+                        base,
+                        sector
+                    );
+                    return (S_IOERR, 0);
+                }
+                let mut written = 0u32;
+                for &(addr, len, writable) in &segs[1..segs.len() - 1] {
+                    let len_usize = len as usize;
+                    if writable || len_usize % SECTOR_SIZE != 0 {
+                        return (S_IOERR, written);
+                    }
+                    let mut off = 0usize;
+                    while off < len_usize {
+                        let chunk = (len_usize - off).min(tmp.len());
+                        let n_sec = (chunk / SECTOR_SIZE) as u64;
+                        if sector.checked_add(n_sec).is_none_or(|end| end > sectors) {
+                            return (S_IOERR, written);
+                        }
+                        let Some(lba) = base.checked_add(sector) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(src_gpa) = addr.checked_add(off as u64) else {
+                            return (S_IOERR, written);
+                        };
+                        let Some(next_written) = written.checked_add(chunk as u32) else {
+                            return (S_IOERR, written);
+                        };
+                        if ram.read(src_gpa, &mut tmp[..chunk]).is_none() {
+                            return (S_IOERR, written);
+                        }
+                        if crate::host_blk::write(lba, &tmp[..chunk]).is_err() {
+                            return (S_IOERR, written);
+                        }
+                        engine.dirty_mut().mark(sector, n_sec);
+                        sector += n_sec;
+                        off += chunk;
+                        written = next_written;
+                    }
+                }
+                (S_OK, written)
+            }
+            4 => {
+                // VIRTIO_BLK_T_FLUSH.
+                if read_only {
+                    (S_UNSUPP, 0)
+                } else {
+                    crate::host_blk::flush().map_or((S_IOERR, 0), |_| (S_OK, 0))
+                }
+            }
+            _ => (S_UNSUPP, 0),
         }
     }
 }

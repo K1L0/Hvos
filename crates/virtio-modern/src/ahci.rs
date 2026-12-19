@@ -243,6 +243,627 @@ pub fn ahci_target_matches(
     })
 }
 
+// ============================================================================
+// HVOSCAT1 Crash-Safe A/B AHCI Image Catalog (4096 B = 8 sectors per copy)
+// ============================================================================
+
+/// 8-byte magic for the AHCI image catalog block (`HVOSCAT1`).
+pub const HVOS_CAT_MAGIC: [u8; 8] = *b"HVOSCAT1";
+/// Catalog format version 1.
+pub const HVOS_CAT_VERSION: u32 = 1;
+/// Size of one catalog block in bytes (8 x 512-byte sectors).
+pub const CATALOG_BYTES: usize = 4096;
+/// Number of 512-byte sectors per catalog copy.
+pub const CATALOG_SECTORS: u64 = 8;
+/// Header size in bytes at the start of each catalog block.
+pub const CATALOG_HEADER_BYTES: usize = 128;
+/// Entry record size in bytes (`128 + 31 * 128 = 4096`).
+pub const CATALOG_ENTRY_BYTES: usize = 128;
+/// Maximum number of catalog entries per 4096-byte block.
+pub const CATALOG_MAX_ENTRIES: usize = 31;
+/// Maximum image name length in bytes.
+pub const CATALOG_NAME_MAX: usize = 32;
+
+/// First LBA of Catalog Copy A (`LBA 1..=8`).
+pub const CATALOG_LBA_A: u64 = 1;
+/// First LBA of Catalog Copy B (`LBA 9..=16`).
+pub const CATALOG_LBA_B: u64 = 9;
+
+/// Allocation alignment in 512-byte sectors: 1 MiB = 2048 sectors.
+pub const CATALOG_ALIGN_SECTORS: u64 = 2048;
+
+/// Default 1 MiB-aligned start LBA of the AHCI image pool: `258 * 2048 = 528_384` (258 MiB).
+///
+/// Reserved AHCI ranges strictly below this boundary:
+/// - `LBA 0`: `HVOSAHCI` persistent disk superblock
+/// - `LBA 1..=8`: `HVOSCAT1` Catalog Copy A
+/// - `LBA 9..=16`: `HVOSCAT1` Catalog Copy B
+/// - `LBA 24..26`: `host-ahci-probe` non-destructive scratch test sectors
+/// - `LBA 2048..526_336`: `host-blk-sync-test`, `PKGCACHE` (`40_000..42_148`), `TEST123` /
+///   `TPL_SLOTS` (`43_000..75_771`), and two 128 MiB `NVME_SLOT_STRIDE_SECTORS` (`262_144`)
+///   persistent slots (`2048 + 2 * 262_144 = 526_336` = 257 MiB).
+pub const CATALOG_POOL_START_LBA: u64 = 258 * CATALOG_ALIGN_SECTORS;
+
+/// Catalog entry flag: slot contains an active image.
+pub const CAT_FLAG_VALID: u32 = 1 << 0;
+/// Catalog entry flag: read-only template/base image (guest writes refused with `-EPERM`).
+pub const CAT_FLAG_RO: u32 = 1 << 1;
+/// Catalog entry flag: writable persistent image.
+pub const CAT_FLAG_PERSIST: u32 = 1 << 2;
+/// Bitmask of all defined catalog entry flags.
+pub const CAT_FLAGS_KNOWN: u32 = CAT_FLAG_VALID | CAT_FLAG_RO | CAT_FLAG_PERSIST;
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Streaming 64-bit FNV-1a hasher used for catalog block checksums and image integrity hashes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fnv1a64 {
+    state: u64,
+}
+
+impl Fnv1a64 {
+    pub const fn new() -> Self {
+        Self {
+            state: FNV1A_OFFSET_BASIS,
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut h = self.state;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV1A_PRIME);
+        }
+        self.state = h;
+    }
+
+    pub const fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compute the 64-bit FNV-1a checksum of a 4096-byte catalog block with the checksum field
+/// (bytes `40..48`) treated as zero.
+pub fn catalog_block_checksum(block: &[u8; CATALOG_BYTES]) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.update(&block[0..40]);
+    h.update(&[0u8; 8]);
+    h.update(&block[48..CATALOG_BYTES]);
+    h.finish()
+}
+
+/// Validate a catalog/staged image name: 1..=32 ASCII bytes in `[A-Za-z0-9._-]`, not `.` or `..`.
+pub fn validate_image_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() || b.len() > CATALOG_NAME_MAX {
+        return false;
+    }
+    if b == b"." || b == b".." {
+        return false;
+    }
+    b.iter()
+        .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+/// Round a sector count up to a 1 MiB (`CATALOG_ALIGN_SECTORS = 2048`) boundary.
+pub const fn align_up_1mib_sectors(sectors: u64) -> Option<u64> {
+    let rem = sectors % CATALOG_ALIGN_SECTORS;
+    if rem == 0 {
+        Some(sectors)
+    } else {
+        sectors.checked_add(CATALOG_ALIGN_SECTORS - rem)
+    }
+}
+
+/// Compute the 1 MiB-aligned sector allocation needed to store `byte_size` bytes (`byte_size > 0`).
+pub const fn bytes_to_aligned_sectors(byte_size: u64) -> Option<u64> {
+    if byte_size == 0 {
+        return None;
+    }
+    let Some(raw_sectors) = byte_size.checked_add(511) else {
+        return None;
+    };
+    align_up_1mib_sectors(raw_sectors / 512)
+}
+
+/// Which A/B slot a loaded catalog came from (or `None` when neither copy was valid).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogSlot {
+    None,
+    A,
+    B,
+}
+
+impl CatalogSlot {
+    /// Target LBA for the next crash-safe ping-pong catalog commit.
+    pub const fn next_commit_lba(self) -> u64 {
+        match self {
+            Self::None | Self::B => CATALOG_LBA_A,
+            Self::A => CATALOG_LBA_B,
+        }
+    }
+
+    /// Alternate slot enum for the next commit.
+    pub const fn next_commit_slot(self) -> Self {
+        match self {
+            Self::None | Self::B => Self::A,
+            Self::A => Self::B,
+        }
+    }
+
+    /// Numeric code for ABI reporting (`0 = none, 1 = A, 2 = B`).
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::A => 1,
+            Self::B => 2,
+        }
+    }
+}
+
+/// Errors produced by pure `HVOSCAT1` catalog validation and mutation operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogErr {
+    BadMagic,
+    BadVersion,
+    BadChecksum,
+    BadEntryCount,
+    BadAlignment,
+    OutOfBounds,
+    InvalidName,
+    InvalidFlags,
+    DuplicateName,
+    NotFound,
+    TableFull,
+    NoSpace,
+    InvalidSize,
+}
+
+/// One decoded 128-byte entry inside an `HVOSCAT1` catalog block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub name: [u8; CATALOG_NAME_MAX],
+    pub start_lba: u64,
+    pub sector_count: u64,
+    pub byte_size: u64,
+    pub flags: u32,
+    pub fnv1a64: u64,
+}
+
+impl CatalogEntry {
+    pub const fn empty() -> Self {
+        Self {
+            name: [0u8; CATALOG_NAME_MAX],
+            start_lba: 0,
+            sector_count: 0,
+            byte_size: 0,
+            flags: 0,
+            fnv1a64: 0,
+        }
+    }
+
+    pub const fn is_valid(&self) -> bool {
+        (self.flags & CAT_FLAG_VALID) != 0
+    }
+
+    pub const fn is_ro(&self) -> bool {
+        (self.flags & CAT_FLAG_RO) != 0
+    }
+
+    pub const fn is_persist(&self) -> bool {
+        (self.flags & CAT_FLAG_PERSIST) != 0
+    }
+
+    pub fn name_str(&self) -> &str {
+        let len = self
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(CATALOG_NAME_MAX);
+        core::str::from_utf8(&self.name[..len]).unwrap_or("")
+    }
+}
+
+/// Allocation plan returned by [`Catalog::plan_import`] prior to streaming DMA writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportPlan {
+    pub slot_idx: usize,
+    pub name: [u8; CATALOG_NAME_MAX],
+    pub start_lba: u64,
+    pub sector_count: u64,
+    pub new_next_free_lba: u64,
+    pub reused_existing: bool,
+}
+
+/// Outcome of loading both A/B catalog blocks from LBA `1..=8` and `9..=16`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogLoadResult {
+    pub catalog: Catalog,
+    pub active_slot: CatalogSlot,
+    pub a_valid: bool,
+    pub b_valid: bool,
+    pub fallback_used: bool,
+}
+
+/// In-memory representation of a 4096-byte `HVOSCAT1` catalog block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Catalog {
+    pub version: u32,
+    pub entry_count: u32,
+    pub generation: u64,
+    pub pool_start_lba: u64,
+    pub next_free_lba: u64,
+    pub entries: [CatalogEntry; CATALOG_MAX_ENTRIES],
+}
+
+impl Catalog {
+    /// Construct an empty catalog anchored at `pool_start_lba` (aligned up to 1 MiB).
+    pub fn empty(pool_start_lba: u64) -> Self {
+        let aligned =
+            align_up_1mib_sectors(pool_start_lba.max(CATALOG_ALIGN_SECTORS)).unwrap_or(u64::MAX);
+        Self {
+            version: HVOS_CAT_VERSION,
+            entry_count: 0,
+            generation: 0,
+            pool_start_lba: aligned,
+            next_free_lba: aligned,
+            entries: [CatalogEntry::empty(); CATALOG_MAX_ENTRIES],
+        }
+    }
+
+    /// Encode this catalog into its 4096-byte on-disk representation with fresh FNV-1a64 checksum.
+    pub fn encode(&self) -> [u8; CATALOG_BYTES] {
+        let mut buf = [0u8; CATALOG_BYTES];
+        buf[0..8].copy_from_slice(&HVOS_CAT_MAGIC);
+        buf[8..12].copy_from_slice(&self.version.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.entry_count.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.generation.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.pool_start_lba.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.next_free_lba.to_le_bytes());
+        // Bytes 40..48 are checksum (zeroed while hashing); 48..128 reserved zero.
+        for (i, e) in self.entries.iter().enumerate() {
+            let off = CATALOG_HEADER_BYTES + i * CATALOG_ENTRY_BYTES;
+            buf[off..off + 32].copy_from_slice(&e.name);
+            buf[off + 32..off + 40].copy_from_slice(&e.start_lba.to_le_bytes());
+            buf[off + 40..off + 48].copy_from_slice(&e.sector_count.to_le_bytes());
+            buf[off + 48..off + 56].copy_from_slice(&e.byte_size.to_le_bytes());
+            buf[off + 56..off + 60].copy_from_slice(&e.flags.to_le_bytes());
+            // Bytes off+60..off+64 pad = 0.
+            buf[off + 64..off + 72].copy_from_slice(&e.fnv1a64.to_le_bytes());
+        }
+        let csum = catalog_block_checksum(&buf);
+        buf[40..48].copy_from_slice(&csum.to_le_bytes());
+        buf
+    }
+
+    /// Decode and strictly validate one 4096-byte `HVOSCAT1` catalog block.
+    pub fn decode(block: &[u8; CATALOG_BYTES], disk_sectors: u64) -> Result<Self, CatalogErr> {
+        if block[0..8] != HVOS_CAT_MAGIC {
+            return Err(CatalogErr::BadMagic);
+        }
+        let version = u32::from_le_bytes([block[8], block[9], block[10], block[11]]);
+        if version != HVOS_CAT_VERSION {
+            return Err(CatalogErr::BadVersion);
+        }
+        let stored_csum = u64::from_le_bytes([
+            block[40], block[41], block[42], block[43], block[44], block[45], block[46], block[47],
+        ]);
+        if catalog_block_checksum(block) != stored_csum {
+            return Err(CatalogErr::BadChecksum);
+        }
+
+        let entry_count = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
+        if entry_count as usize > CATALOG_MAX_ENTRIES {
+            return Err(CatalogErr::BadEntryCount);
+        }
+        let generation = u64::from_le_bytes([
+            block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+        ]);
+        let pool_start_lba = u64::from_le_bytes([
+            block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+        ]);
+        let next_free_lba = u64::from_le_bytes([
+            block[32], block[33], block[34], block[35], block[36], block[37], block[38], block[39],
+        ]);
+
+        if pool_start_lba < CATALOG_ALIGN_SECTORS
+            || pool_start_lba % CATALOG_ALIGN_SECTORS != 0
+            || next_free_lba < pool_start_lba
+            || next_free_lba % CATALOG_ALIGN_SECTORS != 0
+        {
+            return Err(CatalogErr::BadAlignment);
+        }
+        if disk_sectors != 0 && next_free_lba > disk_sectors {
+            return Err(CatalogErr::OutOfBounds);
+        }
+
+        let mut entries = [CatalogEntry::empty(); CATALOG_MAX_ENTRIES];
+        let mut valid_seen = 0u32;
+
+        for (i, slot) in entries.iter_mut().enumerate() {
+            let off = CATALOG_HEADER_BYTES + i * CATALOG_ENTRY_BYTES;
+            let mut name = [0u8; CATALOG_NAME_MAX];
+            name.copy_from_slice(&block[off..off + 32]);
+            let start_lba = u64::from_le_bytes(block[off + 32..off + 40].try_into().unwrap());
+            let sector_count = u64::from_le_bytes(block[off + 40..off + 48].try_into().unwrap());
+            let byte_size = u64::from_le_bytes(block[off + 48..off + 56].try_into().unwrap());
+            let flags = u32::from_le_bytes(block[off + 56..off + 60].try_into().unwrap());
+            let fnv1a64 = u64::from_le_bytes(block[off + 64..off + 72].try_into().unwrap());
+
+            if (flags & !CAT_FLAGS_KNOWN) != 0 {
+                return Err(CatalogErr::InvalidFlags);
+            }
+
+            let entry = CatalogEntry {
+                name,
+                start_lba,
+                sector_count,
+                byte_size,
+                flags,
+                fnv1a64,
+            };
+
+            if entry.is_valid() {
+                if entry.is_ro() && entry.is_persist() {
+                    return Err(CatalogErr::InvalidFlags);
+                }
+                // Enforce clean NUL padding and valid ASCII identifier.
+                let nul_pos = entry
+                    .name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(CATALOG_NAME_MAX);
+                if entry.name[nul_pos..].iter().any(|&b| b != 0) {
+                    return Err(CatalogErr::InvalidName);
+                }
+                let Ok(name_s) = core::str::from_utf8(&entry.name[..nul_pos]) else {
+                    return Err(CatalogErr::InvalidName);
+                };
+                if !validate_image_name(name_s) {
+                    return Err(CatalogErr::InvalidName);
+                }
+                if byte_size == 0 || sector_count == 0 {
+                    return Err(CatalogErr::InvalidSize);
+                }
+                if start_lba < pool_start_lba
+                    || start_lba % CATALOG_ALIGN_SECTORS != 0
+                    || sector_count % CATALOG_ALIGN_SECTORS != 0
+                {
+                    return Err(CatalogErr::BadAlignment);
+                }
+                let Some(needed_raw) = byte_size.checked_add(511).map(|v| v / 512) else {
+                    return Err(CatalogErr::OutOfBounds);
+                };
+                if needed_raw > sector_count {
+                    return Err(CatalogErr::OutOfBounds);
+                }
+                let Some(end_lba) = start_lba.checked_add(sector_count) else {
+                    return Err(CatalogErr::OutOfBounds);
+                };
+                if end_lba > next_free_lba || (disk_sectors != 0 && end_lba > disk_sectors) {
+                    return Err(CatalogErr::OutOfBounds);
+                }
+                valid_seen += 1;
+            }
+            *slot = entry;
+        }
+
+        if valid_seen != entry_count {
+            return Err(CatalogErr::BadEntryCount);
+        }
+
+        // Reject duplicate names among valid entries.
+        for i in 0..CATALOG_MAX_ENTRIES {
+            if !entries[i].is_valid() {
+                continue;
+            }
+            let ni = entries[i].name_str();
+            for j in (i + 1)..CATALOG_MAX_ENTRIES {
+                if entries[j].is_valid() && entries[j].name_str() == ni {
+                    return Err(CatalogErr::DuplicateName);
+                }
+            }
+        }
+
+        Ok(Self {
+            version,
+            entry_count,
+            generation,
+            pool_start_lba,
+            next_free_lba,
+            entries,
+        })
+    }
+
+    /// Ping-pong A/B loader: decode both copies and select the valid copy with the highest
+    /// `generation`. If neither copy is valid, returns an empty catalog anchored at
+    /// `default_pool_start` without requiring a reformat.
+    pub fn load_ab(
+        copy_a: &[u8; CATALOG_BYTES],
+        copy_b: &[u8; CATALOG_BYTES],
+        disk_sectors: u64,
+        default_pool_start: u64,
+    ) -> CatalogLoadResult {
+        let dec_a = Self::decode(copy_a, disk_sectors).ok();
+        let dec_b = Self::decode(copy_b, disk_sectors).ok();
+        match (dec_a, dec_b) {
+            (Some(a), Some(b)) => {
+                if b.generation > a.generation {
+                    CatalogLoadResult {
+                        catalog: b,
+                        active_slot: CatalogSlot::B,
+                        a_valid: true,
+                        b_valid: true,
+                        fallback_used: false,
+                    }
+                } else {
+                    CatalogLoadResult {
+                        catalog: a,
+                        active_slot: CatalogSlot::A,
+                        a_valid: true,
+                        b_valid: true,
+                        fallback_used: false,
+                    }
+                }
+            }
+            (Some(a), None) => CatalogLoadResult {
+                catalog: a,
+                active_slot: CatalogSlot::A,
+                a_valid: true,
+                b_valid: false,
+                fallback_used: copy_b.iter().any(|&x| x != 0),
+            },
+            (None, Some(b)) => CatalogLoadResult {
+                catalog: b,
+                active_slot: CatalogSlot::B,
+                a_valid: false,
+                b_valid: true,
+                fallback_used: copy_a.iter().any(|&x| x != 0),
+            },
+            (None, None) => CatalogLoadResult {
+                catalog: Self::empty(default_pool_start),
+                active_slot: CatalogSlot::None,
+                a_valid: false,
+                b_valid: false,
+                fallback_used: false,
+            },
+        }
+    }
+
+    /// Find an active (`VALID`) entry by exact ASCII name.
+    pub fn find(&self, name: &str) -> Option<(usize, &CatalogEntry)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.is_valid() && e.name_str() == name)
+    }
+
+    /// Remaining allocatable 512-byte sectors in the image pool.
+    pub const fn free_sectors(&self, disk_sectors: u64) -> u64 {
+        disk_sectors.saturating_sub(self.next_free_lba)
+    }
+
+    /// Plan an import or clone allocation before writing payload sectors.
+    ///
+    /// - Validates `name`, `byte_size > 0`, and `flags`.
+    /// - When `replace == true` and `name` already exists: reuses the existing LBA slot in place
+    ///   if `needed_sectors <= existing.sector_count`, otherwise allocates a fresh 1 MiB-aligned
+    ///   extent from `next_free_lba`.
+    /// - When `replace == false` and `name` already exists: returns [`CatalogErr::DuplicateName`].
+    pub fn plan_import(
+        &self,
+        name: &str,
+        byte_size: u64,
+        flags: u32,
+        replace: bool,
+        disk_sectors: u64,
+    ) -> Result<ImportPlan, CatalogErr> {
+        if !validate_image_name(name) {
+            return Err(CatalogErr::InvalidName);
+        }
+        let eff_flags = flags | CAT_FLAG_VALID;
+        if (eff_flags & !CAT_FLAGS_KNOWN) != 0
+            || ((eff_flags & CAT_FLAG_RO) != 0 && (eff_flags & CAT_FLAG_PERSIST) != 0)
+        {
+            return Err(CatalogErr::InvalidFlags);
+        }
+        let needed_sectors = bytes_to_aligned_sectors(byte_size).ok_or(CatalogErr::InvalidSize)?;
+
+        let mut name_buf = [0u8; CATALOG_NAME_MAX];
+        name_buf[..name.len()].copy_from_slice(name.as_bytes());
+
+        if let Some((idx, existing)) = self.find(name) {
+            if !replace {
+                return Err(CatalogErr::DuplicateName);
+            }
+            if needed_sectors <= existing.sector_count {
+                return Ok(ImportPlan {
+                    slot_idx: idx,
+                    name: name_buf,
+                    start_lba: existing.start_lba,
+                    sector_count: existing.sector_count,
+                    new_next_free_lba: self.next_free_lba,
+                    reused_existing: true,
+                });
+            }
+            let start_lba =
+                align_up_1mib_sectors(self.next_free_lba).ok_or(CatalogErr::OutOfBounds)?;
+            let end_lba = start_lba
+                .checked_add(needed_sectors)
+                .ok_or(CatalogErr::OutOfBounds)?;
+            if end_lba > disk_sectors {
+                return Err(CatalogErr::NoSpace);
+            }
+            return Ok(ImportPlan {
+                slot_idx: idx,
+                name: name_buf,
+                start_lba,
+                sector_count: needed_sectors,
+                new_next_free_lba: end_lba,
+                reused_existing: false,
+            });
+        }
+
+        let Some(slot_idx) = self.entries.iter().position(|e| !e.is_valid()) else {
+            return Err(CatalogErr::TableFull);
+        };
+        let start_lba = align_up_1mib_sectors(self.next_free_lba).ok_or(CatalogErr::OutOfBounds)?;
+        let end_lba = start_lba
+            .checked_add(needed_sectors)
+            .ok_or(CatalogErr::OutOfBounds)?;
+        if end_lba > disk_sectors {
+            return Err(CatalogErr::NoSpace);
+        }
+        Ok(ImportPlan {
+            slot_idx,
+            name: name_buf,
+            start_lba,
+            sector_count: needed_sectors,
+            new_next_free_lba: end_lba,
+            reused_existing: false,
+        })
+    }
+
+    /// Commit a verified [`ImportPlan`] into the in-memory catalog and advance `generation`.
+    pub fn apply_import(&mut self, plan: ImportPlan, byte_size: u64, flags: u32, fnv1a64: u64) {
+        let was_valid = self.entries[plan.slot_idx].is_valid();
+        self.entries[plan.slot_idx] = CatalogEntry {
+            name: plan.name,
+            start_lba: plan.start_lba,
+            sector_count: plan.sector_count,
+            byte_size,
+            flags: flags | CAT_FLAG_VALID,
+            fnv1a64,
+        };
+        if !was_valid {
+            self.entry_count += 1;
+        }
+        if plan.new_next_free_lba > self.next_free_lba {
+            self.next_free_lba = plan.new_next_free_lba;
+        }
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Mark an active entry invalid (`CAT_FLAG_VALID` cleared) and advance `generation`.
+    pub fn remove(&mut self, name: &str) -> Result<CatalogEntry, CatalogErr> {
+        let Some((idx, _)) = self.find(name) else {
+            return Err(CatalogErr::NotFound);
+        };
+        let removed = self.entries[idx];
+        self.entries[idx].flags &= !CAT_FLAG_VALID;
+        self.entry_count = self.entry_count.saturating_sub(1);
+        self.generation = self.generation.saturating_add(1);
+        Ok(removed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +975,212 @@ mod tests {
         ));
         assert!(!ahci_target_matches(0, "QEMU HARDDISK", 0, "ST500LM000"));
         assert!(!ahci_target_matches(0, "", 0, ""));
+    }
+
+    #[test]
+    fn catalog_encode_decode_roundtrip_and_alignment() {
+        const DISK_SECTORS: u64 = 1_048_576; // 512 MiB
+        let mut cat = Catalog::empty(CATALOG_POOL_START_LBA);
+        assert_eq!(cat.pool_start_lba, CATALOG_POOL_START_LBA);
+        assert_eq!(cat.pool_start_lba % CATALOG_ALIGN_SECTORS, 0);
+        assert!(cat.pool_start_lba > 2048 + 2 * 262_144);
+
+        // 1.5 MiB + 17 bytes -> must round up to 2 MiB (4096 sectors).
+        let sz1 = 1_572_864 + 17;
+        let plan1 = cat
+            .plan_import("alpine-rootfs.img", sz1, CAT_FLAG_RO, false, DISK_SECTORS)
+            .expect("plan1");
+        assert_eq!(plan1.start_lba, CATALOG_POOL_START_LBA);
+        assert_eq!(plan1.sector_count, 4096);
+        assert_eq!(plan1.sector_count % CATALOG_ALIGN_SECTORS, 0);
+        assert!(!plan1.reused_existing);
+        cat.apply_import(plan1, sz1, CAT_FLAG_RO, 0x1122_3344_5566_7788);
+        assert_eq!(cat.generation, 1);
+        assert_eq!(cat.entry_count, 1);
+
+        // Second entry starts immediately at next 1 MiB boundary.
+        let sz2 = 512;
+        let plan2 = cat
+            .plan_import("freedoom1.wad", sz2, CAT_FLAG_PERSIST, false, DISK_SECTORS)
+            .expect("plan2");
+        assert_eq!(plan2.start_lba, CATALOG_POOL_START_LBA + 4096);
+        assert_eq!(plan2.sector_count, 2048);
+        cat.apply_import(plan2, sz2, CAT_FLAG_PERSIST, 0xAABB_CCDD_EEFF_0011);
+        assert_eq!(cat.generation, 2);
+        assert_eq!(cat.entry_count, 2);
+
+        let raw = cat.encode();
+        assert_eq!(raw.len(), CATALOG_BYTES);
+        assert_eq!(&raw[0..8], &HVOS_CAT_MAGIC);
+
+        let dec = Catalog::decode(&raw, DISK_SECTORS).expect("decode");
+        assert_eq!(dec, cat);
+        assert_eq!(dec.find("alpine-rootfs.img").unwrap().1.byte_size, sz1);
+        assert_eq!(
+            dec.find("freedoom1.wad").unwrap().1.start_lba,
+            plan2.start_lba
+        );
+
+        // Flip any bit outside header magic -> checksum failure.
+        let mut tampered = raw;
+        tampered[200] ^= 0x80;
+        assert_eq!(
+            Catalog::decode(&tampered, DISK_SECTORS),
+            Err(CatalogErr::BadChecksum)
+        );
+    }
+
+    #[test]
+    fn catalog_ab_fallback_and_empty_without_reformat() {
+        const DISK_SECTORS: u64 = 1_048_576;
+        let zero = [0u8; CATALOG_BYTES];
+
+        // Neither copy exists -> empty catalog, active_slot = None, no reformat needed.
+        let empty = Catalog::load_ab(&zero, &zero, DISK_SECTORS, CATALOG_POOL_START_LBA);
+        assert_eq!(empty.active_slot, CatalogSlot::None);
+        assert_eq!(empty.catalog.entry_count, 0);
+        assert_eq!(empty.catalog.generation, 0);
+        assert!(!empty.fallback_used);
+        assert_eq!(empty.active_slot.next_commit_lba(), CATALOG_LBA_A);
+
+        // Commit gen 1 -> slot A, then gen 2 -> slot B.
+        let mut cat1 = empty.catalog;
+        let p1 = cat1
+            .plan_import("img1", 4096, CAT_FLAG_RO, false, DISK_SECTORS)
+            .unwrap();
+        cat1.apply_import(p1, 4096, CAT_FLAG_RO, 0x1111);
+        let blk_a = cat1.encode();
+
+        let mut cat2 = cat1.clone();
+        let p2 = cat2
+            .plan_import("img2", 8192, CAT_FLAG_PERSIST, false, DISK_SECTORS)
+            .unwrap();
+        cat2.apply_import(p2, 8192, CAT_FLAG_PERSIST, 0x2222);
+        let blk_b = cat2.encode();
+
+        // Both valid -> picks higher generation (B, gen=2), next commit goes to A.
+        let both = Catalog::load_ab(&blk_a, &blk_b, DISK_SECTORS, CATALOG_POOL_START_LBA);
+        assert_eq!(both.active_slot, CatalogSlot::B);
+        assert_eq!(both.catalog.generation, 2);
+        assert!(!both.fallback_used);
+        assert_eq!(both.active_slot.next_commit_lba(), CATALOG_LBA_A);
+
+        // Corrupt copy B -> falls back cleanly to copy A (gen=1).
+        let mut bad_b = blk_b;
+        bad_b[512] ^= 0x55;
+        let fb_a = Catalog::load_ab(&blk_a, &bad_b, DISK_SECTORS, CATALOG_POOL_START_LBA);
+        assert_eq!(fb_a.active_slot, CatalogSlot::A);
+        assert_eq!(fb_a.catalog.generation, 1);
+        assert!(fb_a.a_valid && !fb_a.b_valid && fb_a.fallback_used);
+        assert_eq!(fb_a.active_slot.next_commit_lba(), CATALOG_LBA_B);
+
+        // Corrupt copy A -> falls back cleanly to copy B (gen=2).
+        let mut bad_a = blk_a;
+        bad_a[0] ^= 0xFF;
+        let fb_b = Catalog::load_ab(&bad_a, &blk_b, DISK_SECTORS, CATALOG_POOL_START_LBA);
+        assert_eq!(fb_b.active_slot, CatalogSlot::B);
+        assert_eq!(fb_b.catalog.generation, 2);
+        assert!(!fb_b.a_valid && fb_b.b_valid && fb_b.fallback_used);
+        assert_eq!(fb_b.active_slot.next_commit_lba(), CATALOG_LBA_A);
+    }
+
+    #[test]
+    fn catalog_name_duplicate_replace_remove_and_bounds() {
+        const DISK_SECTORS: u64 = CATALOG_POOL_START_LBA + 4 * CATALOG_ALIGN_SECTORS;
+        let mut cat = Catalog::empty(CATALOG_POOL_START_LBA);
+
+        // Name validation.
+        assert!(!validate_image_name(""));
+        assert!(!validate_image_name("."));
+        assert!(!validate_image_name(".."));
+        assert!(!validate_image_name("bad/slash"));
+        assert!(!validate_image_name("bad space"));
+        assert!(!validate_image_name("a23456789012345678901234567890123")); // 33 chars
+        assert!(validate_image_name("a2345678901234567890123456789012")); // 32 chars
+        assert!(validate_image_name("gui-rootfs_v1.ext4"));
+
+        assert_eq!(
+            cat.plan_import("bad/name", 4096, CAT_FLAG_RO, false, DISK_SECTORS),
+            Err(CatalogErr::InvalidName)
+        );
+        assert_eq!(
+            cat.plan_import("zero", 0, CAT_FLAG_RO, false, DISK_SECTORS),
+            Err(CatalogErr::InvalidSize)
+        );
+        assert_eq!(
+            cat.plan_import(
+                "bothflags",
+                4096,
+                CAT_FLAG_RO | CAT_FLAG_PERSIST,
+                false,
+                DISK_SECTORS
+            ),
+            Err(CatalogErr::InvalidFlags)
+        );
+
+        // Insert 2 MiB image.
+        let p1 = cat
+            .plan_import("testimg", 2 * 1024 * 1024, CAT_FLAG_RO, false, DISK_SECTORS)
+            .unwrap();
+        cat.apply_import(p1, 2 * 1024 * 1024, CAT_FLAG_RO, 0xAAAA);
+
+        // Duplicate rejected without --replace.
+        assert_eq!(
+            cat.plan_import("testimg", 4096, CAT_FLAG_RO, false, DISK_SECTORS),
+            Err(CatalogErr::DuplicateName)
+        );
+
+        // --replace with smaller/equal size reuses existing LBA slot in place!
+        let p_reuse = cat
+            .plan_import("testimg", 1024 * 1024, CAT_FLAG_RO, true, DISK_SECTORS)
+            .unwrap();
+        assert!(p_reuse.reused_existing);
+        assert_eq!(p_reuse.start_lba, p1.start_lba);
+        assert_eq!(p_reuse.sector_count, p1.sector_count);
+        cat.apply_import(p_reuse, 1024 * 1024, CAT_FLAG_RO, 0xBBBB);
+        assert_eq!(cat.entry_count, 1);
+
+        // Exceeding disk capacity returns NoSpace.
+        assert_eq!(
+            cat.plan_import("too_big", 3 * 1024 * 1024, CAT_FLAG_RO, false, DISK_SECTORS),
+            Err(CatalogErr::NoSpace)
+        );
+
+        // Remove clears VALID flag and decrements entry_count.
+        let rm = cat.remove("testimg").expect("remove");
+        assert_eq!(rm.fnv1a64, 0xBBBB);
+        assert_eq!(cat.entry_count, 0);
+        assert!(cat.find("testimg").is_none());
+        assert_eq!(cat.remove("testimg"), Err(CatalogErr::NotFound));
+
+        // Corrupt decode checks: duplicate valid entries in raw block must be rejected.
+        let mut dup_cat = Catalog::empty(CATALOG_POOL_START_LBA);
+        let a = dup_cat
+            .plan_import("dup", 512, CAT_FLAG_RO, false, DISK_SECTORS)
+            .unwrap();
+        dup_cat.apply_import(a, 512, CAT_FLAG_RO, 1);
+        let b = dup_cat
+            .plan_import("other", 512, CAT_FLAG_RO, false, DISK_SECTORS)
+            .unwrap();
+        dup_cat.apply_import(b, 512, CAT_FLAG_RO, 2);
+        dup_cat.entries[1].name = dup_cat.entries[0].name;
+        let dup_raw = dup_cat.encode();
+        assert_eq!(
+            Catalog::decode(&dup_raw, DISK_SECTORS),
+            Err(CatalogErr::DuplicateName)
+        );
+
+        // Corrupt decode check: entry with byte_size > sector_count * 512 rejected.
+        let mut bad_sz = Catalog::empty(CATALOG_POOL_START_LBA);
+        let c = bad_sz
+            .plan_import("img", 512, CAT_FLAG_RO, false, DISK_SECTORS)
+            .unwrap();
+        bad_sz.apply_import(c, 512, CAT_FLAG_RO, 3);
+        bad_sz.entries[0].byte_size = bad_sz.entries[0].sector_count * 512 + 1;
+        let bad_sz_raw = bad_sz.encode();
+        assert_eq!(
+            Catalog::decode(&bad_sz_raw, DISK_SECTORS),
+            Err(CatalogErr::OutOfBounds)
+        );
     }
 }

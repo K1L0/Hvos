@@ -209,6 +209,43 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
     d.request(T_OUT, sector, buf.len())
 }
 
+/// Read an arbitrary multiple-of-512-byte buffer starting at `sector`, using AHCI's 128 KiB
+/// multi-sector DMA bounce buffer when AHCI is active and chunking at 4 KiB on other backends.
+pub fn read_sectors(mut sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
+    if buf.is_empty() || buf.len() % SECTOR != 0 {
+        return Err(Errno::Inval);
+    }
+    if *ACTIVE.lock() == ActiveBackend::Ahci {
+        return crate::ahci::read_sectors(sector, buf);
+    }
+    for chunk in buf.chunks_mut(PAGE as usize) {
+        read(sector, chunk)?;
+        sector += (chunk.len() / SECTOR) as u64;
+    }
+    Ok(())
+}
+
+/// Write an arbitrary multiple-of-512-byte buffer starting at `sector`, using AHCI's 128 KiB
+/// multi-sector DMA bounce buffer when AHCI is active and chunking at 4 KiB on other backends.
+pub fn write_sectors(mut sector: u64, buf: &[u8]) -> Result<(), Errno> {
+    if buf.is_empty() || buf.len() % SECTOR != 0 {
+        return Err(Errno::Inval);
+    }
+    if *ACTIVE.lock() == ActiveBackend::Ahci {
+        return crate::ahci::write_sectors(sector, buf);
+    }
+    for chunk in buf.chunks(PAGE as usize) {
+        write(sector, chunk)?;
+        sector += (chunk.len() / SECTOR) as u64;
+    }
+    Ok(())
+}
+
+/// Whether the active host block backend is currently locked read-only (`safe_ro == 1`).
+pub fn is_safe_ro() -> bool {
+    (safeguard_status() & hv_abi::HOST_BLK_FLAG_SAFE_RO) != 0
+}
+
 /// Flush the device's write cache (a no-op when `VIRTIO_BLK_F_FLUSH` was not offered).
 pub fn flush() -> Result<(), Errno> {
     match *ACTIVE.lock() {

@@ -22,17 +22,20 @@ use hv_abi::{
 mod virtio_input;
 
 use hv_abi::{
-    AUDIO_BACKEND_AC97, DISK_ATTACH_COW_SLICE, DISK_ATTACH_GUI_RO, DISK_ATTACH_HOME_SLICE,
-    DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR, DISK_WRITE_SECTOR,
-    HostAudioStats, SND_ATTACH, SND_DRAIN, SND_PUMP, SND_STATS, SndStats,
+    AUDIO_BACKEND_AC97, DISK_ATTACH_CATALOG_IMG, DISK_ATTACH_COW_SLICE, DISK_ATTACH_GUI_RO,
+    DISK_ATTACH_HOME_SLICE, DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR,
+    DISK_WRITE_SECTOR, HostAudioStats, SND_ATTACH, SND_DRAIN, SND_PUMP, SND_STATS, SndStats,
 };
 use hv_abi::{
     AhciFormatReq, AhciInfo, HOST_BLK_AHCI_FORMAT, HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC,
     HOST_BLK_AHCI_INFO, HOST_BLK_FLAG_HARD_LOCKED_RO, HOST_BLK_FLAG_HAS_MAGIC,
     HOST_BLK_FLAG_IS_AHCI, HOST_BLK_FLAG_IS_NVME, HOST_BLK_FLAG_SAFE_RO, HOST_BLK_FLUSH,
-    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_GUI_INFO, HOST_BLK_INFO, HOST_BLK_MAX_SECTORS,
-    HOST_BLK_NVME_FORMAT, HOST_BLK_NVME_SET_SAFE_RO, HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS,
-    HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE, HVOS_AHCI_MAGIC, HVOS_NVME_MAGIC,
+    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_GUI_INFO, HOST_BLK_IMG_CLONE, HOST_BLK_IMG_IMPORT,
+    HOST_BLK_IMG_LIST, HOST_BLK_IMG_RM, HOST_BLK_IMG_RM_CONFIRM_MAGIC, HOST_BLK_IMG_VERIFY,
+    HOST_BLK_INFO, HOST_BLK_MAX_SECTORS, HOST_BLK_NVME_FORMAT, HOST_BLK_NVME_SET_SAFE_RO,
+    HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS, HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE,
+    HVOS_AHCI_MAGIC, HVOS_NVME_MAGIC, IMG_NAME_MAX, IMG_OP_ALL, IMG_OP_REPLACE, IMG_OP_RO,
+    IMG_OP_RW, ImgCatalogInfo, ImgListResp, ImgOpReq,
 };
 use hv_abi::{
     CRYPT_ENABLE_SLICE, CRYPT_FORMAT_SLICE, CRYPT_LOCK, CRYPT_POLICY, CRYPT_SLICE_COW,
@@ -2170,6 +2173,12 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "nvme-format-hvos",
             "host-ahci-probe",
             "ahci-format-hvos",
+            "img-ls",
+            "img-import",
+            "img-verify",
+            "img-clone",
+            "img-rm",
+            "vm-boot-img",
             "sys-net-restart",
             "sys-firewall-restart",
             "vpn-status",
@@ -2858,12 +2867,42 @@ const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "host-ahci-probe",
         usage: "host-ahci-probe [--slot-write <token> | --slot-verify <token>]",
-        help: "inspect the bare-metal AHCI SATA disk (IDENTIFY, safe_ro guard, read-only or RW LBA 16..18 round-trip, and optional persistent slot token check)",
+        help: "inspect the bare-metal AHCI SATA disk (IDENTIFY, safe_ro guard, read-only or RW LBA 24..26 round-trip, and optional persistent slot token check)",
     },
     CmdSpec {
         name: "ahci-format-hvos",
         usage: "ahci-format-hvos --confirm [--port <N>] [--model <substr>]",
         help: "write the HVOSAHCI persistent disk header to AHCI LBA 0, verify readback, and unlock writes (refused on port/model mismatch or hvos_safe_ro=1)",
+    },
+    CmdSpec {
+        name: "img-ls",
+        usage: "img-ls",
+        help: "list Limine stage: boot modules and persisted HVOSCAT1 AHCI catalog images (name, size, LBA range, flags, free pool MiB)",
+    },
+    CmdSpec {
+        name: "img-import",
+        usage: "img-import (<name> | --all) [--ro|--rw] [--replace]",
+        help: "stream staged Limine stage: image(s) from RAM to AHCI in 128 KiB DMA chunks, verify FNV-1a64 readback, and commit the A/B HVOSCAT1 catalog",
+    },
+    CmdSpec {
+        name: "img-verify",
+        usage: "img-verify <name>",
+        help: "stream a persisted HVOSCAT1 catalog image from AHCI and verify its FNV-1a64 checksum",
+    },
+    CmdSpec {
+        name: "img-clone",
+        usage: "img-clone <src> <dst> [--ro|--rw] [--replace]",
+        help: "clone a persisted HVOSCAT1 catalog image on AHCI in 128 KiB chunks (default RO -> PERSIST), flush, verify hash, and commit catalog",
+    },
+    CmdSpec {
+        name: "img-rm",
+        usage: "img-rm <name> --confirm",
+        help: "invalidate a persisted HVOSCAT1 catalog image entry and commit the alternate A/B catalog block",
+    },
+    CmdSpec {
+        name: "vm-boot-img",
+        usage: "vm-boot-img <name> [--persist] [--write-test|--verify-test]",
+        help: "boot a Linux guest directly from a persisted HVOSCAT1 AHCI image via LBA-windowed virtio-blk (zero RAM image copy; --persist enables RW on PERSIST slots)",
     },
     CmdSpec {
         name: "vm-nvme-safeguard-test",
@@ -28702,16 +28741,16 @@ impl Backend for Dom0Backend {
                 if !args.is_empty() {
                     return Err(CmdError::Usage);
                 }
-                if ahci.sectors < 20 {
-                    return Err(CmdError::Msg("AHCI disk too small for LBA 16..18 probe"));
+                if ahci.sectors < 28 {
+                    return Err(CmdError::Msg("AHCI disk too small for LBA 24..26 probe"));
                 }
-                // Read LBA 0 and LBA 16..18 non-destructively.
+                // Read LBA 0 and LBA 24..26 non-destructively (strictly clear of LBA 1..=16 A/B catalog).
                 let rd0 = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_A_GPA, 0, 1);
                 if rd0 < 0 {
                     return Err(errmsg(rd0));
                 }
                 let mut orig = [[0u8; 512]; 2];
-                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                for (idx, lba) in [24u64, 25u64].into_iter().enumerate() {
                     let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_A_GPA, lba, 1);
                     if r < 0 {
                         return Err(errmsg(r));
@@ -28726,7 +28765,7 @@ impl Backend for Dom0Backend {
                     }
                 }
                 if safe_ro != 0 {
-                    let wr_blk = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, 16, 1);
+                    let wr_blk = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, 24, 1);
                     if wr_blk != -1 {
                         return Err(CmdError::Msg(
                             "expected -EPERM (-1) when writing to safe_ro AHCI drive",
@@ -28749,7 +28788,7 @@ impl Backend for Dom0Backend {
                     pat[1][i] = ((i * 23 + 0x5E) & 0xFF) as u8;
                 }
                 let mut probe_err: Option<CmdError> = None;
-                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                for (idx, lba) in [24u64, 25u64].into_iter().enumerate() {
                     // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -28771,7 +28810,7 @@ impl Backend for Dom0Backend {
                     }
                 }
                 if probe_err.is_none() {
-                    for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                    for (idx, lba) in [24u64, 25u64].into_iter().enumerate() {
                         // SAFETY: zero SECTOR_B_GPA before reading back.
                         unsafe { core::ptr::write_bytes(SECTOR_B_GPA as *mut u8, 0, 512) };
                         let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, lba, 1);
@@ -28788,8 +28827,8 @@ impl Backend for Dom0Backend {
                         }
                     }
                 }
-                // Always restore original contents of LBAs 16..18.
-                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                // Always restore original contents of LBAs 24..26.
+                for (idx, lba) in [24u64, 25u64].into_iter().enumerate() {
                     // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -28949,6 +28988,342 @@ impl Backend for Dom0Backend {
                     out,
                     "HVOS_AHCI_FORMAT_OK port={} sectors={}",
                     ahci.port, ahci.sectors
+                );
+                Ok(())
+            }
+            "img-ls" => {
+                if !args.is_empty() {
+                    return Err(CmdError::Usage);
+                }
+                // SAFETY: SECTOR_A_GPA is a 4 KiB identity-mapped staging page (> sizeof ImgListResp).
+                unsafe {
+                    core::ptr::write_bytes(
+                        SECTOR_A_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<ImgListResp>(),
+                    );
+                }
+                let r = hc4(Hc::HostBlkIo, HOST_BLK_IMG_LIST, SECTOR_A_GPA, 0, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                // SAFETY: kernel just wrote a valid ImgListResp into SECTOR_A_GPA.
+                let resp = unsafe { &*(SECTOR_A_GPA as *const ImgListResp) };
+                let slot_str = match resp.active_slot {
+                    1 => "A",
+                    2 => "B",
+                    _ => "empty",
+                };
+                let _ = writeln!(out, "staged modules ({}):", resp.staged_count);
+                for s in &resp.staged[..resp.staged_count as usize] {
+                    let nlen = s.name.iter().position(|&b| b == 0).unwrap_or(IMG_NAME_MAX);
+                    let nm = core::str::from_utf8(&s.name[..nlen]).unwrap_or("?");
+                    let _ = writeln!(
+                        out,
+                        "  stage:{:<24} {} bytes ({} MiB)",
+                        nm,
+                        s.byte_size,
+                        s.byte_size / (1024 * 1024)
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "catalog HVOSCAT1 (slot={} gen={} fallback={} entries={} pool_lba={} next_free={} free={} MiB):",
+                    slot_str,
+                    resp.generation,
+                    resp.fallback_used,
+                    resp.catalog_count,
+                    resp.pool_start_lba,
+                    resp.next_free_lba,
+                    resp.free_sectors / 2048
+                );
+                for e in &resp.entries[..resp.catalog_count as usize] {
+                    let nlen = e.name.iter().position(|&b| b == 0).unwrap_or(IMG_NAME_MAX);
+                    let nm = core::str::from_utf8(&e.name[..nlen]).unwrap_or("?");
+                    let mode = if (e.flags & (1 << 1)) != 0 {
+                        "RO"
+                    } else if (e.flags & (1 << 2)) != 0 {
+                        "PERSIST"
+                    } else {
+                        "RAW"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {:<24} {:>10} B  lba={}..{} ({} MiB) {:<7} fnv1a={:#018x}",
+                        nm,
+                        e.byte_size,
+                        e.start_lba,
+                        e.start_lba + e.sector_count,
+                        e.sector_count / 2048,
+                        mode,
+                        e.fnv1a64
+                    );
+                }
+                Ok(())
+            }
+            "img-import" => {
+                if args.is_empty() {
+                    return Err(CmdError::Usage);
+                }
+                let mut req = ImgOpReq::default();
+                let mut got_name = false;
+                for &a in args {
+                    match a {
+                        "--ro" => req.flags |= IMG_OP_RO,
+                        "--rw" => req.flags |= IMG_OP_RW,
+                        "--replace" => req.flags |= IMG_OP_REPLACE,
+                        "--all" => req.flags |= IMG_OP_ALL,
+                        s if s.starts_with("--") => return Err(CmdError::Usage),
+                        s => {
+                            if got_name || s.is_empty() || s.len() > IMG_NAME_MAX {
+                                return Err(CmdError::Usage);
+                            }
+                            req.name[..s.len()].copy_from_slice(s.as_bytes());
+                            got_name = true;
+                        }
+                    }
+                }
+                if (req.flags & IMG_OP_ALL) == 0 && !got_name {
+                    return Err(CmdError::Usage);
+                }
+                // SAFETY: SECTOR_A_GPA / SECTOR_B_GPA are 4 KiB identity-mapped staging pages.
+                unsafe {
+                    core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, req);
+                    core::ptr::write_bytes(
+                        SECTOR_B_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<ImgCatalogInfo>(),
+                    );
+                }
+                let r = hc4(
+                    Hc::HostBlkIo,
+                    HOST_BLK_IMG_IMPORT,
+                    SECTOR_A_GPA,
+                    SECTOR_B_GPA,
+                    0,
+                );
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                if (req.flags & IMG_OP_ALL) != 0 {
+                    let _ = writeln!(out, "HVOS_IMG_IMPORT_OK count={}", r);
+                } else {
+                    // SAFETY: kernel wrote ImgCatalogInfo to SECTOR_B_GPA.
+                    let info =
+                        unsafe { core::ptr::read_volatile(SECTOR_B_GPA as *const ImgCatalogInfo) };
+                    let nlen = info
+                        .name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(IMG_NAME_MAX);
+                    let nm = core::str::from_utf8(&info.name[..nlen]).unwrap_or("?");
+                    let _ = writeln!(
+                        out,
+                        "HVOS_IMG_IMPORT_OK name={} bytes={} lba={}..{} fnv1a={:#018x}",
+                        nm,
+                        info.byte_size,
+                        info.start_lba,
+                        info.start_lba + info.sector_count,
+                        info.fnv1a64
+                    );
+                }
+                Ok(())
+            }
+            "img-verify" => {
+                if args.len() != 1 || args[0].is_empty() || args[0].len() > IMG_NAME_MAX {
+                    return Err(CmdError::Usage);
+                }
+                let mut req = ImgOpReq::default();
+                req.name[..args[0].len()].copy_from_slice(args[0].as_bytes());
+                // SAFETY: SECTOR_A_GPA / SECTOR_B_GPA are identity-mapped staging pages.
+                unsafe {
+                    core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, req);
+                    core::ptr::write_bytes(
+                        SECTOR_B_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<ImgCatalogInfo>(),
+                    );
+                }
+                let r = hc4(
+                    Hc::HostBlkIo,
+                    HOST_BLK_IMG_VERIFY,
+                    SECTOR_A_GPA,
+                    SECTOR_B_GPA,
+                    0,
+                );
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                // SAFETY: kernel wrote verified ImgCatalogInfo to SECTOR_B_GPA.
+                let info =
+                    unsafe { core::ptr::read_volatile(SECTOR_B_GPA as *const ImgCatalogInfo) };
+                let _ = writeln!(
+                    out,
+                    "HVOS_IMG_VERIFY_OK name={} bytes={} fnv1a={:#018x}",
+                    args[0], info.byte_size, info.fnv1a64
+                );
+                Ok(())
+            }
+            "img-clone" => {
+                if args.len() < 2
+                    || args[0].is_empty()
+                    || args[0].len() > IMG_NAME_MAX
+                    || args[1].is_empty()
+                    || args[1].len() > IMG_NAME_MAX
+                {
+                    return Err(CmdError::Usage);
+                }
+                let mut req = ImgOpReq::default();
+                req.name[..args[0].len()].copy_from_slice(args[0].as_bytes());
+                req.dst_name[..args[1].len()].copy_from_slice(args[1].as_bytes());
+                for &a in &args[2..] {
+                    match a {
+                        "--ro" => req.flags |= IMG_OP_RO,
+                        "--rw" => req.flags |= IMG_OP_RW,
+                        "--replace" => req.flags |= IMG_OP_REPLACE,
+                        _ => return Err(CmdError::Usage),
+                    }
+                }
+                // SAFETY: SECTOR_A_GPA / SECTOR_B_GPA are identity-mapped staging pages.
+                unsafe {
+                    core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, req);
+                    core::ptr::write_bytes(
+                        SECTOR_B_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<ImgCatalogInfo>(),
+                    );
+                }
+                let r = hc4(
+                    Hc::HostBlkIo,
+                    HOST_BLK_IMG_CLONE,
+                    SECTOR_A_GPA,
+                    SECTOR_B_GPA,
+                    0,
+                );
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                // SAFETY: kernel wrote cloned ImgCatalogInfo to SECTOR_B_GPA.
+                let info =
+                    unsafe { core::ptr::read_volatile(SECTOR_B_GPA as *const ImgCatalogInfo) };
+                let _ = writeln!(
+                    out,
+                    "HVOS_IMG_CLONE_OK src={} dst={} bytes={} lba={}..{} fnv1a={:#018x}",
+                    args[0],
+                    args[1],
+                    info.byte_size,
+                    info.start_lba,
+                    info.start_lba + info.sector_count,
+                    info.fnv1a64
+                );
+                Ok(())
+            }
+            "img-rm" => {
+                if args.len() != 2
+                    || args[0].is_empty()
+                    || args[0].len() > IMG_NAME_MAX
+                    || args[1] != "--confirm"
+                {
+                    return Err(CmdError::Usage);
+                }
+                let mut req = ImgOpReq::default();
+                req.name[..args[0].len()].copy_from_slice(args[0].as_bytes());
+                req.confirm_magic = HOST_BLK_IMG_RM_CONFIRM_MAGIC;
+                // SAFETY: SECTOR_A_GPA is an identity-mapped staging page.
+                unsafe { core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, req) };
+                let r = hc4(Hc::HostBlkIo, HOST_BLK_IMG_RM, SECTOR_A_GPA, 0, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let _ = writeln!(out, "HVOS_IMG_RM_OK name={}", args[0]);
+                Ok(())
+            }
+            "vm-boot-img" => {
+                if args.is_empty() || args[0].is_empty() || args[0].len() > IMG_NAME_MAX {
+                    return Err(CmdError::Usage);
+                }
+                let img_name = args[0];
+                let mut persist = false;
+                let mut cmdline: &[u8] = LINUX_CMDLINE_BLK;
+                for &a in &args[1..] {
+                    match a {
+                        "--persist" => persist = true,
+                        "--write-test" => cmdline = LINUX_CMDLINE_BLK_PERSIST_1,
+                        "--verify-test" => cmdline = LINUX_CMDLINE_BLK_PERSIST_2,
+                        _ => return Err(CmdError::Usage),
+                    }
+                }
+                if LINUX_BZIMAGE_REAL.is_empty() || LINUX_INITRAMFS_REAL.is_empty() {
+                    return Err(CmdError::Msg("linux guest kernel/initrd not built"));
+                }
+                let mut dname = [0u8; 16];
+                let nlen = img_name.len().min(16);
+                dname[..nlen].copy_from_slice(&img_name.as_bytes()[..nlen]);
+                let creq = DomCreate {
+                    abi: ABI_VERSION,
+                    flags: 0,
+                    mem_pages: 64 * 256,
+                    nr_vcpus: 1,
+                    _pad: 0,
+                    name: dname,
+                };
+                // SAFETY: DOMCREATE_GPA is identity-mapped dom0 staging RAM.
+                unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, creq) };
+                let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
+                if id < 0 {
+                    return Err(errmsg(id));
+                }
+                let lreq = LinuxLoadReq {
+                    dom_id: id as u32,
+                    disk_cap_mib: 0,
+                    bzimage_gpa: LINUX_BZIMAGE_REAL.as_ptr() as u64,
+                    bzimage_len: LINUX_BZIMAGE_REAL.len() as u64,
+                    initrd_gpa: LINUX_INITRAMFS_REAL.as_ptr() as u64,
+                    initrd_len: LINUX_INITRAMFS_REAL.len() as u64,
+                    cmdline_gpa: cmdline.as_ptr() as u64,
+                    cmdline_len: cmdline.len() as u64,
+                    disk_gpa: 0,
+                    disk_len: 0,
+                };
+                // SAFETY: LINUXREQ_GPA is identity-mapped dom0 staging RAM.
+                unsafe { core::ptr::write_volatile(LINUXREQ_GPA as *mut LinuxLoadReq, lreq) };
+                let lr = hc(Hc::DomLoadLinux, LINUXREQ_GPA, 0);
+                if lr < 0 {
+                    let _ = hc(Hc::DomDestroy, id as u64, 0);
+                    return Err(errmsg(lr));
+                }
+                let mut ireq = ImgOpReq::default();
+                ireq.name[..img_name.len()].copy_from_slice(img_name.as_bytes());
+                ireq.flags = if persist { IMG_OP_RW } else { IMG_OP_RO };
+                // SAFETY: SECTOR_A_GPA is an identity-mapped staging page.
+                unsafe { core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, ireq) };
+                let ar = hc4(
+                    Hc::DomSetDisk,
+                    id as u64,
+                    DISK_ATTACH_CATALOG_IMG,
+                    SECTOR_A_GPA,
+                    0,
+                );
+                if ar < 0 {
+                    let _ = hc(Hc::DomDestroy, id as u64, 0);
+                    return Err(errmsg(ar));
+                }
+                let ended = Self::run_to_dying(id);
+                let dirty = hc4(Hc::DomSetDisk, id as u64, DISK_DIRTY_COUNT, 0, 0);
+                let dr = hc(Hc::DomDestroy, id as u64, 0);
+                if ended < 0 {
+                    return Err(errmsg(ended));
+                }
+                if dr < 0 {
+                    return Err(errmsg(dr));
+                }
+                let _ = writeln!(
+                    out,
+                    "HVOS_IMG_BOOT_OK name={} mode={} sectors={} dirty={}",
+                    img_name,
+                    if persist { "rw" } else { "ro" },
+                    ar,
+                    dirty.max(0)
                 );
                 Ok(())
             }

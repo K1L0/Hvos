@@ -42,6 +42,8 @@ mod hv;
 #[cfg(not(test))]
 mod hypercall;
 #[cfg(not(test))]
+mod img_cat;
+#[cfg(not(test))]
 #[allow(dead_code)]
 mod linux_loader;
 #[cfg(not(test))]
@@ -323,6 +325,7 @@ pub extern "C" fn _start() -> ! {
     hv::phase2(hhdm.offset);
     host_net::init(hhdm.offset);
     host_blk::init(hhdm.offset);
+    img_cat::init(hhdm.offset);
     if !hypervisor || boot_flags.force_safe_ro {
         if ahci::persist_slots_allowed() {
             arch_x86_64::serial_println!(

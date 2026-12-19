@@ -602,6 +602,22 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             );
             Ok(info.home_sectors)
         }
+        hv_abi::DISK_ATTACH_CATALOG_IMG => {
+            let mut req_bytes = [0u8; core::mem::size_of::<hv_abi::ImgOpReq>()];
+            gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, arg, &mut req_bytes)
+                .map_err(|_| Errno::Fault)?;
+            // SAFETY: `ImgOpReq` is `#[repr(C)]` POD with all bit patterns valid.
+            let req: hv_abi::ImgOpReq =
+                unsafe { core::ptr::read_unaligned(req_bytes.as_ptr().cast()) };
+            let name = nul_str(&req.name)?;
+            let want_rw = (req.flags & hv_abi::IMG_OP_RW) != 0;
+            let (start_lba, sector_count, read_only) =
+                crate::img_cat::lookup_for_bind(name, want_rw)?;
+            d.virtio
+                .blk
+                .set_host_window(start_lba, sector_count, read_only);
+            Ok(sector_count)
+        }
         hv_abi::SND_ATTACH => {
             d.pci.enable_snd();
             d.virtio.snd.enable();
@@ -1432,6 +1448,11 @@ fn host_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
 /// Dom0-only. Drives the active host persistence disk (NVMe, AHCI, or `virtio-blk`); returns
 /// `NoSys` when no host disk was found at boot (except `HOST_BLK_AHCI_INFO`, which always writes
 /// an `AhciInfo` struct with `present = 0` or `1`).
+fn nul_str(buf: &[u8]) -> Result<&str, Errno> {
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    core::str::from_utf8(&buf[..len]).map_err(|_| Errno::Inval)
+}
+
 fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
     let r = &dom.vcpu.regs;
     let (op, buf_gpa, sector, count) = (r.rdi, r.rsi, r.rdx, r.r10);
@@ -1478,6 +1499,96 @@ fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
         let unsafe_override = count == hv_abi::HOST_BLK_UNSAFE_OVERRIDE_MAGIC;
         crate::host_blk::ahci_set_safe_ro(enable, unsafe_override)?;
         return Ok(0);
+    }
+    if op == hv_abi::HOST_BLK_IMG_LIST {
+        let resp = crate::img_cat::list();
+        // SAFETY: `ImgListResp` is `#[repr(C)]` with explicit padding and all fields initialized.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&resp as *const hv_abi::ImgListResp) as *const u8,
+                core::mem::size_of::<hv_abi::ImgListResp>(),
+            )
+        };
+        gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, bytes)
+            .map_err(|_| Errno::Fault)?;
+        return Ok(0);
+    }
+    if matches!(
+        op,
+        hv_abi::HOST_BLK_IMG_IMPORT
+            | hv_abi::HOST_BLK_IMG_VERIFY
+            | hv_abi::HOST_BLK_IMG_CLONE
+            | hv_abi::HOST_BLK_IMG_RM
+    ) {
+        let mut req_bytes = [0u8; core::mem::size_of::<hv_abi::ImgOpReq>()];
+        gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, buf_gpa, &mut req_bytes)
+            .map_err(|_| Errno::Fault)?;
+        // SAFETY: `ImgOpReq` is `#[repr(C)]` POD with all bit patterns valid.
+        let req: hv_abi::ImgOpReq = unsafe { core::ptr::read_unaligned(req_bytes.as_ptr().cast()) };
+        return match op {
+            hv_abi::HOST_BLK_IMG_IMPORT => {
+                if (req.flags & hv_abi::IMG_OP_ALL) != 0 {
+                    crate::img_cat::import_all(req.flags)
+                } else {
+                    let name = nul_str(&req.name)?;
+                    let info = crate::img_cat::import_one(name, req.flags)?;
+                    if sector != 0 {
+                        // SAFETY: `ImgCatalogInfo` is `#[repr(C)]` with explicit `_pad = 0`.
+                        let out = unsafe {
+                            core::slice::from_raw_parts(
+                                (&info as *const hv_abi::ImgCatalogInfo) as *const u8,
+                                core::mem::size_of::<hv_abi::ImgCatalogInfo>(),
+                            )
+                        };
+                        gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, sector, out)
+                            .map_err(|_| Errno::Fault)?;
+                    }
+                    Ok(1)
+                }
+            }
+            hv_abi::HOST_BLK_IMG_VERIFY => {
+                let name = nul_str(&req.name)?;
+                let info = crate::img_cat::verify(name)?;
+                if sector != 0 {
+                    // SAFETY: `ImgCatalogInfo` is `#[repr(C)]` with explicit `_pad = 0`.
+                    let out = unsafe {
+                        core::slice::from_raw_parts(
+                            (&info as *const hv_abi::ImgCatalogInfo) as *const u8,
+                            core::mem::size_of::<hv_abi::ImgCatalogInfo>(),
+                        )
+                    };
+                    gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, sector, out)
+                        .map_err(|_| Errno::Fault)?;
+                }
+                Ok(0)
+            }
+            hv_abi::HOST_BLK_IMG_CLONE => {
+                let src = nul_str(&req.name)?;
+                let dst = nul_str(&req.dst_name)?;
+                let info = crate::img_cat::clone_image(src, dst, req.flags)?;
+                if sector != 0 {
+                    // SAFETY: `ImgCatalogInfo` is `#[repr(C)]` with explicit `_pad = 0`.
+                    let out = unsafe {
+                        core::slice::from_raw_parts(
+                            (&info as *const hv_abi::ImgCatalogInfo) as *const u8,
+                            core::mem::size_of::<hv_abi::ImgCatalogInfo>(),
+                        )
+                    };
+                    gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, sector, out)
+                        .map_err(|_| Errno::Fault)?;
+                }
+                Ok(0)
+            }
+            hv_abi::HOST_BLK_IMG_RM => {
+                if req.confirm_magic != hv_abi::HOST_BLK_IMG_RM_CONFIRM_MAGIC {
+                    return Err(Errno::Perm);
+                }
+                let name = nul_str(&req.name)?;
+                crate::img_cat::remove(name)?;
+                Ok(0)
+            }
+            _ => Err(Errno::Inval),
+        };
     }
     if !crate::host_blk::present() {
         return Err(Errno::NoSys);

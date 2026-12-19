@@ -284,6 +284,33 @@ pub fn run(args: &[String]) -> i32 {
     let extra_cmdline = std::env::var("HVOS_LIMINE_CMDLINE")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    // Optional comma-separated staged modules: `HVOS_STAGE_MODULES="name1=/path1,name2=/path2"`.
+    let mut staged_entries: Vec<(String, String)> = Vec::new();
+    if let Ok(raw_stage) = std::env::var("HVOS_STAGE_MODULES") {
+        for spec in raw_stage
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some((name, src)) = spec.split_once('=') else {
+                eprintln!("error: invalid HVOS_STAGE_MODULES entry (expected name=path): {spec}");
+                return 1;
+            };
+            let Some(fname) = Path::new(src).file_name().and_then(|s| s.to_str()) else {
+                eprintln!("error: invalid staged file path: {src}");
+                return 1;
+            };
+            if let Err(e) = fs::create_dir_all(format!("{ISO_ROOT}/stage")) {
+                eprintln!("error: failed to create {ISO_ROOT}/stage: {e}");
+                return 1;
+            }
+            if let Err(e) = copy_or_fail(src, &format!("{ISO_ROOT}/stage/{fname}")) {
+                eprintln!("error: {e}");
+                return 1;
+            }
+            staged_entries.push((name.trim().to_string(), fname.to_string()));
+        }
+    }
     let mut conf = String::with_capacity(raw_conf.len() + 256);
     let mut first_entry = true;
     for line in raw_conf.lines() {
@@ -295,6 +322,10 @@ pub fn run(args: &[String]) -> i32 {
         conf.push('\n');
         if line.trim() == "path: boot():/boot/hvos-kernel" {
             conf.push_str("    module_path: boot():/boot/dom0.elf\n");
+            for (sname, fname) in &staged_entries {
+                conf.push_str(&format!("    module_path: boot():/stage/{fname}\n"));
+                conf.push_str(&format!("    module_string: stage:{sname}\n"));
+            }
             if first_entry {
                 if let Some(ref cmd) = extra_cmdline {
                     conf.push_str(&format!("    cmdline: {}\n", cmd.trim()));

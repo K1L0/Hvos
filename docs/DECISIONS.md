@@ -1088,3 +1088,28 @@
     (`hvos_no_nvme=1 hvos_blk=ahci`) as a second Limine menu entry on `target/hvos-usb.img` and
     `boot/limine.conf` while keeping `/hvOS (Bare-Metal Safe / No NVMe)` default on USB.
     `dom0-rt` ELF ends at `0x192c5d8` (846 KiB headroom below `0x01A0_0000`).
+- 56 (Crash-Safe `HVOSCAT1` AHCI Image Catalog, Limine `stage:` Importer & LBA-Windowed Guest Binding):
+  - **LBA map audit & collision elimination:**
+    Inspected `crates/dom0-rt/src/shell.rs` and `crates/kernel/src/host_blk.rs` for every existing
+    AHCI/persistent LBA slot: `LBA 0` (`HVOSAHCI`), `host-blk-sync-test` (`2048..`), `PKGCACHE`
+    (`40_000..42_148`), `TEST123`/`TPL_SLOTS` (`43_000..75_771`), and two 128 MiB
+    `NVME_SLOT_STRIDE_SECTORS` (`262_144`) slots (`2048 + 2 * 262_144 = 526_336` = 257 MiB).
+    Placed `CATALOG_POOL_START_LBA = 258 * 2048 = 528_384` (258 MiB, 1 MiB-aligned strictly past
+    every existing slot). Also discovered `host-ahci-probe` previously used scratch LBAs `16..18`
+    which collided with the last sector of Catalog Copy B (`LBA 9..=16`), so moved `host-ahci-probe`
+    scratch sectors to `LBA 24..26`.
+  - **Limine `stage:` modules (>256 MiB / >4 GiB RAM) & 128 KiB AHCI DMA:**
+    Verified Limine v11 supports both `module_string:` and `module_cmdline:` (both populate
+    `File::cmdline()`), maps all `MEMMAP_EXECUTABLE_AND_MODULES` (including >256 MiB / >4 GiB PA
+    modules) in HHDM, and `memory::init` only hands `MEMMAP_USABLE` frames to `FRAMES`.
+    `crates/kernel/src/img_cat.rs` stores only 16 lightweight HHDM descriptors (zero frame copy),
+    validates `va >= hhdm` and non-overflowing `va + len`, and streams 128 KiB chunks through
+    `ahci.rs`'s optional 32-page contiguous DMA bounce buffer (single PRDT entry; safe fallback to
+    the existing 4 KiB `data_pa` page if unavailable; freed in `free_dma`).
+  - **Thin `dom0>` CLI & USB staging:**
+    Kept all DMA streaming, FNV-1a64 readback verification, A/B catalog commits, and LBA-windowed
+    `VirtioBlk::set_host_window` enforcement in the kernel behind `HOST_BLK_IMG_{LIST,IMPORT,VERIFY,CLONE,RM}`
+    (ops `11..=15`) and `DISK_ATTACH_CATALOG_IMG` (op `28`), reusing `SECTOR_A_GPA`/`SECTOR_B_GPA`
+    in `dom0-rt`. `dom0-rt` ELF ends at `0x192e5d8` (~838 KiB headroom below `0x01A0_0000`).
+    Added opt-in `--size-mb` / `HVOS_USB_SIZE_MB` and `cargo xtask stage-usb` in `xtask/src/usb.rs`
+    while keeping default `target/hvos-usb.img` at ~67 MiB for `gate-35.0.sh`.

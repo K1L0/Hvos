@@ -1270,3 +1270,19 @@ debug-exit port `0xF4` (`0x20`).
   - `hvos_blk=auto|nvme|ahci|virtio` (`auto` prefers AHCI when `hvos_no_nvme=1` or no NVMe is present).
   - Unformatted AHCI disks always mount `safe_ro=1`; formatted `HVOSAHCI` disks unlock persistent disk slots even under bare-metal safe mode (`hvos_no_nvme=1 hvos_safe_ro=1`).
 - **ACPI S5 `poweroff` (`hv_abi::acpi_s5`):** parses FADT (`FACP`) `PM1a_CNT_BLK`/`PM1b_CNT_BLK`/`SMI_CMD`/`ACPI_ENABLE` and DSDT/SSDT AML `\_S5_` (`SLP_TYPa`/`SLP_TYPb`), enables ACPI via `SMI_CMD` if `SCI_EN` is clear, writes `(SLP_TYP << 10) | (1 << 13)` to `PM1a_CNT_BLK` (and `PM1b_CNT_BLK` if non-zero), with QEMU shutdown ports as final fallback.
+
+## AHCI Image Catalog (`HVOSCAT1`), Limine `stage:` Importer & LBA-Windowed Guest Binding
+
+- **On-disk A/B catalog (`virtio_modern::ahci::Catalog`, 4096 bytes / 8 sectors per copy):**
+  - Copy A lives at LBA `1..=8`, Copy B at LBA `9..=16` (strictly clear of LBA `0` `HVOSAHCI` superblock, LBA `24..26` `host-ahci-probe` scratch sectors, and all existing persistent slots in LBA `2048..526_336`).
+  - Header (bytes `0..128`): `magic = b"HVOSCAT1"`, `version = 1`, `entry_count: u32`, `generation: u64`, `pool_start_lba: u64` (default `528_384` = 258 MiB, 1 MiB-aligned strictly past `2048 + 2 * 262_144`), `next_free_lba: u64`, `checksum: u64` (FNV-1a64 over the 4096-byte block with bytes `40..48` zeroed).
+  - Entries (`31 x 128` bytes at offsets `128 + i * 128`): `name: [u8; 32]`, `start_lba: u64`, `sector_count: u64` (1 MiB / 2048-sector aligned), `byte_size: u64`, `flags: u32` (`CAT_FLAG_VALID = 1`, `CAT_FLAG_RO = 2`, `CAT_FLAG_PERSIST = 4`), `_pad: u32`, `fnv1a64: u64` (over exact `byte_size`).
+  - Load decodes both A and B copies and selects the valid copy with highest `generation`; if neither exists, treats the catalog as empty without requiring reformat. Every commit writes the alternate A/B copy, flushes via `FLUSH CACHE EXT`, and verifies readback.
+- **New `Hc::HostBlkIo` ops (dom0-only):**
+  - `HOST_BLK_IMG_LIST = 11`: writes 2928-byte `ImgListResp` (`staged[16]` + `entries[31]` + pool/generation/slot/fallback telemetry) to `buf_gpa` (`rsi`); returns `0`.
+  - `HOST_BLK_IMG_IMPORT = 12`: reads 80-byte `ImgOpReq` at `rsi` (optional 72-byte `ImgCatalogInfo` output at `rdx`), enforces `safe_ro == 0`, streams `stage:<name>` (or all staged modules when `IMG_OP_ALL` is set) in 128 KiB DMA chunks, flushes, readback-verifies FNV-1a64 over `byte_size`, and commits the alternate A/B catalog block.
+  - `HOST_BLK_IMG_VERIFY = 13`: streams catalog image in 128 KiB chunks and verifies FNV-1a64 matches catalog (`-EFAULT` on mismatch).
+  - `HOST_BLK_IMG_CLONE = 14`: on-disk 128 KiB chunked copy from `name` to `dst_name` (default `PERSIST` unless `IMG_OP_RO` set), flushes, readback-verifies FNV-1a64, and commits catalog.
+  - `HOST_BLK_IMG_RM = 15`: requires `confirm_magic == HOST_BLK_IMG_RM_CONFIRM_MAGIC` (`0x4856_4F53_494D_4752`), clears `CAT_FLAG_VALID`, and commits catalog.
+- **New `Hc::DomSetDisk` op (dom0-only):**
+  - `DISK_ATTACH_CATALOG_IMG = 28`: `rdi = dom_id`, `rdx = GPA of ImgOpReq` (`name`, `flags`: `IMG_OP_RW` requests writable binding on `PERSIST` entries, refused with `-EPERM` when entry is `RO` or host `safe_ro == 1`). Binds `VirtioBlk` (`/dev/vda`) directly to `[start_lba, start_lba + sector_count)` on the host disk with strict bounds enforcement, `VIRTIO_BLK_F_RO` + write rejection on RO windows, and zero RAM image copies. Returns `sector_count`.

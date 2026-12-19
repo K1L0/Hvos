@@ -14,7 +14,7 @@ fn main() {
     match args.first().map(String::as_str) {
         None | Some("--help") | Some("help") => {
             println!(
-                "usage: cargo xtask <iso|build-usb|build-linux-guest|build-alpine-guest|build-alpine-gui|pack-hvpkg|test-qemu|shell|dom0-shell|live-gui>"
+                "usage: cargo xtask <iso|build-usb|stage-usb|build-linux-guest|build-alpine-guest|build-alpine-gui|pack-hvpkg|test-qemu|shell|dom0-shell|live-gui>"
             );
         }
         Some("test-qemu") => {
@@ -59,6 +59,10 @@ fn main() {
         }
         Some("build-usb") => {
             let code = usb::run(&args[1..]);
+            std::process::exit(code);
+        }
+        Some("stage-usb") => {
+            let code = usb::run_stage_usb(&args[1..]);
             std::process::exit(code);
         }
         Some("pack-hvpkg") => {

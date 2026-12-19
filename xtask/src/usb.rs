@@ -26,6 +26,15 @@ pub const DEFAULT_USB_OUT: &str = "target/hvos-usb.img";
 /// safety; `timeout: 2` is kept to satisfy frozen `scripts/gate-35.0.sh`.
 const USB_LIMINE_CONF: &[u8] = b"timeout: 2\nserial: yes\nverbose: yes\n\n/hvOS (Bare-Metal Safe / No NVMe)\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    cmdline: hvos_no_nvme=1 hvos_safe_ro=1\n    kaslr: no\n\n/hvOS (Bare-Metal AHCI / No NVMe)\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    cmdline: hvos_no_nvme=1 hvos_blk=ahci\n    kaslr: no\n\n/hvOS\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    kaslr: no\n";
 
+/// Staging directory guide placed at `\stage\README.txt` on every hvOS USB image.
+const USB_STAGE_README: &[u8] = b"hvOS Limine Image Staging Directory (/stage/)\n\n\
+Copy VM disk images (e.g. gui-rootfs.ext4, alpine-rootfs.img, freedoom1.wad) here\n\
+and add a module pair under your boot entry in /boot/limine/limine.conf:\n\n\
+    module_path: boot():/stage/alpine-rootfs.img\n\
+    module_string: stage:alpine\n\n\
+Or use: cargo xtask stage-usb add --mount <usb_dir> --file <image> --name <name>\n\
+Then boot hvOS and run `img-ls` / `img-import <name> --ro` at the dom0> prompt.\n";
+
 const SECTOR: usize = 512;
 const ESP_START_LBA: u64 = 2048; // 1 MiB aligned
 const BIOS_BOOT_SECTORS: u64 = 2048; // 1 MiB BIOS Boot Partition (EF02)
@@ -73,6 +82,10 @@ pub fn run(args: &[String]) -> i32 {
     let mut kernel: Option<String> = None;
     let mut out_path = DEFAULT_USB_OUT.to_string();
     let mut gui_rootfs: Option<String> = None;
+    let mut size_mb: Option<u64> = std::env::var("HVOS_USB_SIZE_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let mut stage_specs: Vec<(String, String)> = Vec::new();
     let mut skip_build = false;
 
     let mut i = 0;
@@ -104,6 +117,36 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--with-gui-rootfs" => {
                 gui_rootfs = Some(crate::alpine_gui::GUI_ROOTFS_OUT.to_string());
+            }
+            "--size-mb" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --size-mb requires an integer MiB value");
+                    return 2;
+                }
+                match args[i].parse::<u64>() {
+                    Ok(v) if (64..=32768).contains(&v) => size_mb = Some(v),
+                    _ => {
+                        eprintln!("error: --size-mb must be an integer between 64 and 32768");
+                        return 2;
+                    }
+                }
+            }
+            "--stage" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --stage requires <name>=<path>");
+                    return 2;
+                }
+                let Some((nm, path)) = args[i].split_once('=') else {
+                    eprintln!("error: --stage format is <name>=<path>");
+                    return 2;
+                };
+                if !valid_stage_name(nm) || path.is_empty() {
+                    eprintln!("error: invalid --stage specification: {}", args[i]);
+                    return 2;
+                }
+                stage_specs.push((nm.to_string(), path.to_string()));
             }
             "--skip-build" => skip_build = true,
             other => {
@@ -200,15 +243,40 @@ pub fn run(args: &[String]) -> i32 {
 
     // USB live-boot defaults to the Bare-Metal Safe / No NVMe entry so physical SSDs are never
     // probed without explicit opt-in; timeout stays at 2s to satisfy frozen `scripts/gate-35.0.sh`.
-    let limine_conf = USB_LIMINE_CONF.to_vec();
+    let mut limine_conf_str = String::from_utf8(USB_LIMINE_CONF.to_vec()).unwrap();
+    let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for (stage_name, src_path) in &stage_specs {
+        let Some(fname) = Path::new(src_path).file_name().and_then(|s| s.to_str()) else {
+            eprintln!("error: invalid staged file path: {src_path}");
+            return 1;
+        };
+        let bytes = match fs::read(src_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: failed to read staged file {src_path}: {e}");
+                return 1;
+            }
+        };
+        eprintln!(
+            "build-usb: staging {src_path} ({} bytes) -> /stage/{fname} as stage:{stage_name}",
+            bytes.len()
+        );
+        limine_conf_str = add_stage_to_limine_conf(&limine_conf_str, fname, stage_name);
+        staged_files.push((format!("stage/{fname}"), bytes));
+    }
 
-    let mut files: Vec<(&str, Vec<u8>)> = vec![
-        ("EFI/BOOT/BOOTX64.EFI", bootx64),
-        ("boot/limine/limine.conf", limine_conf),
-        ("boot/limine/limine-bios.sys", limine_sys),
-        ("boot/hvos-kernel", kernel_bytes),
-        ("boot/dom0.elf", dom0_bytes),
+    let mut owned_files: Vec<(String, Vec<u8>)> = vec![
+        ("EFI/BOOT/BOOTX64.EFI".to_string(), bootx64),
+        (
+            "boot/limine/limine.conf".to_string(),
+            limine_conf_str.into_bytes(),
+        ),
+        ("boot/limine/limine-bios.sys".to_string(), limine_sys),
+        ("boot/hvos-kernel".to_string(), kernel_bytes),
+        ("boot/dom0.elf".to_string(), dom0_bytes),
+        ("stage/README.txt".to_string(), USB_STAGE_README.to_vec()),
     ];
+    owned_files.extend(staged_files);
 
     if let Some(ref gui_path) = gui_rootfs {
         if Path::new(gui_path).exists() {
@@ -218,7 +286,7 @@ pub fn run(args: &[String]) -> i32 {
                         "build-usb: staging {gui_path} ({} MiB) -> /boot/gui-rootfs.ext4",
                         b.len() / (1024 * 1024)
                     );
-                    files.push(("boot/gui-rootfs.ext4", b));
+                    owned_files.push(("boot/gui-rootfs.ext4".to_string(), b));
                 }
                 Err(e) => {
                     eprintln!("error: failed to read {gui_path}: {e}");
@@ -236,7 +304,12 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    if let Err(e) = build_gpt_usb_image(&out_path, &files) {
+    let file_refs: Vec<(&str, Vec<u8>)> = owned_files
+        .into_iter()
+        .map(|(p, b)| (Box::leak(p.into_boxed_str()) as &str, b))
+        .collect();
+
+    if let Err(e) = build_gpt_usb_image_sized(&out_path, &file_refs, size_mb) {
         eprintln!("error: failed to build USB image: {e}");
         return 1;
     }
@@ -257,20 +330,43 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// Write a complete GPT disk image containing:
-/// - Partition 1 (`EF00`): FAT32 EFI System Partition populated with `files`.
-/// - Partition 2 (`EF02`): 1 MiB BIOS Boot Partition.
-pub fn build_gpt_usb_image(out_path: &str, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
-    let payload_bytes: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
-    // Choose FAT32 cluster size and ESP size to satisfy >= 65,525 clusters (FAT32 spec) with room to spare.
-    let (sec_per_clus, min_esp_mib): (u8, u64) = if payload_bytes > 200 * 1024 * 1024 {
+/// Choose FAT32 `(sectors_per_cluster, esp_mib)` for a given payload size and optional target
+/// `--size-mb` override while keeping the default (~67 MiB) layout unchanged when `size_mb` is
+/// `None`.
+pub fn choose_usb_fat32_geometry(payload_bytes: u64, size_mb: Option<u64>) -> (u8, u64) {
+    let payload_mib = (payload_bytes + 16 * 1024 * 1024) / (1024 * 1024);
+    let requested_mib = size_mb.unwrap_or(0);
+    let target_mib = payload_mib.max(requested_mib);
+    let (sec_per_clus, min_esp_mib): (u8, u64) = if target_mib >= 16_384 {
+        (32, 1024) // 16 KiB clusters
+    } else if target_mib >= 8_192 {
+        (16, 512) // 8 KiB clusters
+    } else if payload_bytes > 200 * 1024 * 1024 || target_mib >= 260 {
         (8, 300) // 4 KiB clusters; >= 260 MiB needed for 65,525 clusters
     } else {
-        (1, 64) // 512 B clusters; 64 MiB = ~129,000 clusters
+        (1, 64) // 512 B clusters; 64 MiB = ~129,000 clusters (default ~67 MiB image)
     };
-    let needed_mib = ((payload_bytes + 16 * 1024 * 1024) / (1024 * 1024))
-        .max(min_esp_mib)
-        .next_multiple_of(8);
+    let esp_mib = target_mib.max(min_esp_mib).next_multiple_of(8);
+    (sec_per_clus, esp_mib)
+}
+
+/// Write a complete GPT disk image with default auto-sizing (~67 MiB for standard payloads).
+#[allow(dead_code)]
+pub fn build_gpt_usb_image(out_path: &str, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
+    build_gpt_usb_image_sized(out_path, files, None)
+}
+
+/// Write a complete GPT disk image containing:
+/// - Partition 1 (`EF00`): FAT32 EFI System Partition populated with `files` (optionally sized to
+///   at least `size_mb` MiB when `--size-mb` / `HVOS_USB_SIZE_MB` is specified).
+/// - Partition 2 (`EF02`): 1 MiB BIOS Boot Partition.
+pub fn build_gpt_usb_image_sized(
+    out_path: &str,
+    files: &[(&str, Vec<u8>)],
+    size_mb: Option<u64>,
+) -> Result<(), String> {
+    let payload_bytes: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
+    let (sec_per_clus, needed_mib) = choose_usb_fat32_geometry(payload_bytes, size_mb);
     let esp_sectors = needed_mib * 2048;
     let esp_end_lba = ESP_START_LBA + esp_sectors - 1;
 
@@ -666,21 +762,28 @@ fn write_fat32_partition(
     sec_per_clus: u8,
     files: &[(&str, Vec<u8>)],
 ) -> Result<(), String> {
-    let rsvd_sec: u32 = 32;
-    let num_fats: u32 = 2;
-    let spc = u32::from(sec_per_clus);
+    let rsvd_sec: u64 = 32;
+    let num_fats: u64 = 2;
+    let spc = u64::from(sec_per_clus);
 
-    // Compute FAT size iteratively so data_sectors / spc fits cleanly inside FAT.
-    let tmp1 = part_sectors as u32 - rsvd_sec;
+    // Compute FAT size in u64 so large (--size-mb 4096..32768) partitions never overflow u32.
+    let tmp1 = part_sectors.saturating_sub(rsvd_sec);
     let tmp2 = 256 * spc + num_fats;
-    let fat_sz = (tmp1 + tmp2 - 1) / (tmp2 / 2);
+    let fat_sz = tmp1.div_ceil(tmp2 / 2);
     let data_start_sec = rsvd_sec + num_fats * fat_sz;
-    let total_clusters = (part_sectors as u32 - data_start_sec) / spc;
+    let total_clusters = part_sectors.saturating_sub(data_start_sec) / spc;
     if total_clusters < 65_525 {
         return Err(format!(
             "FAT32 requires >= 65525 clusters, got {total_clusters}"
         ));
     }
+    if fat_sz > u64::from(u32::MAX) || total_clusters > 0x0FFF_FFF5 {
+        return Err(format!(
+            "FAT32 geometry out of range (clusters={total_clusters})"
+        ));
+    }
+    let fat_sz_u32 = fat_sz as u32;
+    let total_clusters_u32 = total_clusters as u32;
 
     let mut builder = Fat32Builder::new(sec_per_clus);
     for (path, bytes) in files {
@@ -689,9 +792,9 @@ fn write_fat32_partition(
     builder.finalize_dirs();
 
     let used_clusters = builder.fat.len() as u32;
-    if used_clusters > total_clusters + 2 {
+    if used_clusters > total_clusters_u32 + 2 {
         return Err(format!(
-            "ESP overflow: used {used_clusters} clusters > {total_clusters}"
+            "ESP overflow: used {used_clusters} clusters > {total_clusters_u32}"
         ));
     }
 
@@ -708,7 +811,7 @@ fn write_fat32_partition(
     bpb[26..28].copy_from_slice(&255u16.to_le_bytes());
     bpb[28..32].copy_from_slice(&(part_start_lba as u32).to_le_bytes());
     bpb[32..36].copy_from_slice(&(part_sectors as u32).to_le_bytes());
-    bpb[36..40].copy_from_slice(&fat_sz.to_le_bytes());
+    bpb[36..40].copy_from_slice(&fat_sz_u32.to_le_bytes());
     bpb[44..48].copy_from_slice(&2u32.to_le_bytes()); // RootClus = 2
     bpb[48..50].copy_from_slice(&1u16.to_le_bytes()); // FSInfo = 1
     bpb[50..52].copy_from_slice(&6u16.to_le_bytes()); // BkBootSec = 6
@@ -724,7 +827,7 @@ fn write_fat32_partition(
     let mut fsi = [0u8; SECTOR];
     fsi[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
     fsi[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
-    let free_clus = (total_clusters + 2).saturating_sub(used_clusters);
+    let free_clus = (total_clusters_u32 + 2).saturating_sub(used_clusters);
     fsi[488..492].copy_from_slice(&free_clus.to_le_bytes());
     fsi[492..496].copy_from_slice(&used_clusters.to_le_bytes());
     fsi[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
@@ -744,7 +847,7 @@ fn write_fat32_partition(
         fat_bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
     for fat_idx in 0..num_fats {
-        let off = part_base + u64::from(rsvd_sec + fat_idx * fat_sz) * SECTOR as u64;
+        let off = part_base + (rsvd_sec + fat_idx * fat_sz) * SECTOR as u64;
         f.seek(SeekFrom::Start(off))
             .map_err(|e| format!("seek FAT{fat_idx}: {e}"))?;
         f.write_all(&fat_bytes)
@@ -752,7 +855,7 @@ fn write_fat32_partition(
     }
 
     let cluster_offset = |clus: u32| -> u64 {
-        let lba = part_start_lba + u64::from(data_start_sec) + u64::from(clus - 2) * u64::from(spc);
+        let lba = part_start_lba + data_start_sec + u64::from(clus - 2) * spc;
         lba * SECTOR as u64
     };
 
@@ -792,6 +895,230 @@ fn write_fat32_partition(
     }
 
     Ok(())
+}
+
+// ============================================================================
+// Mounted-USB Staging Helper (`cargo xtask stage-usb`)
+// ============================================================================
+
+fn valid_stage_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Remove any `module_path:` + `module_string: stage:<name>` pair for `name` from `conf`.
+pub fn remove_stage_from_limine_conf(conf: &str, name: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = conf.lines().collect();
+    let target_str = format!("stage:{name}");
+    let mut out = String::with_capacity(conf.len());
+    let mut removed_file: Option<String> = None;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if i + 1 < lines.len() {
+            let cur = lines[i].trim();
+            let nxt = lines[i + 1].trim();
+            if let Some(mp) = cur.strip_prefix("module_path:")
+                && let Some(ms) = nxt
+                    .strip_prefix("module_string:")
+                    .or_else(|| nxt.strip_prefix("module_cmdline:"))
+                && ms.trim() == target_str
+            {
+                if let Some(fname) = mp.trim().strip_prefix("boot():/stage/") {
+                    removed_file = Some(fname.to_string());
+                }
+                i += 2;
+                continue;
+            }
+        }
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    (out, removed_file)
+}
+
+/// Idempotently add `module_path: boot():/stage/<file>` + `module_string: stage:<name>` under
+/// every hvOS kernel entry in `limine.conf` (after `module_path: boot():/boot/dom0.elf`).
+pub fn add_stage_to_limine_conf(conf: &str, filename: &str, name: &str) -> String {
+    let (cleaned, _) = remove_stage_from_limine_conf(conf, name);
+    let mut out = String::with_capacity(cleaned.len() + 256);
+    for line in cleaned.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if line.trim() == "module_path: boot():/boot/dom0.elf" {
+            out.push_str(&format!("    module_path: boot():/stage/{filename}\n"));
+            out.push_str(&format!("    module_string: stage:{name}\n"));
+        }
+    }
+    out
+}
+
+/// List unique `(name, path)` pairs for `stage:<name>` modules configured in `limine.conf`.
+pub fn list_stages_in_limine_conf(conf: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = conf.lines().collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for i in 0..lines.len().saturating_sub(1) {
+        let cur = lines[i].trim();
+        let nxt = lines[i + 1].trim();
+        if let Some(mp) = cur.strip_prefix("module_path:")
+            && let Some(ms) = nxt
+                .strip_prefix("module_string:")
+                .or_else(|| nxt.strip_prefix("module_cmdline:"))
+            && let Some(name) = ms.trim().strip_prefix("stage:")
+        {
+            let name_s = name.trim().to_string();
+            let path_s = mp.trim().to_string();
+            if !out.iter().any(|(n, _)| n == &name_s) {
+                out.push((name_s, path_s));
+            }
+        }
+    }
+    out
+}
+
+/// Entry point for `cargo xtask stage-usb <add|rm|list> --mount <dir> ...`.
+///
+/// Strictly operates on a mounted USB filesystem directory containing `boot/limine/limine.conf`
+/// and refuses raw block device paths so Disk 0/1/2 are never touched.
+pub fn run_stage_usb(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!(
+            "usage:\n  cargo xtask stage-usb add --mount <usb_dir> --file <image> --name <name>\n  cargo xtask stage-usb rm --mount <usb_dir> --name <name>\n  cargo xtask stage-usb list --mount <usb_dir>"
+        );
+        return 2;
+    };
+    let mut mount: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mount" => {
+                i += 1;
+                mount = args.get(i).cloned();
+            }
+            "--file" => {
+                i += 1;
+                file = args.get(i).cloned();
+            }
+            "--name" => {
+                i += 1;
+                name = args.get(i).cloned();
+            }
+            other => {
+                eprintln!("error: unknown option: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let Some(mount_dir) = mount else {
+        eprintln!("error: --mount <usb_dir> is required");
+        return 2;
+    };
+    if mount_dir.starts_with("/dev/") || mount_dir.starts_with(r"\\.\") {
+        eprintln!("error: refusing raw device path {mount_dir}; pass a mounted USB directory");
+        return 2;
+    }
+    let mount_path = Path::new(&mount_dir);
+    let conf_path = mount_path.join("boot/limine/limine.conf");
+    if !mount_path.is_dir() || !conf_path.is_file() {
+        eprintln!(
+            "error: {} is not a mounted hvOS USB root (missing boot/limine/limine.conf)",
+            mount_dir
+        );
+        return 1;
+    }
+    let conf_text = match fs::read_to_string(&conf_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: failed to read {}: {e}", conf_path.display());
+            return 1;
+        }
+    };
+
+    match sub {
+        "list" => {
+            let items = list_stages_in_limine_conf(&conf_text);
+            if items.is_empty() {
+                println!("stage-usb: no staged modules in {}", conf_path.display());
+            } else {
+                for (n, p) in items {
+                    println!("  stage:{n:<24} {p}");
+                }
+            }
+            0
+        }
+        "add" => {
+            let (Some(src), Some(nm)) = (file, name) else {
+                eprintln!("error: stage-usb add requires --file <image> and --name <name>");
+                return 2;
+            };
+            if !valid_stage_name(&nm) {
+                eprintln!("error: invalid stage name \"{nm}\" (use 1..=32 of [A-Za-z0-9._-])");
+                return 2;
+            }
+            let src_path = Path::new(&src);
+            let Some(fname) = src_path.file_name().and_then(|s| s.to_str()) else {
+                eprintln!("error: invalid source file path: {src}");
+                return 2;
+            };
+            let stage_dir = mount_path.join("stage");
+            if let Err(e) = fs::create_dir_all(&stage_dir) {
+                eprintln!("error: failed to create {}: {e}", stage_dir.display());
+                return 1;
+            }
+            let dst_file = stage_dir.join(fname);
+            if let Err(e) = fs::copy(src_path, &dst_file) {
+                eprintln!("error: failed to copy {src} -> {}: {e}", dst_file.display());
+                return 1;
+            }
+            let updated = add_stage_to_limine_conf(&conf_text, fname, &nm);
+            if let Err(e) = fs::write(&conf_path, updated) {
+                eprintln!("error: failed to update {}: {e}", conf_path.display());
+                return 1;
+            }
+            println!(
+                "stage-usb: staged {} -> {} as stage:{nm}",
+                src,
+                dst_file.display()
+            );
+            0
+        }
+        "rm" => {
+            let Some(nm) = name else {
+                eprintln!("error: stage-usb rm requires --name <name>");
+                return 2;
+            };
+            let (updated, removed_file) = remove_stage_from_limine_conf(&conf_text, &nm);
+            if removed_file.is_none() {
+                eprintln!("stage-usb: no staged entry found for stage:{nm}");
+                return 1;
+            }
+            if let Err(e) = fs::write(&conf_path, &updated) {
+                eprintln!("error: failed to update {}: {e}", conf_path.display());
+                return 1;
+            }
+            if let Some(fname) = removed_file {
+                let still_ref = updated.contains(&format!("boot():/stage/{fname}"));
+                if !still_ref {
+                    let target = mount_path.join("stage").join(&fname);
+                    let _ = fs::remove_file(&target);
+                }
+            }
+            println!("stage-usb: removed stage:{nm} from {}", conf_path.display());
+            0
+        }
+        other => {
+            eprintln!("error: unknown stage-usb subcommand: {other}");
+            2
+        }
+    }
 }
 
 #[cfg(test)]
@@ -867,5 +1194,41 @@ mod tests {
             safe_pos < std_pos,
             "USB live-boot must default to Bare-Metal Safe entry"
         );
+    }
+
+    #[test]
+    fn usb_size_mb_geometry_and_stage_usb_conf() {
+        // Default keeps ~64 MiB ESP (1 sector/cluster) for fast gate-35.0.sh.
+        assert_eq!(choose_usb_fat32_geometry(25 * 1024 * 1024, None), (1, 64));
+        // Opt-in 4096 MiB uses 4 KiB clusters (8 sectors/cluster).
+        assert_eq!(
+            choose_usb_fat32_geometry(25 * 1024 * 1024, Some(4096)),
+            (8, 4096)
+        );
+        // Very large 16 GiB uses 16 KiB clusters.
+        assert_eq!(
+            choose_usb_fat32_geometry(25 * 1024 * 1024, Some(16384)),
+            (32, 16384)
+        );
+
+        let base = std::str::from_utf8(USB_LIMINE_CONF).unwrap();
+        let with_a = add_stage_to_limine_conf(base, "alpine-rootfs.img", "alpine");
+        assert!(with_a.contains("module_path: boot():/stage/alpine-rootfs.img\n"));
+        assert!(with_a.contains("module_string: stage:alpine\n"));
+        // Idempotent re-add replaces rather than duplicating.
+        let with_a2 = add_stage_to_limine_conf(&with_a, "alpine-v2.img", "alpine");
+        assert!(!with_a2.contains("alpine-rootfs.img"));
+        assert_eq!(list_stages_in_limine_conf(&with_a2).len(), 1);
+        assert_eq!(
+            list_stages_in_limine_conf(&with_a2)[0],
+            (
+                "alpine".to_string(),
+                "boot():/stage/alpine-v2.img".to_string()
+            )
+        );
+        // Remove cleanly restores original limine.conf.
+        let (removed, fname) = remove_stage_from_limine_conf(&with_a2, "alpine");
+        assert_eq!(fname.as_deref(), Some("alpine-v2.img"));
+        assert_eq!(removed, base);
     }
 }

@@ -1235,6 +1235,13 @@ pub const CRYPT_FORMAT_SLICE: u64 = 26;
 /// corrupt / locked (fail closed, increments `failed`), `-ENOENT` when the LBA is not inside an
 /// encrypted slice range.
 pub const CRYPT_VERIFY_SECTOR: u64 = 27;
+/// `Hc::DomSetDisk` (`DomDevCtrl`) op: bind a persisted `HVOSCAT1` catalog image directly as the
+/// target domain's primary `virtio-blk` (`/dev/vda`) backing store mapped to
+/// `[start_lba, start_lba + sector_count)` with zero RAM copy.
+/// `rdi` = `dom_id`, `rdx` = GPA of 80-byte [`ImgOpReq`] (`name`, `flags`: `IMG_OP_RW` requests
+/// writable access for `PERSIST` images; rejected with `-EPERM` when the catalog entry is `RO`
+/// or host `safe_ro == 1`). Returns `sector_count` on success.
+pub const DISK_ATTACH_CATALOG_IMG: u64 = 28;
 /// Slice ID selector for `CRYPT_FORMAT_SLICE` (`r8`): `0` = `/home` slice, `1` = CoW slice.
 pub const CRYPT_SLICE_HOME: u64 = 0;
 pub const CRYPT_SLICE_COW: u64 = 1;
@@ -1764,6 +1771,40 @@ pub const HOST_BLK_AHCI_FORMAT: u64 = 9;
 /// read-only safeguard; `rdx = 0` unlocks only if a valid `HVOSAHCI` header is present or
 /// `r10 == HOST_BLK_UNSAFE_OVERRIDE_MAGIC`, else returns `Perm`).
 pub const HOST_BLK_AHCI_SET_SAFE_RO: u64 = 10;
+/// `Hc::HostBlkIo` op: list Limine `stage:` boot modules and persisted `HVOSCAT1` catalog entries
+/// into [`ImgListResp`] at `buf_gpa` (`rsi`). Always succeeds with `0` even if no AHCI disk is
+/// bound (reports `disk_sectors = 0` plus any staged modules).
+pub const HOST_BLK_IMG_LIST: u64 = 11;
+/// `Hc::HostBlkIo` op: import one `stage:<name>` Limine module (or all with `IMG_OP_ALL`) onto
+/// the AHCI image pool in 128 KiB DMA chunks, flush, readback-verify FNV-1a64, and commit the
+/// alternate `HVOSCAT1` A/B block. `rsi` = GPA of 80-byte [`ImgOpReq`]. Returns count imported.
+pub const HOST_BLK_IMG_IMPORT: u64 = 12;
+/// `Hc::HostBlkIo` op: stream back a catalog image in 128 KiB chunks and verify its FNV-1a64
+/// digest against the catalog entry. `rsi` = GPA of [`ImgOpReq`]; optional `rdx` = GPA for
+/// 72-byte [`ImgCatalogInfo`] output. Returns `0` on match, `-EFAULT` on hash mismatch.
+pub const HOST_BLK_IMG_VERIFY: u64 = 13;
+/// `Hc::HostBlkIo` op: on-disk 128 KiB chunked clone from `src` (`name`) to `dst` (`dst_name`),
+/// flush, verify FNV-1a64, and commit `HVOSCAT1`. `rsi` = GPA of [`ImgOpReq`]. Returns `0`.
+pub const HOST_BLK_IMG_CLONE: u64 = 14;
+/// `Hc::HostBlkIo` op: clear `VALID` on a catalog image and commit `HVOSCAT1`. Requires
+/// `req.confirm_magic == HOST_BLK_IMG_RM_CONFIRM_MAGIC`. `rsi` = GPA of [`ImgOpReq`]. Returns `0`.
+pub const HOST_BLK_IMG_RM: u64 = 15;
+/// Confirmation magic (`"HVOSIMGR"`) required by `HOST_BLK_IMG_RM`.
+pub const HOST_BLK_IMG_RM_CONFIRM_MAGIC: u64 = 0x4856_4F53_494D_4752;
+/// `ImgOpReq.flags` bit 0: import/clone/attach read-only (`CAT_FLAG_RO`).
+pub const IMG_OP_RO: u32 = 1 << 0;
+/// `ImgOpReq.flags` bit 1: import/clone/attach writable (`CAT_FLAG_PERSIST`).
+pub const IMG_OP_RW: u32 = 1 << 1;
+/// `ImgOpReq.flags` bit 2: replace an existing catalog entry with the same name.
+pub const IMG_OP_REPLACE: u32 = 1 << 2;
+/// `ImgOpReq.flags` bit 3: import every staged `stage:` Limine module (`img-import --all`).
+pub const IMG_OP_ALL: u32 = 1 << 3;
+/// Maximum catalog/staged image name length in bytes.
+pub const IMG_NAME_MAX: usize = 32;
+/// Maximum staged `stage:` modules reported in [`ImgListResp`].
+pub const IMG_STAGED_MAX: usize = 16;
+/// Maximum `HVOSCAT1` catalog entries reported in [`ImgListResp`].
+pub const IMG_CATALOG_MAX: usize = 31;
 /// Status flag bit 0: active host block backend is bare-metal NVMe.
 pub const HOST_BLK_FLAG_IS_NVME: u64 = 1 << 0;
 /// Status flag bit 1: safe-probe guard is active (`safe_ro = true`, writes blocked with `-EPERM`).
@@ -1875,6 +1916,80 @@ impl Default for AhciFormatReq {
 }
 /// Most sectors one `HOST_BLK_READ` / `HOST_BLK_WRITE` moves.
 pub const HOST_BLK_MAX_SECTORS: u64 = 8;
+
+/// Request structure for `HOST_BLK_IMG_{IMPORT,VERIFY,CLONE,RM}` and `DISK_ATTACH_CATALOG_IMG`
+/// (80 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImgOpReq {
+    /// Source or target image name (NUL-padded ASCII, 1..=32 bytes).
+    pub name: [u8; IMG_NAME_MAX],
+    /// Destination image name for `HOST_BLK_IMG_CLONE` (NUL-padded ASCII).
+    pub dst_name: [u8; IMG_NAME_MAX],
+    /// Operation option flags (`IMG_OP_RO`, `IMG_OP_RW`, `IMG_OP_REPLACE`, `IMG_OP_ALL`).
+    pub flags: u32,
+    pub _pad: u32,
+    /// Confirmation magic for destructive operations (`HOST_BLK_IMG_RM_CONFIRM_MAGIC`).
+    pub confirm_magic: u64,
+}
+
+/// One staged `stage:<name>` Limine boot module descriptor inside [`ImgListResp`] (40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImgStagedInfo {
+    pub name: [u8; IMG_NAME_MAX],
+    pub byte_size: u64,
+}
+
+/// One persisted `HVOSCAT1` catalog entry descriptor inside [`ImgListResp`] (72 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImgCatalogInfo {
+    pub name: [u8; IMG_NAME_MAX],
+    pub start_lba: u64,
+    pub sector_count: u64,
+    pub byte_size: u64,
+    pub fnv1a64: u64,
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+/// Snapshot returned by `HOST_BLK_IMG_LIST` (2928 bytes, fits in one 4 KiB staging page).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImgListResp {
+    pub staged_count: u32,
+    pub catalog_count: u32,
+    pub generation: u64,
+    pub pool_start_lba: u64,
+    pub next_free_lba: u64,
+    pub disk_sectors: u64,
+    pub free_sectors: u64,
+    /// Active A/B copy slot (`0 = none/empty, 1 = A, 2 = B`).
+    pub active_slot: u32,
+    /// `1` when one A/B copy was corrupt and loading fell back to the other valid copy.
+    pub fallback_used: u32,
+    pub staged: [ImgStagedInfo; IMG_STAGED_MAX],
+    pub entries: [ImgCatalogInfo; IMG_CATALOG_MAX],
+}
+
+impl Default for ImgListResp {
+    fn default() -> Self {
+        Self {
+            staged_count: 0,
+            catalog_count: 0,
+            generation: 0,
+            pool_start_lba: 0,
+            next_free_lba: 0,
+            disk_sectors: 0,
+            free_sectors: 0,
+            active_slot: 0,
+            fallback_used: 0,
+            staged: [ImgStagedInfo::default(); IMG_STAGED_MAX],
+            entries: [ImgCatalogInfo::default(); IMG_CATALOG_MAX],
+        }
+    }
+}
 /// Largest Ethernet frame `Hc::DomNetIo` moves.
 pub const NET_FRAME_MAX: usize = 1518;
 
@@ -2404,6 +2519,17 @@ mod linux_abi_tests {
         assert_eq!(HOST_BLK_AHCI_SET_SAFE_RO, 10);
         assert_eq!(HOST_BLK_FLAG_IS_AHCI, 1 << 3);
         assert_eq!(HOST_BLK_FLAG_HARD_LOCKED_RO, 1 << 4);
+        assert_eq!(HOST_BLK_IMG_LIST, 11);
+        assert_eq!(HOST_BLK_IMG_IMPORT, 12);
+        assert_eq!(HOST_BLK_IMG_VERIFY, 13);
+        assert_eq!(HOST_BLK_IMG_CLONE, 14);
+        assert_eq!(HOST_BLK_IMG_RM, 15);
+        assert_eq!(DISK_ATTACH_CATALOG_IMG, 28);
+        assert_eq!(core::mem::size_of::<ImgOpReq>(), 80);
+        assert_eq!(core::mem::size_of::<ImgStagedInfo>(), 40);
+        assert_eq!(core::mem::size_of::<ImgCatalogInfo>(), 72);
+        assert_eq!(core::mem::size_of::<ImgListResp>(), 2928);
+        assert!(core::mem::size_of::<ImgListResp>() <= 4096);
         // TraceEvent tests (card 36.0)
         assert_eq!(core::mem::size_of::<TraceEvent>(), 24);
         assert_eq!(core::mem::align_of::<TraceEvent>(), 8);

@@ -74,6 +74,9 @@ const TFD_BSY: u32 = 1 << 7;
 const SECTOR: usize = 512;
 const PAGE: usize = 4096;
 const MAX_SECTORS: usize = PAGE / SECTOR;
+/// Optional 128 KiB (32-page, 256-sector) contiguous DMA bounce buffer for chunked catalog I/O.
+const BULK_PAGES: u64 = 32;
+pub const BULK_BYTES: usize = BULK_PAGES as usize * PAGE;
 
 /// AHCI Command Header (32 bytes, slot 0 in `PxCLB`).
 #[repr(C)]
@@ -124,10 +127,14 @@ struct AhciPort {
     ctba_va: *mut u8,
     data_pa: u64,
     data_va: *mut u8,
+    /// Optional 128 KiB contiguous DMA bounce buffer (`0` / null when unavailable; falls back to
+    /// the 4 KiB `data_pa` buffer cleanly without affecting single-sector / control ops).
+    bulk_pa: u64,
+    bulk_va: *mut u8,
 }
 
-// SAFETY: `AhciPort` owns its 4 DMA pages for the lifetime of the hypervisor and is only
-// accessed while holding the `AHCI` `IrqSpinLock`.
+// SAFETY: `AhciPort` owns its 4 control/data DMA pages plus optional 32-page bulk bounce buffer
+// for the lifetime of the hypervisor and is only accessed while holding the `AHCI` `IrqSpinLock`.
 unsafe impl Send for AhciPort {}
 
 static AHCI: IrqSpinLock<Option<AhciPort>> = IrqSpinLock::new(None);
@@ -141,6 +148,23 @@ pub fn present() -> bool {
 /// Active SATA disk capacity in 512-byte sectors.
 pub fn sectors() -> Option<u64> {
     AHCI.lock().as_ref().map(|p| p.identify.sectors)
+}
+
+/// Whether the bound AHCI disk currently enforces `safe_ro` (writes blocked with `-EPERM`).
+pub fn is_safe_ro() -> Result<bool, Errno> {
+    let g = AHCI.lock();
+    let p = g.as_ref().ok_or(Errno::NoSys)?;
+    Ok(p.safe_ro)
+}
+
+/// Active multi-sector DMA chunk size in bytes (`131072` when the 32-page bounce buffer is live,
+/// otherwise `4096`).
+#[allow(dead_code)]
+pub fn bulk_dma_bytes() -> usize {
+    AHCI.lock()
+        .as_ref()
+        .map(|p| if p.bulk_pa != 0 { BULK_BYTES } else { PAGE })
+        .unwrap_or(0)
 }
 
 /// True when a formatted AHCI disk was detected and bare-metal safe mode allows persistent slots.
@@ -193,10 +217,103 @@ pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
     let p = g.as_mut().ok_or(Errno::NoSys)?;
     p.check(sector, buf.len())?;
     let count = (buf.len() / SECTOR) as u16;
-    p.submit_cmd(ATA_CMD_READ_DMA_EXT, sector, count, 0x40, buf.len(), false)?;
+    p.submit_cmd(
+        ATA_CMD_READ_DMA_EXT,
+        sector,
+        count,
+        0x40,
+        p.data_pa,
+        buf.len(),
+        false,
+    )?;
     // SAFETY: `p.data_va` is a 4 KiB DMA page owned by `AhciPort`, `buf.len() <= PAGE`, and
     // `submit_cmd` completed the DMA transfer before returning `Ok`.
     unsafe { core::ptr::copy_nonoverlapping(p.data_va, buf.as_mut_ptr(), buf.len()) };
+    Ok(())
+}
+
+/// Read an arbitrary multiple-of-512-byte buffer starting at `sector`, chunking in 128 KiB
+/// (`BULK_BYTES`) DMA transfers when the contiguous bounce buffer is available (falling back to
+/// 4 KiB chunks otherwise).
+pub fn read_sectors(mut sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
+    if buf.is_empty() || buf.len() % SECTOR != 0 {
+        return Err(Errno::Inval);
+    }
+    let mut g = AHCI.lock();
+    let p = g.as_mut().ok_or(Errno::NoSys)?;
+    p.check_range(sector, buf.len())?;
+    let (dma_pa, dma_va, chunk_max) = p.bulk_or_page();
+    for chunk in buf.chunks_mut(chunk_max) {
+        let count = (chunk.len() / SECTOR) as u16;
+        p.submit_cmd(
+            ATA_CMD_READ_DMA_EXT,
+            sector,
+            count,
+            0x40,
+            dma_pa,
+            chunk.len(),
+            false,
+        )?;
+        // SAFETY: `dma_va` owns `chunk_max` bytes, `chunk.len() <= chunk_max`, and the DMA read
+        // completed synchronously before returning `Ok`.
+        unsafe { core::ptr::copy_nonoverlapping(dma_va, chunk.as_mut_ptr(), chunk.len()) };
+        sector += u64::from(count);
+    }
+    Ok(())
+}
+
+/// Write an arbitrary multiple-of-512-byte buffer starting at `sector` (gated behind `safe_ro`
+/// and LBA 0 `HVOSAHCI` protection), chunking in 128 KiB DMA transfers when available.
+pub fn write_sectors(mut sector: u64, buf: &[u8]) -> Result<(), Errno> {
+    if buf.is_empty() || buf.len() % SECTOR != 0 {
+        return Err(Errno::Inval);
+    }
+    let mut g = AHCI.lock();
+    let p = g.as_mut().ok_or(Errno::NoSys)?;
+    p.check_range(sector, buf.len())?;
+    if p.safe_ro {
+        arch_x86_64::serial_println!(
+            "[ahci] blocked write (safe_ro=1) port={} lba={} count={} (HVOS_AHCI_SAFEGUARD_BLOCKED; run ahci-format-hvos --confirm)",
+            p.port,
+            sector,
+            buf.len() / SECTOR
+        );
+        crate::fb::early_log_warn(format_args!(
+            "[ahci] blocked write (safe_ro=1) port={} lba={} count={}",
+            p.port,
+            sector,
+            buf.len() / SECTOR
+        ));
+        return Err(Errno::Perm);
+    }
+    if sector == 0 && p.has_hvos_magic {
+        let mut lba0 = [0u8; SECTOR];
+        lba0.copy_from_slice(&buf[..SECTOR]);
+        if !verify_hvos_disk_header(&lba0) {
+            arch_x86_64::serial_println!(
+                "[ahci] blocked write to LBA 0 on port={} (protects HVOSAHCI header)",
+                p.port
+            );
+            return Err(Errno::Perm);
+        }
+    }
+    let (dma_pa, dma_va, chunk_max) = p.bulk_or_page();
+    for chunk in buf.chunks(chunk_max) {
+        let count = (chunk.len() / SECTOR) as u16;
+        // SAFETY: `dma_va` owns `chunk_max` bytes, `chunk.len() <= chunk_max`, and the port is
+        // idle between synchronous polling commands.
+        unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dma_va, chunk.len()) };
+        p.submit_cmd(
+            ATA_CMD_WRITE_DMA_EXT,
+            sector,
+            count,
+            0x40,
+            dma_pa,
+            chunk.len(),
+            true,
+        )?;
+        sector += u64::from(count);
+    }
     Ok(())
 }
 
@@ -238,7 +355,7 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
 pub fn flush() -> Result<(), Errno> {
     let mut g = AHCI.lock();
     let p = g.as_mut().ok_or(Errno::NoSys)?;
-    p.submit_cmd(ATA_CMD_FLUSH_CACHE_EXT, 0, 0, 0, 0, false)
+    p.submit_cmd(ATA_CMD_FLUSH_CACHE_EXT, 0, 0, 0, 0, 0, false)
 }
 
 /// Write the 512-byte `HVOSAHCI` persistent disk signature header to LBA 0, flush, verify
@@ -278,7 +395,7 @@ pub fn format_hvos(expected_port: u8, expected_model_substr: &str) -> Result<(),
         p.safe_ro = prev_ro;
         return Err(e);
     }
-    if let Err(e) = p.submit_cmd(ATA_CMD_FLUSH_CACHE_EXT, 0, 0, 0, 0, false) {
+    if let Err(e) = p.submit_cmd(ATA_CMD_FLUSH_CACHE_EXT, 0, 0, 0, 0, 0, false) {
         p.safe_ro = prev_ro;
         return Err(e);
     }
@@ -358,6 +475,25 @@ impl AhciPort {
         }
     }
 
+    fn check_range(&self, sector: u64, len: usize) -> Result<(), Errno> {
+        let n = (len / SECTOR) as u64;
+        if len == 0 || len % SECTOR != 0 {
+            return Err(Errno::Inval);
+        }
+        match sector.checked_add(n) {
+            Some(end) if end <= self.identify.sectors => Ok(()),
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    fn bulk_or_page(&self) -> (u64, *mut u8, usize) {
+        if self.bulk_pa != 0 {
+            (self.bulk_pa, self.bulk_va, BULK_BYTES)
+        } else {
+            (self.data_pa, self.data_va, PAGE)
+        }
+    }
+
     fn prd32(&self, off: usize) -> u32 {
         // SAFETY: `port_va + off` lies inside the uncached ABAR port register block.
         unsafe { read_volatile((self.port_va + off) as *const u32) }
@@ -372,23 +508,41 @@ impl AhciPort {
         let count = (buf.len() / SECTOR) as u16;
         // SAFETY: `data_va` is a 4 KiB DMA page owned by `AhciPort` and idle between requests.
         unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), self.data_va, buf.len()) };
-        self.submit_cmd(ATA_CMD_WRITE_DMA_EXT, sector, count, 0x40, buf.len(), true)
+        self.submit_cmd(
+            ATA_CMD_WRITE_DMA_EXT,
+            sector,
+            count,
+            0x40,
+            self.data_pa,
+            buf.len(),
+            true,
+        )
     }
 
     fn read_lba0_raw(&mut self, out: &mut [u8; SECTOR]) -> Result<(), Errno> {
-        self.submit_cmd(ATA_CMD_READ_DMA_EXT, 0, 1, 0x40, SECTOR, false)?;
+        self.submit_cmd(
+            ATA_CMD_READ_DMA_EXT,
+            0,
+            1,
+            0x40,
+            self.data_pa,
+            SECTOR,
+            false,
+        )?;
         // SAFETY: `data_va` is a 4 KiB DMA page owned by `AhciPort` and transfer completed.
         unsafe { core::ptr::copy_nonoverlapping(self.data_va, out.as_mut_ptr(), SECTOR) };
         Ok(())
     }
 
     /// Submit one synchronous polling ATA command on command slot 0.
+    #[allow(clippy::too_many_arguments)]
     fn submit_cmd(
         &mut self,
         cmd: u8,
         lba: u64,
         sector_count: u16,
         device: u8,
+        dma_pa: u64,
         byte_count: usize,
         is_write: bool,
     ) -> Result<(), Errno> {
@@ -396,7 +550,10 @@ impl AhciPort {
             arch_x86_64::serial_println!("[ahci] blocked write (safe_ro=1)");
             return Err(Errno::Perm);
         }
-        if byte_count > PAGE || (byte_count != 0 && byte_count % 2 != 0) {
+        if byte_count > BULK_BYTES || (byte_count != 0 && byte_count % 2 != 0) {
+            return Err(Errno::Inval);
+        }
+        if byte_count > 0 && dma_pa == 0 {
             return Err(Errno::Inval);
         }
 
@@ -424,12 +581,8 @@ impl AhciPort {
 
         let prdtl: u32 = if byte_count > 0 {
             let prdt = AhciPrdtEntry {
-                dba: self.data_pa as u32,
-                dbau: if self.s64a {
-                    (self.data_pa >> 32) as u32
-                } else {
-                    0
-                },
+                dba: dma_pa as u32,
+                dbau: if self.s64a { (dma_pa >> 32) as u32 } else { 0 },
                 rsvd: 0,
                 dbc: (byte_count - 1) as u32,
             };
@@ -516,6 +669,9 @@ impl AhciPort {
         free_page(self.fb_pa);
         free_page(self.ctba_pa);
         free_page(self.data_pa);
+        if self.bulk_pa != 0 {
+            free_contiguous(self.bulk_pa, BULK_PAGES);
+        }
     }
 }
 
@@ -770,6 +926,17 @@ fn probe_sata_port(
         return None;
     }
 
+    let (bulk_pa, bulk_va) = match alloc_zero_contiguous(hhdm, BULK_PAGES) {
+        Some(pa) if s64a || pa + BULK_BYTES as u64 <= u64::from(u32::MAX) => {
+            (pa, (hhdm + pa) as *mut u8)
+        }
+        Some(pa) => {
+            free_contiguous(pa, BULK_PAGES);
+            (0, core::ptr::null_mut())
+        }
+        None => (0, core::ptr::null_mut()),
+    };
+
     let mut cand = AhciPort {
         bus,
         dev,
@@ -802,10 +969,12 @@ fn probe_sata_port(
         ctba_va: (hhdm + ctba_pa) as *mut u8,
         data_pa,
         data_va: (hhdm + data_pa) as *mut u8,
+        bulk_pa,
+        bulk_va,
     };
 
     // Issue ATA IDENTIFY DEVICE (0xEC).
-    if let Err(e) = cand.submit_cmd(ATA_CMD_IDENTIFY, 0, 0, 0, SECTOR, false) {
+    if let Err(e) = cand.submit_cmd(ATA_CMD_IDENTIFY, 0, 0, 0, cand.data_pa, SECTOR, false) {
         arch_x86_64::serial_println!("[ahci] port={} IDENTIFY DEVICE failed: {:?}", port, e);
         cand.free_dma();
         return None;
@@ -989,6 +1158,22 @@ fn alloc_zero_page(hhdm: u64) -> Option<u64> {
 fn free_page(pa: u64) {
     if let Some(frames) = crate::memory::FRAMES.lock().as_mut() {
         let _ = frames.free(pa);
+    }
+}
+
+fn alloc_zero_contiguous(hhdm: u64, pages: u64) -> Option<u64> {
+    let pa = crate::memory::FRAMES
+        .lock()
+        .as_mut()?
+        .alloc_contiguous(pages, 1)?;
+    // SAFETY: `pa` is a freshly allocated contiguous `pages`-page physical run reachable via `hhdm`.
+    unsafe { core::ptr::write_bytes((hhdm + pa) as *mut u8, 0, pages as usize * PAGE) };
+    Some(pa)
+}
+
+fn free_contiguous(pa: u64, pages: u64) {
+    if let Some(frames) = crate::memory::FRAMES.lock().as_mut() {
+        let _ = frames.free_contiguous(pa, pages);
     }
 }
 
