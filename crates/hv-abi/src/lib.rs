@@ -1789,8 +1789,30 @@ pub const HOST_BLK_IMG_CLONE: u64 = 14;
 /// `Hc::HostBlkIo` op: clear `VALID` on a catalog image and commit `HVOSCAT1`. Requires
 /// `req.confirm_magic == HOST_BLK_IMG_RM_CONFIRM_MAGIC`. `rsi` = GPA of [`ImgOpReq`]. Returns `0`.
 pub const HOST_BLK_IMG_RM: u64 = 15;
+/// `Hc::HostBlkIo` op: bind, clear, or query a kernel template-slot override (`gui0` / `deb0`)
+/// pointing at an `HVOSCAT1` entry. `rsi` = GPA of [`ImgOpReq`] (`flags` selects slot via
+/// `IMG_BIND_SLOT_GUI0`/`IMG_BIND_SLOT_DEB0` and optional `IMG_BIND_CLEAR`/`IMG_BIND_QUERY`;
+/// `name` holds the target catalog entry name); optional `rdx` = GPA for [`ImgCatalogInfo`].
+/// Returns the resolved sector count (`0` when cleared or unbound on query).
+pub const HOST_BLK_IMG_BIND: u64 = 16;
+/// `Hc::HostBlkIo` op: safely seed the pre-formatted ext4 CoW (`43000..47096`, 4096 sectors) and
+/// `/home` (`47096..55288`, 8192 sectors) slices from `HVOSCAT1` (or `stage:`) entries. Requires
+/// `safe_ro == 0` and `req.confirm_magic == HOST_BLK_SLICES_SEED_CONFIRM_MAGIC`. `rsi` = GPA of
+/// [`ImgOpReq`] (`name` = CoW image, `dst_name` = `/home` image). Flushes with `FLUSH CACHE EXT`
+/// and validates ext4 superblock magic (`0xEF53`) at offset `1024 + 56` plus readback FNV-1a64.
+pub const HOST_BLK_SLICES_SEED: u64 = 17;
 /// Confirmation magic (`"HVOSIMGR"`) required by `HOST_BLK_IMG_RM`.
 pub const HOST_BLK_IMG_RM_CONFIRM_MAGIC: u64 = 0x4856_4F53_494D_4752;
+/// Confirmation magic (`"HVOSSLIC"`) required by `HOST_BLK_SLICES_SEED`.
+pub const HOST_BLK_SLICES_SEED_CONFIRM_MAGIC: u64 = 0x4856_4F53_534C_4943;
+/// `HOST_BLK_IMG_BIND` slot selector in `ImgOpReq.flags`: `gui0` (`DISK_ATTACH_GUI_RO` arg=0).
+pub const IMG_BIND_SLOT_GUI0: u32 = 0;
+/// `HOST_BLK_IMG_BIND` slot selector in `ImgOpReq.flags`: `deb0` (`DISK_ATTACH_GUI_RO` arg=1).
+pub const IMG_BIND_SLOT_DEB0: u32 = 1;
+/// `HOST_BLK_IMG_BIND` flag bit: clear the explicit override for the selected slot (revert to auto).
+pub const IMG_BIND_CLEAR: u32 = 1 << 8;
+/// `HOST_BLK_IMG_BIND` flag bit: query the currently resolved catalog image for the selected slot.
+pub const IMG_BIND_QUERY: u32 = 1 << 9;
 /// `ImgOpReq.flags` bit 0: import/clone/attach read-only (`CAT_FLAG_RO`).
 pub const IMG_OP_RO: u32 = 1 << 0;
 /// `ImgOpReq.flags` bit 1: import/clone/attach writable (`CAT_FLAG_PERSIST`).
@@ -2524,6 +2546,8 @@ mod linux_abi_tests {
         assert_eq!(HOST_BLK_IMG_VERIFY, 13);
         assert_eq!(HOST_BLK_IMG_CLONE, 14);
         assert_eq!(HOST_BLK_IMG_RM, 15);
+        assert_eq!(HOST_BLK_IMG_BIND, 16);
+        assert_eq!(HOST_BLK_SLICES_SEED, 17);
         assert_eq!(DISK_ATTACH_CATALOG_IMG, 28);
         assert_eq!(core::mem::size_of::<ImgOpReq>(), 80);
         assert_eq!(core::mem::size_of::<ImgStagedInfo>(), 40);

@@ -100,20 +100,80 @@ static GUI_DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
 /// Debian templates are attached in the same session (`HVOS_ATTACH_DEBIAN=1`).
 static DEBIAN_DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
 
-/// Whether the secondary read-only GUI rootfs disk (`gui-rootfs.ext4`) was detected.
+/// Resolved read-only backing source for guest `/dev/vdb` (`VirtioBlkRo`, `DISK_ATTACH_GUI_RO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuiRoBacking {
+    /// Dedicated host PCI read-only `gui0` (`virtio-blk` #1).
+    HostGuiPci { sectors: u64 },
+    /// Dedicated host PCI read-only `deb0` (`virtio-blk` #2).
+    HostDebianPci { sectors: u64 },
+    /// Direct LBA window inside the host `HVOSCAT1` AHCI catalog (zero RAM copy, read-only).
+    CatalogWindow { start_lba: u64, sectors: u64 },
+}
+
+impl GuiRoBacking {
+    pub const fn sectors(self) -> u64 {
+        match self {
+            Self::HostGuiPci { sectors }
+            | Self::HostDebianPci { sectors }
+            | Self::CatalogWindow { sectors, .. } => sectors,
+        }
+    }
+}
+
+/// Resolve the read-only template disk backing for `DISK_ATTACH_GUI_RO` (`arg = 0` for `gui0`,
+/// `arg = 1` for `deb0`). Prefers dedicated host PCI RO drives when attached and falls back to
+/// the `HVOSCAT1` AHCI image catalog (`img-bind` override -> `xfce`/`gui` or `trixie`).
+pub fn resolve_gui_ro(use_debian: bool, prefer_xfce: bool) -> Result<GuiRoBacking, Errno> {
+    if use_debian {
+        if let Some(sectors) = DEBIAN_DISK.lock().as_ref().map(|d| d.sectors) {
+            return Ok(GuiRoBacking::HostDebianPci { sectors });
+        }
+        if let Ok((start_lba, sectors)) = crate::img_cat::resolve_template_slot(1, false) {
+            return Ok(GuiRoBacking::CatalogWindow { start_lba, sectors });
+        }
+        // Preserve single-PCI-drive `HVOS_GUI_TEMPLATE=debian` sessions where `GUI_DISK` carries Debian.
+        if let Some(sectors) = GUI_DISK.lock().as_ref().map(|d| d.sectors) {
+            return Ok(GuiRoBacking::HostGuiPci { sectors });
+        }
+        Err(Errno::NoEnt)
+    } else {
+        if let Some(sectors) = GUI_DISK.lock().as_ref().map(|d| d.sectors) {
+            return Ok(GuiRoBacking::HostGuiPci { sectors });
+        }
+        if let Ok((start_lba, sectors)) = crate::img_cat::resolve_template_slot(0, prefer_xfce) {
+            return Ok(GuiRoBacking::CatalogWindow { start_lba, sectors });
+        }
+        Err(Errno::NoEnt)
+    }
+}
+
+/// Whether the secondary read-only GUI rootfs disk (`gui-rootfs.ext4` or `HVOSCAT1` `gui0`) was detected.
 #[allow(dead_code)]
 pub fn gui_present() -> bool {
-    GUI_DISK.lock().is_some()
+    gui_sectors().is_some()
 }
 
-/// Capacity in 512-byte sectors of the secondary read-only GUI rootfs disk, if present.
+/// Capacity in 512-byte sectors of the secondary read-only GUI rootfs disk (dedicated host PCI
+/// `gui0` if attached, otherwise resolved `HVOSCAT1` `gui0` entry).
 pub fn gui_sectors() -> Option<u64> {
-    GUI_DISK.lock().as_ref().map(|d| d.sectors)
+    if let Some(sectors) = GUI_DISK.lock().as_ref().map(|d| d.sectors) {
+        return Some(sectors);
+    }
+    crate::img_cat::resolve_template_slot(0, false)
+        .ok()
+        .map(|(_, s)| s)
 }
 
-/// Capacity in 512-byte sectors of the optional read-only Debian rootfs disk, if present.
+/// Capacity in 512-byte sectors of the optional read-only Debian rootfs disk (dedicated host PCI
+/// `deb0` if attached, otherwise resolved `HVOSCAT1` `deb0` entry).
 pub fn debian_sectors() -> Option<u64> {
-    DEBIAN_DISK.lock().as_ref().map(|d| d.sectors)
+    if let Some(sectors) = DEBIAN_DISK.lock().as_ref().map(|d| d.sectors) {
+        return Some(sectors);
+    }
+    crate::img_cat::resolve_template_slot(1, false)
+        .ok()
+        .map(|(_, s)| s)
 }
 
 fn ro_read(

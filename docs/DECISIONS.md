@@ -1113,3 +1113,32 @@
     in `dom0-rt`. `dom0-rt` ELF ends at `0x192e5d8` (~838 KiB headroom below `0x01A0_0000`).
     Added opt-in `--size-mb` / `HVOS_USB_SIZE_MB` and `cargo xtask stage-usb` in `xtask/src/usb.rs`
     while keeping default `target/hvos-usb.img` at ~67 MiB for `gate-35.0.sh`.
+- 56.1 (Bare-Metal Workstation Integration — `HVOSCAT1` -> `gui0`/`deb0` Fallback, Safe Slice Seeding & Offline Desktop):
+  - **Direct `HVOSCAT1` `VirtioBlkRo` fallback (`host_blk.rs`, `img_cat.rs`, `virtio.rs`, `hypercall.rs`):**
+    Added `GuiRoBacking::{HostGuiPci, HostDebianPci, CatalogWindow { start_lba, sectors }}` so
+    `DISK_ATTACH_GUI_RO = 9` (`arg = 0` `gui0`, `arg = 1` `deb0`, optional `r10 = 1` `prefer_xfce`)
+    prefers dedicated host PCI RO drives when present (preserving all existing QEMU gates including
+    single-PCI-drive `HVOS_GUI_TEMPLATE=debian`) and seamlessly falls back to `HVOSCAT1`
+    (`img-bind` kernel override -> `["xfce", "gui"]` or `["gui", "xfce"]` for `gui0`; `["trixie", "debian"]`
+    for `deb0`), serving `/dev/vdb` directly from the AHCI LBA window with zero RAM copy and
+    strict `VIRTIO_BLK_F_RO` write refusal. Updated `gui_workstation_available()` to require a
+    formatted `HVOSAHCI` disk (`HOST_BLK_FLAG_HAS_MAGIC`) when AHCI is active plus a discovered
+    `gui0` image (`HOST_BLK_GUI_INFO > 0`).
+  - **Safe CoW & `/home` slice seeding + diagnostic probe collision fix:**
+    Confirmed `host-ahci-probe --slot-write` previously wrote to `COW_START_LBA = 43_000`,
+    colliding with sector 0 of the CoW upperdir slice (`43_000..47_096`); moved it to documented
+    non-overlapping `AHCI_DIAG_SLOT_LBA = 32` (clear of LBA `0`, `1..=16`, `24..=25`, `2048..`,
+    `40_000..42_148`, `43_000..55_288`, and `528_384..`). Added `HOST_BLK_SLICES_SEED = 17` and
+    `dom0> slices-seed-from-cat <cow_img> <home_img> --confirm` (with pure host-tested range and
+    ext4 `0xEF53` superblock validation in `virtio-modern::ahci`), pre-validating both sources
+    before any write, streaming strictly into `43_000..47_096` and `47_096..55_288`, flushing via
+    `FLUSH CACHE EXT`, and verifying post-flush ext4 `0xEF53` superblocks + full FNV-1a64 digests.
+  - **Graceful offline bare-metal boot (`r8125` absent NIC, null-sink audio) & xHCI mouse audit:**
+    Audited `crates/kernel/src/xhci.rs`: currently decodes only a single direct-attached USB HID
+    boot-protocol keyboard (`protocol=0x01`, `slot=1`); USB HID mouse reports (`protocol=0x02`)
+    are not yet decoded. Confirmed `host_audio.rs` already degrades cleanly to its null-sink
+    counter when AC97/HDA is absent. Added `host_net_present()` upfront checks in `ensure_live_net`,
+    `desktop_session_launch_kind`, `run_alpine_tabs_live`, and `debian_tab_open` so bare-metal
+    boots without `e1000e`/`virtio-net-pci` skip `sys-net` spawn and DHCP stalls immediately,
+    report `[NET: OFF]`, and boot `[GUI]`, `[WORK]`/`[VAULT]`, `[DISP]`, and `Ctrl+Shift+B`
+    cleanly offline. `dom0-rt` ELF ends at `0x192f5d8` (834 KiB headroom below `0x01A0_0000`).

@@ -1743,12 +1743,13 @@ impl VirtioNet {
 }
 
 /// Secondary read-only legacy `virtio-blk` (`/dev/vdb` on `00:07.0`, BAR0 `0xC0C0`, card 32.0)
-/// backed directly by the host read-only `gui-rootfs.ext4` image via [`crate::host_blk::gui_read`].
+/// backed directly by either a dedicated host read-only PCI drive (`gui-rootfs.ext4` /
+/// `trixie-rootfs.ext4`) or a read-only `HVOSCAT1` AHCI LBA window (zero RAM copy).
 pub struct VirtioBlkRo {
     regs: Regs<1>,
     sectors: u64,
     enabled: bool,
-    use_debian: bool,
+    backing: Option<crate::host_blk::GuiRoBacking>,
 }
 
 impl VirtioBlkRo {
@@ -1757,18 +1758,19 @@ impl VirtioBlkRo {
             regs: Regs::new(),
             sectors: 0,
             enabled: false,
-            use_debian: false,
+            backing: None,
         }
     }
 
+    #[allow(dead_code)]
     pub fn enable(&mut self, sectors: u64) {
-        self.enable_with_source(sectors, false);
+        self.enable_with_backing(crate::host_blk::GuiRoBacking::HostGuiPci { sectors });
     }
 
-    pub fn enable_with_source(&mut self, sectors: u64, use_debian: bool) {
-        self.sectors = sectors;
+    pub fn enable_with_backing(&mut self, backing: crate::host_blk::GuiRoBacking) {
+        self.sectors = backing.sectors();
         self.enabled = true;
-        self.use_debian = use_debian;
+        self.backing = Some(backing);
     }
 
     /// True while the legacy PCI INTx line is asserted (guest has not yet read `ISR`).
@@ -1808,17 +1810,16 @@ impl VirtioBlkRo {
     }
 
     fn process_req(&mut self, ram: &GuestRam) -> Option<u8> {
+        let backing = self.backing?;
         let sectors = self.sectors;
         let vq = self.regs.queues[0].as_mut()?;
         let mut done = false;
         let mut tmp = [0u8; 4096];
-        let use_debian = self.use_debian;
         for _ in 0..=QUEUE_SIZE {
             let Some(chain) = next_chain(vq, ram) else {
                 break;
             };
-            let (status, written) =
-                Self::serve_chain(sectors, use_debian, ram, &chain.segs, &mut tmp);
+            let (status, written) = Self::serve_chain(sectors, backing, ram, &chain.segs, &mut tmp);
             let ok = chain.segs.last().is_some_and(|&(addr, len, writable)| {
                 writable && len >= 1 && ram.write(addr, &[status]).is_some()
             });
@@ -1837,7 +1838,7 @@ impl VirtioBlkRo {
 
     fn serve_chain(
         sectors: u64,
-        use_debian: bool,
+        backing: crate::host_blk::GuiRoBacking,
         ram: &GuestRam,
         segs: &[(u64, u32, bool)],
         tmp: &mut [u8; 4096],
@@ -1886,10 +1887,21 @@ impl VirtioBlkRo {
                         let Some(next_written) = written.checked_add(chunk as u32) else {
                             return (S_IOERR, written);
                         };
-                        let res = if use_debian {
-                            crate::host_blk::debian_read(sector, &mut tmp[..chunk])
-                        } else {
-                            crate::host_blk::gui_read(sector, &mut tmp[..chunk])
+                        let res = match backing {
+                            crate::host_blk::GuiRoBacking::HostGuiPci { .. } => {
+                                crate::host_blk::gui_read(sector, &mut tmp[..chunk])
+                            }
+                            crate::host_blk::GuiRoBacking::HostDebianPci { .. } => {
+                                crate::host_blk::debian_read(sector, &mut tmp[..chunk])
+                            }
+                            crate::host_blk::GuiRoBacking::CatalogWindow { start_lba, .. } => {
+                                match start_lba.checked_add(sector) {
+                                    Some(host_lba) => {
+                                        crate::host_blk::read_sectors(host_lba, &mut tmp[..chunk])
+                                    }
+                                    None => Err(hv_abi::Errno::Inval),
+                                }
+                            }
                         };
                         if res.is_err() {
                             return (S_IOERR, written);

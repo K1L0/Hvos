@@ -558,14 +558,12 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
             Ok(n)
         }
         hv_abi::DISK_ATTACH_GUI_RO => {
-            let use_debian = arg == 1 && crate::host_blk::debian_sectors().is_some();
-            let sectors = if use_debian {
-                crate::host_blk::debian_sectors().ok_or(Errno::NoEnt)?
-            } else {
-                crate::host_blk::gui_sectors().ok_or(Errno::NoEnt)?
-            };
+            let use_debian = arg == 1;
+            let prefer_xfce = dom.vcpu.regs.r10 != 0;
+            let backing = crate::host_blk::resolve_gui_ro(use_debian, prefer_xfce)?;
+            let sectors = backing.sectors();
             d.pci.enable_blk2();
-            d.virtio.blk2.enable_with_source(sectors, use_debian);
+            d.virtio.blk2.enable_with_backing(backing);
             Ok(sectors)
         }
         hv_abi::DISK_ATTACH_COW_SLICE => {
@@ -1519,6 +1517,8 @@ fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
             | hv_abi::HOST_BLK_IMG_VERIFY
             | hv_abi::HOST_BLK_IMG_CLONE
             | hv_abi::HOST_BLK_IMG_RM
+            | hv_abi::HOST_BLK_IMG_BIND
+            | hv_abi::HOST_BLK_SLICES_SEED
     ) {
         let mut req_bytes = [0u8; core::mem::size_of::<hv_abi::ImgOpReq>()];
         gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, buf_gpa, &mut req_bytes)
@@ -1587,6 +1587,41 @@ fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
                 crate::img_cat::remove(name)?;
                 Ok(0)
             }
+            hv_abi::HOST_BLK_IMG_BIND => {
+                let slot = req.flags & 0xFF;
+                if (req.flags & hv_abi::IMG_BIND_CLEAR) != 0 {
+                    crate::img_cat::clear_slot(slot)?;
+                    return Ok(0);
+                }
+                let info = if (req.flags & hv_abi::IMG_BIND_QUERY) != 0 {
+                    let prefer_xfce = (req.flags & hv_abi::IMG_OP_RO) != 0;
+                    crate::img_cat::resolve_template_slot_info(slot, prefer_xfce)?
+                } else {
+                    let name = nul_str(&req.name)?;
+                    crate::img_cat::bind_slot(slot, name)?
+                };
+                if sector != 0 {
+                    // SAFETY: `ImgCatalogInfo` is `#[repr(C)]` with explicit `_pad = 0`.
+                    let out = unsafe {
+                        core::slice::from_raw_parts(
+                            (&info as *const hv_abi::ImgCatalogInfo) as *const u8,
+                            core::mem::size_of::<hv_abi::ImgCatalogInfo>(),
+                        )
+                    };
+                    gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, sector, out)
+                        .map_err(|_| Errno::Fault)?;
+                }
+                Ok(info.sector_count)
+            }
+            hv_abi::HOST_BLK_SLICES_SEED => {
+                if req.confirm_magic != hv_abi::HOST_BLK_SLICES_SEED_CONFIRM_MAGIC {
+                    return Err(Errno::Perm);
+                }
+                let cow_name = nul_str(&req.name)?;
+                let home_name = nul_str(&req.dst_name)?;
+                crate::img_cat::seed_slices(cow_name, home_name)?;
+                Ok(0)
+            }
             _ => Err(Errno::Inval),
         };
     }
@@ -1627,7 +1662,13 @@ fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
             Ok(0)
         }
         hv_abi::HOST_BLK_SAFEGUARD_STATUS => Ok(crate::host_blk::safeguard_status()),
-        hv_abi::HOST_BLK_GUI_INFO => crate::host_blk::gui_sectors().ok_or(Errno::NoEnt),
+        hv_abi::HOST_BLK_GUI_INFO => {
+            if sector == 1 {
+                crate::host_blk::debian_sectors().ok_or(Errno::NoEnt)
+            } else {
+                crate::host_blk::gui_sectors().ok_or(Errno::NoEnt)
+            }
+        }
         hv_abi::HOST_BLK_NVME_FORMAT => {
             if sector != hv_abi::HOST_BLK_FORMAT_CONFIRM_MAGIC {
                 return Err(Errno::Perm);

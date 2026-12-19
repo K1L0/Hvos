@@ -30,12 +30,14 @@ use hv_abi::{
     AhciFormatReq, AhciInfo, HOST_BLK_AHCI_FORMAT, HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC,
     HOST_BLK_AHCI_INFO, HOST_BLK_FLAG_HARD_LOCKED_RO, HOST_BLK_FLAG_HAS_MAGIC,
     HOST_BLK_FLAG_IS_AHCI, HOST_BLK_FLAG_IS_NVME, HOST_BLK_FLAG_SAFE_RO, HOST_BLK_FLUSH,
-    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_GUI_INFO, HOST_BLK_IMG_CLONE, HOST_BLK_IMG_IMPORT,
-    HOST_BLK_IMG_LIST, HOST_BLK_IMG_RM, HOST_BLK_IMG_RM_CONFIRM_MAGIC, HOST_BLK_IMG_VERIFY,
-    HOST_BLK_INFO, HOST_BLK_MAX_SECTORS, HOST_BLK_NVME_FORMAT, HOST_BLK_NVME_SET_SAFE_RO,
-    HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS, HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE,
-    HVOS_AHCI_MAGIC, HVOS_NVME_MAGIC, IMG_NAME_MAX, IMG_OP_ALL, IMG_OP_REPLACE, IMG_OP_RO,
-    IMG_OP_RW, ImgCatalogInfo, ImgListResp, ImgOpReq,
+    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_GUI_INFO, HOST_BLK_IMG_BIND, HOST_BLK_IMG_CLONE,
+    HOST_BLK_IMG_IMPORT, HOST_BLK_IMG_LIST, HOST_BLK_IMG_RM, HOST_BLK_IMG_RM_CONFIRM_MAGIC,
+    HOST_BLK_IMG_VERIFY, HOST_BLK_INFO, HOST_BLK_MAX_SECTORS, HOST_BLK_NVME_FORMAT,
+    HOST_BLK_NVME_SET_SAFE_RO, HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS, HOST_BLK_SLICES_SEED,
+    HOST_BLK_SLICES_SEED_CONFIRM_MAGIC, HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE,
+    HVOS_AHCI_MAGIC, HVOS_NVME_MAGIC, IMG_BIND_CLEAR, IMG_BIND_QUERY, IMG_BIND_SLOT_DEB0,
+    IMG_BIND_SLOT_GUI0, IMG_NAME_MAX, IMG_OP_ALL, IMG_OP_REPLACE, IMG_OP_RO, IMG_OP_RW,
+    ImgCatalogInfo, ImgListResp, ImgOpReq,
 };
 use hv_abi::{
     CRYPT_ENABLE_SLICE, CRYPT_FORMAT_SLICE, CRYPT_LOCK, CRYPT_POLICY, CRYPT_SLICE_COW,
@@ -463,6 +465,10 @@ const HOME_SLICE_SECTORS: u64 = 8192;
 /// `/home` = 47096..55288 (clear of `HVOSNAPST01` `0..39999` and `PKGCACHE` `40000..42148`).
 const COW_START_LBA: u64 = 43_000;
 const HOME_START_LBA: u64 = 47_096;
+/// Non-overlapping diagnostic LBA for `host-ahci-probe --slot-write / --slot-verify` (clear of
+/// LBA `0` `HVOSAHCI`, LBAs `1..=16` `HVOSCAT1` A/B, LBAs `24..=25` RW probe scratch, LBAs
+/// `2048..` `PersistDisk`, LBAs `43000..55288` CoW/`/home`, and `CATALOG_POOL_START_LBA = 528384`).
+const AHCI_DIAG_SLOT_LBA: u64 = 32;
 /// Built-in OS template catalog (card 41.2 / 44.0): `(name, TemplateInfo.template_id)`. `vm-template list`
 /// prints these and `vm-template clone` resolves a name to the id stamped into the AppVM binding.
 const TEMPLATE_CATALOG: [(&str, u32); 4] = [
@@ -634,6 +640,7 @@ static LINUX_CMDLINE_COW_TPL_WRITE_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyp
 static LINUX_CMDLINE_COW_TPL_CHECK_DEBIAN: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=persist hvos_cow_phase=check hvos_tpl=debian";
 /// Ephemeral volatile CoW `debian-13` (`glibc`) interactive shell AppVM tab cmdline (card 45.2).
 static LINUX_CMDLINE_DEBIAN_TAB: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile hvos_cow_phase=shell hvos_tpl=debian hvos_live_net=1 hvos_net_ip=17";
+static LINUX_CMDLINE_DEBIAN_TAB_OFFLINE: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_cow=volatile hvos_cow_phase=shell hvos_tpl=debian";
 /// Card 45.3 `vm-wg-debian-test` phase 1 (`vpn-down` kill-switch + encrypted `persist0` write):
 /// boots `debian-13` over unlocked encrypted `persist0` with `eth0` up while `sys-vpn` is down,
 /// verifies UDP egress fails closed (`HVOS_WG_KILLSWITCH_GUEST_OK`), and persists `/home` +
@@ -1395,6 +1402,7 @@ static LINUX_CMDLINE_TERM_NET_FS2: &[u8] = b"console=ttyS0,115200 earlyprintk=se
 /// `LINUX_CMDLINE_TERM_DESKTOP` / `LINUX_CMDLINE_TERM_NET` plus `hvos_term_persist=1` (card 22.3):
 /// `/sbin/init` remounts `/` read-write before the shell, so files survive on the pane's slot.
 static LINUX_CMDLINE_TERM_PERSIST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_persist=1";
+static LINUX_CMDLINE_TERM_PERSIST_FS2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_persist=1 hvos_font_scale=2";
 static LINUX_CMDLINE_TERM_NET_PERSIST: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1 hvos_term_persist=1";
 static LINUX_CMDLINE_TERM_NET_PERSIST_FS2: &[u8] = b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/init no_timer_check hvos_blk_root=1 hvos_fbterm=2 hvos_term_free=1 hvos_term_net=1 hvos_term_persist=1 hvos_font_scale=2";
 /// `hvos_pane_persist=1a|1b|2a|2b` (card 22.3): phase 1 writes `PANE_A_STATE_OK` / `PANE_B_STATE_OK`
@@ -2178,6 +2186,8 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "img-verify",
             "img-clone",
             "img-rm",
+            "img-bind",
+            "slices-seed-from-cat",
             "vm-boot-img",
             "sys-net-restart",
             "sys-firewall-restart",
@@ -2898,6 +2908,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "img-rm",
         usage: "img-rm <name> --confirm",
         help: "invalidate a persisted HVOSCAT1 catalog image entry and commit the alternate A/B catalog block",
+    },
+    CmdSpec {
+        name: "img-bind",
+        usage: "img-bind [gui0|deb0 (<name> | --clear)]",
+        help: "bind, clear, or query the HVOSCAT1 catalog image backing the gui0 or deb0 read-only template slot",
+    },
+    CmdSpec {
+        name: "slices-seed-from-cat",
+        usage: "slices-seed-from-cat <cow_img> <home_img> --confirm",
+        help: "seed pre-formatted ext4 CoW (43000..47096) and /home (47096..55288) slices from HVOSCAT1 or stage:, flush, and verify ext4 magic 0xEF53",
     },
     CmdSpec {
         name: "vm-boot-img",
@@ -7575,13 +7595,28 @@ impl Dom0Backend {
         Self::draw_tab_bar(tm)
     }
 
-    /// True when the host has a writable NVMe/persist0 disk *and* the read-only `gui-rootfs.ext4`
-    /// drive attached — i.e. a GUI workstation host (card 38.3). `HOST_BLK_GUI_INFO` returns the
-    /// `gui-rootfs` sector count (or `NoEnt` when absent); `HOST_BLK_INFO` reports persist0/NVMe.
+    /// True when the host has a writable NVMe/persist0 disk (formatted `HVOSAHCI` when AHCI is
+    /// active) *and* a read-only `gui0` template disk (dedicated PCI drive or resolved `HVOSCAT1`
+    /// catalog image) — i.e. a GUI workstation host (card 38.3).
     fn gui_workstation_available() -> bool {
-        let gui = hc4(Hc::HostBlkIo, HOST_BLK_GUI_INFO, 0, 0, 0);
         let persist = hc4(Hc::HostBlkIo, HOST_BLK_INFO, SECTOR_A_GPA, 0, 0);
-        gui > 0 && persist > 0
+        if persist <= 0 {
+            return false;
+        }
+        let flags = hc4(Hc::HostBlkIo, HOST_BLK_SAFEGUARD_STATUS, 0, 0, 0);
+        if flags >= 0 {
+            let f = flags as u64;
+            if (f & HOST_BLK_FLAG_IS_AHCI) != 0 && (f & HOST_BLK_FLAG_HAS_MAGIC) == 0 {
+                return false;
+            }
+        }
+        let gui = hc4(Hc::HostBlkIo, HOST_BLK_GUI_INFO, 0, 0, 0);
+        gui > 0
+    }
+
+    /// True when the kernel initialized a supported host NIC (`e1000e` or `virtio-net-pci`).
+    fn host_net_present() -> bool {
+        hc4(Hc::HostNetIo, HOST_NET_INFO, NETSTATS_GPA, 0, 0) == 6
     }
 
     /// Dirty-rect compositor fast path (card 42.1). Each tick, consume the focused guest's
@@ -13355,16 +13390,30 @@ impl Dom0Backend {
             ((info as u64 >> 32) as u32, info as u32)
         };
         let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
-        match sess.net.enable_uplink() {
-            Ok(()) => {
-                let _ = writeln!(out, "alpine-tabs: host uplink enabled");
+        let has_host_nic = Self::host_net_present();
+        if has_host_nic {
+            match sess.net.enable_uplink() {
+                Ok(()) => {
+                    let _ = writeln!(out, "alpine-tabs: host uplink enabled");
+                }
+                Err(CmdError::Msg(m)) => {
+                    let _ = writeln!(out, "alpine-tabs: no host uplink ({m}; [NET: OFF])");
+                }
+                Err(e) => return Err(e),
             }
-            Err(CmdError::Msg(m)) => {
-                let _ = writeln!(out, "alpine-tabs: no host uplink ({m})");
-            }
-            Err(e) => return Err(e),
+        } else {
+            let _ = writeln!(
+                out,
+                "alpine-tabs: no host NIC detected ([NET: OFF]; local/offline mode)"
+            );
         }
-        let cmd_work = if lay.font2 {
+        let cmd_work = if !has_host_nic || !sess.net.uplink {
+            if lay.font2 {
+                LINUX_CMDLINE_TERM_PERSIST_FS2
+            } else {
+                LINUX_CMDLINE_TERM_PERSIST
+            }
+        } else if lay.font2 {
             LINUX_CMDLINE_TERM_NET_PERSIST_FS2
         } else {
             LINUX_CMDLINE_TERM_NET_PERSIST
@@ -13509,42 +13558,56 @@ impl Dom0Backend {
         let mut sess = TabSession::new(fw, fh, ViewMode::Tabbed, false);
         // Card 45.0: in the XFCE desktop (`vm-xfce-desktop`), auto-wire `[1: GUI]` and
         // `[2: WORK]` for live internet through sys-firewall -> sys-net -> SLIRP (with the
-        // default-deny per-zone policy enforced). Without a host NIC/sys-net, fall back to the
-        // host uplink as before.
+        // default-deny per-zone policy enforced). When no supported host NIC is present
+        // (e.g. bare-metal r8125), skip sys-net/DHCP stalls and boot cleanly in offline mode.
         let mut live_net = false;
-        if xfce {
-            let mut next_ref = self.next_ref;
-            let r = sess.ensure_live_net(&mut next_ref);
-            self.next_ref = next_ref;
-            match r {
-                Ok((sn_id, fw_id)) => {
-                    live_net = true;
-                    let _ = writeln!(
-                        out,
-                        "{tag}: live internet wired (sys-firewall=d{fw_id} sys-net=d{sn_id} slave=slirp)"
-                    );
-                }
-                Err(_e) => {
-                    let _ = writeln!(
-                        out,
-                        "{tag}: live internet unavailable; host uplink fallback"
-                    );
+        let has_host_nic = Self::host_net_present();
+        if !has_host_nic {
+            let _ = writeln!(
+                out,
+                "{tag}: no host NIC detected ([NET: OFF]; local/offline mode)"
+            );
+        } else {
+            if xfce {
+                let mut next_ref = self.next_ref;
+                let r = sess.ensure_live_net(&mut next_ref);
+                self.next_ref = next_ref;
+                match r {
+                    Ok((sn_id, fw_id)) => {
+                        live_net = true;
+                        let _ = writeln!(
+                            out,
+                            "{tag}: live internet wired (sys-firewall=d{fw_id} sys-net=d{sn_id} slave=slirp)"
+                        );
+                    }
+                    Err(_e) => {
+                        let _ = writeln!(
+                            out,
+                            "{tag}: live internet unavailable; host uplink fallback"
+                        );
+                    }
                 }
             }
-        }
-        if !live_net {
-            match sess.net.enable_uplink() {
-                Ok(()) => {
-                    let _ = writeln!(out, "{tag}: host uplink enabled");
+            if !live_net {
+                match sess.net.enable_uplink() {
+                    Ok(()) => {
+                        let _ = writeln!(out, "{tag}: host uplink enabled");
+                    }
+                    Err(CmdError::Msg(m)) => {
+                        let _ = writeln!(out, "{tag}: no host uplink ({m}; [NET: OFF])");
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(CmdError::Msg(m)) => {
-                    let _ = writeln!(out, "{tag}: no host uplink ({m})");
-                }
-                Err(e) => return Err(e),
             }
         }
         let cmd_vault = if live_net {
             LINUX_CMDLINE_TERM_NET_LIVE
+        } else if !has_host_nic || !sess.net.uplink {
+            if lay.font2 {
+                LINUX_CMDLINE_TERM_PERSIST_FS2
+            } else {
+                LINUX_CMDLINE_TERM_PERSIST
+            }
         } else if lay.font2 {
             LINUX_CMDLINE_TERM_NET_PERSIST_FS2
         } else {
@@ -14001,7 +14064,7 @@ impl Dom0Backend {
                 Some(1024),
                 None,
             )?;
-            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 1);
             if sectors <= 0 {
                 return Err(CmdError::Msg(
                     "xfce-desktop-test: xfce-rootfs.ext4 not attached on host \
@@ -17287,7 +17350,7 @@ impl Dom0Backend {
                 Some(LINUX_CMDLINE_GUI_DISK_TEST),
                 Some((tw, th)),
             )?;
-            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 1);
             if sectors <= 0 {
                 return Err(CmdError::Msg(
                     "vm-gui-disk-test: gui-rootfs.ext4 not attached on host",
@@ -17697,7 +17760,7 @@ impl Dom0Backend {
                 Some(LINUX_CMDLINE_REAL_XORG_TEST),
                 Some((tw, th)),
             )?;
-            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 1);
             if sectors <= 0 {
                 return Err(CmdError::Msg(
                     "vm-real-xorg-test: gui-rootfs.ext4 not attached on host",
@@ -17805,7 +17868,7 @@ impl Dom0Backend {
                 Some(LINUX_CMDLINE_REAL_XORG_TEST),
                 Some((tw, th)),
             )?;
-            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0);
+            let sectors = hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 1);
             if sectors <= 0 {
                 return Err(CmdError::Msg(
                     "vm-theme-hud-test: gui-rootfs.ext4 not attached on host",
@@ -19510,9 +19573,9 @@ impl Dom0Backend {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
             return Err(errmsg(bind));
         }
-        // Card 44.0: `debian-13` AppVMs overlay the read-only Debian rootfs image (the `gui0`
-        // drive, attached via `DISK_ATTACH_GUI_RO` when the host runs `HVOS_GUI_TEMPLATE=debian`).
-        if template_name == "debian-13" {
+        // Card 44.0: `debian-13` AppVMs overlay the read-only Debian rootfs image (the `deb0`
+        // drive, attached via `DISK_ATTACH_GUI_RO` arg=1 or resolved from `HVOSCAT1` `trixie`).
+        if template_name == "debian-13" || template_id == 4 {
             let r = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 1, 0);
             if r < 0 {
                 let _ = hc(Hc::DomDestroy, id as u64, 0);
@@ -23382,7 +23445,7 @@ impl Dom0Backend {
                 Some(1024),
                 Some(2),
             )?;
-            if hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 0) <= 0 {
+            if hc4(Hc::DomSetDisk, u64::from(d_gui), DISK_ATTACH_GUI_RO, 0, 1) <= 0 {
                 return Err(CmdError::Msg(
                     "vm-audio-tabs-test: xfce-rootfs.ext4 not attached on host",
                 ));
@@ -26667,10 +26730,15 @@ impl TabSession {
     /// bound to `Ctrl+Shift+B` and the `[+ DEB]` top-bar pill). Attaches the read-only Debian
     /// template disk (`DISK_ATTACH_GUI_RO`) with a volatile CoW overlay and focuses the new tab.
     fn debian_tab_open(&mut self) -> Result<(usize, u32, u8), CmdError> {
+        let cmd = if self.live_net_active {
+            LINUX_CMDLINE_DEBIAN_TAB
+        } else {
+            LINUX_CMDLINE_DEBIAN_TAB_OFFLINE
+        };
         let (idx, id, port) = self.tab_open_custom_budget(
             super::tabs::TrustZone::Work,
             false,
-            Some(LINUX_CMDLINE_DEBIAN_TAB),
+            Some(cmd),
             None,
             Some(128),
             Some(1),
@@ -26857,6 +26925,9 @@ impl TabSession {
                 || c == LINUX_CMDLINE_XFCE_DESKTOP
                 || c == LINUX_CMDLINE_XFCE_LIVE
         });
+        let ram_mib = ram_mib_override.unwrap_or_else(|| zone.guest_ram_mib());
+        let vcpus = vcpus_override.unwrap_or_else(|| zone.guest_vcpus());
+        let need_alpine_pages = if ram_mib >= 1024 { 384_000 } else { 54_000 };
         let use_alpine = (!self.lightweight_disk || is_gui_profile)
             && (cmdline_override.is_none() || is_gui_profile)
             && {
@@ -26864,7 +26935,7 @@ impl TabSession {
                 if r >= 0 {
                     // SAFETY: SYSINFO_GPA is identity-mapped dom0 RAM just filled by SysInfo.
                     let info = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
-                    info.pool_free_pages >= 54_000
+                    info.pool_free_pages >= need_alpine_pages
                 } else {
                     false
                 }
@@ -26881,8 +26952,6 @@ impl TabSession {
         });
         let (_, _, tw, th) = self.tm.tabbed_rect();
         let eff_gpu_mode = gpu_mode.or(Some((tw, th)));
-        let ram_mib = ram_mib_override.unwrap_or_else(|| zone.guest_ram_mib());
-        let vcpus = vcpus_override.unwrap_or_else(|| zone.guest_vcpus());
         let ram_pages = u64::from(ram_mib) * 256;
         let id = Dom0Backend::spawn_linux_guest_vcpus(
             zone.label(),
@@ -26910,7 +26979,18 @@ impl TabSession {
             zone,
             super::tabs::TrustZone::GuiWork | super::tabs::TrustZone::Disposable
         ) {
-            let _ = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
+            let prefer_xfce = u64::from(cmdline_override.is_some_and(|c| {
+                c == LINUX_CMDLINE_XFCE_DESKTOP
+                    || c == LINUX_CMDLINE_XFCE_LIVE
+                    || c == LINUX_CMDLINE_XFCE_LIVE_NET
+            }));
+            let _ = hc4(
+                Hc::DomSetDisk,
+                id as u64,
+                DISK_ATTACH_GUI_RO,
+                0,
+                prefer_xfce,
+            );
             let _ = hc4(Hc::DomSetDisk, id as u64, SND_ATTACH, 0, 0);
         }
         // Card 45.0: expose the virtual `virtio-net` NIC (`00:06.0`) on `[1: GUI]` / `[2: WORK]`
@@ -27009,7 +27089,14 @@ impl TabSession {
         }
         match tpl.rootfs {
             vm_conf::VmRootfs::Gui | vm_conf::VmRootfs::Doom => {
-                let gr = hc4(Hc::DomSetDisk, id as u64, DISK_ATTACH_GUI_RO, 0, 0);
+                let prefer_xfce = u64::from(matches!(tpl.rootfs, vm_conf::VmRootfs::Gui));
+                let gr = hc4(
+                    Hc::DomSetDisk,
+                    id as u64,
+                    DISK_ATTACH_GUI_RO,
+                    0,
+                    prefer_xfce,
+                );
                 if gr < 0 {
                     let _ = hc(Hc::DomDestroy, id as u64, 0);
                     return Err(errmsg(gr));
@@ -27259,6 +27346,9 @@ impl TabSession {
     /// `sys-firewall` -> `sys-net` -> SLIRP. Idempotent. Returns `(sys_net_dom, firewall_dom)`.
     fn ensure_live_net(&mut self, next_ref: &mut u32) -> Result<(i64, i64), CmdError> {
         use super::dhcp_client::DhcpClient;
+        if !Dom0Backend::host_net_present() {
+            return Err(CmdError::Msg("no host NIC ([NET: OFF])"));
+        }
         if self.sys_net.is_none() {
             let grant_net = *next_ref;
             *next_ref = next_ref.wrapping_add(1);
@@ -28686,7 +28776,7 @@ impl Backend for Dom0Backend {
                     if tok.is_empty() || tok.len() > 64 {
                         return Err(CmdError::Msg("slot token must be 1..=64 bytes"));
                     }
-                    let slot_lba = COW_START_LBA;
+                    let slot_lba = AHCI_DIAG_SLOT_LBA;
                     if ahci.sectors <= slot_lba {
                         return Err(CmdError::Msg("AHCI disk too small for persistent slot LBA"));
                     }
@@ -29236,6 +29326,149 @@ impl Backend for Dom0Backend {
                     return Err(errmsg(r));
                 }
                 let _ = writeln!(out, "HVOS_IMG_RM_OK name={}", args[0]);
+                Ok(())
+            }
+            "img-bind" => {
+                if args.is_empty() {
+                    for (slot, label) in
+                        [(IMG_BIND_SLOT_GUI0, "gui0"), (IMG_BIND_SLOT_DEB0, "deb0")]
+                    {
+                        let req = ImgOpReq {
+                            flags: slot | IMG_BIND_QUERY,
+                            ..Default::default()
+                        };
+                        // SAFETY: SECTOR_A_GPA / SECTOR_B_GPA are identity-mapped staging pages.
+                        unsafe {
+                            core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, req);
+                            core::ptr::write_bytes(
+                                SECTOR_B_GPA as *mut u8,
+                                0,
+                                core::mem::size_of::<ImgCatalogInfo>(),
+                            );
+                        }
+                        let r = hc4(
+                            Hc::HostBlkIo,
+                            HOST_BLK_IMG_BIND,
+                            SECTOR_A_GPA,
+                            SECTOR_B_GPA,
+                            0,
+                        );
+                        if r > 0 {
+                            // SAFETY: kernel wrote ImgCatalogInfo to SECTOR_B_GPA.
+                            let info = unsafe {
+                                core::ptr::read_volatile(SECTOR_B_GPA as *const ImgCatalogInfo)
+                            };
+                            let nlen = info
+                                .name
+                                .iter()
+                                .position(|&b| b == 0)
+                                .unwrap_or(IMG_NAME_MAX);
+                            let nm = core::str::from_utf8(&info.name[..nlen]).unwrap_or("?");
+                            let _ = writeln!(
+                                out,
+                                "  {label} -> {nm} lba={}..{} ({} MiB)",
+                                info.start_lba,
+                                info.start_lba + info.sector_count,
+                                info.sector_count / 2048
+                            );
+                        } else {
+                            let _ = writeln!(out, "  {label} -> (unbound)");
+                        }
+                    }
+                    return Ok(());
+                }
+                if args.len() != 2 {
+                    return Err(CmdError::Usage);
+                }
+                let slot = match args[0] {
+                    "gui0" => IMG_BIND_SLOT_GUI0,
+                    "deb0" => IMG_BIND_SLOT_DEB0,
+                    _ => return Err(CmdError::Usage),
+                };
+                let mut req = ImgOpReq {
+                    flags: slot,
+                    ..Default::default()
+                };
+                if args[1] == "--clear" {
+                    req.flags |= IMG_BIND_CLEAR;
+                    // SAFETY: SECTOR_A_GPA is an identity-mapped staging page.
+                    unsafe { core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, req) };
+                    let r = hc4(Hc::HostBlkIo, HOST_BLK_IMG_BIND, SECTOR_A_GPA, 0, 0);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                    let _ = writeln!(out, "HVOS_IMG_BIND_OK slot={} mode=auto", args[0]);
+                    return Ok(());
+                }
+                if args[1].is_empty() || args[1].len() > IMG_NAME_MAX {
+                    return Err(CmdError::Usage);
+                }
+                req.name[..args[1].len()].copy_from_slice(args[1].as_bytes());
+                // SAFETY: SECTOR_A_GPA / SECTOR_B_GPA are identity-mapped staging pages.
+                unsafe {
+                    core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, req);
+                    core::ptr::write_bytes(
+                        SECTOR_B_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<ImgCatalogInfo>(),
+                    );
+                }
+                let r = hc4(
+                    Hc::HostBlkIo,
+                    HOST_BLK_IMG_BIND,
+                    SECTOR_A_GPA,
+                    SECTOR_B_GPA,
+                    0,
+                );
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                // SAFETY: kernel wrote ImgCatalogInfo to SECTOR_B_GPA.
+                let info =
+                    unsafe { core::ptr::read_volatile(SECTOR_B_GPA as *const ImgCatalogInfo) };
+                let _ = writeln!(
+                    out,
+                    "HVOS_IMG_BIND_OK slot={} name={} lba={}..{} sectors={}",
+                    args[0],
+                    args[1],
+                    info.start_lba,
+                    info.start_lba + info.sector_count,
+                    info.sector_count
+                );
+                Ok(())
+            }
+            "slices-seed-from-cat" => {
+                if args.len() != 3
+                    || args[0].is_empty()
+                    || args[0].len() > IMG_NAME_MAX
+                    || args[1].is_empty()
+                    || args[1].len() > IMG_NAME_MAX
+                    || args[2] != "--confirm"
+                {
+                    return Err(CmdError::Usage);
+                }
+                let mut req = ImgOpReq {
+                    confirm_magic: HOST_BLK_SLICES_SEED_CONFIRM_MAGIC,
+                    ..Default::default()
+                };
+                req.name[..args[0].len()].copy_from_slice(args[0].as_bytes());
+                req.dst_name[..args[1].len()].copy_from_slice(args[1].as_bytes());
+                // SAFETY: SECTOR_A_GPA is an identity-mapped staging page.
+                unsafe { core::ptr::write_volatile(SECTOR_A_GPA as *mut ImgOpReq, req) };
+                let r = hc4(Hc::HostBlkIo, HOST_BLK_SLICES_SEED, SECTOR_A_GPA, 0, 0);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let _ = writeln!(
+                    out,
+                    "HVOS_SLICES_SEED_OK cow={} cow_lba={}..{} home={} home_lba={}..{} ext4_magic=0xef53",
+                    args[0],
+                    COW_START_LBA,
+                    COW_START_LBA + COW_SLICE_SECTORS,
+                    args[1],
+                    HOME_START_LBA,
+                    HOME_START_LBA + HOME_SLICE_SECTORS
+                );
                 Ok(())
             }
             "vm-boot-img" => {

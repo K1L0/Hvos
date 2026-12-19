@@ -23,6 +23,80 @@ pub const HVOS_AHCI_MAGIC: [u8; 8] = *b"HVOSAHCI";
 /// Legacy NVMe signature magic also recognized as a valid hvOS persistent disk header.
 pub const HVOS_NVME_MAGIC: [u8; 8] = *b"HVOSNVME";
 
+/// Non-overlapping diagnostic LBA for `host-ahci-probe --slot-write / --slot-verify` (strictly
+/// clear of LBA `0` `HVOSAHCI`, LBAs `1..=16` `HVOSCAT1` A/B, LBAs `24..=25` probe scratch,
+/// LBAs `2048..` `PersistDisk`, LBAs `40_000..=42_148` `PKGCACHE`, LBAs `43_000..55_288`
+/// CoW/`/home` slices, and `CATALOG_POOL_START_LBA = 528_384`).
+pub const AHCI_DIAG_SLOT_LBA: u64 = 32;
+/// Fixed LBA start of the pre-formatted ext4 CoW upperdir slice (`43_000..47_096`, 2 MiB).
+pub const COW_SLICE_START_LBA: u64 = 43_000;
+/// Sector count of the CoW upperdir slice (`4096` sectors = 2 MiB).
+pub const COW_SLICE_SECTORS: u64 = 4_096;
+/// Fixed LBA start of the pre-formatted ext4 `/home` slice (`47_096..55_288`, 4 MiB).
+pub const HOME_SLICE_START_LBA: u64 = 47_096;
+/// Sector count of the `/home` slice (`8192` sectors = 4 MiB).
+pub const HOME_SLICE_SECTORS: u64 = 8_192;
+/// Byte offset of the ext4 superblock inside a filesystem image.
+pub const EXT4_SUPERBLOCK_OFFSET: usize = 1024;
+/// Byte offset of `s_magic` inside the ext4 superblock (`1024 + 56 = 1080`).
+pub const EXT4_MAGIC_OFFSET_IN_SB: usize = 56;
+/// Little-endian ext2/3/4 superblock magic (`0xEF53`).
+pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+
+/// Verify that `buf` begins with an ext4 filesystem carrying superblock magic `0xEF53` at
+/// offset `1024 + 56`.
+pub fn verify_ext4_superblock(buf: &[u8]) -> bool {
+    let off = EXT4_SUPERBLOCK_OFFSET + EXT4_MAGIC_OFFSET_IN_SB;
+    if buf.len() < off + 2 {
+        return false;
+    }
+    u16::from_le_bytes([buf[off], buf[off + 1]]) == EXT4_SUPER_MAGIC
+}
+
+/// Strictly validate a CoW or `/home` slice seeding range against the fixed `persist0` slice
+/// windows (`43000..47096` and `47096..55288`), disk capacity, and `CATALOG_POOL_START_LBA`.
+pub fn validate_slice_seed_range(
+    dst_lba: u64,
+    dst_sectors: u64,
+    src_bytes: u64,
+    disk_sectors: u64,
+) -> Result<(), CatalogErr> {
+    let valid_window = (dst_lba == COW_SLICE_START_LBA && dst_sectors == COW_SLICE_SECTORS)
+        || (dst_lba == HOME_SLICE_START_LBA && dst_sectors == HOME_SLICE_SECTORS);
+    if !valid_window {
+        return Err(CatalogErr::OutOfBounds);
+    }
+    if src_bytes < 4096 || src_bytes % 512 != 0 {
+        return Err(CatalogErr::InvalidSize);
+    }
+    let Some(max_bytes) = dst_sectors.checked_mul(512) else {
+        return Err(CatalogErr::OutOfBounds);
+    };
+    if src_bytes > max_bytes {
+        return Err(CatalogErr::InvalidSize);
+    }
+    let Some(end_lba) = dst_lba.checked_add(dst_sectors) else {
+        return Err(CatalogErr::OutOfBounds);
+    };
+    if end_lba > CATALOG_POOL_START_LBA || end_lba > disk_sectors {
+        return Err(CatalogErr::OutOfBounds);
+    }
+    Ok(())
+}
+
+/// Ordered `HVOSCAT1` candidate names for read-only template slot auto-discovery when no
+/// explicit `img-bind` override is active:
+/// - `slot == 0` (`gui0`): `["xfce", "gui"]` when `prefer_xfce`, else `["gui", "xfce"]`.
+/// - `slot == 1` (`deb0`): `["trixie", "debian"]`.
+pub fn template_slot_candidates(slot: u32, prefer_xfce: bool) -> &'static [&'static str] {
+    match (slot, prefer_xfce) {
+        (0, true) => &["xfce", "gui"],
+        (0, false) => &["gui", "xfce"],
+        (1, _) => &["trixie", "debian"],
+        _ => &[],
+    }
+}
+
 /// Decoded fields from a 512-byte ATA `IDENTIFY DEVICE` response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdentifyInfo {
@@ -1182,5 +1256,72 @@ mod tests {
             Catalog::decode(&bad_sz_raw, DISK_SECTORS),
             Err(CatalogErr::OutOfBounds)
         );
+    }
+
+    #[test]
+    fn slice_seed_and_template_slot_resolution() {
+        // Diagnostic probe LBA 32 must not collide with LBA 0, catalog A/B (1..=16),
+        // RW probe scratch (24..=25), CoW (43000..47096), /home (47096..55288), or pool (528384..).
+        assert!(AHCI_DIAG_SLOT_LBA > 25);
+        assert!(AHCI_DIAG_SLOT_LBA < 2048);
+        assert!(AHCI_DIAG_SLOT_LBA < COW_SLICE_START_LBA);
+        assert_eq!(
+            COW_SLICE_START_LBA + COW_SLICE_SECTORS,
+            HOME_SLICE_START_LBA
+        );
+        assert!(HOME_SLICE_START_LBA + HOME_SLICE_SECTORS < CATALOG_POOL_START_LBA);
+
+        // ext4 superblock magic verification at offset 1024 + 56.
+        let mut sb = [0u8; 4096];
+        assert!(!verify_ext4_superblock(&sb));
+        assert!(!verify_ext4_superblock(&sb[..1024]));
+        sb[1024 + 56] = 0x53;
+        sb[1024 + 57] = 0xEF;
+        assert!(verify_ext4_superblock(&sb));
+
+        // Slice range validation.
+        const BIG_DISK: u64 = 1_048_576;
+        assert_eq!(
+            validate_slice_seed_range(COW_SLICE_START_LBA, COW_SLICE_SECTORS, 4096 * 512, BIG_DISK),
+            Ok(())
+        );
+        assert_eq!(
+            validate_slice_seed_range(
+                HOME_SLICE_START_LBA,
+                HOME_SLICE_SECTORS,
+                8192 * 512,
+                BIG_DISK
+            ),
+            Ok(())
+        );
+        // Oversized, unaligned, wrong LBA, or disk too small rejected.
+        assert_eq!(
+            validate_slice_seed_range(
+                COW_SLICE_START_LBA,
+                COW_SLICE_SECTORS,
+                4096 * 512 + 512,
+                BIG_DISK
+            ),
+            Err(CatalogErr::InvalidSize)
+        );
+        assert_eq!(
+            validate_slice_seed_range(COW_SLICE_START_LBA, COW_SLICE_SECTORS, 5000, BIG_DISK),
+            Err(CatalogErr::InvalidSize)
+        );
+        assert_eq!(
+            validate_slice_seed_range(40_000, COW_SLICE_SECTORS, 4096 * 512, BIG_DISK),
+            Err(CatalogErr::OutOfBounds)
+        );
+        assert_eq!(
+            validate_slice_seed_range(HOME_SLICE_START_LBA, HOME_SLICE_SECTORS, 8192 * 512, 50_000),
+            Err(CatalogErr::OutOfBounds)
+        );
+
+        // Auto-discovery preference order for gui0 / deb0.
+        assert_eq!(template_slot_candidates(0, true), &["xfce", "gui"]);
+        assert_eq!(template_slot_candidates(0, false), &["gui", "xfce"]);
+        assert_eq!(template_slot_candidates(1, false), &["trixie", "debian"]);
+        assert_eq!(template_slot_candidates(1, true), &["trixie", "debian"]);
+        assert!(template_slot_candidates(2, false).is_empty());
     }
 }

@@ -11,8 +11,10 @@ use hv_abi::{
 };
 use virtio_modern::ahci::{
     CAT_FLAG_PERSIST, CAT_FLAG_RO, CATALOG_BYTES, CATALOG_LBA_A, CATALOG_LBA_B,
-    CATALOG_POOL_START_LBA, Catalog, CatalogEntry, CatalogErr, CatalogLoadResult, CatalogSlot,
-    Fnv1a64, validate_image_name,
+    CATALOG_POOL_START_LBA, COW_SLICE_SECTORS, COW_SLICE_START_LBA, Catalog, CatalogEntry,
+    CatalogErr, CatalogLoadResult, CatalogSlot, Fnv1a64, HOME_SLICE_SECTORS, HOME_SLICE_START_LBA,
+    template_slot_candidates, validate_image_name, validate_slice_seed_range,
+    verify_ext4_superblock,
 };
 
 use crate::smp::IrqSpinLock;
@@ -72,6 +74,72 @@ impl StagedTable {
 }
 
 static STAGED: IrqSpinLock<StagedTable> = IrqSpinLock::new(StagedTable::new());
+
+#[derive(Clone, Copy)]
+struct SlotOverride {
+    name: [u8; IMG_NAME_MAX],
+    len: u8,
+}
+
+impl SlotOverride {
+    const fn empty() -> Self {
+        Self {
+            name: [0; IMG_NAME_MAX],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        if self.len == 0 {
+            return None;
+        }
+        core::str::from_utf8(&self.name[..usize::from(self.len)]).ok()
+    }
+
+    fn set(&mut self, name: &str) {
+        self.name.fill(0);
+        let n = name.len().min(IMG_NAME_MAX);
+        self.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+        self.len = n as u8;
+    }
+
+    fn clear(&mut self) {
+        self.name.fill(0);
+        self.len = 0;
+    }
+}
+
+struct SlotBindings {
+    gui0: SlotOverride,
+    deb0: SlotOverride,
+}
+
+impl SlotBindings {
+    const fn new() -> Self {
+        Self {
+            gui0: SlotOverride::empty(),
+            deb0: SlotOverride::empty(),
+        }
+    }
+
+    fn slot(&self, slot: u32) -> Option<&SlotOverride> {
+        match slot {
+            0 => Some(&self.gui0),
+            1 => Some(&self.deb0),
+            _ => None,
+        }
+    }
+
+    fn slot_mut(&mut self, slot: u32) -> Option<&mut SlotOverride> {
+        match slot {
+            0 => Some(&mut self.gui0),
+            1 => Some(&mut self.deb0),
+            _ => None,
+        }
+    }
+}
+
+static SLOT_BINDINGS: IrqSpinLock<SlotBindings> = IrqSpinLock::new(SlotBindings::new());
 
 /// Scan Limine boot modules whose `module_string` / `module_cmdline` starts with `stage:` and
 /// record their HHDM pointers without copying payloads or allocating frames.
@@ -544,4 +612,318 @@ pub fn lookup_for_bind(name: &str, want_rw: bool) -> Result<(u64, u64, bool), Er
     } else {
         Ok((entry.start_lba, entry.sector_count, true))
     }
+}
+
+fn slot_label(slot: u32) -> &'static str {
+    if slot == 1 { "deb0" } else { "gui0" }
+}
+
+/// Explicitly bind `gui0` (`slot=0`) or `deb0` (`slot=1`) to an existing `HVOSCAT1` catalog entry.
+pub fn bind_slot(slot: u32, name: &str) -> Result<ImgCatalogInfo, Errno> {
+    if slot > 1 {
+        return Err(Errno::Inval);
+    }
+    let (load, disk_sectors) = load_catalog()?;
+    let (_, entry) = load.catalog.find(name).ok_or(Errno::NoEnt)?;
+    let end = entry
+        .start_lba
+        .checked_add(entry.sector_count)
+        .ok_or(Errno::Inval)?;
+    if entry.sector_count == 0 || end > disk_sectors {
+        return Err(Errno::Inval);
+    }
+    let info = entry_to_info(entry);
+    {
+        let mut b = SLOT_BINDINGS.lock();
+        if let Some(s) = b.slot_mut(slot) {
+            s.set(name);
+        }
+    }
+    arch_x86_64::serial_println!(
+        "[imgcat] bound slot={} -> \"{}\" lba={}..{} sectors={}",
+        slot_label(slot),
+        name,
+        info.start_lba,
+        info.start_lba + info.sector_count,
+        info.sector_count
+    );
+    Ok(info)
+}
+
+/// Clear the explicit `img-bind` override for `gui0` (`slot=0`) or `deb0` (`slot=1`).
+pub fn clear_slot(slot: u32) -> Result<(), Errno> {
+    if slot > 1 {
+        return Err(Errno::Inval);
+    }
+    {
+        let mut b = SLOT_BINDINGS.lock();
+        if let Some(s) = b.slot_mut(slot) {
+            s.clear();
+        }
+    }
+    arch_x86_64::serial_println!(
+        "[imgcat] cleared slot={} override (auto-discovery active)",
+        slot_label(slot)
+    );
+    Ok(())
+}
+
+/// Resolve `gui0` (`slot=0`) or `deb0` (`slot=1`) to an `HVOSCAT1` entry.
+///
+/// Honors an explicit `img-bind` override first, then auto-discovers:
+/// - `gui0`: `xfce` -> `gui` when `prefer_xfce`, else `gui` -> `xfce`.
+/// - `deb0`: `trixie` -> `debian`.
+pub fn resolve_template_slot_info(slot: u32, prefer_xfce: bool) -> Result<ImgCatalogInfo, Errno> {
+    if slot > 1 {
+        return Err(Errno::Inval);
+    }
+    if !crate::host_blk::present() {
+        return Err(Errno::NoEnt);
+    }
+    let (load, disk_sectors) = load_catalog().map_err(|_| Errno::NoEnt)?;
+    let override_copy = {
+        let b = SLOT_BINDINGS.lock();
+        b.slot(slot).copied().unwrap_or_else(SlotOverride::empty)
+    };
+    if let Some(bound_name) = override_copy.as_str()
+        && let Some((_, entry)) = load.catalog.find(bound_name)
+        && entry.sector_count > 0
+        && entry
+            .start_lba
+            .checked_add(entry.sector_count)
+            .is_some_and(|end| end <= disk_sectors)
+    {
+        return Ok(entry_to_info(entry));
+    }
+    for &cand in template_slot_candidates(slot, prefer_xfce) {
+        if let Some((_, entry)) = load.catalog.find(cand)
+            && entry.sector_count > 0
+            && entry
+                .start_lba
+                .checked_add(entry.sector_count)
+                .is_some_and(|end| end <= disk_sectors)
+        {
+            return Ok(entry_to_info(entry));
+        }
+    }
+    Err(Errno::NoEnt)
+}
+
+/// Resolve `gui0` (`slot=0`) or `deb0` (`slot=1`) to `(start_lba, sector_count)` in `HVOSCAT1`.
+pub fn resolve_template_slot(slot: u32, prefer_xfce: bool) -> Result<(u64, u64), Errno> {
+    let info = resolve_template_slot_info(slot, prefer_xfce)?;
+    Ok((info.start_lba, info.sector_count))
+}
+
+#[derive(Clone, Copy)]
+enum SliceSource {
+    Catalog { start_lba: u64, byte_size: u64 },
+    Staged(&'static [u8]),
+}
+
+impl SliceSource {
+    fn byte_size(self) -> u64 {
+        match self {
+            Self::Catalog { byte_size, .. } => byte_size,
+            Self::Staged(s) => s.len() as u64,
+        }
+    }
+
+    fn read_first_4k(self, dst: &mut [u8; 4096]) -> Result<(), Errno> {
+        match self {
+            Self::Catalog { start_lba, .. } => crate::host_blk::read_sectors(start_lba, dst),
+            Self::Staged(s) => {
+                if s.len() < 4096 {
+                    return Err(Errno::Inval);
+                }
+                dst.copy_from_slice(&s[..4096]);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn resolve_slice_source(
+    cat: &Catalog,
+    disk_sectors: u64,
+    name: &str,
+) -> Result<SliceSource, Errno> {
+    if let Some((_, e)) = cat.find(name) {
+        let end = e
+            .start_lba
+            .checked_add(e.sector_count)
+            .ok_or(Errno::Inval)?;
+        if end <= disk_sectors {
+            return Ok(SliceSource::Catalog {
+                start_lba: e.start_lba,
+                byte_size: e.byte_size,
+            });
+        }
+    }
+    if let Some(s) = find_staged(name) {
+        return Ok(SliceSource::Staged(s));
+    }
+    Err(Errno::NoEnt)
+}
+
+fn stream_seed_slice(
+    src: SliceSource,
+    dst_start_lba: u64,
+    dst_sectors: u64,
+    chunk_buf: &mut [u8],
+) -> Result<u64, Errno> {
+    let total_bytes = src.byte_size();
+    let mut hasher = Fnv1a64::new();
+    let mut done_bytes = 0u64;
+    let mut dst_lba = dst_start_lba;
+
+    match src {
+        SliceSource::Catalog { start_lba, .. } => {
+            let mut src_lba = start_lba;
+            while done_bytes < total_bytes {
+                let take = (total_bytes - done_bytes).min(chunk_buf.len() as u64) as usize;
+                let aligned = take.div_ceil(SECTOR) * SECTOR;
+                crate::host_blk::read_sectors(src_lba, &mut chunk_buf[..aligned])?;
+                if aligned > take {
+                    chunk_buf[take..aligned].fill(0);
+                }
+                hasher.update(&chunk_buf[..take]);
+                crate::host_blk::write_sectors(dst_lba, &chunk_buf[..aligned])?;
+                done_bytes += take as u64;
+                let step = (aligned / SECTOR) as u64;
+                src_lba += step;
+                dst_lba += step;
+            }
+        }
+        SliceSource::Staged(data) => {
+            let mut off = 0usize;
+            while off < data.len() {
+                let take = (data.len() - off).min(chunk_buf.len());
+                let aligned = take.div_ceil(SECTOR) * SECTOR;
+                chunk_buf[..take].copy_from_slice(&data[off..off + take]);
+                if aligned > take {
+                    chunk_buf[take..aligned].fill(0);
+                }
+                hasher.update(&chunk_buf[..take]);
+                crate::host_blk::write_sectors(dst_lba, &chunk_buf[..aligned])?;
+                off += take;
+                dst_lba += (aligned / SECTOR) as u64;
+            }
+        }
+    }
+
+    // Zero-pad any remaining sectors inside the fixed slice window.
+    let end_lba = dst_start_lba + dst_sectors;
+    if dst_lba < end_lba {
+        chunk_buf.fill(0);
+        while dst_lba < end_lba {
+            let rem_sectors = (end_lba - dst_lba).min((chunk_buf.len() / SECTOR) as u64);
+            let bytes = (rem_sectors as usize) * SECTOR;
+            crate::host_blk::write_sectors(dst_lba, &chunk_buf[..bytes])?;
+            dst_lba += rem_sectors;
+        }
+    }
+    Ok(hasher.finish())
+}
+
+/// Safely seed the fixed CoW (`43000..47096`, 4096 sectors) and `/home` (`47096..55288`, 8192
+/// sectors) ext4 slices from `HVOSCAT1` (or `stage:`) entries. Refuses if `safe_ro != 0`,
+/// validates both source ext4 superblocks (`0xEF53` at offset `1024 + 56`) before writing any
+/// sector, streams strictly into the two fixed LBA ranges, issues `FLUSH CACHE EXT`, and
+/// readback-verifies both ext4 superblocks and full FNV-1a64 digests.
+pub fn seed_slices(cow_name: &str, home_name: &str) -> Result<(), Errno> {
+    if !crate::host_blk::present() {
+        return Err(Errno::NoSys);
+    }
+    if crate::host_blk::is_safe_ro() {
+        arch_x86_64::serial_println!("[slices] refused seed: safe_ro=1");
+        return Err(Errno::Perm);
+    }
+    let (load, disk_sectors) = load_catalog()?;
+    let cow_src = resolve_slice_source(&load.catalog, disk_sectors, cow_name)?;
+    let home_src = resolve_slice_source(&load.catalog, disk_sectors, home_name)?;
+
+    validate_slice_seed_range(
+        COW_SLICE_START_LBA,
+        COW_SLICE_SECTORS,
+        cow_src.byte_size(),
+        disk_sectors,
+    )
+    .map_err(map_cat_err)?;
+    validate_slice_seed_range(
+        HOME_SLICE_START_LBA,
+        HOME_SLICE_SECTORS,
+        home_src.byte_size(),
+        disk_sectors,
+    )
+    .map_err(map_cat_err)?;
+
+    let mut hdr = [0u8; 4096];
+    cow_src.read_first_4k(&mut hdr)?;
+    if !verify_ext4_superblock(&hdr) {
+        arch_x86_64::serial_println!(
+            "[slices] refused seed: \"{}\" lacks valid ext4 superblock magic 0xEF53",
+            cow_name
+        );
+        return Err(Errno::Inval);
+    }
+    home_src.read_first_4k(&mut hdr)?;
+    if !verify_ext4_superblock(&hdr) {
+        arch_x86_64::serial_println!(
+            "[slices] refused seed: \"{}\" lacks valid ext4 superblock magic 0xEF53",
+            home_name
+        );
+        return Err(Errno::Inval);
+    }
+
+    let mut chunk_buf = vec![0u8; CHUNK_BYTES];
+    let cow_hash = stream_seed_slice(
+        cow_src,
+        COW_SLICE_START_LBA,
+        COW_SLICE_SECTORS,
+        &mut chunk_buf,
+    )?;
+    let home_hash = stream_seed_slice(
+        home_src,
+        HOME_SLICE_START_LBA,
+        HOME_SLICE_SECTORS,
+        &mut chunk_buf,
+    )?;
+    crate::host_blk::flush()?;
+
+    // Post-flush readback verification of both ext4 superblocks and full slice digests.
+    crate::host_blk::read_sectors(COW_SLICE_START_LBA, &mut hdr)?;
+    if !verify_ext4_superblock(&hdr) {
+        arch_x86_64::serial_println!("[slices] post-flush CoW superblock verification FAILED");
+        return Err(Errno::Fault);
+    }
+    crate::host_blk::read_sectors(HOME_SLICE_START_LBA, &mut hdr)?;
+    if !verify_ext4_superblock(&hdr) {
+        arch_x86_64::serial_println!("[slices] post-flush /home superblock verification FAILED");
+        return Err(Errno::Fault);
+    }
+    let cow_rb = hash_disk_range(COW_SLICE_START_LBA, cow_src.byte_size(), &mut chunk_buf)?;
+    let home_rb = hash_disk_range(HOME_SLICE_START_LBA, home_src.byte_size(), &mut chunk_buf)?;
+    if cow_rb != cow_hash || home_rb != home_hash {
+        arch_x86_64::serial_println!(
+            "[slices] post-flush readback hash mismatch (cow={:#x}/{:#x} home={:#x}/{:#x})",
+            cow_rb,
+            cow_hash,
+            home_rb,
+            home_hash
+        );
+        return Err(Errno::Fault);
+    }
+    arch_x86_64::serial_println!(
+        "[slices] seeded cow=\"{}\" lba={}..{} (ext4=0xef53 fnv1a={:#018x}) home=\"{}\" lba={}..{} (ext4=0xef53 fnv1a={:#018x})",
+        cow_name,
+        COW_SLICE_START_LBA,
+        COW_SLICE_START_LBA + COW_SLICE_SECTORS,
+        cow_hash,
+        home_name,
+        HOME_SLICE_START_LBA,
+        HOME_SLICE_START_LBA + HOME_SLICE_SECTORS,
+        home_hash
+    );
+    Ok(())
 }
