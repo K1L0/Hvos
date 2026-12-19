@@ -1059,3 +1059,32 @@
     `FOCUS_DRAW_{LAUNCHER,SPLASH}`, and `dom_destroy` so graphical guests and `fbterm` own the
     screen with zero console overdraw, and returning to `dom0>` cleanly repaints the GOP console.
     Zero changes to `dom0-rt` (`ELF ends at 0x192a5d8`, 854 KiB headroom below `0x01A0_0000`).
+- 55 (Bare-Metal Polling AHCI Driver & Real ACPI S5 `poweroff`):
+  - **Real FADT + DSDT/SSDT AML `\_S5_` poweroff (`hv-abi::acpi_s5`, `arch-x86_64::{acpi,cpu}`):**
+    Added `hv-abi` dependency to `crates/arch-x86_64/Cargo.toml` so `acpi::discover_hw` shares the
+    host-tested FADT (`FACP` v1/v2 System I/O GAS `X_PM1a_CNT_BLK`/`X_PM1b_CNT_BLK`/`X_DSDT`) and
+    AML `\_S5_` parser (`NameOp 0x08` + optional `RootChar 0x5C` + `_S5_` + `PackageOp 0x12`,
+    skipping method references, scanning DSDT then SSDTs). `cpu::acpi_s5_poweroff` checks `SCI_EN`
+    via `inw(pm1a_cnt)`, enables ACPI through `SMI_CMD`/`ACPI_ENABLE` with a bounded poll if clear,
+    writes `(SLP_TYPa << 10) | (1 << 13)` to `PM1a_CNT_BLK` (and `PM1b_CNT_BLK` when non-zero),
+    and retains QEMU `0x604`/`0xB004`/`0x4004`/`0xF4` shutdown ports as final fallback.
+  - **Multi-controller ECAM AHCI scan & zero-leak probing (`crates/kernel/src/{pci,ahci}.rs`):**
+    QEMU `-M q35` exposes a built-in `ich9-ahci` at `00:1F.2` (empty or ATAPI-only CD-ROM), so
+    `ahci::init` scans up to 4 AHCI controllers (`01:06:01`) across all PCIe ECAM buses via
+    `pci::host_cfg_{read,write}` (mapping ABAR BAR5 uncached, running `BOHC` handoff when
+    `CAP2.BOH` is set), ignores non-`0x0000_0101` ports (skipping ATAPI CD-ROMs with zero DMA
+    allocations on existing QEMU gates), and allocates 4 DMA-safe 4 KiB pages (CLB/FB/CTBA/bounce)
+    only for an active SATA disk (preferring one that already carries a verified `HVOSAHCI` header).
+  - **Safe-probe guard, LBA 0 protection & bare-metal safe-mode persistent slots:**
+    Unformatted AHCI drives always mount `safe_ro=1` (hard-locked when `hvos_safe_ro=1` is set).
+    `ahci-format-hvos --confirm [--port N] [--model substr]` enforces port+model match in both
+    `dom0` and kernel, writes the FNV-1a checksummed `HVOSAHCI` header to LBA 0, flushes, and
+    verifies byte-for-byte readback before unlocking. Regular writes to LBA 0 on a formatted AHCI
+    disk are blocked unless carrying a valid header, and `sync_dirty_sectors` / `nvme_flush_domain_slot`
+    offset AHCI slot writes by `+2048` sectors (1 MiB) so guest ext4 superblock writes never
+    overwrite LBA 0. Once formatted with a verified `HVOSAHCI` header, `decide_ahci_policy` enables
+    RW + persistent disk slots even in bare-metal safe mode (`hvos_no_nvme=1 hvos_safe_ro=1`),
+    while `hvos_no_nvme=1` keeps host NVMe completely untouched. Added `/hvOS (Bare-Metal AHCI / No NVMe)`
+    (`hvos_no_nvme=1 hvos_blk=ahci`) as a second Limine menu entry on `target/hvos-usb.img` and
+    `boot/limine.conf` while keeping `/hvOS (Bare-Metal Safe / No NVMe)` default on USB.
+    `dom0-rt` ELF ends at `0x192c5d8` (846 KiB headroom below `0x01A0_0000`).

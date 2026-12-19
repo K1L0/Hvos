@@ -1,5 +1,7 @@
 #![no_std]
 
+/// Pure ACPI FADT + DSDT AML `\_S5_` soft-off parser.
+pub mod acpi_s5;
 /// Pure static asymmetric core-pinning policy (card 47.2).
 pub mod affinity;
 /// Pure bare-metal boot-cmdline flag parsing and NVMe safety policy (Batch 51).
@@ -1749,18 +1751,128 @@ pub const HOST_BLK_NVME_SET_SAFE_RO: u64 = 6;
 /// `gui-rootfs.ext4` drive (`HOST_BLK` `VIRTIO_BLK_F_RO`), or `NoEnt` when none is attached. Lets
 /// `dom0` detect a GUI workstation host (NVMe + `gui-rootfs`) without spawning a guest probe.
 pub const HOST_BLK_GUI_INFO: u64 = 7;
+/// `Hc::HostBlkIo` op: copy 128-byte [`AhciInfo`] into `buf_gpa` (`rsi`). Returns `1` when an
+/// active AHCI SATA disk is bound, `0` when absent (still writes zeroed `AhciInfo` with
+/// `present = 0`). Always callable even if no primary host block backend is active.
+pub const HOST_BLK_AHCI_INFO: u64 = 8;
+/// `Hc::HostBlkIo` op: write the 512-byte `HVOSAHCI` persistent disk header to LBA 0 of the
+/// attached AHCI SATA disk, flush, verify readback, and unlock writes (`safe_ro = 0`). Requires
+/// `rdx == HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC` and a 64-byte [`AhciFormatReq`] at `buf_gpa`
+/// whose `confirm_magic`, `expected_port`, and `model_filter` match the live AHCI disk.
+pub const HOST_BLK_AHCI_FORMAT: u64 = 9;
+/// `Hc::HostBlkIo` op: toggle `safe_ro` on the attached AHCI SATA disk (`rdx = 1` enables
+/// read-only safeguard; `rdx = 0` unlocks only if a valid `HVOSAHCI` header is present or
+/// `r10 == HOST_BLK_UNSAFE_OVERRIDE_MAGIC`, else returns `Perm`).
+pub const HOST_BLK_AHCI_SET_SAFE_RO: u64 = 10;
 /// Status flag bit 0: active host block backend is bare-metal NVMe.
 pub const HOST_BLK_FLAG_IS_NVME: u64 = 1 << 0;
-/// Status flag bit 1: NVMe safe-probe guard is active (`safe_ro = true`, writes blocked with `-EPERM`).
+/// Status flag bit 1: safe-probe guard is active (`safe_ro = true`, writes blocked with `-EPERM`).
 pub const HOST_BLK_FLAG_SAFE_RO: u64 = 1 << 1;
-/// Status flag bit 2: LBA 0 carries the `HVOSNVME` signature header.
+/// Status flag bit 2: LBA 0 carries a valid hvOS signature header (`HVOSNVME` or `HVOSAHCI`).
 pub const HOST_BLK_FLAG_HAS_MAGIC: u64 = 1 << 2;
+/// Status flag bit 3: active host block backend is bare-metal AHCI (SATA).
+pub const HOST_BLK_FLAG_IS_AHCI: u64 = 1 << 3;
+/// Status flag bit 4: hard read-only lock (`hvos_safe_ro=1` on an unformatted drive).
+pub const HOST_BLK_FLAG_HARD_LOCKED_RO: u64 = 1 << 4;
 /// Confirmation magic (`\"HVOSNVME\"` big-endian) required by `HOST_BLK_NVME_FORMAT`.
 pub const HOST_BLK_FORMAT_CONFIRM_MAGIC: u64 = 0x4856_4F53_4E56_4D45;
+/// Confirmation magic (`\"HVOSAHCI\"` big-endian) required by `HOST_BLK_AHCI_FORMAT`.
+pub const HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC: u64 = 0x4856_4F53_4148_4349;
 /// Explicit override magic (`\"UNSAFENV\"` big-endian) for `--unsafe-nvme` unlock.
 pub const HOST_BLK_UNSAFE_OVERRIDE_MAGIC: u64 = 0x554E_5341_4645_4E56;
 /// 8-byte signature magic written at LBA 0 offset 0 by `nvme-format-hvos --confirm`.
 pub const HVOS_NVME_MAGIC: [u8; 8] = *b"HVOSNVME";
+/// 8-byte signature magic written at LBA 0 offset 0 by `ahci-format-hvos --confirm`.
+pub const HVOS_AHCI_MAGIC: [u8; 8] = *b"HVOSAHCI";
+
+/// Bare-metal AHCI controller and active SATA disk descriptor returned by `HOST_BLK_AHCI_INFO`
+/// (128 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AhciInfo {
+    /// `1` when an active SATA ATA disk was identified on an AHCI controller, `0` otherwise.
+    pub present: u8,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    /// Active AHCI port index (`0..32`).
+    pub port: u8,
+    /// Valid ASCII byte length in `model`.
+    pub model_len: u8,
+    /// Valid ASCII byte length in `serial`.
+    pub serial_len: u8,
+    /// `1` when AHCI is the active `host_blk` persistence backend, `0` otherwise.
+    pub active_backend: u8,
+    pub vendor: u16,
+    pub device: u16,
+    /// AHCI `VS` register value (e.g. `0x0001_0301` for AHCI 1.3.1).
+    pub version: u32,
+    /// Physical base address of ABAR (BAR5).
+    pub abar_phys: u64,
+    /// Total 512-byte sectors reported by `IDENTIFY DEVICE`.
+    pub sectors: u64,
+    /// Safeguard status flags (`HOST_BLK_FLAG_IS_AHCI | SAFE_RO | HAS_MAGIC | HARD_LOCKED_RO`).
+    pub safeguard_flags: u64,
+    /// Trimmed ASCII model string from `IDENTIFY DEVICE`.
+    pub model: [u8; 40],
+    /// Trimmed ASCII serial string from `IDENTIFY DEVICE`.
+    pub serial: [u8; 20],
+    /// HBA `PI` (Ports Implemented) bitmask.
+    pub ports_impl: u32,
+    pub _reserved: [u8; 24],
+}
+
+impl Default for AhciInfo {
+    fn default() -> Self {
+        Self {
+            present: 0,
+            bus: 0,
+            dev: 0,
+            func: 0,
+            port: 0,
+            model_len: 0,
+            serial_len: 0,
+            active_backend: 0,
+            vendor: 0,
+            device: 0,
+            version: 0,
+            abar_phys: 0,
+            sectors: 0,
+            safeguard_flags: 0,
+            model: [0; 40],
+            serial: [0; 20],
+            ports_impl: 0,
+            _reserved: [0; 24],
+        }
+    }
+}
+
+/// Request structure passed in `buf_gpa` (`rsi`) to `HOST_BLK_AHCI_FORMAT` (64 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AhciFormatReq {
+    /// Must equal [`HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC`].
+    pub confirm_magic: u64,
+    /// Expected AHCI port index (`0..32`), or `0xFF` to match any active port.
+    pub expected_port: u8,
+    /// Length of ASCII substring in `model_filter` (`0..=48`).
+    pub model_filter_len: u8,
+    pub _pad: [u8; 6],
+    /// Optional ASCII substring that must appear in the drive's IDENTIFY model string.
+    pub model_filter: [u8; 48],
+}
+
+impl Default for AhciFormatReq {
+    fn default() -> Self {
+        Self {
+            confirm_magic: 0,
+            expected_port: 0xFF,
+            model_filter_len: 0,
+            _pad: [0; 6],
+            model_filter: [0; 48],
+        }
+    }
+}
 /// Most sectors one `HOST_BLK_READ` / `HOST_BLK_WRITE` moves.
 pub const HOST_BLK_MAX_SECTORS: u64 = 8;
 /// Largest Ethernet frame `Hc::DomNetIo` moves.
@@ -2285,6 +2397,13 @@ mod linux_abi_tests {
         assert_eq!(core::mem::size_of::<PerfStats>(), 72);
         assert_eq!(core::mem::size_of::<HwInfo>(), 64);
         assert_eq!(core::mem::size_of::<HwReport>(), 128);
+        assert_eq!(core::mem::size_of::<AhciInfo>(), 128);
+        assert_eq!(core::mem::size_of::<AhciFormatReq>(), 64);
+        assert_eq!(HOST_BLK_AHCI_INFO, 8);
+        assert_eq!(HOST_BLK_AHCI_FORMAT, 9);
+        assert_eq!(HOST_BLK_AHCI_SET_SAFE_RO, 10);
+        assert_eq!(HOST_BLK_FLAG_IS_AHCI, 1 << 3);
+        assert_eq!(HOST_BLK_FLAG_HARD_LOCKED_RO, 1 << 4);
         // TraceEvent tests (card 36.0)
         assert_eq!(core::mem::size_of::<TraceEvent>(), 24);
         assert_eq!(core::mem::align_of::<TraceEvent>(), 8);

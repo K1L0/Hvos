@@ -83,6 +83,15 @@ struct HostBlk {
 // and are only dereferenced while holding the `DISK` mutex.
 unsafe impl Send for HostBlk {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveBackend {
+    None,
+    Nvme,
+    Ahci,
+    Virtio,
+}
+
+static ACTIVE: IrqSpinLock<ActiveBackend> = IrqSpinLock::new(ActiveBackend::None);
 static DISK: IrqSpinLock<Option<HostBlk>> = IrqSpinLock::new(None);
 /// Secondary read-only host `virtio-blk` backing `gui-rootfs.ext4` (`/dev/vdb` in GUI/DISP guests,
 /// card 32.0).
@@ -140,24 +149,39 @@ pub fn debian_read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
     ro_read(&DEBIAN_DISK, sector, buf)
 }
 
-/// Whether a host block backend (NVMe or `virtio-blk`) was found and initialised.
+/// Whether a host block backend (NVMe, AHCI, or `virtio-blk`) was found and initialised.
 pub fn present() -> bool {
-    crate::nvme::present() || DISK.lock().is_some()
+    *ACTIVE.lock() != ActiveBackend::None
+}
+
+/// Whether bare-metal AHCI is currently selected as the primary host block backend.
+pub fn ahci_is_active() -> bool {
+    *ACTIVE.lock() == ActiveBackend::Ahci
+}
+
+/// Snapshot of the discovered AHCI SATA disk (if any) for `HOST_BLK_AHCI_INFO` / `hw-report`.
+pub fn ahci_info() -> hv_abi::AhciInfo {
+    crate::ahci::info(ahci_is_active())
 }
 
 /// The disk's capacity in 512-byte sectors.
 pub fn sectors() -> Option<u64> {
-    if let Some(s) = crate::nvme::sectors() {
-        return Some(s);
+    match *ACTIVE.lock() {
+        ActiveBackend::Nvme => crate::nvme::sectors(),
+        ActiveBackend::Ahci => crate::ahci::sectors(),
+        ActiveBackend::Virtio => DISK.lock().as_ref().map(|d| d.sectors),
+        ActiveBackend::None => None,
     }
-    DISK.lock().as_ref().map(|d| d.sectors)
 }
 
 /// Read `buf.len() / 512` sectors starting at `sector` (`buf.len()` a non-zero multiple of 512,
 /// at most one page).
 pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
-    if crate::nvme::present() {
-        return crate::nvme::read(sector, buf);
+    match *ACTIVE.lock() {
+        ActiveBackend::Nvme => return crate::nvme::read(sector, buf),
+        ActiveBackend::Ahci => return crate::ahci::read(sector, buf),
+        ActiveBackend::None => return Err(Errno::NoSys),
+        ActiveBackend::Virtio => {}
     }
     let mut g = DISK.lock();
     let d = g.as_mut().ok_or(Errno::NoSys)?;
@@ -171,8 +195,11 @@ pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), Errno> {
 
 /// Write `buf.len() / 512` sectors starting at `sector` (same size rules as [`read`]).
 pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
-    if crate::nvme::present() {
-        return crate::nvme::write(sector, buf);
+    match *ACTIVE.lock() {
+        ActiveBackend::Nvme => return crate::nvme::write(sector, buf),
+        ActiveBackend::Ahci => return crate::ahci::write(sector, buf),
+        ActiveBackend::None => return Err(Errno::NoSys),
+        ActiveBackend::Virtio => {}
     }
     let mut g = DISK.lock();
     let d = g.as_mut().ok_or(Errno::NoSys)?;
@@ -184,8 +211,11 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), Errno> {
 
 /// Flush the device's write cache (a no-op when `VIRTIO_BLK_F_FLUSH` was not offered).
 pub fn flush() -> Result<(), Errno> {
-    if crate::nvme::present() {
-        return crate::nvme::flush();
+    match *ACTIVE.lock() {
+        ActiveBackend::Nvme => return crate::nvme::flush(),
+        ActiveBackend::Ahci => return crate::ahci::flush(),
+        ActiveBackend::None => return Err(Errno::NoSys),
+        ActiveBackend::Virtio => {}
     }
     let mut g = DISK.lock();
     let d = g.as_mut().ok_or(Errno::NoSys)?;
@@ -195,9 +225,13 @@ pub fn flush() -> Result<(), Errno> {
     d.request(T_FLUSH, 0, 0)
 }
 
-/// Query NVMe safe-probe guard status flags (returns `0` for non-NVMe `virtio-blk` backends).
+/// Query safe-probe guard status flags for the active backend (`0` for `virtio-blk`).
 pub fn safeguard_status() -> u64 {
-    crate::nvme::safeguard_status().unwrap_or(0)
+    match *ACTIVE.lock() {
+        ActiveBackend::Nvme => crate::nvme::safeguard_status().unwrap_or(0),
+        ActiveBackend::Ahci => crate::ahci::safeguard_status().unwrap_or(0),
+        ActiveBackend::Virtio | ActiveBackend::None => 0,
+    }
 }
 
 /// Format LBA 0 of the attached NVMe namespace with the `HVOSNVME` signature header and unlock writes.
@@ -208,6 +242,17 @@ pub fn nvme_format_hvos() -> Result<(), Errno> {
 /// Toggle `safe_ro` on the attached NVMe namespace.
 pub fn nvme_set_safe_ro(enable: bool, unsafe_override: bool) -> Result<(), Errno> {
     crate::nvme::set_safe_ro(enable, unsafe_override)
+}
+
+/// Format LBA 0 of the attached AHCI SATA disk with the `HVOSAHCI` persistent disk header,
+/// verify readback, and unlock writes (`safe_ro = 0`).
+pub fn ahci_format_hvos(expected_port: u8, expected_model_substr: &str) -> Result<(), Errno> {
+    crate::ahci::format_hvos(expected_port, expected_model_substr)
+}
+
+/// Toggle `safe_ro` on the attached AHCI SATA disk.
+pub fn ahci_set_safe_ro(enable: bool, unsafe_override: bool) -> Result<(), Errno> {
+    crate::ahci::set_safe_ro(enable, unsafe_override)
 }
 
 impl HostBlk {
@@ -305,18 +350,74 @@ impl HostBlk {
 }
 
 /// Find, initialise and stash the host disk(s). Prints `[host-blk]` lines.
-/// Probe for a bare-metal PCIe NVMe controller first, falling back to legacy host `virtio-blk`
-/// for the writable persistence disk, and always probe for a read-only `gui-rootfs.ext4` disk.
+/// Selects between bare-metal NVMe, bare-metal AHCI (SATA), and legacy host `virtio-blk`
+/// according to `hvos_blk=...` and `hvos_no_nvme=1` (auto-preferring AHCI when `hvos_no_nvme=1`
+/// is set), and always probes for read-only `gui-rootfs.ext4` / `trixie-rootfs.ext4` drives.
 pub fn init(hhdm: u64) {
-    if crate::nvme::init(hhdm) {
-        if let Some(s) = crate::nvme::sectors() {
-            arch_x86_64::serial_println!(
-                "[host-blk] using bare-metal NVMe backend (sectors={})",
-                s
-            );
+    use hv_abi::boot_policy::BlkBackendPref;
+    let flags = crate::boot::boot_flags();
+    let mut chosen = ActiveBackend::None;
+
+    match flags.blk_pref {
+        BlkBackendPref::Ahci => {
+            if flags.no_nvme {
+                arch_x86_64::serial_println!(
+                    "[nvme] skipped (cmdline hvos_no_nvme=1): host NVMe probing disabled"
+                );
+                crate::fb::early_log_warn(format_args!(
+                    "[nvme] skipped (cmdline hvos_no_nvme=1) safe_ro=1"
+                ));
+            } else {
+                arch_x86_64::serial_println!(
+                    "[nvme] skipped (cmdline hvos_blk=ahci): AHCI selected as host block backend"
+                );
+            }
+            if crate::ahci::init(hhdm) {
+                chosen = ActiveBackend::Ahci;
+            }
         }
-    } else {
-        match probe(hhdm, false, 0) {
+        BlkBackendPref::Nvme => {
+            if crate::nvme::init(hhdm) {
+                chosen = ActiveBackend::Nvme;
+            }
+            let _ = crate::ahci::init(hhdm);
+        }
+        BlkBackendPref::Virtio => {
+            if flags.no_nvme {
+                arch_x86_64::serial_println!(
+                    "[nvme] skipped (cmdline hvos_no_nvme=1): host NVMe probing disabled"
+                );
+            }
+            let _ = crate::ahci::init(hhdm);
+        }
+        BlkBackendPref::Auto => {
+            if crate::nvme::init(hhdm) {
+                chosen = ActiveBackend::Nvme;
+                let _ = crate::ahci::init(hhdm);
+            } else if crate::ahci::init(hhdm) {
+                chosen = ActiveBackend::Ahci;
+            }
+        }
+    }
+
+    match chosen {
+        ActiveBackend::Nvme => {
+            if let Some(s) = crate::nvme::sectors() {
+                arch_x86_64::serial_println!(
+                    "[host-blk] using bare-metal NVMe backend (sectors={})",
+                    s
+                );
+            }
+        }
+        ActiveBackend::Ahci => {
+            if let Some(s) = crate::ahci::sectors() {
+                arch_x86_64::serial_println!(
+                    "[host-blk] using bare-metal AHCI backend (sectors={})",
+                    s
+                );
+            }
+        }
+        ActiveBackend::None | ActiveBackend::Virtio => match probe(hhdm, false, 0) {
             Some(d) => {
                 arch_x86_64::serial_println!(
                     "[host-blk] virtio-blk io=0x{:x} sectors={} flush={} queue={}",
@@ -326,10 +427,12 @@ pub fn init(hhdm: u64) {
                     d.queue_size
                 );
                 *DISK.lock() = Some(d);
+                chosen = ActiveBackend::Virtio;
             }
             None => arch_x86_64::serial_println!("[host-blk] no host virtio-blk"),
-        }
+        },
     }
+    *ACTIVE.lock() = chosen;
     if let Some(g) = probe(hhdm, true, 0) {
         arch_x86_64::serial_println!(
             "[host-blk] gui-rootfs ro io=0x{:x} sectors={} queue={}",

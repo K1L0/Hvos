@@ -569,6 +569,51 @@ static HOST_NIC_PCI: crate::smp::IrqSpinLock<PciDevLoc> = crate::smp::IrqSpinLoc
     vendor: 0,
     device: 0,
 });
+static HOST_ECAM: crate::smp::IrqSpinLock<(u64, u64, u8, u8)> =
+    crate::smp::IrqSpinLock::new((0, 0, 0, 0));
+
+/// Read a 32-bit dword from host PCI/PCIe configuration space, using ACPI `MCFG` ECAM when
+/// available and falling back to legacy `0x0CF8`/`0x0CFC` otherwise.
+pub fn host_cfg_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+    let (hhdm, mcfg_base, start_bus, end_bus) = *HOST_ECAM.lock();
+    if mcfg_base != 0 && bus >= start_bus && bus <= end_bus {
+        let paddr = mcfg_base
+            + ((u64::from(bus) << 20)
+                | (u64::from(dev) << 15)
+                | (u64::from(func) << 12)
+                | u64::from(off & !3));
+        if crate::nvme::map_mmio_2m(hhdm, paddr) {
+            // SAFETY: `paddr` is inside the ACPI MCFG ECAM window mapped uncached at `hhdm + paddr`.
+            return unsafe { core::ptr::read_volatile((hhdm + paddr) as *const u32) };
+        }
+    }
+    host_cf8_read(bus, dev, func, off)
+}
+
+/// Write a 32-bit dword to host PCI/PCIe configuration space, using ACPI `MCFG` ECAM when
+/// available and falling back to legacy `0x0CF8`/`0x0CFC` otherwise.
+pub fn host_cfg_write(bus: u8, dev: u8, func: u8, off: u8, val: u32) {
+    let (hhdm, mcfg_base, start_bus, end_bus) = *HOST_ECAM.lock();
+    if mcfg_base != 0 && bus >= start_bus && bus <= end_bus {
+        let paddr = mcfg_base
+            + ((u64::from(bus) << 20)
+                | (u64::from(dev) << 15)
+                | (u64::from(func) << 12)
+                | u64::from(off & !3));
+        if crate::nvme::map_mmio_2m(hhdm, paddr) {
+            // SAFETY: `paddr` is inside the ACPI MCFG ECAM window mapped uncached at `hhdm + paddr`.
+            unsafe { core::ptr::write_volatile((hhdm + paddr) as *mut u32, val) };
+            return;
+        }
+    }
+    host_cf8_write(bus, dev, func, off, val);
+}
+
+/// Return the host PCIe MCFG bus range `(mcfg_base, start_bus, end_bus)`.
+pub fn host_ecam_range() -> (u64, u8, u8) {
+    let (_, mcfg_base, start_bus, end_bus) = *HOST_ECAM.lock();
+    (mcfg_base, start_bus, end_bus)
+}
 
 /// Return the boot-time platform hardware summary (ACPI RSDP/MADT/MCFG/HPET, TSC, host PCIe).
 pub fn hw_info() -> hv_abi::HwInfo {
@@ -663,9 +708,23 @@ fn host_cf8_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
     }
 }
 
+fn host_cf8_write(bus: u8, dev: u8, func: u8, off: u8, val: u32) {
+    let addr: u32 = 0x8000_0000
+        | (u32::from(bus) << 16)
+        | (u32::from(dev) << 11)
+        | (u32::from(func) << 8)
+        | u32::from(off & !3);
+    // SAFETY: PCI configuration mechanism #1 ports 0x0CF8/0x0CFC are standard x86 I/O ports.
+    unsafe {
+        core::arch::asm!("out dx, eax", in("dx") PCI_PORT_FIRST, in("eax") addr, options(nomem, nostack));
+        core::arch::asm!("out dx, eax", in("dx") PCI_PORT_FIRST + 4, in("eax") val, options(nomem, nostack));
+    }
+}
+
 /// Probe host PCIe buses using ACPI `MCFG` ECAM when available (Q35 / AMD Zen) with automatic
 /// fallback to legacy `0x0CF8`/`0x0CFC` (i440fx `-M pc`), and record the platform `HwInfo`.
 pub fn host_init(hhdm: u64, acpi: arch_x86_64::acpi::AcpiHwInfo) {
+    *HOST_ECAM.lock() = (hhdm, acpi.mcfg_base, acpi.mcfg_start_bus, acpi.mcfg_end_bus);
     let use_ecam = acpi.mcfg_base != 0 && crate::nvme::map_mmio_2m(hhdm, acpi.mcfg_base);
     let read_cfg = |bus: u8, dev: u8, func: u8, off: u8| -> u32 {
         if use_ecam && bus < 2 {

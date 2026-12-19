@@ -51,6 +51,61 @@ pub struct AcpiHwInfo {
     pub lapic_count: u16,
     pub ioapic_count: u16,
     pub mcfg_count: u16,
+    pub s5: hv_abi::acpi_s5::AcpiS5Info,
+}
+
+static CACHED_S5: spin::Mutex<hv_abi::acpi_s5::AcpiS5Info> =
+    spin::Mutex::new(hv_abi::acpi_s5::AcpiS5Info {
+        pm1a_cnt_blk: 0,
+        pm1b_cnt_blk: 0,
+        smi_cmd: 0,
+        acpi_enable: 0,
+        slp_typa: 0,
+        slp_typb: 0,
+        valid: false,
+    });
+
+/// Return the ACPI `S5` soft-off parameters discovered from FADT + DSDT/SSDT at boot.
+pub fn s5_info() -> hv_abi::acpi_s5::AcpiS5Info {
+    *CACHED_S5.lock()
+}
+
+/// Scan an ACPI DSDT or SSDT table at `table_phys` for `\_S5_` sleep-type values.
+///
+/// # Safety
+///
+/// `hhdm` must map the ACPI table at `table_phys`.
+unsafe fn scan_aml_table_for_s5(
+    table_phys: u64,
+    expected_sig: &[u8; 4],
+    hhdm: u64,
+) -> Option<(u8, u8)> {
+    if table_phys == 0 {
+        return None;
+    }
+    let va = if table_phys < hhdm {
+        table_phys + hhdm
+    } else {
+        table_phys
+    };
+    let sig = [
+        read_u8(va),
+        read_u8(va + 1),
+        read_u8(va + 2),
+        read_u8(va + 3),
+    ];
+    if &sig != expected_sig {
+        return None;
+    }
+    let total_len = read_u32(va + 4) as usize;
+    if total_len <= 36 || total_len > 2 * 1024 * 1024 {
+        return None;
+    }
+    let aml_len = total_len - 36;
+    // SAFETY: caller guarantees the ACPI table at `table_phys` is mapped via `hhdm`,
+    // and its SDT header length `total_len` is bounded to `<= 2 MiB`.
+    let aml = unsafe { core::slice::from_raw_parts((va + 36) as *const u8, aml_len) };
+    hv_abi::acpi_s5::parse_s5_from_aml(aml)
 }
 
 /// Scan the legacy BIOS ROM area (`0xE0000..0x100000`, 16-byte aligned) for an ACPI RSDP
@@ -163,6 +218,10 @@ pub unsafe fn discover_hw(rsdp_addr: Option<u64>, hhdm: u64) -> AcpiHwInfo {
         return info;
     }
 
+    let mut fadt_fields: Option<hv_abi::acpi_s5::FadtPowerFields> = None;
+    let mut ssdt_addrs = [0u64; 16];
+    let mut ssdt_count = 0usize;
+
     for i in 0..count {
         let entry_off = 36 + i * entry_size;
         let table_phys = if entry_size == 8 {
@@ -234,7 +293,57 @@ pub unsafe fn discover_hw(rsdp_addr: Option<u64>, hhdm: u64) -> AcpiHwInfo {
             if addr != 0 {
                 info.hpet_phys = addr;
             }
+        } else if tsig == *b"FACP" && total_len >= 72 {
+            let copy_len = total_len.min(276);
+            let mut fadt_buf = [0u8; 276];
+            for (j, slot) in fadt_buf[..copy_len].iter_mut().enumerate() {
+                *slot = read_u8(table_virt + j as u64);
+            }
+            if let Some(parsed) = hv_abi::acpi_s5::parse_fadt(&fadt_buf[..copy_len]) {
+                fadt_fields = Some(parsed);
+            }
+        } else if tsig == *b"SSDT" && total_len > 36 && ssdt_count < ssdt_addrs.len() {
+            ssdt_addrs[ssdt_count] = table_phys;
+            ssdt_count += 1;
         }
+    }
+
+    if let Some(fadt) = fadt_fields {
+        // SAFETY: `hhdm` covers ACPI tables referenced by FADT/XSDT.
+        let mut s5_pair = unsafe { scan_aml_table_for_s5(fadt.dsdt_phys, b"DSDT", hhdm) };
+        if s5_pair.is_none() {
+            for &ssdt_phys in &ssdt_addrs[..ssdt_count] {
+                // SAFETY: `hhdm` covers SSDT tables listed in RSDT/XSDT.
+                if let Some(pair) = unsafe { scan_aml_table_for_s5(ssdt_phys, b"SSDT", hhdm) } {
+                    s5_pair = Some(pair);
+                    break;
+                }
+            }
+        }
+        let (slp_typa, slp_typb, has_s5) = match s5_pair {
+            Some((a, b)) => (a, b, true),
+            None => (0, 0, false),
+        };
+        info.s5 = hv_abi::acpi_s5::AcpiS5Info {
+            pm1a_cnt_blk: fadt.pm1a_cnt_blk,
+            pm1b_cnt_blk: fadt.pm1b_cnt_blk,
+            smi_cmd: fadt.smi_cmd,
+            acpi_enable: fadt.acpi_enable,
+            slp_typa,
+            slp_typb,
+            valid: has_s5 && fadt.pm1a_cnt_blk != 0,
+        };
+        *CACHED_S5.lock() = info.s5;
+        crate::serial_println!(
+            "[acpi] s5: valid={} pm1a={:#x} pm1b={:#x} smi={:#x} en={:#x} slp_a={} slp_b={}",
+            u8::from(info.s5.valid),
+            info.s5.pm1a_cnt_blk,
+            info.s5.pm1b_cnt_blk,
+            info.s5.smi_cmd,
+            info.s5.acpi_enable,
+            info.s5.slp_typa,
+            info.s5.slp_typb,
+        );
     }
 
     crate::serial_println!(

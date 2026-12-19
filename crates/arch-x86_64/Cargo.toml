@@ -12,6 +12,7 @@ bench = false
 x86_64 = { version = "0.15", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 spin = { version = "0.9", default-features = false, features = ["once", "lazy", "spin_mutex", "mutex"] }
 svm-defs = { path = "../svm-defs" }
+hv-abi = { path = "../hv-abi" }
 
 [features]
 selftest-df = []

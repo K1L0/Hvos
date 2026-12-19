@@ -1256,3 +1256,17 @@ debug-exit port `0xF4` (`0x20`).
   ciphertext check -> `crypt-unlock` -> restart persistence (`HVOS_DEBIAN_PERSIST_OK`), `vpn-up`
   real UDP peer round-trip (`HVOS_WG_PEER_OK`), `HVOS_WG_DEBIAN_OK`, `mem: free=` before == after,
   and zero `TRACE_FAULT` (`kind=7`).
+
+## Batch 55: Bare-Metal Polling AHCI (`HostBlkIo` ops 8..=10) & ACPI S5 `poweroff`
+
+- **New `Hc::HostBlkIo` ops (dom0-only):**
+  - `HOST_BLK_AHCI_INFO = 8`: writes 128-byte `AhciInfo` (`#[repr(C)]`) to `buf_gpa` (`rsi`); returns `1` if an active SATA ATA disk is bound, `0` otherwise (callable even when no primary `host_blk` backend is active).
+  - `HOST_BLK_AHCI_FORMAT = 9`: requires `rdx == HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC` (`0x4856_4F53_4148_4349`, `"HVOSAHCI"`) and a 64-byte `AhciFormatReq` at `buf_gpa` (`rsi`) matching `confirm_magic`, `expected_port` (`0..31` or `0xFF`), and `model_filter`; writes the 512-byte `HVOSAHCI` v1 FNV-1a header to LBA 0, issues `FLUSH CACHE EXT`, verifies byte-for-byte readback, and clears `safe_ro`. Refused with `-EPERM` when `hvos_safe_ro=1` hard-locks an unformatted disk or on port/model mismatch.
+  - `HOST_BLK_AHCI_SET_SAFE_RO = 10`: toggles `safe_ro` on the AHCI disk (`rdx = 1` lock, `0` unlock when `HVOSAHCI` magic is present or `r10 == HOST_BLK_UNSAFE_OVERRIDE_MAGIC`).
+- **Safeguard flags (`HOST_BLK_SAFEGUARD_STATUS` / `AhciInfo.safeguard_flags`):**
+  - `HOST_BLK_FLAG_IS_AHCI = 1 << 3`
+  - `HOST_BLK_FLAG_HARD_LOCKED_RO = 1 << 4`
+- **Cmdline flags (`hv_abi::boot_policy::BootFlags`):**
+  - `hvos_blk=auto|nvme|ahci|virtio` (`auto` prefers AHCI when `hvos_no_nvme=1` or no NVMe is present).
+  - Unformatted AHCI disks always mount `safe_ro=1`; formatted `HVOSAHCI` disks unlock persistent disk slots even under bare-metal safe mode (`hvos_no_nvme=1 hvos_safe_ro=1`).
+- **ACPI S5 `poweroff` (`hv_abi::acpi_s5`):** parses FADT (`FACP`) `PM1a_CNT_BLK`/`PM1b_CNT_BLK`/`SMI_CMD`/`ACPI_ENABLE` and DSDT/SSDT AML `\_S5_` (`SLP_TYPa`/`SLP_TYPb`), enables ACPI via `SMI_CMD` if `SCI_EN` is clear, writes `(SLP_TYP << 10) | (1 << 13)` to `PM1a_CNT_BLK` (and `PM1b_CNT_BLK` if non-zero), with QEMU shutdown ports as final fallback.

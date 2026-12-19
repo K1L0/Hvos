@@ -42,11 +42,27 @@ pub unsafe fn outl(port: u16, v: u32) {
 /// Read a byte from an I/O port.
 pub unsafe fn inb(port: u16) -> u8 {
     let ret: u8;
+    // SAFETY: caller guarantees `port` is a valid readable x86 I/O port at CPL 0.
     unsafe {
         asm!(
             "in al, dx",
             in("dx") port,
             out("al") ret,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+/// Read a 16-bit word from an I/O port.
+pub unsafe fn inw(port: u16) -> u16 {
+    let ret: u16;
+    // SAFETY: caller guarantees `port` is a valid readable 16-bit x86 I/O port at CPL 0.
+    unsafe {
+        asm!(
+            "in ax, dx",
+            in("dx") port,
+            out("ax") ret,
             options(nomem, nostack, preserves_flags)
         );
     }
@@ -335,21 +351,63 @@ pub fn report() {
     }
 }
 
-/// ACPI `S5` (soft-off) sleep type write, plus ISA debug-exit fallback (card 44.2).
-///
-/// Writes `SLP_TYPa | SLP_EN` to the PIIX4/Q35 `PM1a_CNT` port `0x604` and the Bochs/older QEMU
-/// `0xB004` port, then falls back to the `isa-debug-exit` port `0xF4` (QEMU reports status
-/// `(code << 1) | 1`). Never returns: on real hardware S5 halts the machine; on QEMU with
-/// `-no-reboot` `0xF4` terminates the VM. If neither takes effect the CPU halts.
+/// Real ACPI `S5` (soft-off) poweroff using FADT (`PM1a_CNT_BLK`, `PM1b_CNT_BLK`, `SMI_CMD`,
+/// `ACPI_ENABLE`) + DSDT/SSDT AML `\_S5_` (`SLP_TYPa`, `SLP_TYPb`), with QEMU shutdown ports and
+/// `isa-debug-exit` (`0xF4`) as final fallback.
 pub fn acpi_s5_poweroff() -> ! {
-    // SLP_TYPa = 0 for S5 on PIIX4/Q35; SLP_EN = bit 13 (0x2000).
-    const SLP_EN: u16 = 1 << 13;
-    // SAFETY: port writes to the ACPI PM1a_CNT control ports and the debug-exit port have no
-    // memory effects and are only performed at CPL 0 during an orderly shutdown.
+    use hv_abi::acpi_s5::{PM1_CNT_SCI_EN, PM1_CNT_SLP_EN, pm1_cnt_sleep_val};
+
+    let s5 = crate::acpi::s5_info();
+    // SAFETY: disabling interrupts and performing ACPI PM1/SMI/QEMU port I/O at CPL 0 during
+    // an orderly shutdown has no memory safety hazards.
     unsafe {
-        outw(0x604, SLP_EN);
-        outw(0xB004, SLP_EN);
-        outw(0x4004, SLP_EN);
+        asm!("cli", options(nomem, nostack));
+        if s5.valid && s5.pm1a_cnt_blk != 0 {
+            if (inw(s5.pm1a_cnt_blk) & PM1_CNT_SCI_EN) == 0
+                && s5.smi_cmd != 0
+                && s5.acpi_enable != 0
+            {
+                crate::serial_println!(
+                    "[acpi] enabling ACPI mode via SMI_CMD={:#x} val={:#x}",
+                    s5.smi_cmd,
+                    s5.acpi_enable
+                );
+                outb(s5.smi_cmd, s5.acpi_enable);
+                for _ in 0..500_000u32 {
+                    if (inw(s5.pm1a_cnt_blk) & PM1_CNT_SCI_EN) != 0 {
+                        break;
+                    }
+                    let _ = inb(0x80);
+                }
+            }
+            let val_a = pm1_cnt_sleep_val(s5.slp_typa);
+            let val_b = if s5.pm1b_cnt_blk != 0 {
+                pm1_cnt_sleep_val(s5.slp_typb)
+            } else {
+                0
+            };
+            crate::serial_println!(
+                "[acpi] S5 soft-off: pm1a={:#x} val_a={:#x} pm1b={:#x} val_b={:#x} slp_a={} slp_b={}",
+                s5.pm1a_cnt_blk,
+                val_a,
+                s5.pm1b_cnt_blk,
+                val_b,
+                s5.slp_typa,
+                s5.slp_typb
+            );
+            outw(s5.pm1a_cnt_blk, val_a);
+            if s5.pm1b_cnt_blk != 0 {
+                outw(s5.pm1b_cnt_blk, val_b);
+            }
+            // Brief I/O delay for hardware PSU cut before falling back to QEMU shutdown ports.
+            for _ in 0..10_000u32 {
+                let _ = inb(0x80);
+            }
+        }
+        // Final QEMU / Bochs / VirtualBox fallback ports.
+        outw(0x604, PM1_CNT_SLP_EN);
+        outw(0xB004, PM1_CNT_SLP_EN);
+        outw(0x4004, PM1_CNT_SLP_EN);
         outb(0xF4, 0x20);
     }
     loop {

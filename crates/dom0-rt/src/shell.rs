@@ -27,18 +27,20 @@ use hv_abi::{
     HostAudioStats, SND_ATTACH, SND_DRAIN, SND_PUMP, SND_STATS, SndStats,
 };
 use hv_abi::{
+    AhciFormatReq, AhciInfo, HOST_BLK_AHCI_FORMAT, HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC,
+    HOST_BLK_AHCI_INFO, HOST_BLK_FLAG_HARD_LOCKED_RO, HOST_BLK_FLAG_HAS_MAGIC,
+    HOST_BLK_FLAG_IS_AHCI, HOST_BLK_FLAG_IS_NVME, HOST_BLK_FLAG_SAFE_RO, HOST_BLK_FLUSH,
+    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_GUI_INFO, HOST_BLK_INFO, HOST_BLK_MAX_SECTORS,
+    HOST_BLK_NVME_FORMAT, HOST_BLK_NVME_SET_SAFE_RO, HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS,
+    HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE, HVOS_AHCI_MAGIC, HVOS_NVME_MAGIC,
+};
+use hv_abi::{
     CRYPT_ENABLE_SLICE, CRYPT_FORMAT_SLICE, CRYPT_LOCK, CRYPT_POLICY, CRYPT_SLICE_COW,
     CRYPT_SLICE_HOME, CRYPT_STATUS, CRYPT_TAMPER_SECTOR, CRYPT_UNLOCK, CRYPT_VERIFY_SECTOR,
     CryptStatus,
 };
 use hv_abi::{
     DISK_ATTACH, DISK_DIRTY_COUNT, DISK_PERSIST, DISK_RELEASE, DISK_SET_WRITABLE, DISK_SLOTS,
-};
-use hv_abi::{
-    HOST_BLK_FLAG_HAS_MAGIC, HOST_BLK_FLAG_IS_NVME, HOST_BLK_FLAG_SAFE_RO, HOST_BLK_FLUSH,
-    HOST_BLK_FORMAT_CONFIRM_MAGIC, HOST_BLK_GUI_INFO, HOST_BLK_INFO, HOST_BLK_MAX_SECTORS,
-    HOST_BLK_NVME_FORMAT, HOST_BLK_NVME_SET_SAFE_RO, HOST_BLK_READ, HOST_BLK_SAFEGUARD_STATUS,
-    HOST_BLK_UNSAFE_OVERRIDE_MAGIC, HOST_BLK_WRITE, HVOS_NVME_MAGIC,
 };
 use hv_abi::{
     INPUT_PTR_BTN_PRESS, INPUT_PTR_BTN_RELEASE, INPUT_PTR_MOVE, INPUT_PTR_PRESS, INPUT_PTR_REL,
@@ -2166,6 +2168,8 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "pci-ls",
             "host-nvme-probe",
             "nvme-format-hvos",
+            "host-ahci-probe",
+            "ahci-format-hvos",
             "sys-net-restart",
             "sys-firewall-restart",
             "vpn-status",
@@ -2850,6 +2854,16 @@ const COMMANDS: &[CmdSpec] = &[
         name: "nvme-format-hvos",
         usage: "nvme-format-hvos --confirm | --unsafe-nvme",
         help: "write the HVOSNVME signature header to NVMe LBA 0 and unlock writes (or unlock without formatting via --unsafe-nvme)",
+    },
+    CmdSpec {
+        name: "host-ahci-probe",
+        usage: "host-ahci-probe [--slot-write <token> | --slot-verify <token>]",
+        help: "inspect the bare-metal AHCI SATA disk (IDENTIFY, safe_ro guard, read-only or RW LBA 16..18 round-trip, and optional persistent slot token check)",
+    },
+    CmdSpec {
+        name: "ahci-format-hvos",
+        usage: "ahci-format-hvos --confirm [--port <N>] [--model <substr>]",
+        help: "write the HVOSAHCI persistent disk header to AHCI LBA 0, verify readback, and unlock writes (refused on port/model mismatch or hvos_safe_ro=1)",
     },
     CmdSpec {
         name: "vm-nvme-safeguard-test",
@@ -5236,13 +5250,20 @@ impl Dom0Backend {
             // SAFETY: SECTOR_B_GPA is identity-mapped dom0 RAM reserved for one 512-byte sector.
             unsafe { core::slice::from_raw_parts(SECTOR_B_GPA as *const u8, 512) }
         };
+        let st = hc4(Hc::HostBlkIo, HOST_BLK_SAFEGUARD_STATUS, 0, 0, 0);
+        let lba_base = if st > 0 && ((st as u64) & HOST_BLK_FLAG_IS_AHCI) != 0 {
+            2048u64 // Keep LBA 0..2047 (HVOSAHCI header) untouched on AHCI disks.
+        } else {
+            0u64
+        };
         let mut synced = 0u64;
         let mut nonzero = 0u64;
         for s in 0..DISK_DIRTY_BITMAP_BYTES * 8 {
             if !bit(s) {
                 continue;
             }
-            if s as u64 >= cap {
+            let host_lba = lba_base + s as u64;
+            if host_lba >= cap {
                 return Err(CmdError::Msg("dirty sector beyond the host disk"));
             }
             let r = hc4(
@@ -5255,7 +5276,7 @@ impl Dom0Backend {
             if r < 0 {
                 return Err(errmsg(r));
             }
-            let r = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, s as u64, 1);
+            let r = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, host_lba, 1);
             if r < 0 {
                 return Err(errmsg(r));
             }
@@ -5272,6 +5293,7 @@ impl Dom0Backend {
             if !bit(s) {
                 continue;
             }
+            let host_lba = lba_base + s as u64;
             let r = hc4(
                 Hc::DomSetDisk,
                 id as u64,
@@ -5282,7 +5304,7 @@ impl Dom0Backend {
             if r < 0 {
                 return Err(errmsg(r));
             }
-            let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, s as u64, 1);
+            let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, host_lba, 1);
             if r < 0 {
                 return Err(errmsg(r));
             }
@@ -8315,7 +8337,13 @@ impl Dom0Backend {
                 DISK_DIRTY_BITMAP_BYTES,
             );
         }
-        let base_lba = (slot as u64) * NVME_SLOT_STRIDE_SECTORS;
+        let st = hc4(Hc::HostBlkIo, HOST_BLK_SAFEGUARD_STATUS, 0, 0, 0);
+        let ahci_off = if st > 0 && ((st as u64) & HOST_BLK_FLAG_IS_AHCI) != 0 {
+            2048u64
+        } else {
+            0u64
+        };
+        let base_lba = ahci_off + (slot as u64) * NVME_SLOT_STRIDE_SECTORS;
         let mut synced = 0u64;
         for s in 0..DISK_DIRTY_BITMAP_BYTES * 8 {
             // SAFETY: reading our saved static dirty bitmap in single-threaded dom0.
@@ -8356,7 +8384,13 @@ impl Dom0Backend {
     /// Restore every dirty sector recorded for `slot` from bare-metal NVMe (`Hc::HostBlkIo`)
     /// into freshly spawned domain `id`'s `virtio-blk` disk (`DISK_WRITE_SECTOR`).
     fn nvme_restore_domain_slot(id: i64, slot: usize) -> Result<u64, CmdError> {
-        let base_lba = (slot as u64) * NVME_SLOT_STRIDE_SECTORS;
+        let st = hc4(Hc::HostBlkIo, HOST_BLK_SAFEGUARD_STATUS, 0, 0, 0);
+        let ahci_off = if st > 0 && ((st as u64) & HOST_BLK_FLAG_IS_AHCI) != 0 {
+            2048u64
+        } else {
+            0u64
+        };
+        let base_lba = ahci_off + (slot as u64) * NVME_SLOT_STRIDE_SECTORS;
         let mut restored = 0u64;
         for s in 0..DISK_DIRTY_BITMAP_BYTES * 8 {
             // SAFETY: reading our saved static dirty bitmap in single-threaded dom0.
@@ -20345,9 +20379,10 @@ impl Dom0Backend {
                 destroyed += 1;
             }
         }
-        // 4. Flush and zeroize the at-rest encryption key material.
+        // 4. Flush and zeroize the at-rest encryption key material and flush host disk cache.
         let _ = Self::crypt_ctl(CRYPT_LOCK, 0, 0);
         let _ = Self::crypt_ctl(CRYPT_STATUS, 0, 0);
+        let _ = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
         let free = sysinfo().map(|s| s.pool_free_pages).unwrap_or(0);
         let _ = writeln!(
             out,
@@ -28550,6 +28585,373 @@ impl Backend for Dom0Backend {
                     _ => Err(CmdError::Usage),
                 }
             }
+            "host-ahci-probe" => {
+                // SAFETY: SECTOR_B_GPA is identity-mapped 4 KiB dom0 scratch RAM.
+                unsafe {
+                    core::ptr::write_bytes(
+                        SECTOR_B_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<AhciInfo>(),
+                    );
+                }
+                let ar = hc4(Hc::HostBlkIo, HOST_BLK_AHCI_INFO, SECTOR_B_GPA, 0, 0);
+                if ar < 0 {
+                    return Err(errmsg(ar));
+                }
+                // SAFETY: kernel copied a valid repr(C) AhciInfo struct into SECTOR_B_GPA.
+                let ahci = unsafe { core::ptr::read_volatile(SECTOR_B_GPA as *const AhciInfo) };
+                if ahci.present == 0 {
+                    return Err(CmdError::Msg("no AHCI SATA disk detected"));
+                }
+                let model = core::str::from_utf8(
+                    &ahci.model[..usize::from(ahci.model_len).min(ahci.model.len())],
+                )
+                .unwrap_or("");
+                let serial = core::str::from_utf8(
+                    &ahci.serial[..usize::from(ahci.serial_len).min(ahci.serial.len())],
+                )
+                .unwrap_or("");
+                let mib = ahci.sectors / 2048;
+                let gib = mib / 1024;
+                let safe_ro = u8::from((ahci.safeguard_flags & HOST_BLK_FLAG_SAFE_RO) != 0);
+                let has_magic = u8::from((ahci.safeguard_flags & HOST_BLK_FLAG_HAS_MAGIC) != 0);
+                let hard_ro = u8::from((ahci.safeguard_flags & HOST_BLK_FLAG_HARD_LOCKED_RO) != 0);
+                let _ = writeln!(
+                    out,
+                    "AHCI: {:02x}:{:02x}.{} {:04x}:{:04x} abar=0x{:x} vs=0x{:x} port={} model=\"{}\" serial=\"{}\" sectors={} ({} MiB / {} GiB) safe_ro={} hvos_magic={} hard_ro={} active={}",
+                    ahci.bus,
+                    ahci.dev,
+                    ahci.func,
+                    ahci.vendor,
+                    ahci.device,
+                    ahci.abar_phys,
+                    ahci.version,
+                    ahci.port,
+                    model,
+                    serial,
+                    ahci.sectors,
+                    mib,
+                    gib,
+                    safe_ro,
+                    has_magic,
+                    hard_ro,
+                    ahci.active_backend,
+                );
+                if ahci.active_backend == 0 {
+                    return Err(CmdError::Msg(
+                        "AHCI detected but not selected as active host_blk backend (boot with hvos_blk=ahci or hvos_no_nvme=1)",
+                    ));
+                }
+                if args.len() == 2 && (args[0] == "--slot-write" || args[0] == "--slot-verify") {
+                    let tok = args[1].as_bytes();
+                    if tok.is_empty() || tok.len() > 64 {
+                        return Err(CmdError::Msg("slot token must be 1..=64 bytes"));
+                    }
+                    let slot_lba = COW_START_LBA;
+                    if ahci.sectors <= slot_lba {
+                        return Err(CmdError::Msg("AHCI disk too small for persistent slot LBA"));
+                    }
+                    let mut sec = [0u8; 512];
+                    sec[0..12].copy_from_slice(b"HVOSSLOT0001");
+                    sec[12..16].copy_from_slice(&(tok.len() as u32).to_le_bytes());
+                    sec[16..16 + tok.len()].copy_from_slice(tok);
+                    if args[0] == "--slot-write" {
+                        // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                sec.as_ptr(),
+                                SECTOR_A_GPA as *mut u8,
+                                512,
+                            );
+                        }
+                        let wr = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, slot_lba, 1);
+                        if wr < 0 {
+                            return Err(errmsg(wr));
+                        }
+                        let fl = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+                        if fl < 0 {
+                            return Err(errmsg(fl));
+                        }
+                        let _ = writeln!(
+                            out,
+                            "HVOS_AHCI_SLOT_WRITE_OK lba={} token={}",
+                            slot_lba, args[1]
+                        );
+                        return Ok(());
+                    } else {
+                        // SAFETY: zero SECTOR_B_GPA before reading back persistent slot sector.
+                        unsafe { core::ptr::write_bytes(SECTOR_B_GPA as *mut u8, 0, 512) };
+                        let rd = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, slot_lba, 1);
+                        if rd < 0 {
+                            return Err(errmsg(rd));
+                        }
+                        // SAFETY: SECTOR_B_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                        let got =
+                            unsafe { core::slice::from_raw_parts(SECTOR_B_GPA as *const u8, 512) };
+                        if got != &sec[..] {
+                            return Err(CmdError::Msg("persistent AHCI slot token mismatch"));
+                        }
+                        let _ = writeln!(
+                            out,
+                            "HVOS_AHCI_SLOT_VERIFY_OK lba={} token={}",
+                            slot_lba, args[1]
+                        );
+                        return Ok(());
+                    }
+                }
+                if !args.is_empty() {
+                    return Err(CmdError::Usage);
+                }
+                if ahci.sectors < 20 {
+                    return Err(CmdError::Msg("AHCI disk too small for LBA 16..18 probe"));
+                }
+                // Read LBA 0 and LBA 16..18 non-destructively.
+                let rd0 = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_A_GPA, 0, 1);
+                if rd0 < 0 {
+                    return Err(errmsg(rd0));
+                }
+                let mut orig = [[0u8; 512]; 2];
+                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                    let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_A_GPA, lba, 1);
+                    if r < 0 {
+                        return Err(errmsg(r));
+                    }
+                    // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            SECTOR_A_GPA as *const u8,
+                            orig[idx].as_mut_ptr(),
+                            512,
+                        );
+                    }
+                }
+                if safe_ro != 0 {
+                    let wr_blk = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, 16, 1);
+                    if wr_blk != -1 {
+                        return Err(CmdError::Msg(
+                            "expected -EPERM (-1) when writing to safe_ro AHCI drive",
+                        ));
+                    }
+                    let _ = writeln!(
+                        out,
+                        "host-ahci-probe: read-only mode (safe_ro=1, write blocked with -EPERM; run ahci-format-hvos --confirm to enable writes)"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "HVOS_HOST_AHCI_PROBE_OK port={} sectors={} safe_ro=1 rw=0",
+                        ahci.port, ahci.sectors
+                    );
+                    return Ok(());
+                }
+                let mut pat = [[0u8; 512]; 2];
+                for i in 0..512usize {
+                    pat[0][i] = ((i * 17 + 0xA1) & 0xFF) as u8;
+                    pat[1][i] = ((i * 23 + 0x5E) & 0xFF) as u8;
+                }
+                let mut probe_err: Option<CmdError> = None;
+                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                    // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            pat[idx].as_ptr(),
+                            SECTOR_A_GPA as *mut u8,
+                            512,
+                        );
+                    }
+                    let r = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, lba, 1);
+                    if r < 0 {
+                        probe_err = Some(errmsg(r));
+                        break;
+                    }
+                }
+                if probe_err.is_none() {
+                    let r = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+                    if r < 0 {
+                        probe_err = Some(errmsg(r));
+                    }
+                }
+                if probe_err.is_none() {
+                    for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                        // SAFETY: zero SECTOR_B_GPA before reading back.
+                        unsafe { core::ptr::write_bytes(SECTOR_B_GPA as *mut u8, 0, 512) };
+                        let r = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, lba, 1);
+                        if r < 0 {
+                            probe_err = Some(errmsg(r));
+                            break;
+                        }
+                        // SAFETY: SECTOR_B_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                        let got =
+                            unsafe { core::slice::from_raw_parts(SECTOR_B_GPA as *const u8, 512) };
+                        if got != &pat[idx][..] {
+                            probe_err = Some(CmdError::Msg("AHCI read-back pattern mismatch"));
+                            break;
+                        }
+                    }
+                }
+                // Always restore original contents of LBAs 16..18.
+                for (idx, lba) in [16u64, 17u64].into_iter().enumerate() {
+                    // SAFETY: SECTOR_A_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            orig[idx].as_ptr(),
+                            SECTOR_A_GPA as *mut u8,
+                            512,
+                        );
+                    }
+                    let _ = hc4(Hc::HostBlkIo, HOST_BLK_WRITE, SECTOR_A_GPA, lba, 1);
+                }
+                let _ = hc4(Hc::HostBlkIo, HOST_BLK_FLUSH, 0, 0, 0);
+                if let Some(e) = probe_err {
+                    return Err(e);
+                }
+                let _ = writeln!(
+                    out,
+                    "HVOS_HOST_AHCI_PROBE_OK port={} sectors={} safe_ro=0 rw=1",
+                    ahci.port, ahci.sectors
+                );
+                Ok(())
+            }
+            "ahci-format-hvos" => {
+                let mut confirm = false;
+                let mut expected_port: u8 = 0xFF;
+                let mut model_filter: &str = "";
+                let mut i = 0usize;
+                while i < args.len() {
+                    match args[i] {
+                        "--confirm" => {
+                            confirm = true;
+                            i += 1;
+                        }
+                        "--port" => {
+                            if i + 1 >= args.len() {
+                                return Err(CmdError::Usage);
+                            }
+                            let Ok(p) = args[i + 1].parse::<u8>() else {
+                                return Err(CmdError::Msg("invalid --port number"));
+                            };
+                            if p >= 32 {
+                                return Err(CmdError::Msg("--port must be 0..31"));
+                            }
+                            expected_port = p;
+                            i += 2;
+                        }
+                        "--model" => {
+                            if i + 1 >= args.len() {
+                                return Err(CmdError::Usage);
+                            }
+                            model_filter = args[i + 1];
+                            if model_filter.len() > 48 {
+                                return Err(CmdError::Msg("--model filter too long (max 48 B)"));
+                            }
+                            i += 2;
+                        }
+                        _ => return Err(CmdError::Usage),
+                    }
+                }
+                if !confirm {
+                    let _ = writeln!(
+                        out,
+                        "ahci-format-hvos: refusing to touch AHCI LBA 0 without --confirm"
+                    );
+                    return Err(CmdError::Usage);
+                }
+                // Query live AHCI controller/disk metadata first.
+                // SAFETY: SECTOR_B_GPA is identity-mapped 4 KiB dom0 scratch RAM.
+                unsafe {
+                    core::ptr::write_bytes(
+                        SECTOR_B_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<AhciInfo>(),
+                    );
+                }
+                let ar = hc4(Hc::HostBlkIo, HOST_BLK_AHCI_INFO, SECTOR_B_GPA, 0, 0);
+                if ar < 0 {
+                    return Err(errmsg(ar));
+                }
+                // SAFETY: kernel copied a valid repr(C) AhciInfo struct into SECTOR_B_GPA.
+                let ahci = unsafe { core::ptr::read_volatile(SECTOR_B_GPA as *const AhciInfo) };
+                if ahci.present == 0 {
+                    return Err(CmdError::Msg("no AHCI SATA disk detected"));
+                }
+                let actual_model = core::str::from_utf8(
+                    &ahci.model[..usize::from(ahci.model_len).min(ahci.model.len())],
+                )
+                .unwrap_or("");
+                let mut req = AhciFormatReq {
+                    confirm_magic: HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC,
+                    expected_port: if expected_port == 0xFF {
+                        ahci.port
+                    } else {
+                        expected_port
+                    },
+                    model_filter_len: 0,
+                    _pad: [0; 6],
+                    model_filter: [0; 48],
+                };
+                let filter_bytes = if model_filter.is_empty() {
+                    actual_model.as_bytes()
+                } else {
+                    model_filter.as_bytes()
+                };
+                let flen = filter_bytes.len().min(req.model_filter.len());
+                req.model_filter_len = flen as u8;
+                req.model_filter[..flen].copy_from_slice(&filter_bytes[..flen]);
+                // SAFETY: SECTOR_A_GPA is identity-mapped 4 KiB dom0 scratch RAM.
+                unsafe { core::ptr::write_volatile(SECTOR_A_GPA as *mut AhciFormatReq, req) };
+                let r = hc4(
+                    Hc::HostBlkIo,
+                    HOST_BLK_AHCI_FORMAT,
+                    SECTOR_A_GPA,
+                    HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC,
+                    0,
+                );
+                if r < 0 {
+                    let _ = writeln!(
+                        out,
+                        "ahci-format-hvos: refused (port={} model=\"{}\" err={})",
+                        ahci.port, actual_model, r
+                    );
+                    return Err(errmsg(r));
+                }
+                // Verify LBA 0 readback and safeguard status when AHCI is the active backend.
+                if ahci.active_backend != 0 {
+                    // SAFETY: zero SECTOR_B_GPA before reading back LBA 0.
+                    unsafe { core::ptr::write_bytes(SECTOR_B_GPA as *mut u8, 0, 512) };
+                    let rd0 = hc4(Hc::HostBlkIo, HOST_BLK_READ, SECTOR_B_GPA, 0, 1);
+                    if rd0 < 0 {
+                        return Err(errmsg(rd0));
+                    }
+                    // SAFETY: SECTOR_B_GPA is identity-mapped 512-byte dom0 scratch RAM.
+                    let hdr = unsafe { core::slice::from_raw_parts(SECTOR_B_GPA as *const u8, 8) };
+                    if hdr != &HVOS_AHCI_MAGIC[..] {
+                        return Err(CmdError::Msg("AHCI LBA 0 readback missing HVOSAHCI header"));
+                    }
+                    let st = hc4(Hc::HostBlkIo, HOST_BLK_SAFEGUARD_STATUS, 0, 0, 0);
+                    if st < 0 {
+                        return Err(errmsg(st));
+                    }
+                    let f = st as u64;
+                    if (f & HOST_BLK_FLAG_IS_AHCI) == 0
+                        || (f & HOST_BLK_FLAG_SAFE_RO) != 0
+                        || (f & HOST_BLK_FLAG_HAS_MAGIC) == 0
+                    {
+                        return Err(CmdError::Msg(
+                            "unexpected AHCI safeguard flags after format",
+                        ));
+                    }
+                }
+                let _ = writeln!(
+                    out,
+                    "ahci-format-hvos: wrote HVOSAHCI header to port={} model=\"{}\" LBA 0 and verified readback (safe_ro=0)",
+                    ahci.port, actual_model
+                );
+                let _ = writeln!(
+                    out,
+                    "HVOS_AHCI_FORMAT_OK port={} sectors={}",
+                    ahci.port, ahci.sectors
+                );
+                Ok(())
+            }
             "vm-nvme-safeguard-test" => {
                 if !args.is_empty() {
                     return Err(CmdError::Usage);
@@ -28831,25 +29233,90 @@ impl Backend for Dom0Backend {
                     rep.pci_devices,
                 );
                 if rep.nvme_present != 0 {
-                    let nvme_mib = rep.nvme_sectors / 2048;
-                    let safe_ro = u8::from((rep.nvme_safeguard_flags & HOST_BLK_FLAG_SAFE_RO) != 0);
-                    let has_magic =
-                        u8::from((rep.nvme_safeguard_flags & HOST_BLK_FLAG_HAS_MAGIC) != 0);
-                    let _ = writeln!(
-                        out,
-                        "NVMe: {:02x}:{:02x}.{} {:04x}:{:04x} sectors={} ({} MiB) safe_ro={} hvos_magic={}",
-                        rep.nvme_bus,
-                        rep.nvme_dev,
-                        rep.nvme_func,
-                        rep.nvme_vendor,
-                        rep.nvme_device,
-                        rep.nvme_sectors,
-                        nvme_mib,
-                        safe_ro,
-                        has_magic,
-                    );
+                    if rep.nvme_sectors == 0
+                        && (rep.nvme_safeguard_flags & HOST_BLK_FLAG_IS_NVME) == 0
+                    {
+                        let _ = writeln!(
+                            out,
+                            "NVMe: {:02x}:{:02x}.{} {:04x}:{:04x} (skipped/unbound)",
+                            rep.nvme_bus,
+                            rep.nvme_dev,
+                            rep.nvme_func,
+                            rep.nvme_vendor,
+                            rep.nvme_device,
+                        );
+                    } else {
+                        let nvme_mib = rep.nvme_sectors / 2048;
+                        let safe_ro =
+                            u8::from((rep.nvme_safeguard_flags & HOST_BLK_FLAG_SAFE_RO) != 0);
+                        let has_magic =
+                            u8::from((rep.nvme_safeguard_flags & HOST_BLK_FLAG_HAS_MAGIC) != 0);
+                        let _ = writeln!(
+                            out,
+                            "NVMe: {:02x}:{:02x}.{} {:04x}:{:04x} sectors={} ({} MiB) safe_ro={} hvos_magic={}",
+                            rep.nvme_bus,
+                            rep.nvme_dev,
+                            rep.nvme_func,
+                            rep.nvme_vendor,
+                            rep.nvme_device,
+                            rep.nvme_sectors,
+                            nvme_mib,
+                            safe_ro,
+                            has_magic,
+                        );
+                    }
                 } else {
                     let _ = writeln!(out, "NVMe: none");
+                }
+                const AHCI_REPORT_GPA: u64 = HWREPORT_GPA + 0x100;
+                // SAFETY: AHCI_REPORT_GPA is within the 4 KiB identity-mapped scratch page at HWREPORT_GPA.
+                unsafe {
+                    core::ptr::write_bytes(
+                        AHCI_REPORT_GPA as *mut u8,
+                        0,
+                        core::mem::size_of::<AhciInfo>(),
+                    );
+                }
+                let ahci_r = hc4(Hc::HostBlkIo, HOST_BLK_AHCI_INFO, AHCI_REPORT_GPA, 0, 0);
+                let ahci = if ahci_r >= 0 {
+                    // SAFETY: kernel copied a valid repr(C) AhciInfo struct into AHCI_REPORT_GPA.
+                    unsafe { core::ptr::read_volatile(AHCI_REPORT_GPA as *const AhciInfo) }
+                } else {
+                    AhciInfo::default()
+                };
+                if ahci.present != 0 {
+                    let ahci_mib = ahci.sectors / 2048;
+                    let ahci_gib = ahci_mib / 1024;
+                    let safe_ro = u8::from((ahci.safeguard_flags & HOST_BLK_FLAG_SAFE_RO) != 0);
+                    let has_magic = u8::from((ahci.safeguard_flags & HOST_BLK_FLAG_HAS_MAGIC) != 0);
+                    let model = core::str::from_utf8(
+                        &ahci.model[..usize::from(ahci.model_len).min(ahci.model.len())],
+                    )
+                    .unwrap_or("");
+                    let serial = core::str::from_utf8(
+                        &ahci.serial[..usize::from(ahci.serial_len).min(ahci.serial.len())],
+                    )
+                    .unwrap_or("");
+                    let _ = writeln!(
+                        out,
+                        "AHCI: {:02x}:{:02x}.{} {:04x}:{:04x} port={} model=\"{}\" serial=\"{}\" sectors={} ({} MiB / {} GiB) safe_ro={} hvos_magic={} active={}",
+                        ahci.bus,
+                        ahci.dev,
+                        ahci.func,
+                        ahci.vendor,
+                        ahci.device,
+                        ahci.port,
+                        model,
+                        serial,
+                        ahci.sectors,
+                        ahci_mib,
+                        ahci_gib,
+                        safe_ro,
+                        has_magic,
+                        ahci.active_backend,
+                    );
+                } else {
+                    let _ = writeln!(out, "AHCI: none");
                 }
                 if rep.nic_present != 0 {
                     let drv = match rep.nic_backend {

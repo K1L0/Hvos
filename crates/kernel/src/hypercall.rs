@@ -1429,11 +1429,56 @@ fn host_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
 }
 
 /// `HostBlkIo`: rdi = op, rsi = GPA of a dom0 buffer, rdx = first sector, r10 = sector count.
-/// Dom0-only. Drives the host persistence `virtio-blk` disk (`host_blk.rs`); `NoSys` when no such
-/// disk was found at boot.
+/// Dom0-only. Drives the active host persistence disk (NVMe, AHCI, or `virtio-blk`); returns
+/// `NoSys` when no host disk was found at boot (except `HOST_BLK_AHCI_INFO`, which always writes
+/// an `AhciInfo` struct with `present = 0` or `1`).
 fn host_blk_io(hhdm: u64, dom: &mut Domain) -> HvResult {
     let r = &dom.vcpu.regs;
     let (op, buf_gpa, sector, count) = (r.rdi, r.rsi, r.rdx, r.r10);
+    if op == hv_abi::HOST_BLK_AHCI_INFO {
+        let info = crate::host_blk::ahci_info();
+        // SAFETY: `AhciInfo` is `#[repr(C)]` with explicit reserved bytes; its byte view is valid.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&info as *const hv_abi::AhciInfo) as *const u8,
+                core::mem::size_of::<hv_abi::AhciInfo>(),
+            )
+        };
+        gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, bytes)
+            .map_err(|_| Errno::Fault)?;
+        return Ok(u64::from(info.present));
+    }
+    if op == hv_abi::HOST_BLK_AHCI_FORMAT {
+        if sector != hv_abi::HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC {
+            return Err(Errno::Perm);
+        }
+        let mut req_bytes = [0u8; core::mem::size_of::<hv_abi::AhciFormatReq>()];
+        gmem::copy_from_guest(&dom.extents, &HhdmMem { hhdm }, buf_gpa, &mut req_bytes)
+            .map_err(|_| Errno::Fault)?;
+        // SAFETY: `AhciFormatReq` is `#[repr(C)]` POD with all bit patterns valid.
+        let req: hv_abi::AhciFormatReq =
+            unsafe { core::ptr::read_unaligned(req_bytes.as_ptr().cast()) };
+        if req.confirm_magic != hv_abi::HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC {
+            return Err(Errno::Perm);
+        }
+        let flen = usize::from(req.model_filter_len);
+        if flen > req.model_filter.len() {
+            return Err(Errno::Inval);
+        }
+        let filter = core::str::from_utf8(&req.model_filter[..flen]).map_err(|_| Errno::Inval)?;
+        crate::host_blk::ahci_format_hvos(req.expected_port, filter)?;
+        return Ok(0);
+    }
+    if op == hv_abi::HOST_BLK_AHCI_SET_SAFE_RO {
+        let enable = match sector {
+            0 => false,
+            1 => true,
+            _ => return Err(Errno::Inval),
+        };
+        let unsafe_override = count == hv_abi::HOST_BLK_UNSAFE_OVERRIDE_MAGIC;
+        crate::host_blk::ahci_set_safe_ro(enable, unsafe_override)?;
+        return Ok(0);
+    }
     if !crate::host_blk::present() {
         return Err(Errno::NoSys);
     }

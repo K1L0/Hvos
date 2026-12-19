@@ -3,18 +3,37 @@
 //! Shared between the `#![no_std]` hypervisor kernel (`crates/kernel`) and host unit tests so
 //! every bare-metal safety invariant is deterministically verified without hardware.
 
+/// Preferred host persistence block backend selected via `hvos_blk=...`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BlkBackendPref {
+    /// Automatic selection: NVMe when enabled & present, else AHCI when present (including
+    /// auto-preferring AHCI when `hvos_no_nvme=1`), else legacy `virtio-blk`.
+    #[default]
+    Auto,
+    /// Explicitly prefer bare-metal NVMe (still skipped if `hvos_no_nvme=1`).
+    Nvme,
+    /// Explicitly prefer bare-metal AHCI (SATA); leaves NVMe untouched.
+    Ahci,
+    /// Explicitly prefer legacy host `virtio-blk`.
+    Virtio,
+}
+
 /// Parsed Limine kernel command-line flags governing bare-metal safety behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct BootFlags {
     /// `hvos_no_nvme=1` (or `hvos_no_nvme`): bypass host PCIe NVMe probing and binding completely.
     pub no_nvme: bool,
     /// `hvos_safe_ro=1` (or `hvos_safe_ro`): hard-lock NVMe read-only (blocks writes and
-    /// `nvme-format-hvos` / `set_safe_ro(false)` unlocks).
+    /// `nvme-format-hvos` / `set_safe_ro(false)` unlocks) and hard-lock unformatted AHCI drives.
+    /// A formatted AHCI drive carrying a verified `HVOSAHCI` signature header is permitted to
+    /// back persistent disk slots even in bare-metal safe mode.
     pub force_safe_ro: bool,
     /// `hvos_nvme_rw=1`: explicit bare-metal opt-in allowing RW when `HVOSNVME` magic is present.
     pub allow_nvme_rw: bool,
     /// `hvos_panic_test=1`: trigger an intentional early boot panic to verify GOP panic output.
     pub panic_test: bool,
+    /// `hvos_blk=auto|nvme|ahci|virtio`: explicit host persistence block backend selector.
+    pub blk_pref: BlkBackendPref,
 }
 
 impl BootFlags {
@@ -31,6 +50,10 @@ impl BootFlags {
                 "hvos_nvme_rw=0" => f.allow_nvme_rw = false,
                 "hvos_panic_test=1" => f.panic_test = true,
                 "hvos_panic_test=0" => f.panic_test = false,
+                "hvos_blk=auto" => f.blk_pref = BlkBackendPref::Auto,
+                "hvos_blk=nvme" => f.blk_pref = BlkBackendPref::Nvme,
+                "hvos_blk=ahci" => f.blk_pref = BlkBackendPref::Ahci,
+                "hvos_blk=virtio" => f.blk_pref = BlkBackendPref::Virtio,
                 _ => {}
             }
         }
@@ -115,6 +138,74 @@ pub const fn decide_nvme_policy(input: NvmePolicyInput) -> NvmeProbeAction {
             hard_locked_ro: false,
             reason: "no HVOSNVME magic on LBA 0",
         }
+    }
+}
+
+/// Inputs to the host AHCI (SATA) safe-probe & write-protection policy decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AhciPolicyInput {
+    /// `CPUID 0x1 ECX[31]` — `false` on bare-metal hardware, `true` under QEMU/KVM.
+    pub hypervisor: bool,
+    /// True when LBA 0 carries a verified `HVOSAHCI` (or `HVOSNVME`) persistent disk header.
+    pub has_hvos_magic: bool,
+    /// Parsed Limine kernel command-line flags.
+    pub flags: BootFlags,
+}
+
+/// Result of evaluating the host AHCI (SATA) safety policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AhciProbeAction {
+    /// Bind the AHCI SATA disk with the specified initial `safe_ro` guard and human-readable reason.
+    Bind {
+        safe_ro: bool,
+        /// When true, runtime `ahci-format-hvos` / `set_safe_ro(false)` unlocks are refused.
+        hard_locked_ro: bool,
+        /// True when bare-metal safe mode allows persistent disk slots on this formatted AHCI disk.
+        allow_persist_slots: bool,
+        reason: &'static str,
+    },
+}
+
+/// Decide the write-protection guard for a discovered AHCI SATA disk.
+///
+/// Safety guarantees:
+/// - Any unformatted SATA disk (`has_hvos_magic == false`) ALWAYS mounts read-only (`safe_ro=true`)
+///   on both bare metal and QEMU until explicitly formatted with `ahci-format-hvos --confirm`.
+/// - When `hvos_safe_ro=1` is set on an unformatted SATA disk, `hard_locked_ro=true` refuses even
+///   runtime format/unlock so live-USB read-only validation cannot accidentally mutate a drive.
+/// - Once a SATA disk carries a checksum-verified `HVOSAHCI` persistent disk header, writes and
+///   persistent disk slots are enabled (`safe_ro=false`, `allow_persist_slots=true`) even in
+///   bare-metal safe mode (while `hvos_no_nvme=1` keeps NVMe untouched).
+pub const fn decide_ahci_policy(input: AhciPolicyInput) -> AhciProbeAction {
+    if input.has_hvos_magic {
+        if !input.hypervisor || input.flags.force_safe_ro {
+            return AhciProbeAction::Bind {
+                safe_ro: false,
+                hard_locked_ro: false,
+                allow_persist_slots: true,
+                reason: "formatted HVOSAHCI disk in bare-metal safe mode",
+            };
+        }
+        return AhciProbeAction::Bind {
+            safe_ro: false,
+            hard_locked_ro: false,
+            allow_persist_slots: true,
+            reason: "verified HVOSAHCI header on LBA 0",
+        };
+    }
+    if input.flags.force_safe_ro {
+        return AhciProbeAction::Bind {
+            safe_ro: true,
+            hard_locked_ro: true,
+            allow_persist_slots: false,
+            reason: "unformatted AHCI + cmdline hvos_safe_ro=1",
+        };
+    }
+    AhciProbeAction::Bind {
+        safe_ro: true,
+        hard_locked_ro: false,
+        allow_persist_slots: false,
+        reason: "no verified HVOSAHCI header on LBA 0",
     }
 }
 
@@ -249,5 +340,71 @@ mod tests {
             flags: BootFlags::default(),
         });
         assert!(matches!(fmt, NvmeProbeAction::Bind { safe_ro: false, .. }));
+    }
+
+    #[test]
+    fn ahci_policy_safe_probe_and_bare_metal_persist() {
+        let f_blk = BootFlags::parse("hvos_no_nvme=1 hvos_blk=ahci");
+        assert!(f_blk.no_nvme);
+        assert_eq!(f_blk.blk_pref, BlkBackendPref::Ahci);
+
+        // Unformatted SATA disk under QEMU or bare metal MUST default read-only.
+        let unfmt_qemu = decide_ahci_policy(AhciPolicyInput {
+            hypervisor: true,
+            has_hvos_magic: false,
+            flags: BootFlags::parse("hvos_no_nvme=1"),
+        });
+        assert!(matches!(
+            unfmt_qemu,
+            AhciProbeAction::Bind {
+                safe_ro: true,
+                hard_locked_ro: false,
+                allow_persist_slots: false,
+                ..
+            }
+        ));
+
+        // Unformatted SATA disk with hvos_safe_ro=1 is hard-locked RO (refuses format).
+        let unfmt_safe = decide_ahci_policy(AhciPolicyInput {
+            hypervisor: false,
+            has_hvos_magic: false,
+            flags: BootFlags::parse("hvos_no_nvme=1 hvos_safe_ro=1"),
+        });
+        assert!(matches!(
+            unfmt_safe,
+            AhciProbeAction::Bind {
+                safe_ro: true,
+                hard_locked_ro: true,
+                allow_persist_slots: false,
+                ..
+            }
+        ));
+
+        // Formatted HVOSAHCI disk on bare metal with safe-mode flags enables persistent slots.
+        let fmt_bare = decide_ahci_policy(AhciPolicyInput {
+            hypervisor: false,
+            has_hvos_magic: true,
+            flags: BootFlags::parse("hvos_no_nvme=1 hvos_safe_ro=1"),
+        });
+        assert!(matches!(
+            fmt_bare,
+            AhciProbeAction::Bind {
+                safe_ro: false,
+                hard_locked_ro: false,
+                allow_persist_slots: true,
+                ..
+            }
+        ));
+
+        // NVMe remains completely skipped whenever hvos_no_nvme=1 is set alongside AHCI.
+        assert_eq!(
+            decide_nvme_policy(NvmePolicyInput {
+                hypervisor: false,
+                has_hvos_magic: true,
+                is_qemu_ci: false,
+                flags: BootFlags::parse("hvos_no_nvme=1 hvos_blk=ahci"),
+            }),
+            NvmeProbeAction::Skip
+        );
     }
 }

@@ -24,7 +24,7 @@ pub const DEFAULT_USB_OUT: &str = "target/hvos-usb.img";
 /// Limine configuration written to the USB ESP (`\boot\limine\limine.conf`).
 /// Default entry is Bare-Metal Safe / No NVMe (`hvos_no_nvme=1 hvos_safe_ro=1`) for live-USB
 /// safety; `timeout: 2` is kept to satisfy frozen `scripts/gate-35.0.sh`.
-const USB_LIMINE_CONF: &[u8] = b"timeout: 2\nserial: yes\nverbose: yes\n\n/hvOS (Bare-Metal Safe / No NVMe)\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    cmdline: hvos_no_nvme=1 hvos_safe_ro=1\n    kaslr: no\n\n/hvOS\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    kaslr: no\n";
+const USB_LIMINE_CONF: &[u8] = b"timeout: 2\nserial: yes\nverbose: yes\n\n/hvOS (Bare-Metal Safe / No NVMe)\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    cmdline: hvos_no_nvme=1 hvos_safe_ro=1\n    kaslr: no\n\n/hvOS (Bare-Metal AHCI / No NVMe)\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    cmdline: hvos_no_nvme=1 hvos_blk=ahci\n    kaslr: no\n\n/hvOS\n    protocol: limine\n    path: boot():/boot/hvos-kernel\n    module_path: boot():/boot/dom0.elf\n    kaslr: no\n";
 
 const SECTOR: usize = 512;
 const ESP_START_LBA: u64 = 2048; // 1 MiB aligned

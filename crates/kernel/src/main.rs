@@ -5,6 +5,8 @@
 extern crate alloc;
 
 #[cfg(not(test))]
+mod ahci;
+#[cfg(not(test))]
 mod boot;
 #[cfg(not(test))]
 mod clipboard;
@@ -321,6 +323,16 @@ pub extern "C" fn _start() -> ! {
     hv::phase2(hhdm.offset);
     host_net::init(hhdm.offset);
     host_blk::init(hhdm.offset);
+    if !hypervisor || boot_flags.force_safe_ro {
+        if ahci::persist_slots_allowed() {
+            arch_x86_64::serial_println!(
+                "[hvos] safe-mode persistent disk slots enabled (formatted AHCI detected)"
+            );
+            fb::early_log_args(format_args!(
+                "[hvos] persist slots enabled via formatted AHCI"
+            ));
+        }
+    }
     host_audio::init(hhdm.offset);
     xhci::init(hhdm.offset);
     if boot_flags.panic_test {

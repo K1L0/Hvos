@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod ahci;
 pub mod audio;
 pub mod blk;
 pub mod crypt_blk;
