@@ -1013,3 +1013,31 @@
     Confirmed `op=20483 cap=0xe00000006` decoded as `(src=0, dst=14, reason=6)` — pasting into
     `[VAULT]` when the global clipboard was empty (either unlatched or previously auto-wiped),
     which now reports `reason=empty` clearly. Documented default zone policy in `docs/USAGE.md`.
+- 54 (Polling-Mode xHCI + USB HID Boot-Protocol Keyboard Driver for Bare-Metal Input):
+  - **Pure HID Boot-Report Translator (`crates/virtio-modern/src/hid_kbd.rs`):** Added zero-`alloc`,
+    `#![no_std]` `HidKbdState` (8-byte boot-report differ ignoring `0x01` rollover errors, ordering
+    key breaks -> modifier breaks -> modifier makes -> key makes so modifiers are active on key
+    makes), `usage_to_ascii` / `encode_console_bytes` (full US QWERTY + Shift/Ctrl + VT100 CSI
+    arrow sequences for `Hc::ConsoleRead`), `usage_to_set1` / `encode_set1` (PS/2 Set-1 make/break
+    including `0xE0`-extended arrows/nav/Right-Ctrl/Right-Alt for `FOCUS_POLL_HID` / `Set1Decoder`
+    / `Hotkeys`), `parse_boot_kbd_config` (USB Configuration Descriptor TLV parser matching
+    `class=0x03, subclass=0x01, protocol=0x01` + Interrupt IN endpoint), and
+    `xhci_interrupt_interval` (4 host unit tests).
+  - **Minimal Polling-Mode xHCI Driver (`crates/kernel/src/xhci.rs`):** Scans PCI buses `0..=255`
+    for up to 4 xHCI controllers (`0x0C:0x03:0x30`), logs `[xhci] found B:D.F vid:pid bar0=...`
+    to serial + early GOP, maps BAR0 UC via `nvme::map_mmio_2m`, performs `USBLEGSUP` BIOS-to-OS
+    handoff (`HC_OS_OWNED` + `HC_BIOS_OWNED` clear + `USBLEGCTLSTS=0`), supports both 32-byte and
+    64-byte contexts (`HCCPARAMS1.CSZ`), allocates 4 KiB-aligned DCBAA, optional Scratchpad Buffers
+    (`HCSPARAMS2`), Command Ring, single-segment Event Ring + ERST, resets/starts controller in
+    polling mode (`INTE=0`, `IMAN.IE=0`), enumerates direct-attached root-hub ports (`Enable Slot`
+    -> `Address Device` -> `GET_DESCRIPTOR` Device + optional `Evaluate Context` -> Configuration
+    -> `SET_CONFIGURATION` -> `SET_PROTOCOL(0)` -> `SET_IDLE(0, 0)` -> `Configure Endpoint` ->
+    Normal TRB re-queued on each Transfer Event). All MMIO/ring waits use calibrated TSC timeouts;
+    hosts without xHCI/keyboard log `[xhci] no controller` / `[xhci] no keyboard` and fall back
+    cleanly with an `AtomicBool` fast path.
+  - **Non-duplicating `ConsoleRead` / `FOCUS_POLL_HID` routing (`crates/kernel/src/hypercall.rs`):**
+    Because `dom0>` polls both `ConsoleRead` and `FOCUS_POLL_HID` in one loop, USB HID routes ASCII
+    into `ConsoleRead` while `FOCUSED_DOM == FOCUS_NONE` (`dom0>`), routes PS/2 Set-1 scancodes into
+    `FOCUS_POLL_HID` while a guest tab is focused (`FOCUSED_DOM != FOCUS_NONE`), and clears queues
+    on `FOCUS_SET` transitions so zero keystrokes duplicate or leak across shell/desktop boundaries.
+    Zero changes to `dom0-rt` (ELF stays at `0x192a5d8`, 854 KiB headroom below `0x01A0_0000`).

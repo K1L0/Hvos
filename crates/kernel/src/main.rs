@@ -90,6 +90,8 @@ mod virtio_snd;
 #[cfg(not(test))]
 #[allow(dead_code)]
 mod virtqueue;
+#[cfg(not(test))]
+mod xhci;
 
 #[cfg(not(test))]
 #[cfg(not(feature = "shell"))]
@@ -320,6 +322,7 @@ pub extern "C" fn _start() -> ! {
     host_net::init(hhdm.offset);
     host_blk::init(hhdm.offset);
     host_audio::init(hhdm.offset);
+    xhci::init(hhdm.offset);
     if boot_flags.panic_test {
         panic!("HVOS_PANIC_FB_SMOKE_TEST: intentional bare-metal GOP panic check");
     }

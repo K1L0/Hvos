@@ -209,8 +209,17 @@ fn console_read(hhdm: u64, dom: &mut Domain) -> HvResult {
     }
     let mut buf = [0u8; MAX_CONSOLE as usize];
     let mut n = 0;
+    let usb_console_active =
+        crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed) == hv_abi::FOCUS_NONE;
     while n < len as usize {
-        match arch_x86_64::serial::try_read_byte() {
+        let next = arch_x86_64::serial::try_read_byte().or_else(|| {
+            if usb_console_active {
+                crate::xhci::try_read_ascii()
+            } else {
+                None
+            }
+        });
+        match next {
             Some(b) => {
                 buf[n] = b;
                 n += 1;
@@ -821,6 +830,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             let prev = crate::virtio::FOCUSED_DOM.swap(id, Ordering::Relaxed);
             if prev != id {
                 crate::host_audio::stop();
+                crate::xhci::clear_queues();
                 // Release any held Shift/Ctrl/Alt modifiers on focus switch and mark the newly
                 // focused tab for a full-viewport repaint (card 34.1).
                 let mut t = crate::domain::TABLE.lock();
@@ -878,7 +888,15 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             let d = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
             Ok(count(d))
         }
-        hv_abi::FOCUS_POLL_HID => i8042_poll().ok_or(Errno::NoEnt),
+        hv_abi::FOCUS_POLL_HID => i8042_poll()
+            .or_else(|| {
+                if crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed) != hv_abi::FOCUS_NONE {
+                    crate::xhci::try_read_set1()
+                } else {
+                    None
+                }
+            })
+            .ok_or(Errno::NoEnt),
         hv_abi::FOCUS_DRAW_BAR => {
             let id = |v: u64| u32::try_from(v).ok().filter(|&v| v != hv_abi::FOCUS_NONE);
             let st = gpu2d::BarState {

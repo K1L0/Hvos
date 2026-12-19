@@ -14,6 +14,7 @@ pub mod crypt_blk;
 pub mod firewall;
 pub mod gpu;
 pub mod gpu2d;
+pub mod hid_kbd;
 pub mod input;
 pub mod mmio;
 pub mod net;
