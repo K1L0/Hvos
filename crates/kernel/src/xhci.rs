@@ -1,9 +1,14 @@
-//! Minimal polling-mode xHCI (USB 3.x/2.0) + USB HID Boot-Protocol Keyboard driver.
+//! Polling-mode xHCI (USB 3.x/2.0) + USB HID Boot-Protocol Keyboard (`protocol=0x01`) and
+//! Mouse (`protocol=0x02`) driver.
 //!
 //! Designed for bare-metal UEFI hosts without legacy PS/2 i8042 or COM1 serial (e.g. AM5/Ryzen)
-//! and verified under QEMU (`-device qemu-xhci -device usb-kbd`). Strictly polling-mode (no MSI /
-//! MSI-X, no hubs/storage/mice): enumerates direct-attached root-hub Boot-Protocol keyboards,
-//! feeds ASCII into `Hc::ConsoleRead` (`dom0>`) and PS/2 Set-1 scancodes into `FOCUS_POLL_HID`.
+//! and verified under QEMU (`-device qemu-xhci -device usb-kbd -device usb-mouse`). Strictly
+//! polling-mode (no MSI/MSI-X): enumerates direct-attached root-hub Boot-Protocol keyboards and
+//! mice across up to 4 PCI xHCI controllers (supporting separate root-hub ports/slots as well as
+//! composite keyboard+mouse HID devices). Pipelines 8 Interrupt IN TRBs per endpoint so fast
+//! hotkey chords (`Ctrl+Shift+Q` / `Ctrl+Shift+E`) and mouse motion are never dropped during
+//! guest slices or blits. Feeds ASCII into `Hc::ConsoleRead` (`dom0>`) and Set-1 keyboard /
+//! PS/2 mouse AUX bytes into `FOCUS_POLL_HID`.
 
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
@@ -11,17 +16,26 @@ use core::sync::atomic::{AtomicBool, Ordering, fence};
 
 use crate::smp::IrqSpinLock;
 use virtio_modern::hid_kbd::{
-    BootKbdInterface, HidKbdState, encode_console_bytes, encode_set1, parse_boot_kbd_config,
-    xhci_interrupt_interval,
+    BootKbdInterface, HidKbdState, encode_console_bytes, encode_set1, xhci_interrupt_interval,
 };
+use virtio_modern::hid_mouse::{BootMouseInterface, HidMouseState, parse_boot_hid_config};
 
 const PCI_CONFIG_ADDR: u16 = 0x0CF8;
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
+
+/// Maximum PCI xHCI controllers managed simultaneously (handles AM5 boards where keyboard and
+/// mouse sit on different xHCI host controllers).
+const MAX_CTRLS: usize = 4;
 
 /// Number of TRBs per 4 KiB ring page (`4096 / 16 = 256`).
 const RING_TRBS: usize = 256;
 /// Last slot in a Command or Transfer ring holds the Link TRB back to index 0.
 const RING_LINK_IDX: usize = RING_TRBS - 1;
+/// Number of Interrupt IN Normal TRBs kept pipelined in hardware per HID endpoint.
+const PIPE_DEPTH: usize = 8;
+/// Byte stride between DMA report slots inside a 4 KiB `report_pa` page (`4096 / 64 = 64` slots).
+const REPORT_SLOT_STRIDE: usize = 64;
+const REPORT_SLOTS: usize = 4096 / REPORT_SLOT_STRIDE;
 
 /// TRB type codes (xHCI spec Table 6-91).
 const TRB_NORMAL: u32 = 1;
@@ -68,6 +82,10 @@ impl<const N: usize> ByteQueue<N> {
         }
     }
 
+    fn free(&self) -> usize {
+        N - self.len
+    }
+
     fn push(&mut self, b: u8) {
         if self.len < N {
             self.buf[self.tail] = b;
@@ -100,10 +118,22 @@ enum ConsumerMode {
     Set1,
 }
 
-/// Active polling-mode xHCI controller + single direct-attached HID Boot Keyboard.
-struct XhciKbd {
+/// One pipelined Interrupt IN HID endpoint (keyboard or mouse) bound to an xHCI controller.
+#[derive(Clone, Copy)]
+struct HidEndpoint {
+    slot_id: u8,
+    dci: u8,
+    xfer_len: u16,
+    ring_pa: u64,
+    report_pa: u64,
+    enq: usize,
+    pcs: bool,
+    deq: usize,
+}
+
+/// One active polling-mode xHCI host controller with optional Boot Keyboard and/or Boot Mouse.
+struct XhciCtrl {
     hhdm: u64,
-    op_base: u64,
     db_base: u64,
     rt_base: u64,
     ctx_size: usize,
@@ -116,36 +146,82 @@ struct XhciKbd {
     evt_ring_pa: u64,
     evt_deq: usize,
     evt_ccs: bool,
-    // Active boot keyboard endpoint state
-    slot_id: u8,
-    dci: u8,
-    int_ring_pa: u64,
-    int_enq: usize,
-    int_pcs: bool,
-    report_pa: u64,
-    // Keyboard translation state & output queues
-    hid: HidKbdState,
-    mode: ConsumerMode,
-    ascii_q: ByteQueue<128>,
-    set1_q: ByteQueue<128>,
+    kbd: Option<HidEndpoint>,
+    mouse: Option<HidEndpoint>,
 }
 
-/// Fast-path flag: false when no xHCI keyboard was enumerated at boot (1-instruction check).
-static XHCI_KBD_READY: AtomicBool = AtomicBool::new(false);
-static XHCI_STATE: IrqSpinLock<Option<XhciKbd>> = IrqSpinLock::new(None);
+/// Global xHCI HID driver state across all active controllers.
+struct XhciHidHub {
+    ctrls: [Option<XhciCtrl>; MAX_CTRLS],
+    num_ctrls: usize,
+    has_kbd: bool,
+    has_mouse: bool,
+    kbd_state: HidKbdState,
+    mouse_state: HidMouseState,
+    mode: ConsumerMode,
+    ascii_q: ByteQueue<128>,
+    set1_q: ByteQueue<256>,
+    /// Always stores complete 3-byte PS/2 mouse packets (`192 = 64 * 3`).
+    mouse_q: ByteQueue<192>,
+    /// Remaining bytes (`0..=2`) of an in-progress 3-byte mouse packet being drained by `FOCUS_POLL_HID`.
+    mouse_pkt_rem: u8,
+}
+
+impl XhciHidHub {
+    const fn new() -> Self {
+        Self {
+            ctrls: [const { None }; MAX_CTRLS],
+            num_ctrls: 0,
+            has_kbd: false,
+            has_mouse: false,
+            kbd_state: HidKbdState::new(),
+            mouse_state: HidMouseState::new(),
+            mode: ConsumerMode::Ascii,
+            ascii_q: ByteQueue::new(),
+            set1_q: ByteQueue::new(),
+            mouse_q: ByteQueue::new(),
+            mouse_pkt_rem: 0,
+        }
+    }
+
+    fn poll_all(&mut self) {
+        let mode = self.mode;
+        for ctrl_opt in &mut self.ctrls[..self.num_ctrls] {
+            let Some(ctrl) = ctrl_opt.as_mut() else {
+                continue;
+            };
+            ctrl.poll_events(
+                mode,
+                &mut self.kbd_state,
+                &mut self.mouse_state,
+                &mut self.ascii_q,
+                &mut self.set1_q,
+                &mut self.mouse_q,
+            );
+        }
+    }
+}
+
+/// Fast-path flag: false when no xHCI HID device was enumerated at boot (1-instruction check).
+static XHCI_READY: AtomicBool = AtomicBool::new(false);
+static XHCI_STATE: IrqSpinLock<XhciHidHub> = IrqSpinLock::new(XhciHidHub::new());
 
 /// Probe PCI for xHCI controllers (`class=0x0C, subclass=0x03, prog_if=0x30`), initialize them,
-/// and bind the first direct-attached USB HID Boot-Protocol Keyboard. Never panics; logs
-/// `[xhci] no keyboard` and falls back to COM1 / PS/2 when absent.
+/// and bind direct-attached USB HID Boot-Protocol Keyboard (`protocol=0x01`) and Mouse
+/// (`protocol=0x02`) endpoints (separate slots/controllers or composite devices). Never panics.
 pub fn init(hhdm: u64) {
-    let mut found = [(0u8, 0u8, 0u8, 0u16, 0u16, 0u64); 4];
+    let mut found = [(0u8, 0u8, 0u8, 0u16, 0u16, 0u64); MAX_CTRLS];
     let n_ctrl = scan_pci_xhci(&mut found);
     if n_ctrl == 0 {
-        arch_x86_64::serial_println!("[xhci] no controller (no keyboard)");
+        arch_x86_64::serial_println!("[xhci] no controller (no keyboard/mouse)");
         return;
     }
 
+    let mut hub = XHCI_STATE.lock();
     for &(bus, dev, func, vid, pid, bar0_pa) in &found[..n_ctrl] {
+        if hub.has_kbd && hub.has_mouse {
+            break;
+        }
         arch_x86_64::serial_println!(
             "[xhci] found {:02x}:{:02x}.{} {:04x}:{:04x} bar0={:#x}",
             bus,
@@ -160,61 +236,120 @@ pub fn init(hhdm: u64) {
             bus, dev, func, vid, pid, bar0_pa
         ));
 
-        if let Some(kbd) = init_controller_for_kbd(hhdm, bus, dev, func, bar0_pa) {
-            *XHCI_STATE.lock() = Some(kbd);
-            XHCI_KBD_READY.store(true, Ordering::Release);
-            return;
+        let want_kbd = !hub.has_kbd;
+        let want_mouse = !hub.has_mouse;
+        if let Some(ctrl) = init_controller(hhdm, bus, dev, func, bar0_pa, want_kbd, want_mouse) {
+            if ctrl.kbd.is_some() {
+                hub.has_kbd = true;
+            }
+            if ctrl.mouse.is_some() {
+                hub.has_mouse = true;
+            }
+            let idx = hub.num_ctrls;
+            if idx < MAX_CTRLS {
+                hub.ctrls[idx] = Some(ctrl);
+                hub.num_ctrls += 1;
+            }
         }
     }
 
-    arch_x86_64::serial_println!("[xhci] no keyboard");
-    crate::fb::early_log_args(format_args!("[xhci] no keyboard"));
+    if hub.has_kbd || hub.has_mouse {
+        XHCI_READY.store(true, Ordering::Release);
+    }
+    if !hub.has_kbd {
+        arch_x86_64::serial_println!("[xhci] no keyboard");
+        crate::fb::early_log_args(format_args!("[xhci] no keyboard"));
+    }
+    if !hub.has_mouse {
+        arch_x86_64::serial_println!("[xhci] no mouse");
+    }
 }
 
-/// Clear queued keystrokes when focus switches between `dom0>` and a graphical guest.
+/// Clear queued keystrokes and mouse packets when focus switches between `dom0>` and a guest.
 pub fn clear_queues() {
-    if !XHCI_KBD_READY.load(Ordering::Acquire) {
+    if !XHCI_READY.load(Ordering::Acquire) {
         return;
     }
-    if let Some(ref mut x) = *XHCI_STATE.lock() {
-        x.ascii_q.clear();
-        x.set1_q.clear();
-    }
+    let mut hub = XHCI_STATE.lock();
+    hub.ascii_q.clear();
+    hub.set1_q.clear();
+    hub.mouse_q.clear();
+    hub.mouse_pkt_rem = 0;
 }
 
 /// Non-blocking poll for one ASCII/VT100 console byte (called by `Hc::ConsoleRead` when
 /// `FOCUSED_DOM == FOCUS_NONE`, i.e. at `dom0>`).
 pub fn try_read_ascii() -> Option<u8> {
-    if !XHCI_KBD_READY.load(Ordering::Acquire) {
+    if !XHCI_READY.load(Ordering::Acquire) {
         return None;
     }
-    let mut guard = XHCI_STATE.lock();
-    let x = guard.as_mut()?;
-    if x.mode != ConsumerMode::Ascii {
-        x.mode = ConsumerMode::Ascii;
-        x.ascii_q.clear();
-    }
-    x.poll_events();
-    x.ascii_q.pop()
-}
-
-/// Non-blocking poll for one PS/2 Set-1 scancode byte (called by `FOCUS_POLL_HID` when a guest
-/// tab is focused).
-pub fn try_read_set1() -> Option<u64> {
-    if !XHCI_KBD_READY.load(Ordering::Acquire) {
+    let mut hub = XHCI_STATE.lock();
+    if !hub.has_kbd {
         return None;
     }
-    let mut guard = XHCI_STATE.lock();
-    let x = guard.as_mut()?;
-    if x.mode != ConsumerMode::Set1 {
-        x.mode = ConsumerMode::Set1;
-        x.set1_q.clear();
+    if hub.mode != ConsumerMode::Ascii {
+        hub.mode = ConsumerMode::Ascii;
+        hub.ascii_q.clear();
     }
-    x.poll_events();
-    x.set1_q.pop().map(u64::from)
+    hub.poll_all();
+    hub.ascii_q.pop()
 }
 
-impl XhciKbd {
+/// Non-blocking background Event Ring drain (called during `SMP_RUN_POLL` while an AP runs a
+/// guest slice) so USB HID keyboard/mouse reports are captured into the kernel queues even
+/// while the focused domain is temporarily off `TABLE`.
+pub fn poll_bg() {
+    if !XHCI_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut hub = XHCI_STATE.lock();
+    if crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed) != hv_abi::FOCUS_NONE
+        && hub.mode != ConsumerMode::Set1
+    {
+        hub.mode = ConsumerMode::Set1;
+        hub.set1_q.clear();
+        hub.mouse_q.clear();
+        hub.mouse_pkt_rem = 0;
+    }
+    hub.poll_all();
+}
+
+/// Non-blocking poll for one HID byte in `FOCUS_POLL_HID` wire format:
+/// - Keyboard PS/2 Set-1 scancode byte: `byte` (bit 8 = 0)
+/// - Mouse PS/2 packet byte: `byte | (1 << 8)` (bit 8 = 1, emitted atomically in 3-byte frames)
+pub fn try_read_hid() -> Option<u64> {
+    if !XHCI_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut hub = XHCI_STATE.lock();
+    if hub.mode != ConsumerMode::Set1 {
+        hub.mode = ConsumerMode::Set1;
+        hub.set1_q.clear();
+        hub.mouse_q.clear();
+        hub.mouse_pkt_rem = 0;
+    }
+    hub.poll_all();
+
+    if hub.mouse_pkt_rem > 0 {
+        if let Some(b) = hub.mouse_q.pop() {
+            hub.mouse_pkt_rem -= 1;
+            return Some(u64::from(b) | (1 << 8));
+        }
+        hub.mouse_pkt_rem = 0;
+    }
+    if let Some(b) = hub.set1_q.pop() {
+        return Some(u64::from(b));
+    }
+    if hub.mouse_q.len >= 3 {
+        if let Some(b) = hub.mouse_q.pop() {
+            hub.mouse_pkt_rem = 2;
+            return Some(u64::from(b) | (1 << 8));
+        }
+    }
+    None
+}
+
+impl XhciCtrl {
     fn read32(&self, addr: u64) -> u32 {
         // SAFETY: `addr` is within the uncached HHDM-mapped xHCI BAR0 MMIO window.
         unsafe { read_volatile(addr as *const u32) }
@@ -295,39 +430,81 @@ impl XhciKbd {
         None
     }
 
-    fn queue_int_in_trb(&mut self) {
+    /// Enqueue one Normal Interrupt IN TRB for `ep` into its ring slot `ep.enq`, targeting its
+    /// dedicated 64-byte DMA slot `ep.report_pa + (ep.enq % REPORT_SLOTS) * REPORT_SLOT_STRIDE`.
+    fn queue_ep_trb(hhdm: u64, db_base: u64, ep: &mut HidEndpoint, ring_db: bool) {
+        let buf_pa = ep.report_pa + ((ep.enq % REPORT_SLOTS) * REPORT_SLOT_STRIDE) as u64;
         let trb = Trb {
-            param: self.report_pa,
-            status: 8,
+            param: buf_pa,
+            status: u32::from(ep.xfer_len),
             // TRB_NORMAL | IOC (bit 5) | ISP (bit 2) | cycle
-            control: (TRB_NORMAL << 10) | (1 << 5) | (1 << 2) | u32::from(self.int_pcs),
+            control: (TRB_NORMAL << 10) | (1 << 5) | (1 << 2) | u32::from(ep.pcs),
         };
-        let dst = (self.hhdm + self.int_ring_pa) as *mut Trb;
-        // SAFETY: `int_ring_pa` is a 4 KiB DMA frame holding `RING_TRBS` Transfer TRBs.
+        let dst = (hhdm + ep.ring_pa) as *mut Trb;
+        // SAFETY: `ep.ring_pa` is a 4 KiB DMA frame holding `RING_TRBS` Transfer TRBs.
         unsafe {
-            write_volatile(dst.add(self.int_enq), trb);
+            write_volatile(dst.add(ep.enq), trb);
         }
-        self.int_enq += 1;
-        if self.int_enq == RING_LINK_IDX {
+        ep.enq += 1;
+        if ep.enq == RING_LINK_IDX {
             let link = Trb {
-                param: self.int_ring_pa,
+                param: ep.ring_pa,
                 status: 0,
-                control: (TRB_LINK << 10) | (1 << 1) | u32::from(self.int_pcs),
+                control: (TRB_LINK << 10) | (1 << 1) | u32::from(ep.pcs),
             };
             // SAFETY: index `RING_LINK_IDX` is the last TRB in the 4 KiB transfer ring page.
             unsafe {
                 write_volatile(dst.add(RING_LINK_IDX), link);
             }
-            self.int_enq = 0;
-            self.int_pcs = !self.int_pcs;
+            ep.enq = 0;
+            ep.pcs = !ep.pcs;
         }
-        self.ring_doorbell(self.slot_id, u32::from(self.dci));
+        if ring_db {
+            fence(Ordering::SeqCst);
+            // SAFETY: `db_base + slot_id * 4` is the xHCI doorbell register for this slot.
+            unsafe {
+                write_volatile(
+                    (db_base + u64::from(ep.slot_id) * 4) as *mut u32,
+                    u32::from(ep.dci),
+                );
+            }
+        }
     }
 
-    /// Non-blocking Event Ring poll: process any completed Transfer Events for our boot keyboard,
-    /// diff the 8-byte HID report, and immediately re-queue the Interrupt IN Normal TRB.
-    fn poll_events(&mut self) {
-        for _ in 0..32 {
+    fn prime_ep(&self, ep: &mut HidEndpoint) {
+        for _ in 0..PIPE_DEPTH {
+            Self::queue_ep_trb(self.hhdm, self.db_base, ep, false);
+        }
+        self.ring_doorbell(ep.slot_id, u32::from(ep.dci));
+    }
+
+    /// Resolve the completed TRB index (`0..RING_LINK_IDX`) from `ev.param` (falling back to
+    /// `ep.deq` if out of range) and advance `ep.deq`.
+    fn completed_slot(ep: &mut HidEndpoint, ev_param: u64) -> usize {
+        let idx = if ev_param >= ep.ring_pa
+            && ev_param < ep.ring_pa + (RING_LINK_IDX as u64) * 16
+            && (ev_param - ep.ring_pa) % 16 == 0
+        {
+            ((ev_param - ep.ring_pa) / 16) as usize
+        } else {
+            ep.deq
+        };
+        ep.deq = (idx + 1) % RING_LINK_IDX;
+        idx % REPORT_SLOTS
+    }
+
+    /// Non-blocking Event Ring poll: drains completed Transfer Events for both keyboard and mouse
+    /// endpoints on this controller and immediately re-arms their pipelined Interrupt IN rings.
+    fn poll_events(
+        &mut self,
+        mode: ConsumerMode,
+        kbd_state: &mut HidKbdState,
+        mouse_state: &mut HidMouseState,
+        ascii_q: &mut ByteQueue<128>,
+        set1_q: &mut ByteQueue<256>,
+        mouse_q: &mut ByteQueue<192>,
+    ) {
+        for _ in 0..64 {
             let Some(ev) = self.pop_event() else {
                 break;
             };
@@ -337,48 +514,98 @@ impl XhciKbd {
             }
             let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
             let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
-            if ev_slot != self.slot_id || ev_dci != self.dci {
+            let cc = (ev.status >> 24) & 0xFF;
+            let residual = (ev.status & 0x00FF_FFFF) as usize;
+
+            if let Some(ref mut ep) = self.kbd
+                && ev_slot == ep.slot_id
+                && ev_dci == ep.dci
+            {
+                let slot = Self::completed_slot(ep, ev.param);
+                if cc == CC_SUCCESS || cc == CC_SHORT_PKT {
+                    let received = usize::from(ep.xfer_len).saturating_sub(residual);
+                    if received >= 8 {
+                        let mut report = [0u8; 8];
+                        let src = (self.hhdm + ep.report_pa + (slot * REPORT_SLOT_STRIDE) as u64)
+                            as *const u8;
+                        // SAFETY: `report_pa` slot was just written by the xHCI controller.
+                        unsafe {
+                            for (i, b) in report.iter_mut().enumerate() {
+                                *b = read_volatile(src.add(i));
+                            }
+                        }
+                        let diff = kbd_state.process_report(report);
+                        for &tr in diff.slice() {
+                            match mode {
+                                ConsumerMode::Ascii => {
+                                    let mut cbuf = [0u8; 4];
+                                    let n = encode_console_bytes(tr, &mut cbuf);
+                                    for &b in &cbuf[..n] {
+                                        ascii_q.push(b);
+                                    }
+                                }
+                                ConsumerMode::Set1 => {
+                                    let mut s1 = [0u8; 2];
+                                    let n = encode_set1(tr, &mut s1);
+                                    for &b in &s1[..n] {
+                                        set1_q.push(b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Self::queue_ep_trb(self.hhdm, self.db_base, ep, true);
                 continue;
             }
-            let cc = (ev.status >> 24) & 0xFF;
-            if cc == CC_SUCCESS || cc == CC_SHORT_PKT {
-                let mut report = [0u8; 8];
-                let src = (self.hhdm + self.report_pa) as *const u8;
-                // SAFETY: `report_pa` is a 4 KiB DMA page just written by the xHCI controller.
-                unsafe {
-                    for (i, b) in report.iter_mut().enumerate() {
-                        *b = read_volatile(src.add(i));
-                    }
-                }
-                let diff = self.hid.process_report(report);
-                for &tr in diff.slice() {
-                    match self.mode {
-                        ConsumerMode::Ascii => {
-                            let mut cbuf = [0u8; 4];
-                            let n = encode_console_bytes(tr, &mut cbuf);
-                            for &b in &cbuf[..n] {
-                                self.ascii_q.push(b);
+
+            if let Some(ref mut ep) = self.mouse
+                && ev_slot == ep.slot_id
+                && ev_dci == ep.dci
+            {
+                let slot = Self::completed_slot(ep, ev.param);
+                if cc == CC_SUCCESS || cc == CC_SHORT_PKT {
+                    let received = usize::from(ep.xfer_len).saturating_sub(residual);
+                    let take = received.min(8);
+                    if take >= 3 {
+                        let mut report = [0u8; 8];
+                        let src = (self.hhdm + ep.report_pa + (slot * REPORT_SLOT_STRIDE) as u64)
+                            as *const u8;
+                        // SAFETY: `report_pa` slot was just written by the xHCI controller.
+                        unsafe {
+                            for (i, b) in report[..take].iter_mut().enumerate() {
+                                *b = read_volatile(src.add(i));
                             }
                         }
-                        ConsumerMode::Set1 => {
-                            let mut s1 = [0u8; 2];
-                            let n = encode_set1(tr, &mut s1);
-                            for &b in &s1[..n] {
-                                self.set1_q.push(b);
+                        if let Some(pkt) = mouse_state.process_report(&report[..take]) {
+                            if mode == ConsumerMode::Set1 && mouse_q.free() >= 3 {
+                                mouse_q.push(pkt[0]);
+                                mouse_q.push(pkt[1]);
+                                mouse_q.push(pkt[2]);
                             }
                         }
                     }
                 }
+                Self::queue_ep_trb(self.hhdm, self.db_base, ep, true);
             }
-            // Re-queue next Interrupt IN transfer immediately.
-            self.queue_int_in_trb();
         }
     }
 }
 
-/// Initialize one PCI xHCI controller and enumerate its root-hub ports for a Boot Keyboard.
-fn init_controller_for_kbd(hhdm: u64, bus: u8, dev: u8, func: u8, bar0_pa: u64) -> Option<XhciKbd> {
-    if bar0_pa == 0 {
+/// Initialize one PCI xHCI controller and enumerate all root-hub ports for a Boot Keyboard
+/// (`want_kbd`) and/or Boot Mouse (`want_mouse`). Returns `Some(XhciCtrl)` if at least one
+/// requested HID device was bound on this controller; otherwise halts it cleanly.
+#[allow(clippy::too_many_arguments)]
+fn init_controller(
+    hhdm: u64,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    bar0_pa: u64,
+    mut want_kbd: bool,
+    mut want_mouse: bool,
+) -> Option<XhciCtrl> {
+    if bar0_pa == 0 || (!want_kbd && !want_mouse) {
         return None;
     }
     // Enable Memory Space (bit 1) + Bus Master (bit 2), disable legacy INTx (bit 10).
@@ -469,9 +696,8 @@ fn init_controller_for_kbd(hhdm: u64, bus: u8, dev: u8, func: u8, bar0_pa: u64) 
         }
     }
 
-    let mut x = XhciKbd {
+    let mut x = XhciCtrl {
         hhdm,
-        op_base,
         db_base,
         rt_base,
         ctx_size,
@@ -484,16 +710,8 @@ fn init_controller_for_kbd(hhdm: u64, bus: u8, dev: u8, func: u8, bar0_pa: u64) 
         evt_ring_pa,
         evt_deq: 0,
         evt_ccs: true,
-        slot_id: 0,
-        dci: 0,
-        int_ring_pa: 0,
-        int_enq: 0,
-        int_pcs: true,
-        report_pa: 0,
-        hid: HidKbdState::new(),
-        mode: ConsumerMode::Ascii,
-        ascii_q: ByteQueue::new(),
-        set1_q: ByteQueue::new(),
+        kbd: None,
+        mouse: None,
     };
 
     // Program CONFIG (MaxSlotsEn), DCBAAP, CRCR (RCS = 1).
@@ -523,20 +741,24 @@ fn init_controller_for_kbd(hhdm: u64, bus: u8, dev: u8, func: u8, bar0_pa: u64) 
     // Brief settle for root-hub port connection detection on real hardware.
     delay_ms(20);
 
-    // 5. Enumerate root-hub ports for a direct-attached HID Boot Keyboard.
-    let dev_ctx_pa = alloc_zero_page(hhdm)?;
+    // Scratch buffers reused across probes (only Input Context and EP0 data buffer are temporary;
+    // every bound slot gets its own persistent Output Device Context and EP0 ring!).
     let in_ctx_pa = alloc_zero_page(hhdm)?;
-    let ep0_ring_pa = alloc_zero_page(hhdm)?;
     let data_pa = alloc_zero_page(hhdm)?;
+    let mut scratch_dev_ctx = alloc_zero_page(hhdm)?;
+    let mut scratch_ep0_ring = alloc_zero_page(hhdm)?;
 
+    // 5. Enumerate all root-hub ports until both keyboard and mouse are found (or ports exhausted).
     for port in 0..x.max_ports {
+        if !want_kbd && !want_mouse {
+            break;
+        }
         let portsc_addr = op_base + 0x400 + (port as u64) * 0x10;
         let portsc = x.read32(portsc_addr);
         if (portsc & 1) == 0 {
             continue; // CCS == 0: nothing attached
         }
         let pre_speed = ((portsc >> 10) & 0xF) as u8;
-        // Reset port (always for USB2, or whenever PED == 0) preserving PP (bit 9) and avoiding RW1C PED (bit 1).
         if pre_speed != 4 || (portsc & (1 << 1)) == 0 {
             let preserve = portsc & 0x0E00_0200;
             x.write32(portsc_addr, preserve | (1 << 9) | (1 << 4)); // PP | PR
@@ -544,7 +766,6 @@ fn init_controller_for_kbd(hhdm: u64, bus: u8, dev: u8, func: u8, bar0_pa: u64) 
             while (rdtsc().wrapping_sub(deadline) as i64) < 0 {
                 let st = x.read32(portsc_addr);
                 if (st & (1 << 4)) == 0 && (st & (1 << 1)) != 0 {
-                    // Clear Port Reset Change (PRC, bit 21) RW1C.
                     x.write32(portsc_addr, (st & 0x0E00_0200) | (1 << 21));
                     break;
                 }
@@ -558,54 +779,114 @@ fn init_controller_for_kbd(hhdm: u64, bus: u8, dev: u8, func: u8, bar0_pa: u64) 
             continue; // PED == 0: skip disabled port
         }
         let speed = ((portsc >> 10) & 0xF) as u8;
-        if let Some(kbd_if) = probe_port_for_kbd(
+
+        if let Some((slot_id, kbd_if, mouse_if)) = probe_port_for_hid(
             &mut x,
             port as u8,
             speed,
-            dev_ctx_pa,
+            want_kbd,
+            want_mouse,
+            scratch_dev_ctx,
             in_ctx_pa,
-            ep0_ring_pa,
+            scratch_ep0_ring,
             data_pa,
         ) {
-            if configure_kbd_endpoint(&mut x, speed, kbd_if, dev_ctx_pa, in_ctx_pa) {
-                arch_x86_64::serial_println!(
-                    "[xhci] kbd slot={} port={} ep={:#x} mps={} speed={}",
-                    x.slot_id,
-                    port + 1,
-                    kbd_if.ep_addr,
-                    kbd_if.max_packet_size,
-                    speed
-                );
-                crate::fb::early_log_args(format_args!(
-                    "[xhci] kbd slot={} port={} ep={:#x} speed={}",
-                    x.slot_id,
-                    port + 1,
-                    kbd_if.ep_addr,
-                    speed
-                ));
-                return Some(x);
+            let (bound_kbd, bound_mouse) = configure_hid_endpoints(
+                &mut x,
+                slot_id,
+                speed,
+                kbd_if,
+                mouse_if,
+                scratch_dev_ctx,
+                in_ctx_pa,
+            );
+            if bound_kbd || bound_mouse {
+                if let (true, Some(k)) = (bound_kbd, kbd_if) {
+                    want_kbd = false;
+                    arch_x86_64::serial_println!(
+                        "[xhci] kbd slot={} port={} ep={:#x} mps={} speed={}",
+                        slot_id,
+                        port + 1,
+                        k.ep_addr,
+                        k.max_packet_size,
+                        speed
+                    );
+                    crate::fb::early_log_args(format_args!(
+                        "[xhci] kbd slot={} port={} ep={:#x} speed={}",
+                        slot_id,
+                        port + 1,
+                        k.ep_addr,
+                        speed
+                    ));
+                }
+                if let (true, Some(m)) = (bound_mouse, mouse_if) {
+                    want_mouse = false;
+                    arch_x86_64::serial_println!(
+                        "[xhci] mouse slot={} port={} ep={:#x} mps={} speed={}",
+                        slot_id,
+                        port + 1,
+                        m.ep_addr,
+                        m.max_packet_size,
+                        speed
+                    );
+                    crate::fb::early_log_args(format_args!(
+                        "[xhci] mouse slot={} port={} ep={:#x} speed={}",
+                        slot_id,
+                        port + 1,
+                        m.ep_addr,
+                        speed
+                    ));
+                }
+                // This slot now permanently owns `scratch_dev_ctx` and `scratch_ep0_ring` in
+                // `DCBAA[slot_id]`; allocate fresh pages if we still need to probe another port.
+                if want_kbd || want_mouse {
+                    let Some(new_dc) = alloc_zero_page(hhdm) else {
+                        break;
+                    };
+                    let Some(new_ep0) = alloc_zero_page(hhdm) else {
+                        break;
+                    };
+                    scratch_dev_ctx = new_dc;
+                    scratch_ep0_ring = new_ep0;
+                }
             }
         }
     }
 
-    // No keyboard on this controller: halt controller cleanly before trying the next one.
-    x.write32(op_base, 0);
-    None
+    if x.kbd.is_some() || x.mouse.is_some() {
+        // Prime Interrupt IN rings ONLY after port enumeration finishes so already-bound
+        // devices never emit Transfer Events during subsequent ports' EP0 control transfers.
+        if let Some(mut ep) = x.kbd {
+            x.prime_ep(&mut ep);
+            x.kbd = Some(ep);
+        }
+        if let Some(mut ep) = x.mouse {
+            x.prime_ep(&mut ep);
+            x.mouse = Some(ep);
+        }
+        Some(x)
+    } else {
+        // Nothing bound on this controller: halt it cleanly before trying the next one.
+        x.write32(op_base, 0);
+        None
+    }
 }
 
 /// Enable a slot, address the device on `port` (0-based), read Device + Configuration descriptors,
-/// and return the parsed Boot Keyboard interface if this device is a HID Boot Keyboard.
+/// and configure Boot Protocol on any matching wanted Keyboard (`protocol=0x01`) and/or Mouse
+/// (`protocol=0x02`) interfaces.
 #[allow(clippy::too_many_arguments)]
-fn probe_port_for_kbd(
-    x: &mut XhciKbd,
+fn probe_port_for_hid(
+    x: &mut XhciCtrl,
     port: u8,
     speed: u8,
+    want_kbd: bool,
+    want_mouse: bool,
     dev_ctx_pa: u64,
     in_ctx_pa: u64,
     ep0_ring_pa: u64,
     data_pa: u64,
-) -> Option<BootKbdInterface> {
-    // 1. Enable Slot command.
+) -> Option<(u8, Option<BootKbdInterface>, Option<BootMouseInterface>)> {
     x.push_cmd(0, 0, TRB_ENABLE_SLOT << 10);
     let ev = x.wait_event(TRB_EVT_CMD_COMP, 250)?;
     if ((ev.status >> 24) & 0xFF) != CC_SUCCESS {
@@ -616,13 +897,11 @@ fn probe_port_for_kbd(
         return None;
     }
 
-    // Zero contexts and EP0 ring for this slot attempt.
     zero_page(x.hhdm, dev_ctx_pa);
     zero_page(x.hhdm, in_ctx_pa);
     zero_page(x.hhdm, ep0_ring_pa);
     zero_page(x.hhdm, data_pa);
 
-    // Install Output Device Context in DCBAA[slot_id].
     // SAFETY: `slot_id <= max_slots <= 32` fits well inside the 4 KiB DCBAA frame.
     unsafe {
         write_volatile(
@@ -632,15 +911,13 @@ fn probe_port_for_kbd(
     }
 
     let mut ep0_mps: u16 = match speed {
-        1 | 2 => 8, // Full/Low speed initial MPS (updated via Evaluate Context if FS bMaxPacketSize0 != 8)
-        3 => 64,    // High speed
-        4 => 512,   // Super speed
+        1 | 2 => 8,
+        3 => 64,
+        4 => 512,
         _ => 8,
     };
 
-    // Fill Input Context for Address Device: Add Flags = Slot (bit 0) | EP0 (bit 1).
     write_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, 0, 1, (1 << 0) | (1 << 1));
-    // Slot Context (idx 1): Context Entries = 1, Speed, Root Hub Port Number (1-based).
     write_ctx_dw(
         x.hhdm,
         in_ctx_pa,
@@ -657,7 +934,6 @@ fn probe_port_for_kbd(
         1,
         u32::from(port + 1) << 16,
     );
-    // EP0 Context (idx 2): CErr=3, EP Type=4 (Control), Max Packet Size, Dequeue Ptr | DCS=1.
     write_ctx_dw(
         x.hhdm,
         in_ctx_pa,
@@ -684,7 +960,6 @@ fn probe_port_for_kbd(
     );
     write_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, 2, 4, 8);
 
-    // 2. Address Device command (BSR = 0).
     x.push_cmd(
         in_ctx_pa,
         0,
@@ -699,7 +974,6 @@ fn probe_port_for_kbd(
     let mut ep0_enq = 0usize;
     let mut ep0_pcs = true;
 
-    // 3. GET_DESCRIPTOR(Device, 8 bytes) to read bMaxPacketSize0.
     if !ep0_ctrl_xfer(
         x,
         slot_id,
@@ -722,7 +996,7 @@ fn probe_port_for_kbd(
     if speed == 1 && dev_mps >= 8 && u16::from(dev_mps) != ep0_mps {
         ep0_mps = u16::from(dev_mps);
         zero_page(x.hhdm, in_ctx_pa);
-        write_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, 0, 1, 1 << 1); // Add EP0 only
+        write_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, 0, 1, 1 << 1);
         write_ctx_dw(
             x.hhdm,
             in_ctx_pa,
@@ -739,7 +1013,6 @@ fn probe_port_for_kbd(
         let _ = x.wait_event(TRB_EVT_CMD_COMP, 250);
     }
 
-    // 4. GET_DESCRIPTOR(Configuration, 9 bytes) to get wTotalLength, then full config descriptor.
     zero_page(x.hhdm, data_pa);
     if !ep0_ctrl_xfer(
         x,
@@ -789,12 +1062,20 @@ fn probe_port_for_kbd(
             *b = read_volatile(src.add(i));
         }
     }
-    let Some(kbd_if) = parse_boot_kbd_config(&desc_buf[..usize::from(total_len)]) else {
+
+    let parsed = parse_boot_hid_config(&desc_buf[..usize::from(total_len)]);
+    let kbd_if = if want_kbd { parsed.kbd } else { None };
+    let mouse_if = if want_mouse { parsed.mouse } else { None };
+    if kbd_if.is_none() && mouse_if.is_none() {
         disable_slot(x, slot_id);
         return None;
-    };
+    }
 
-    // 5. SET_CONFIGURATION, SET_PROTOCOL(0 = Boot Protocol), SET_IDLE(0, 0).
+    let config_value = kbd_if
+        .map(|k| k.config_value)
+        .or_else(|| mouse_if.map(|m| m.config_value))
+        .unwrap_or(1);
+
     if !ep0_ctrl_xfer(
         x,
         slot_id,
@@ -803,7 +1084,7 @@ fn probe_port_for_kbd(
         &mut ep0_pcs,
         0x00,
         9, // SET_CONFIGURATION
-        u16::from(kbd_if.config_value),
+        u16::from(config_value),
         0,
         0,
         None,
@@ -811,82 +1092,150 @@ fn probe_port_for_kbd(
         disable_slot(x, slot_id);
         return None;
     }
-    if !ep0_ctrl_xfer(
-        x,
-        slot_id,
-        ep0_ring_pa,
-        &mut ep0_enq,
-        &mut ep0_pcs,
-        0x21,
-        0x0B, // SET_PROTOCOL (0 = Boot Protocol)
-        0,
-        u16::from(kbd_if.interface_num),
-        0,
-        None,
-    ) {
-        disable_slot(x, slot_id);
-        return None;
-    }
-    // SET_IDLE(0, 0): optional per some bare-metal keyboards; ignore STALL if unsupported.
-    let _ = ep0_ctrl_xfer(
-        x,
-        slot_id,
-        ep0_ring_pa,
-        &mut ep0_enq,
-        &mut ep0_pcs,
-        0x21,
-        0x0A, // SET_IDLE
-        0,
-        u16::from(kbd_if.interface_num),
-        0,
-        None,
-    );
 
-    x.slot_id = slot_id;
-    Some(kbd_if)
+    if let Some(k) = kbd_if {
+        // SET_PROTOCOL(0 = Boot Protocol)
+        if !ep0_ctrl_xfer(
+            x,
+            slot_id,
+            ep0_ring_pa,
+            &mut ep0_enq,
+            &mut ep0_pcs,
+            0x21,
+            0x0B,
+            0,
+            u16::from(k.interface_num),
+            0,
+            None,
+        ) {
+            disable_slot(x, slot_id);
+            return None;
+        }
+        // SET_IDLE(0, 0): optional on some bare-metal keyboards; ignore STALL.
+        let _ = ep0_ctrl_xfer(
+            x,
+            slot_id,
+            ep0_ring_pa,
+            &mut ep0_enq,
+            &mut ep0_pcs,
+            0x21,
+            0x0A,
+            0,
+            u16::from(k.interface_num),
+            0,
+            None,
+        );
+    }
+
+    if let Some(m) = mouse_if {
+        // SET_PROTOCOL(0 = Boot Protocol) on the mouse interface (ignore STALL on quirk mice
+        // that already default to 3/4-byte boot reports, though QEMU and standard mice ACK it).
+        let _ = ep0_ctrl_xfer(
+            x,
+            slot_id,
+            ep0_ring_pa,
+            &mut ep0_enq,
+            &mut ep0_pcs,
+            0x21,
+            0x0B,
+            0,
+            u16::from(m.interface_num),
+            0,
+            None,
+        );
+        let _ = ep0_ctrl_xfer(
+            x,
+            slot_id,
+            ep0_ring_pa,
+            &mut ep0_enq,
+            &mut ep0_pcs,
+            0x21,
+            0x0A,
+            0,
+            u16::from(m.interface_num),
+            0,
+            None,
+        );
+    }
+
+    Some((slot_id, kbd_if, mouse_if))
 }
 
-/// Issue `Configure Endpoint` for the keyboard's Interrupt IN endpoint and queue the first Normal TRB.
-fn configure_kbd_endpoint(
-    x: &mut XhciKbd,
+/// Issue `Configure Endpoint` for one or both (composite) HID Interrupt IN endpoints on `slot_id`
+/// and prime each ring with `PIPE_DEPTH` Normal TRBs.
+#[allow(clippy::too_many_arguments)]
+fn configure_hid_endpoints(
+    x: &mut XhciCtrl,
+    slot_id: u8,
     speed: u8,
-    kbd_if: BootKbdInterface,
+    kbd_if: Option<BootKbdInterface>,
+    mouse_if: Option<BootMouseInterface>,
     dev_ctx_pa: u64,
     in_ctx_pa: u64,
-) -> bool {
-    let dci = kbd_if.dci();
-    if dci < 2 || dci > 31 {
-        disable_slot(x, x.slot_id);
-        return false;
+) -> (bool, bool) {
+    let mut kbd_ep: Option<HidEndpoint> = None;
+    let mut mouse_ep: Option<HidEndpoint> = None;
+    let mut add_flags: u32 = 1 << 0; // Slot Context
+    let mut max_dci: u32 = 1;
+
+    if let Some(k) = kbd_if {
+        let dci = k.dci();
+        if (2..=31).contains(&dci)
+            && let (Some(ring_pa), Some(report_pa)) =
+                (alloc_zero_page(x.hhdm), alloc_zero_page(x.hhdm))
+        {
+            add_flags |= 1u32 << dci;
+            max_dci = max_dci.max(u32::from(dci));
+            kbd_ep = Some(HidEndpoint {
+                slot_id,
+                dci,
+                xfer_len: k.max_packet_size.clamp(8, 64),
+                ring_pa,
+                report_pa,
+                enq: 0,
+                pcs: true,
+                deq: 0,
+            });
+        }
     }
-    let Some(int_ring_pa) = alloc_zero_page(x.hhdm) else {
-        disable_slot(x, x.slot_id);
-        return false;
-    };
-    let Some(report_pa) = alloc_zero_page(x.hhdm) else {
-        disable_slot(x, x.slot_id);
-        return false;
-    };
+
+    if let Some(m) = mouse_if {
+        let dci = m.dci();
+        let dup_dci = kbd_ep.is_some_and(|k| k.dci == dci);
+        if !dup_dci
+            && (2..=31).contains(&dci)
+            && let (Some(ring_pa), Some(report_pa)) =
+                (alloc_zero_page(x.hhdm), alloc_zero_page(x.hhdm))
+        {
+            add_flags |= 1u32 << dci;
+            max_dci = max_dci.max(u32::from(dci));
+            mouse_ep = Some(HidEndpoint {
+                slot_id,
+                dci,
+                xfer_len: m.max_packet_size.clamp(4, 64),
+                ring_pa,
+                report_pa,
+                enq: 0,
+                pcs: true,
+                deq: 0,
+            });
+        }
+    }
+
+    if kbd_ep.is_none() && mouse_ep.is_none() {
+        disable_slot(x, slot_id);
+        return (false, false);
+    }
 
     zero_page(x.hhdm, in_ctx_pa);
-    // Input Control Context (idx 0): Add Flags = Slot (bit 0) | DCI (bit dci).
-    write_ctx_dw(
-        x.hhdm,
-        in_ctx_pa,
-        x.ctx_size,
-        0,
-        1,
-        (1 << 0) | (1u32 << dci),
-    );
-    // Copy live Output Slot Context (dev_ctx idx 0) -> Input Slot Context (in_ctx idx 1).
+    write_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, 0, 1, add_flags);
     for dw in 0..(x.ctx_size / 4) {
         let v = read_ctx_dw(x.hhdm, dev_ctx_pa, x.ctx_size, 0, dw);
         write_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, 1, dw, v);
     }
-    // Update Context Entries (bits 31:27 of Slot Context dword 0) to at least `dci`.
     let slot_dw0 = read_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, 1, 0);
     let old_entries = (slot_dw0 >> 27) & 0x1F;
-    let new_entries = old_entries.max(u32::from(dci));
+    let new_entries = old_entries.max(max_dci);
     write_ctx_dw(
         x.hhdm,
         in_ctx_pa,
@@ -896,67 +1245,97 @@ fn configure_kbd_endpoint(
         (slot_dw0 & !(0x1F << 27)) | (new_entries << 27),
     );
 
-    // Interrupt IN Endpoint Context at Input Context entry `1 + dci`.
-    let ep_idx = 1 + usize::from(dci);
-    let mps = u32::from(kbd_if.max_packet_size.clamp(8, 64));
-    let xhci_int = u32::from(xhci_interrupt_interval(speed, kbd_if.interval));
-    write_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, ep_idx, 0, xhci_int << 16);
-    // CErr=3 (bits 2:1), EP Type=7 Interrupt IN (bits 5:3), MaxPacketSize (bits 31:16).
-    write_ctx_dw(
-        x.hhdm,
-        in_ctx_pa,
-        x.ctx_size,
-        ep_idx,
-        1,
-        (3 << 1) | (7 << 3) | (mps << 16),
-    );
-    write_ctx_dw(
-        x.hhdm,
-        in_ctx_pa,
-        x.ctx_size,
-        ep_idx,
-        2,
-        (int_ring_pa as u32) | 1,
-    );
-    write_ctx_dw(
-        x.hhdm,
-        in_ctx_pa,
-        x.ctx_size,
-        ep_idx,
-        3,
-        (int_ring_pa >> 32) as u32,
-    );
-    // Average TRB Length = 8 (bits 15:0), Max ESIT Payload Lo = mps (bits 31:16).
-    write_ctx_dw(x.hhdm, in_ctx_pa, x.ctx_size, ep_idx, 4, 8 | (mps << 16));
+    if let (Some(ep), Some(k)) = (kbd_ep, kbd_if) {
+        write_int_in_ep_ctx(
+            x.hhdm,
+            in_ctx_pa,
+            x.ctx_size,
+            ep.dci,
+            ep.xfer_len,
+            xhci_interrupt_interval(speed, k.interval),
+            ep.ring_pa,
+        );
+    }
+    if let (Some(ep), Some(m)) = (mouse_ep, mouse_if) {
+        write_int_in_ep_ctx(
+            x.hhdm,
+            in_ctx_pa,
+            x.ctx_size,
+            ep.dci,
+            ep.xfer_len,
+            xhci_interrupt_interval(speed, m.interval),
+            ep.ring_pa,
+        );
+    }
 
     x.push_cmd(
         in_ctx_pa,
         0,
-        (u32::from(x.slot_id) << 24) | (TRB_CONFIG_EP << 10),
+        (u32::from(slot_id) << 24) | (TRB_CONFIG_EP << 10),
     );
     let Some(ev) = x.wait_event(TRB_EVT_CMD_COMP, 250) else {
-        disable_slot(x, x.slot_id);
-        return false;
+        disable_slot(x, slot_id);
+        return (false, false);
     };
     if ((ev.status >> 24) & 0xFF) != CC_SUCCESS {
-        disable_slot(x, x.slot_id);
-        return false;
+        disable_slot(x, slot_id);
+        return (false, false);
     }
 
-    x.dci = dci;
-    x.int_ring_pa = int_ring_pa;
-    x.int_enq = 0;
-    x.int_pcs = true;
-    x.report_pa = report_pa;
-    x.queue_int_in_trb();
-    true
+    let bound_kbd = if let Some(ep) = kbd_ep {
+        x.kbd = Some(ep);
+        true
+    } else {
+        false
+    };
+    let bound_mouse = if let Some(ep) = mouse_ep {
+        x.mouse = Some(ep);
+        true
+    } else {
+        false
+    };
+    (bound_kbd, bound_mouse)
+}
+
+fn write_int_in_ep_ctx(
+    hhdm: u64,
+    in_ctx_pa: u64,
+    ctx_size: usize,
+    dci: u8,
+    mps: u16,
+    xhci_int: u8,
+    ring_pa: u64,
+) {
+    let ep_idx = 1 + usize::from(dci);
+    let mps32 = u32::from(mps);
+    write_ctx_dw(
+        hhdm,
+        in_ctx_pa,
+        ctx_size,
+        ep_idx,
+        0,
+        u32::from(xhci_int) << 16,
+    );
+    // CErr=3 (bits 2:1), EP Type=7 Interrupt IN (bits 5:3), MaxPacketSize (bits 31:16).
+    write_ctx_dw(
+        hhdm,
+        in_ctx_pa,
+        ctx_size,
+        ep_idx,
+        1,
+        (3 << 1) | (7 << 3) | (mps32 << 16),
+    );
+    write_ctx_dw(hhdm, in_ctx_pa, ctx_size, ep_idx, 2, (ring_pa as u32) | 1);
+    write_ctx_dw(hhdm, in_ctx_pa, ctx_size, ep_idx, 3, (ring_pa >> 32) as u32);
+    // Average TRB Length = mps (bits 15:0), Max ESIT Payload Lo = mps (bits 31:16).
+    write_ctx_dw(hhdm, in_ctx_pa, ctx_size, ep_idx, 4, mps32 | (mps32 << 16));
 }
 
 /// Submit a synchronous USB Control Transfer on EP0 (Setup + optional Data + Status) and wait
 /// for its Transfer Event completion.
 #[allow(clippy::too_many_arguments)]
 fn ep0_ctrl_xfer(
-    x: &mut XhciKbd,
+    x: &mut XhciCtrl,
     slot_id: u8,
     ep0_ring_pa: u64,
     enq: &mut usize,
@@ -1064,7 +1443,7 @@ fn push_ep_trb(
     }
 }
 
-fn disable_slot(x: &mut XhciKbd, slot_id: u8) {
+fn disable_slot(x: &mut XhciCtrl, slot_id: u8) {
     x.push_cmd(0, 0, (u32::from(slot_id) << 24) | (TRB_DISABLE_SLOT << 10));
     let _ = x.wait_event(TRB_EVT_CMD_COMP, 100);
     // SAFETY: clearing `DCBAA[slot_id]` after slot teardown.
@@ -1090,21 +1469,18 @@ fn bios_handoff(base: u64, xecp: u64) {
         }
         let cap_id = val & 0xFF;
         if cap_id == 1 {
-            // USBLEGSUP: bit 16 = HC_BIOS_OWNED, bit 24 = HC_OS_OWNED.
             if (val & (1 << 16)) != 0 {
                 // SAFETY: writing `HC_OS_OWNED` requests BIOS handoff per xHCI §4.22.1.
                 unsafe {
                     write_volatile((base + off) as *mut u32, val | (1 << 24));
                 }
                 if !wait_mmio_cond(base + off, 1 << 16, 0, 500) {
-                    // Force-clear BIOS owned if firmware failed to release within timeout.
                     // SAFETY: bounded fallback clear of `HC_BIOS_OWNED`.
                     unsafe {
                         write_volatile((base + off) as *mut u32, (val & !(1 << 16)) | (1 << 24));
                     }
                 }
             }
-            // Disable all legacy SMI enables in USBLEGCTLSTS (+4).
             // SAFETY: `USBLEGCTLSTS` sits immediately after `USBLEGSUP`.
             unsafe {
                 write_volatile((base + off + 4) as *mut u32, 0);

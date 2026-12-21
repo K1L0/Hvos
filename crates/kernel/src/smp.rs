@@ -258,6 +258,7 @@ extern "C" fn ap_entry_rust(cpu_id: u64) -> ! {
         arch_x86_64::gdt::init_ap(id);
     }
     arch_x86_64::idt::init();
+    let _ = arch_x86_64::cpu::enable_pat_wc();
     lapic::enable_apic(hhdm);
     let apic_id = lapic::id(hhdm);
     PER_CPU[id]

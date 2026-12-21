@@ -13809,17 +13809,17 @@ impl Dom0Backend {
                 {
                     let id = tab.dom_id as i64;
                     for slice_i in 0..2 {
-                        if Self::is_dying(id)? {
+                        if br.exit || Self::is_dying(id)? {
                             break;
                         }
                         Self::run_ap_slice_pumped(id, tsc_khz, 1000, &mut ds.sess)?;
+                        // Domain is back in `TABLE`: drain all xHCI/i8042 events captured during
+                        // the AP slice immediately so hotkeys and mouse motion stay snappy.
+                        br.pump_host()?;
+                        if br.exit {
+                            break;
+                        }
                         if slice_i == 0 {
-                            // Poll HID and drain guest/service network rings between the active
-                            // tab's two slices so replies reach `[1: GUI]` within a single tick.
-                            br.pump_host()?;
-                            if br.exit {
-                                break;
-                            }
                             ds.sess.pump_net_async()?;
                         }
                     }
@@ -13827,8 +13827,11 @@ impl Dom0Backend {
                         break;
                     }
                 }
-                if n % 8 == 0 {
+                if !br.exit && n % 8 == 0 {
                     for slot in 0..super::tabs::MAX_TABS {
+                        if br.exit {
+                            break;
+                        }
                         if active_slot == Some(slot) {
                             continue;
                         }
@@ -13836,9 +13839,13 @@ impl Dom0Backend {
                             let id = tab.dom_id as i64;
                             if !Self::is_dying(id)? {
                                 Self::run_ap_slice_pumped(id, tsc_khz, 1000, &mut ds.sess)?;
+                                br.pump_host()?;
                             }
                         }
                     }
+                }
+                if br.exit {
+                    break;
                 }
                 ds.sess.pump_net_async()?;
                 let focused_dom = ds
@@ -13849,11 +13856,21 @@ impl Dom0Backend {
                     .unwrap_or(FOCUS_NONE);
                 let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
                 br.tick_clip_flash();
-                // Pace the compositor so early HLT yields cannot spin CPU 0 in a tight poll loop.
+                // Pace the compositor while continuing to poll HID so early HLT yields cannot
+                // spin CPU 0 or delay hotkeys/mouse packets.
                 let min_cycles = u64::from(tsc_khz) * 4;
-                let elapsed = Self::host_tsc().wrapping_sub(tick_start);
-                if elapsed < min_cycles {
-                    Self::delay_cycles(min_cycles - elapsed);
+                let step_cycles = (u64::from(tsc_khz) / 2).max(1);
+                loop {
+                    let elapsed = Self::host_tsc().wrapping_sub(tick_start);
+                    if elapsed >= min_cycles || br.exit {
+                        break;
+                    }
+                    br.pump_host()?;
+                    if br.exit {
+                        break;
+                    }
+                    let rem = min_cycles - elapsed;
+                    Self::delay_cycles(rem.min(step_cycles));
                 }
                 tick_start = Self::host_tsc();
                 n += 1;
@@ -16512,8 +16529,8 @@ impl Dom0Backend {
     }
 
     /// Like [`run_ap_slice`], while concurrently forwarding lock-free Core 1 service-domain
-    /// `hvchan` rings (`sys-firewall -> sys-net -> SLIRP`) on each poll iteration so network
-    /// packets pipeline through Core 1 while the guest slice executes on Cores 2+.
+    /// `hvchan` rings (`sys-firewall -> sys-net -> SLIRP`) on each 1ms poll iteration (while
+    /// `SMP_RUN_POLL` in the kernel drains xHCI HID rings in the background).
     fn run_ap_slice_pumped(
         id: i64,
         tsc_khz: u32,
@@ -27656,6 +27673,8 @@ struct HidBridge {
     guest_ptr_buttons: u8,
     /// Remaining ticks to display the `[CLIP: CLEARED]` top-bar flash indicator (Batch 53).
     clip_flash_ticks: u16,
+    /// True while the host software cursor sprite is shown (top bar / launcher / terminal tab).
+    host_cursor_shown: bool,
 }
 
 /// `Errno::NoEnt` as returned by a hypercall.
@@ -27699,6 +27718,7 @@ impl HidBridge {
             ptr_buttons: 0,
             guest_ptr_buttons: 0,
             clip_flash_ticks: 0,
+            host_cursor_shown: false,
         }
     }
 
@@ -27741,6 +27761,7 @@ impl HidBridge {
             ptr_buttons: 0,
             guest_ptr_buttons: 0,
             clip_flash_ticks: 0,
+            host_cursor_shown: false,
         }
     }
 
@@ -28176,9 +28197,13 @@ impl HidBridge {
         Ok(())
     }
 
-    /// Pulls pending host i8042 bytes (`FOCUS_POLL_HID`) through the bridge, bounded per tick.
+    /// Pulls pending host HID bytes (`FOCUS_POLL_HID`: i8042 PS/2 or xHCI USB kbd/mouse)
+    /// through the bridge, bounded per tick. Stops immediately once an exit/detach hotkey fires.
     fn pump_host(&mut self) -> Result<(), CmdError> {
         for _ in 0..64 {
+            if self.exit {
+                return Ok(());
+            }
             let r = hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID);
             if r == ERR_NOENT {
                 return Ok(());
@@ -28204,10 +28229,44 @@ impl HidBridge {
             return Ok(());
         };
         if self.launcher_open {
-            // Update Hotkeys modifier tracking, then handle the modal without leaking to guests:
-            // `Up`/`Down` move the highlight, `Enter` activates it, `1`-`4` pick a row directly,
-            // `Esc` cancels (live-desktop UX pass).
-            let _ = self.hot.on_key(ev);
+            // Update Hotkeys modifier tracking, still honor global detach/shutdown/exit chords,
+            // and otherwise handle the modal without leaking to guests.
+            match self.hot.on_key(ev) {
+                KeyAction::Exit => {
+                    self.close_launcher_restore();
+                    self.release_held_modifiers();
+                    self.hotkeys += 1;
+                    self.exit = true;
+                    self.shutdown_req = true;
+                    let mut l = super::Line::new();
+                    l.str(b"[desktop] hotkey: Ctrl+Alt+Q (exit)\n");
+                    l.print();
+                    return Ok(());
+                }
+                KeyAction::QuitDesktop => {
+                    self.close_launcher_restore();
+                    self.release_held_modifiers();
+                    self.hotkeys += 1;
+                    self.exit = true;
+                    self.detach_req = true;
+                    let mut l = super::Line::new();
+                    l.str(b"[desktop] hotkey: Ctrl+Shift+Q (detach)\n");
+                    l.print();
+                    return Ok(());
+                }
+                KeyAction::ShutdownDesktop => {
+                    self.close_launcher_restore();
+                    self.release_held_modifiers();
+                    self.hotkeys += 1;
+                    self.exit = true;
+                    self.shutdown_req = true;
+                    let mut l = super::Line::new();
+                    l.str(b"[desktop] hotkey: Ctrl+Shift+E (shutdown)\n");
+                    l.print();
+                    return Ok(());
+                }
+                _ => {}
+            }
             if ev.down {
                 match ev.code {
                     1 => self.close_launcher_restore(), // KEY_ESC
@@ -28337,18 +28396,27 @@ impl HidBridge {
                 self.hotkeys += 1;
                 self.exit = true;
                 self.shutdown_req = true;
+                let mut l = super::Line::new();
+                l.str(b"[desktop] hotkey: Ctrl+Alt+Q (exit)\n");
+                l.print();
             }
             KeyAction::QuitDesktop => {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.exit = true;
                 self.detach_req = true;
+                let mut l = super::Line::new();
+                l.str(b"[desktop] hotkey: Ctrl+Shift+Q (detach)\n");
+                l.print();
             }
             KeyAction::ShutdownDesktop => {
                 self.release_held_modifiers();
                 self.hotkeys += 1;
                 self.exit = true;
                 self.shutdown_req = true;
+                let mut l = super::Line::new();
+                l.str(b"[desktop] hotkey: Ctrl+Shift+E (shutdown)\n");
+                l.print();
             }
             KeyAction::ClipCopy => {
                 self.release_held_modifiers();
@@ -28552,6 +28620,15 @@ impl HidBridge {
         // while keeping the dom0 top bar (y < 36) clicks local.
         let cx = self.cursor.x.max(0) as u32;
         let cy = self.cursor.y.max(0) as u32;
+        let want_host_cursor = cy < 36 || self.launcher_open || self.focused_is_terminal();
+        if want_host_cursor {
+            let pos = (u64::from(cy) << 16) | u64::from(cx & 0xFFFF);
+            let _ = hc3(Hc::DomSetFocus, pos, FOCUS_DRAW_CURSOR, 1);
+            self.host_cursor_shown = true;
+        } else if self.host_cursor_shown {
+            let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
+            self.host_cursor_shown = false;
+        }
         let mask = u8::from(p.left) | (u8::from(p.right) << 1) | (u8::from(p.middle) << 2);
         if self.launcher_open {
             if p.left && !self.left {
@@ -28607,7 +28684,7 @@ impl HidBridge {
                         audio_on: snap.audio_on && !muted,
                     });
                     if let Some(hit) = crate::topbar::hit_test_topbar(
-                        DESK_BASE_FB.0,
+                        tm.fb_size().0,
                         &pills[..count],
                         req.view_mode == hv_abi::TAB_VIEW_SPLIT,
                         hud_spec,

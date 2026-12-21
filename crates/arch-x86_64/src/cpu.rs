@@ -656,3 +656,40 @@ pub unsafe fn fxrstor(area: *const u8) {
     // SAFETY: caller contract.
     unsafe { asm!("fxrstor [{}]", in(reg) area, options(nostack, preserves_flags)) };
 }
+
+/// Architectural `IA32_PAT` MSR index.
+pub const IA32_PAT_MSR: u32 = 0x0277;
+
+/// Standard PAT layout mapping entry 1 (`PWT=1, PCD=0, PAT=0`) and entry 5 (`PWT=1, PCD=0, PAT=1`)
+/// to Write-Combining (`0x01`), while preserving entry 0 = WB (`0x06`), entry 2 = UC- (`0x07`),
+/// and entry 3 = UC (`0x00`, used by `PWT|PCD` MMIO mappings).
+pub const PAT_WC_VALUE: u64 = 0x0007_0106_0007_0106;
+
+/// Program `IA32_PAT` so PAT index 1 (`PWT=1, PCD=0, PAT=0`) selects Write-Combining (WC).
+/// Works uniformly on 4 KiB, 2 MiB, and 1 GiB page-table entries without touching the PAT bit.
+/// Returns `Some(PAT_WC_VALUE)` when the CPU advertises PAT support (`CPUID.01H:EDX[16]`).
+pub fn enable_pat_wc() -> Option<u64> {
+    let leaf1 = __cpuid(1);
+    if (leaf1.edx & (1 << 16)) == 0 {
+        return None;
+    }
+    // SAFETY: CPUID leaf 1 EDX[16] confirmed `IA32_PAT` (MSR 0x277) is supported, and
+    // `PAT_WC_VALUE` uses only architectural memory type encodings (WB=6, WC=1, UC-=7, UC=0).
+    unsafe {
+        wrmsr(IA32_PAT_MSR, PAT_WC_VALUE);
+    }
+    Some(PAT_WC_VALUE)
+}
+
+/// Reload CR3 to flush non-global TLB entries after page-table attribute updates.
+///
+/// # Safety
+///
+/// Caller must be at CPL 0 with a valid current CR3 page-table root.
+pub unsafe fn flush_tlb_all() {
+    // SAFETY: writing CR3 back with its own value flushes non-global TLB entries.
+    unsafe {
+        let cr3 = read_cr3();
+        asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack));
+    }
+}

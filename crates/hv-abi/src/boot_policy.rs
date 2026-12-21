@@ -34,6 +34,68 @@ pub struct BootFlags {
     pub panic_test: bool,
     /// `hvos_blk=auto|nvme|ahci|virtio`: explicit host persistence block backend selector.
     pub blk_pref: BlkBackendPref,
+    /// `hvos_fb_max=<W>x<H>` or `hvos_fb_cap=<W>x<H>`: cap effective GOP framebuffer dimensions
+    /// while preserving hardware pitch (e.g. `1280x720` on 4K TVs if UEFI ignores `resolution:`).
+    pub fb_max: Option<(u32, u32)>,
+    /// `hvos_fb_max=native` / `hvos_fb_max=0` / `hvos_fb_cap=native`: disable automatic bare-metal
+    /// high-DPI framebuffer capping and use the full native GOP resolution.
+    pub fb_native: bool,
+}
+
+/// Default effective framebuffer cap applied on bare metal (`hypervisor=false`) when UEFI hands
+/// over a high-DPI (>1920x1200, e.g. 4K TV) GOP surface and neither `hvos_fb_max=` nor
+/// `hvos_fb_max=native` was specified.
+pub const BARE_METAL_FB_CAP_W: u32 = 1280;
+pub const BARE_METAL_FB_CAP_H: u32 = 720;
+
+fn parse_fb_dims(val: &str) -> Option<(u32, u32)> {
+    let bytes = val.as_bytes();
+    let sep = bytes.iter().position(|&b| b == b'x' || b == b'X')?;
+    let w_str = core::str::from_utf8(&bytes[..sep]).ok()?;
+    let h_str = core::str::from_utf8(&bytes[sep + 1..]).ok()?;
+    let w = w_str.parse::<u32>().ok()?;
+    let h = h_str.parse::<u32>().ok()?;
+    if (320..=8192).contains(&w) && (200..=4320).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Compute the effective host framebuffer dimensions `(eff_w, eff_h)` from the sanitized raw GOP
+/// `(raw_w, raw_h)` and parsed boot flags.
+///
+/// - Explicit `hvos_fb_max=WxH` / `hvos_fb_cap=WxH` clamps both dimensions to `<= (W, H)`.
+/// - Explicit `hvos_fb_max=native` / `=0` keeps `(raw_w, raw_h)` uncapped.
+/// - Otherwise on bare metal (`!hypervisor`), any high-DPI mode above `1920x1200` (such as a 4K
+///   `3840x2160` TV when UEFI ignores `limine.conf`'s `resolution:`) automatically falls back to
+///   `1280x720` so software blits and desktop compositing stay responsive.
+/// - Under QEMU/KVM (`hypervisor == true`), uncapped unless explicitly requested.
+pub const fn effective_fb_dims(
+    raw_w: u32,
+    raw_h: u32,
+    flags: BootFlags,
+    hypervisor: bool,
+) -> (u32, u32) {
+    if let Some((mw, mh)) = flags.fb_max {
+        let ew = if raw_w < mw { raw_w } else { mw };
+        let eh = if raw_h < mh { raw_h } else { mh };
+        return (ew, eh);
+    }
+    if !hypervisor && !flags.fb_native && (raw_w > 1920 || raw_h > 1200) {
+        let ew = if raw_w < BARE_METAL_FB_CAP_W {
+            raw_w
+        } else {
+            BARE_METAL_FB_CAP_W
+        };
+        let eh = if raw_h < BARE_METAL_FB_CAP_H {
+            raw_h
+        } else {
+            BARE_METAL_FB_CAP_H
+        };
+        return (ew, eh);
+    }
+    (raw_w, raw_h)
 }
 
 impl BootFlags {
@@ -54,7 +116,25 @@ impl BootFlags {
                 "hvos_blk=nvme" => f.blk_pref = BlkBackendPref::Nvme,
                 "hvos_blk=ahci" => f.blk_pref = BlkBackendPref::Ahci,
                 "hvos_blk=virtio" => f.blk_pref = BlkBackendPref::Virtio,
-                _ => {}
+                _ => {
+                    let fb_val = tok
+                        .strip_prefix("hvos_fb_max=")
+                        .or_else(|| tok.strip_prefix("hvos_fb_cap="));
+                    if let Some(val) = fb_val {
+                        match val {
+                            "0" | "off" | "none" | "native" => {
+                                f.fb_max = None;
+                                f.fb_native = true;
+                            }
+                            _ => {
+                                if let Some(dims) = parse_fb_dims(val) {
+                                    f.fb_max = Some(dims);
+                                    f.fb_native = false;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         f
@@ -406,5 +486,47 @@ mod tests {
             }),
             NvmeProbeAction::Skip
         );
+    }
+
+    #[test]
+    fn fb_max_cap_cmdline_and_bare_metal_4k_fallback() {
+        // Explicit hvos_fb_max=1280x720 and alias hvos_fb_cap=1280X720 clamp 4K -> 1280x720.
+        let f1 = BootFlags::parse("hvos_no_nvme=1 hvos_fb_max=1280x720");
+        assert_eq!(f1.fb_max, Some((1280, 720)));
+        assert!(!f1.fb_native);
+        assert_eq!(effective_fb_dims(3840, 2160, f1, true), (1280, 720));
+        assert_eq!(effective_fb_dims(1024, 768, f1, true), (1024, 720));
+
+        let f2 = BootFlags::parse("hvos_fb_cap=1600X900");
+        assert_eq!(f2.fb_max, Some((1600, 900)));
+        assert_eq!(effective_fb_dims(3840, 2160, f2, false), (1600, 900));
+
+        // Bare metal 4K without explicit flag automatically falls back to 1280x720.
+        assert_eq!(
+            effective_fb_dims(3840, 2160, BootFlags::default(), false),
+            (1280, 720)
+        );
+        // Bare metal 1920x1080 or 1280x720 stays untouched.
+        assert_eq!(
+            effective_fb_dims(1920, 1080, BootFlags::default(), false),
+            (1920, 1080)
+        );
+        assert_eq!(
+            effective_fb_dims(1280, 720, BootFlags::default(), false),
+            (1280, 720)
+        );
+        // QEMU/KVM preserves native resolution unless explicitly capped.
+        assert_eq!(
+            effective_fb_dims(3840, 2160, BootFlags::default(), true),
+            (3840, 2160)
+        );
+        // Explicit native opt-out disables bare-metal fallback.
+        let f_nat = BootFlags::parse("hvos_fb_max=1280x720 hvos_fb_max=native");
+        assert_eq!(f_nat.fb_max, None);
+        assert!(f_nat.fb_native);
+        assert_eq!(effective_fb_dims(3840, 2160, f_nat, false), (3840, 2160));
+        // Invalid dimensions are ignored cleanly.
+        let f_bad = BootFlags::parse("hvos_fb_max=0x0 hvos_fb_cap=bogus");
+        assert_eq!(f_bad.fb_max, None);
     }
 }

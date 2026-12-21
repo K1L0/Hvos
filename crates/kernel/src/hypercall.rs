@@ -846,14 +846,10 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             if id != hv_abi::FOCUS_NONE {
                 crate::fb::yield_to_graphics();
             } else {
-                let any_gpu = crate::domain::TABLE
-                    .lock()
-                    .doms
-                    .iter()
-                    .any(|d| d.virtio.gpu.g2d.stats.flushes > 0);
-                if !any_gpu {
-                    crate::fb::release_graphics();
-                }
+                // Explicitly clearing focus to `FOCUS_NONE` hands display ownership back to the
+                // `dom0>` GOP text console immediately — including when detaching a live graphical
+                // session via `Ctrl+Shift+Q` (`gui_dom` stays alive in `TABLE` with `flushes > 0`).
+                crate::fb::release_graphics();
             }
             if prev != id {
                 crate::host_audio::stop();
@@ -918,7 +914,7 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
         hv_abi::FOCUS_POLL_HID => i8042_poll()
             .or_else(|| {
                 if crate::virtio::FOCUSED_DOM.load(Ordering::Relaxed) != hv_abi::FOCUS_NONE {
-                    crate::xhci::try_read_set1()
+                    crate::xhci::try_read_hid()
                 } else {
                     None
                 }
@@ -2520,6 +2516,7 @@ fn dom_smp_run(hhdm: u64, dom: &mut Domain) -> HvResult {
                 }
             }
             if crate::smp::is_in_flight(id) {
+                crate::xhci::poll_bg();
                 Err(Errno::Busy)
             } else {
                 Err(Errno::NoEnt)

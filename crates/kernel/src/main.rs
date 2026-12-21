@@ -250,6 +250,7 @@ pub extern "C" fn _start() -> ! {
 
     // CPU feature report (Intel + AMD) and ACPI table listing.
     arch_x86_64::cpu::report();
+    fb::init(hhdm.offset);
     let boot_cmd = boot::cmdline();
     let boot_flags = boot::boot_flags();
     let hypervisor = arch_x86_64::cpu::is_hypervisor();

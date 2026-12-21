@@ -16,6 +16,7 @@ pub mod firewall;
 pub mod gpu;
 pub mod gpu2d;
 pub mod hid_kbd;
+pub mod hid_mouse;
 pub mod input;
 pub mod mmio;
 pub mod net;

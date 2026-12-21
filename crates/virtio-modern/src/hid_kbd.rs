@@ -616,4 +616,69 @@ mod tests {
         mouse_desc[16] = 0x02;
         assert_eq!(parse_boot_kbd_config(&mouse_desc), None);
     }
+
+    #[test]
+    fn hid_hotkey_chords_ctrl_shift_q_e_and_ctrl_alt_q() {
+        let feed_report = |st: &mut HidKbdState,
+                           dec: &mut Set1Decoder,
+                           hk: &mut Hotkeys,
+                           rep: [u8; 8]|
+         -> alloc::vec::Vec<KeyAction> {
+            let mut acts = alloc::vec::Vec::new();
+            let d = st.process_report(rep);
+            for &ev in d.slice() {
+                let mut s1 = [0u8; 2];
+                let n = encode_set1(ev, &mut s1);
+                for &b in &s1[..n] {
+                    if let Some(kev) = dec.feed(b) {
+                        acts.push(hk.on_key(kev));
+                    }
+                }
+            }
+            acts
+        };
+
+        let mut st = HidKbdState::new();
+        let mut dec = Set1Decoder::new();
+        let mut hk = Hotkeys::new();
+
+        // Sequential LCtrl -> LShift -> Q -> release all: QuitDesktop + Q break swallowed.
+        let _ = feed_report(&mut st, &mut dec, &mut hk, [MOD_LCTRL, 0, 0, 0, 0, 0, 0, 0]);
+        let _ = feed_report(
+            &mut st,
+            &mut dec,
+            &mut hk,
+            [MOD_LCTRL | MOD_LSHIFT, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let a_q = feed_report(
+            &mut st,
+            &mut dec,
+            &mut hk,
+            [MOD_LCTRL | MOD_LSHIFT, 0, 0x14, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(a_q.as_slice(), &[KeyAction::QuitDesktop]);
+        let a_rel = feed_report(&mut st, &mut dec, &mut hk, [0; 8]);
+        assert_eq!(a_rel[0], KeyAction::Swallow); // Q break swallowed
+
+        // Simultaneous RCtrl + RShift + E -> ShutdownDesktop.
+        let a_e = feed_report(
+            &mut st,
+            &mut dec,
+            &mut hk,
+            [MOD_RCTRL | MOD_RSHIFT, 0, 0x08, 0, 0, 0, 0, 0],
+        );
+        assert!(a_e.contains(&KeyAction::ShutdownDesktop));
+        let a_rel2 = feed_report(&mut st, &mut dec, &mut hk, [0; 8]);
+        assert_eq!(a_rel2[0], KeyAction::Swallow);
+
+        // Ctrl + Alt + Q -> Exit.
+        let a_exit = feed_report(
+            &mut st,
+            &mut dec,
+            &mut hk,
+            [MOD_LCTRL | MOD_LALT, 0, 0x14, 0, 0, 0, 0, 0],
+        );
+        assert!(a_exit.contains(&KeyAction::Exit));
+        let _ = feed_report(&mut st, &mut dec, &mut hk, [0; 8]);
+    }
 }
