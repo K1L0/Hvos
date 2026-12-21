@@ -423,6 +423,11 @@ impl TabManager {
         Some(tab.dom_id)
     }
 
+    /// Host framebuffer dimensions `(width, height)` tracked by this tab manager.
+    pub const fn fb_size(&self) -> (u32, u32) {
+        (self.fb_w, self.fb_h)
+    }
+
     /// Maximized single-tab viewport below the top bar (`1264x752` at `(8, 40)` on `1280x800`).
     pub fn tabbed_rect(&self) -> (u32, u32, u32, u32) {
         let x = BORDER_PX * 2; // 8 px: 4 px outer margin + 4 px border

@@ -29,13 +29,13 @@ pub const FORMAT_B8G8R8A8: u32 = 1;
 pub const FORMAT_B8G8R8X8: u32 = 2;
 
 pub const MAX_RESOURCES: usize = 32;
-pub const MAX_BACKING_ENTRIES: u32 = 8192;
-/// Largest width/height of a resource, in pixels.
-pub const MAX_DIM: u32 = 4096;
+pub const MAX_BACKING_ENTRIES: u32 = 16384;
+/// Largest width/height of a resource or viewport, in pixels (covers up to 8K/5K ultrawide).
+pub const MAX_DIM: u32 = 8192;
 /// Largest request the device reads (header + ATTACH_BACKING with `MAX_BACKING_ENTRIES`).
 pub const MAX_REQ_LEN: usize = HDR_LEN + 8 + MAX_BACKING_ENTRIES as usize * 16;
-/// Widest row (in pixels) one flush blits; wider resources are clamped.
-const ROW_PX: usize = 2048;
+/// Pixel strip width per stack buffer chunk during row blits (4 KiB stack; wider rows chunk cleanly).
+const ROW_PX: usize = 1024;
 
 /// Guest RAM read access (implemented by the hypervisor's `GuestRam`).
 pub trait GuestMem {
@@ -206,9 +206,10 @@ impl ScanoutViewport {
         visible: true,
     };
 
-    /// True when flushes take the unscaled full-screen path.
+    /// True when flushes take the unscaled full-screen path (origin at `(0, 0)` with no trust
+    /// border; compositor viewports below the top bar always use `blit_tiled`, even on >=1080p).
     pub fn is_fullscreen(&self) -> bool {
-        self.w >= FULL_W && self.h >= FULL_H
+        self.x == 0 && self.y == 0 && self.border_argb == 0 && self.w >= FULL_W && self.h >= FULL_H
     }
 
     /// Acceptable rectangle: non-empty and inside the `MAX_DIM` square.
@@ -899,7 +900,7 @@ fn blit_tiled(
 ) {
     let (sw, sh) = (scanout.w as u64, scanout.h as u64);
     let (vw, vh) = (vp.w as u64, vp.h as u64);
-    if sw == 0 || sh == 0 || sw as usize > ROW_PX {
+    if sw == 0 || sh == 0 {
         return;
     }
     let (max_w, max_h) = match fb.as_deref() {
@@ -917,7 +918,8 @@ fn blit_tiled(
     } else {
         (0, vh)
     };
-    // 1:1 native viewport fast-path (e.g. 1264x752 Tabbed mode): copy only dirty rect spans.
+    // 1:1 native viewport fast-path (e.g. 1264x752 / 2544x1392 / 3824x2112 Tabbed mode): copy
+    // only dirty rect spans, chunking wide rows in `ROW_PX` strips.
     if sw == vw && sh == vh && fit_y == 0 {
         let ox = vis.x.saturating_sub(scanout.x) as u64;
         let oy = vis.y.saturating_sub(scanout.y) as u64;
@@ -926,61 +928,78 @@ fn blit_tiled(
         if hx0 >= max_w || hy0 >= max_h {
             return;
         }
-        let cols = (vis.w as u64).min(max_w - hx0).min(ROW_PX as u64) as usize;
+        let cols = (vis.w as u64).min(max_w - hx0) as usize;
         let rows = (vis.h as u64).min(max_h - hy0);
         let mut row = [0u8; ROW_PX * 4];
-        let buf = &mut row[..cols * 4];
         if draw_chrome {
             // Explicit full repaint (attach / tab switch): the whole span is damage.
             *damage = Some(union_rect(*damage, *vis));
         }
         for ry in 0..rows {
-            let src = (vis.y as u64 + ry) * r.stride() + vis.x as u64 * 4;
-            if r.read(mem, src, buf).is_none() {
-                continue;
-            }
-            let dst = (hy0 + ry) as usize * fb.as_deref().map_or(0, |f| f.pitch as usize)
-                + hx0 as usize * 4;
-            if !draw_chrome
-                && let Some(f) = fb.as_deref()
-                && let Some(cur) = f.pixels.get(dst..dst + cols * 4)
-            {
-                if cur == buf {
+            let mut row_first: Option<usize> = None;
+            let mut row_last = 0usize;
+            let mut col = 0usize;
+            while col < cols {
+                let n = (cols - col).min(ROW_PX);
+                let buf = &mut row[..n * 4];
+                let src = (vis.y as u64 + ry) * r.stride() + (vis.x as u64 + col as u64) * 4;
+                if r.read(mem, src, buf).is_none() {
+                    col += n;
                     continue;
                 }
-                // Record the exact changed span: the guest's damage is the pixel diff, not the
-                // driver's full-resource flush rectangle (card 42.1).
-                let mut first = 0usize;
-                while first < cols && cur[first * 4..first * 4 + 4] == buf[first * 4..first * 4 + 4]
+                let dst = (hy0 + ry) as usize * fb.as_deref().map_or(0, |f| f.pitch as usize)
+                    + (hx0 as usize + col) * 4;
+                if !draw_chrome
+                    && let Some(f) = fb.as_deref()
+                    && let Some(cur) = f.pixels.get(dst..dst + n * 4)
                 {
-                    first += 1;
+                    if cur == buf {
+                        col += n;
+                        continue;
+                    }
+                    // Record the exact changed span: the guest's damage is the pixel diff, not the
+                    // driver's full-resource flush rectangle (card 42.1).
+                    let mut first = 0usize;
+                    while first < n
+                        && cur[first * 4..first * 4 + 4] == buf[first * 4..first * 4 + 4]
+                    {
+                        first += 1;
+                    }
+                    let mut last = n - 1;
+                    while last > first && cur[last * 4..last * 4 + 4] == buf[last * 4..last * 4 + 4]
+                    {
+                        last -= 1;
+                    }
+                    if row_first.is_none() {
+                        row_first = Some(col + first);
+                    }
+                    row_last = col + last;
                 }
-                let mut last = cols - 1;
-                while last > first && cur[last * 4..last * 4 + 4] == buf[last * 4..last * 4 + 4] {
-                    last -= 1;
+                for px in buf.chunks_exact(4) {
+                    let rgb = u32_at(px, 0) & 0x00FF_FFFF;
+                    stats.blit_px += 1;
+                    stats.tiled_px += 1;
+                    stats.actual_blitted_px += 1;
+                    if rgb != 0 {
+                        stats.nonzero_px += 1;
+                    }
+                    stats.checksum = (stats.checksum ^ rgb).wrapping_mul(0x0100_0193);
                 }
+                if let Some(f) = fb.as_deref_mut()
+                    && let Some(d) = f.pixels.get_mut(dst..dst + n * 4)
+                {
+                    d.copy_from_slice(buf);
+                }
+                col += n;
+            }
+            if let Some(first) = row_first {
                 let d = Rect {
                     x: vis.x + first as u32,
                     y: vis.y + ry as u32,
-                    w: (last - first + 1) as u32,
+                    w: (row_last - first + 1) as u32,
                     h: 1,
                 };
                 *damage = Some(union_rect(*damage, d));
-            }
-            for px in buf.chunks_exact(4) {
-                let rgb = u32_at(px, 0) & 0x00FF_FFFF;
-                stats.blit_px += 1;
-                stats.tiled_px += 1;
-                stats.actual_blitted_px += 1;
-                if rgb != 0 {
-                    stats.nonzero_px += 1;
-                }
-                stats.checksum = (stats.checksum ^ rgb).wrapping_mul(0x0100_0193);
-            }
-            if let Some(f) = fb.as_deref_mut() {
-                if let Some(d) = f.pixels.get_mut(dst..dst + cols * 4) {
-                    d.copy_from_slice(buf);
-                }
             }
         }
         return;
@@ -1023,11 +1042,10 @@ fn blit_tiled(
     let dx_start = (rel_x0 * vw) / sw;
     let dx_end = (rel_x1 * vw).div_ceil(sw).min(vw);
     let span_cols = vis.w as usize;
-    if span_cols == 0 || span_cols > ROW_PX {
+    if span_cols == 0 {
         return;
     }
     let mut row = [0u8; ROW_PX * 4];
-    let buf = &mut row[..span_cols * 4];
     for dy in dy_start..dy_end {
         let hy = vp.y as u64 + dy;
         if hy >= max_h {
@@ -1037,10 +1055,9 @@ fn blit_tiled(
         if sy < vis_y0 || sy >= vis_y1 {
             continue;
         }
-        let src = sy * r.stride() + vis_x0 * 4;
-        if r.read(mem, src, buf).is_none() {
-            continue; // unreadable guest page: skip the row
-        }
+        let mut chunk_x0 = u64::MAX;
+        let mut chunk_len = 0usize;
+        let mut chunk_ok = false;
         for dx in dx_start..dx_end {
             let hx = vp.x as u64 + dx;
             if hx >= max_w {
@@ -1051,8 +1068,17 @@ fn blit_tiled(
             if sx < vis_x0 || sx >= vis_x1 {
                 continue;
             }
-            let local_x = (sx - vis_x0) as usize;
-            let rgb = u32_at(buf, local_x * 4) & 0x00FF_FFFF;
+            if chunk_x0 == u64::MAX || sx < chunk_x0 || sx >= chunk_x0 + chunk_len as u64 {
+                chunk_x0 = sx;
+                chunk_len = ((vis_x1 - sx) as usize).min(ROW_PX);
+                let src = sy * r.stride() + chunk_x0 * 4;
+                chunk_ok = r.read(mem, src, &mut row[..chunk_len * 4]).is_some();
+            }
+            if !chunk_ok {
+                continue; // unreadable guest page: skip this strip
+            }
+            let local_x = (sx - chunk_x0) as usize;
+            let rgb = u32_at(&row, local_x * 4) & 0x00FF_FFFF;
             stats.blit_px += 1;
             stats.tiled_px += 1;
             stats.actual_blitted_px += 1;
@@ -1130,29 +1156,35 @@ fn blit(
     if hx >= max_w || hy >= max_h {
         return;
     }
-    let cols = (vis.w.min(max_w - hx) as usize).min(ROW_PX);
+    let cols = vis.w.min(max_w - hx) as usize;
     let rows = vis.h.min(max_h - hy);
     let mut row = [0u8; ROW_PX * 4];
     for dy in 0..rows {
-        let src = (vis.y + dy) as u64 * r.stride() + vis.x as u64 * 4;
-        let buf = &mut row[..cols * 4];
-        if r.read(mem, src, buf).is_none() {
-            continue; // unreadable guest page: skip the row
-        }
-        for px in buf.chunks_exact(4) {
-            let rgb = u32_at(px, 0) & 0x00FF_FFFF;
-            stats.blit_px += 1;
-            stats.actual_blitted_px += 1;
-            if rgb != 0 {
-                stats.nonzero_px += 1;
+        let mut col = 0usize;
+        while col < cols {
+            let n = (cols - col).min(ROW_PX);
+            let src = (vis.y + dy) as u64 * r.stride() + (vis.x as u64 + col as u64) * 4;
+            let buf = &mut row[..n * 4];
+            if r.read(mem, src, buf).is_none() {
+                col += n;
+                continue; // unreadable guest page: skip this strip
             }
-            stats.checksum = (stats.checksum ^ rgb).wrapping_mul(0x0100_0193);
-        }
-        if let Some(f) = fb.as_deref_mut() {
-            let dst = (hy + dy) as usize * f.pitch as usize + hx as usize * 4;
-            if let Some(d) = f.pixels.get_mut(dst..dst + cols * 4) {
-                d.copy_from_slice(buf);
+            for px in buf.chunks_exact(4) {
+                let rgb = u32_at(px, 0) & 0x00FF_FFFF;
+                stats.blit_px += 1;
+                stats.actual_blitted_px += 1;
+                if rgb != 0 {
+                    stats.nonzero_px += 1;
+                }
+                stats.checksum = (stats.checksum ^ rgb).wrapping_mul(0x0100_0193);
             }
+            if let Some(f) = fb.as_deref_mut() {
+                let dst = (hy + dy) as usize * f.pitch as usize + (hx as usize + col) * 4;
+                if let Some(d) = f.pixels.get_mut(dst..dst + n * 4) {
+                    d.copy_from_slice(buf);
+                }
+            }
+            col += n;
         }
     }
 }
@@ -3822,5 +3854,127 @@ mod tests {
         assert_eq!(con.row_text(1), b"B");
         assert_eq!(con.row_text(2), b"[nvme] warn");
         assert_eq!(con.cursor_pos(), (3, 0));
+    }
+
+    #[test]
+    fn high_res_tabbed_viewport_not_fullscreen_and_wide_blits_past_2048px() {
+        // 1440p tabbed viewport (8, 40, 2544, 1392) with border must NOT take fullscreen path.
+        let vp_1440p = ScanoutViewport {
+            x: 8,
+            y: 40,
+            w: 2544,
+            h: 1392,
+            border_argb: 0xFF06_B6D4,
+            visible: true,
+        };
+        assert!(vp_1440p.is_valid());
+        assert!(!vp_1440p.is_fullscreen());
+        assert!(ScanoutViewport::FULL.is_fullscreen());
+
+        // 5K ultrawide viewport (5104x1392) is also valid (MAX_DIM >= 8192).
+        let vp_5k = ScanoutViewport {
+            x: 8,
+            y: 40,
+            w: 5104,
+            h: 1392,
+            border_argb: 0xFF06_B6D4,
+            visible: true,
+        };
+        assert!(vp_5k.is_valid());
+        assert!(!vp_5k.is_fullscreen());
+
+        // Blit a 2544x2 resource into a 2560x48 framebuffer at (8, 40): verifies both >ROW_PX
+        // horizontal strip chunking and that rows 0..32 (top bar) are never overwritten.
+        let w = 2544u32;
+        let h = 2u32;
+        let mut guest = vec![0u8; (w * h * 4) as usize];
+        for x in 0..w as usize {
+            let color = (0x0010_0000u32 + x as u32).to_le_bytes();
+            guest[x * 4..x * 4 + 4].copy_from_slice(&color);
+            guest[(w as usize + x) * 4..(w as usize + x) * 4 + 4].copy_from_slice(&color);
+        }
+        let ram = Ram(guest);
+        let mut g = Gpu2d::new();
+        g.viewport = ScanoutViewport {
+            x: 8,
+            y: 40,
+            w,
+            h,
+            border_argb: 0xFF06_B6D4,
+            visible: true,
+        };
+        run(
+            &mut g,
+            &cmd(CMD_RESOURCE_CREATE_2D, &[1, FORMAT_B8G8R8X8, w, h]),
+            &ram,
+            None,
+        );
+        run(&mut g, &attach(1, &[(0, w * h * 4)]), &ram, None);
+        run(
+            &mut g,
+            &cmd(CMD_SET_SCANOUT, &[0, 0, w, h, 0, 1]),
+            &ram,
+            None,
+        );
+
+        let fb_w = 2560usize;
+        let fb_h = 48usize;
+        let mut px = vec![0u8; fb_w * fb_h * 4];
+        {
+            let mut fb = HostFb {
+                pixels: &mut px,
+                width: fb_w as u32,
+                height: fb_h as u32,
+                pitch: (fb_w * 4) as u32,
+            };
+            run(
+                &mut g,
+                &cmd(CMD_RESOURCE_FLUSH, &[0, 0, w, h, 1, 0]),
+                &ram,
+                Some(&mut fb),
+            );
+        }
+        assert_eq!(g.stats.tiled_px, (w * h) as u64);
+        let at = |buf: &[u8], x: usize, y: usize| {
+            u32::from_le_bytes(buf[(y * fb_w + x) * 4..][..4].try_into().unwrap())
+        };
+        // Top bar rows 0..32 untouched.
+        assert!(px[..(32 * fb_w * 4)].iter().all(|&b| b == 0));
+        // Trust border drawn above viewport (y = 36..40).
+        assert_eq!(at(&px, 8, 36), 0x0006_B6D4);
+        // Pixels past 1024 and 2048 all landed accurately.
+        assert_eq!(at(&px, 8, 40), 0x0010_0000);
+        assert_eq!(at(&px, 8 + 1024, 40), 0x0010_0000 + 1024);
+        assert_eq!(at(&px, 8 + 2048, 40), 0x0010_0000 + 2048);
+        assert_eq!(at(&px, 8 + 2543, 41), 0x0010_0000 + 2543);
+
+        // Scaled path (e.g. Split mode) also handles >ROW_PX scanout cleanly.
+        g.viewport = ScanoutViewport {
+            x: 8,
+            y: 40,
+            w: 1200,
+            h: 2,
+            border_argb: 0xFF06_B6D4,
+            visible: true,
+        };
+        g.mark_full_dirty();
+        let before = g.stats.tiled_px;
+        {
+            let mut fb = HostFb {
+                pixels: &mut px,
+                width: fb_w as u32,
+                height: fb_h as u32,
+                pitch: (fb_w * 4) as u32,
+            };
+            run(
+                &mut g,
+                &cmd(CMD_RESOURCE_FLUSH, &[0, 0, w, h, 1, 0]),
+                &ram,
+                Some(&mut fb),
+            );
+        }
+        assert!(g.stats.tiled_px > before);
+        // Rightmost scaled pixel samples near x = 2543 (past 2048).
+        assert!(at(&px, 8 + 1199, 40) >= 0x0010_0000 + 2500);
     }
 }

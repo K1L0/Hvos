@@ -20,11 +20,12 @@ pub const DISPLAY_WIDTH: u32 = 1280;
 pub const DISPLAY_HEIGHT: u32 = 800;
 pub const NUM_SCANOUTS: u32 = 1;
 
-/// Bounds for a configured scanout size (card 23.0); both dimensions must be multiples of 4.
+/// Bounds for a configured scanout size (card 23.0; raised for bare-metal 1440p/4K/ultrawide/8K
+/// GOP displays); both dimensions must be multiples of 4.
 pub const MODE_W_MIN: u32 = 320;
-pub const MODE_W_MAX: u32 = 1920;
+pub const MODE_W_MAX: u32 = 7680;
 pub const MODE_H_MIN: u32 = 240;
-pub const MODE_H_MAX: u32 = 1200;
+pub const MODE_H_MAX: u32 = 4320;
 
 /// True when `(w, h)` is an acceptable advertised scanout size.
 pub fn mode_is_valid(w: u32, h: u32) -> bool {
@@ -32,6 +33,25 @@ pub fn mode_is_valid(w: u32, h: u32) -> bool {
         && (MODE_H_MIN..=MODE_H_MAX).contains(&h)
         && w % 4 == 0
         && h % 4 == 0
+}
+
+/// Clamp and 4-align a requested `(w, h)` scanout size into `[MODE_W_MIN..=MODE_W_MAX]` x
+/// `[MODE_H_MIN..=MODE_H_MAX]` (preserving aspect ratio when scaling down oversized modes) so
+/// `mode_is_valid` is always satisfied.
+pub fn clamp_mode(w: u32, h: u32) -> (u32, u32) {
+    let mut cw = w.max(MODE_W_MIN);
+    let mut ch = h.max(MODE_H_MIN);
+    if cw > MODE_W_MAX {
+        ch = ((u64::from(ch) * u64::from(MODE_W_MAX)) / u64::from(cw)) as u32;
+        cw = MODE_W_MAX;
+    }
+    if ch > MODE_H_MAX {
+        cw = ((u64::from(cw) * u64::from(MODE_H_MAX)) / u64::from(ch)) as u32;
+        ch = MODE_H_MAX;
+    }
+    let aw = (cw & !3).clamp(MODE_W_MIN, MODE_W_MAX);
+    let ah = (ch & !3).clamp(MODE_H_MIN, MODE_H_MAX);
+    (aw, ah)
 }
 
 /// Device-specific config (`struct virtio_gpu_config`, 16 bytes): events_read, events_clear,
@@ -142,13 +162,38 @@ mod tests {
         assert!(mode_is_valid(600, 700));
         assert!(mode_is_valid(320, 240));
         assert!(mode_is_valid(1920, 1200));
+        // Bare-metal 1440p, ultrawide, 4K, 5K ultrawide, and 8K tabbed scanouts.
+        assert!(mode_is_valid(2544, 1392));
+        assert!(mode_is_valid(3424, 1392));
+        assert!(mode_is_valid(3824, 2112));
+        assert!(mode_is_valid(5104, 1392));
+        assert!(mode_is_valid(7680, 4320));
         assert!(!mode_is_valid(316, 700));
-        assert!(!mode_is_valid(1924, 700));
+        assert!(!mode_is_valid(7684, 700));
         assert!(!mode_is_valid(600, 236));
-        assert!(!mode_is_valid(600, 1204));
+        assert!(!mode_is_valid(600, 4324));
         assert!(!mode_is_valid(0, 0));
         assert!(!mode_is_valid(602, 700));
         assert!(!mode_is_valid(600, 702));
+    }
+
+    #[test]
+    fn clamp_mode_always_valid() {
+        for &(w, h) in &[
+            (0, 0),
+            (100, 100),
+            (1264, 752),
+            (2544, 1392),
+            (3824, 2112),
+            (5104, 1392),
+            (9000, 5000),
+            (1265, 753),
+        ] {
+            let (cw, ch) = clamp_mode(w, h);
+            assert!(mode_is_valid(cw, ch), "clamp_mode({w},{h}) -> ({cw},{ch})");
+        }
+        assert_eq!(clamp_mode(2544, 1392), (2544, 1392));
+        assert_eq!(clamp_mode(3824, 2112), (3824, 2112));
     }
 
     #[test]

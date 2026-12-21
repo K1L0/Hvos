@@ -504,10 +504,25 @@ impl Cursor {
         }
     }
 
+    /// Cursor centered inside an arbitrary `max_w` x `max_h` host framebuffer.
+    pub const fn centered_in(max_w: i32, max_h: i32) -> Self {
+        Self {
+            x: if max_w > 0 { max_w / 2 } else { SCREEN_W / 2 },
+            y: if max_h > 0 { max_h / 2 } else { SCREEN_H / 2 },
+        }
+    }
+
     /// Moves by a PS/2 packet (screen `y` grows downwards, so `dy` is subtracted).
     pub fn apply(&mut self, p: &MousePacket) {
-        self.x = (self.x + p.dx).clamp(0, SCREEN_W - 1);
-        self.y = (self.y - p.dy).clamp(0, SCREEN_H - 1);
+        self.apply_in(p, SCREEN_W, SCREEN_H);
+    }
+
+    /// Moves by a PS/2 packet clamped to `0..max_w` x `0..max_h`.
+    pub fn apply_in(&mut self, p: &MousePacket, max_w: i32, max_h: i32) {
+        let w = if max_w > 0 { max_w } else { SCREEN_W };
+        let h = if max_h > 0 { max_h } else { SCREEN_H };
+        self.x = (self.x + p.dx).clamp(0, w - 1);
+        self.y = (self.y - p.dy).clamp(0, h - 1);
     }
 }
 

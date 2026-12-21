@@ -15,6 +15,11 @@ use hv_abi::{
     SNAP_CAPTURE, SNAP_DIRTY_ARM, SNAP_DIRTY_SYNC, SNAP_QUIESCE, SNAP_RESTORE, SNAP_RESUME,
     SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotHeader, SnapshotStatus,
 };
+/// Pure virtio-gpu mode bounds and clamping (`clamp_mode`, `mode_is_valid`), shared with the
+/// kernel without pulling in `alloc`.
+#[path = "../../virtio-modern/src/gpu.rs"]
+#[allow(dead_code)]
+mod virtio_gpu;
 /// The pure virtio-input helpers (`screen_to_viewport_abs`) are shared with the hypervisor by
 /// path: depending on the `virtio-modern` crate would pull in `alloc`, which dom0 has no heap for.
 #[path = "../../virtio-modern/src/input.rs"]
@@ -384,7 +389,7 @@ impl DeskLayout {
         Ok(DeskLayout {
             left,
             right,
-            mode: Some((left.2, left.3)),
+            mode: Some(virtio_gpu::clamp_mode(left.2, left.3)),
             font2,
         })
     }
@@ -3075,6 +3080,27 @@ pub(super) fn errmsg(r: i64) -> CmdError {
         -22 => "invalid argument",
         _ => "hypercall failed",
     })
+}
+
+/// Emit a concise `[desktop] <step> failed: <errno>` diagnostic when a desktop startup hypercall
+/// fails and convert `r` into `CmdError`.
+fn desktop_hc_err(diag: &mut Option<&mut dyn Write>, step: &str, r: i64) -> CmdError {
+    if let Some(w) = diag.as_deref_mut() {
+        let _ = writeln!(w, "[desktop] {step} failed: {r}");
+    }
+    errmsg(r)
+}
+
+/// Emit a concise `[desktop] <step> failed: <msg>` diagnostic for a non-errno `CmdError`.
+fn desktop_cmd_err(diag: &mut Option<&mut dyn Write>, step: &str, e: CmdError) -> CmdError {
+    if let Some(w) = diag.as_deref_mut() {
+        let msg = match e {
+            CmdError::Usage => "usage",
+            CmdError::Msg(m) => m,
+        };
+        let _ = writeln!(w, "[desktop] {step} failed: {msg}");
+    }
+    e
 }
 
 /// Render an `allowed_zones_mask` as a compact `WORK|VAULT|DISP` (or `?`) string for `hvpkg
@@ -7568,10 +7594,19 @@ impl Dom0Backend {
 
     /// Applies compositor focus, per-tab viewports, and the top tab bar for `tm`.
     fn apply_tab_layout(tm: &super::tabs::TabManager) -> Result<u64, CmdError> {
-        if let Some(active) = tm.active_tab() {
-            Self::set_focus(u64::from(active.dom_id))?;
-        } else {
-            Self::set_focus(u64::from(FOCUS_NONE))?;
+        Self::apply_tab_layout_diag(tm, &mut None)
+    }
+
+    fn apply_tab_layout_diag(
+        tm: &super::tabs::TabManager,
+        diag: &mut Option<&mut dyn Write>,
+    ) -> Result<u64, CmdError> {
+        let focus_id = tm
+            .active_tab()
+            .map_or(u64::from(FOCUS_NONE), |t| u64::from(t.dom_id));
+        let fr = hc(Hc::DomSetFocus, focus_id, FOCUS_SET);
+        if fr < 0 {
+            return Err(desktop_hc_err(diag, "FOCUS_SET", fr));
         }
         let (_, _, full_w, full_h) = tm.tabbed_rect();
         for slot in 0..super::tabs::MAX_TABS {
@@ -7583,16 +7618,40 @@ impl Dom0Backend {
                 } else {
                     (full_w, full_h)
                 };
-                let _ = hc3(
+                let (gw, gh) = virtio_gpu::clamp_mode(gw, gh);
+                let gr = hc3(
                     Hc::DomGpuMode,
                     u64::from(tab.dom_id),
                     u64::from(gw),
                     u64::from(gh),
                 );
-                Self::set_viewport_vis(tab.dom_id as i64, rect, border, visible)?;
+                if gr < 0
+                    && let Some(w) = diag.as_deref_mut()
+                {
+                    let _ = writeln!(w, "[desktop] DomGpuMode({gw}x{gh}) failed: {gr}");
+                }
+                let req = ViewportReq {
+                    x: rect.0,
+                    y: rect.1,
+                    w: rect.2,
+                    h: rect.3,
+                    border_argb: border,
+                    flags: if visible { VIEWPORT_VISIBLE } else { 0 },
+                };
+                // SAFETY: VIEWPORT_GPA is identity-mapped dom0 RAM reserved for this request.
+                unsafe { core::ptr::write_volatile(VIEWPORT_GPA as *mut ViewportReq, req) };
+                let vr = hc(Hc::DomSetViewport, u64::from(tab.dom_id), VIEWPORT_GPA);
+                if vr < 0 {
+                    return Err(desktop_hc_err(diag, "DomSetViewport", vr));
+                }
             }
         }
-        Self::draw_tab_bar(tm)
+        let comp = Self::query_live_comp_badges();
+        let muted = Self::query_audio_muted();
+        let (px, _snap) =
+            super::compositor::draw_tab_bar_hud_comp(tm, TABBAR_GPA, SYSINFO_GPA, comp, muted)
+                .map_err(|r| desktop_hc_err(diag, "FOCUS_DRAW_TABS", r))?;
+        Ok(px)
     }
 
     /// True when the host has a writable NVMe/persist0 disk (formatted `HVOSAHCI` when AHCI is
@@ -8231,12 +8290,24 @@ impl Dom0Backend {
         Ok(id)
     }
 
+    /// Splits an optional `--ticks N` off `args` (at the start or end).
+    fn split_ticks<'a, 'b>(args: &'b [&'a str]) -> Result<(&'b [&'a str], Option<u32>), CmdError> {
+        match args {
+            ["--ticks", n, rest @ ..] | [rest @ .., "--ticks", n] => match n.parse::<u32>() {
+                Ok(v) => Ok((rest, Some(v))),
+                Err(_) => Err(CmdError::Usage),
+            },
+            _ => Ok((args, None)),
+        }
+    }
+
     /// `vm-alpine-desktop [--persist] [--font-scale 1|2] [--self-test]` (card 24.3):
     /// two full Alpine Linux panes (`domA` `10.0.2.15` on slot 0, `domB` `10.0.2.16` on slot 1)
     /// with `1:1` native-aspect HiDPI scanouts, `NetSwitch` + SLIRP uplink, and persistent
     /// 64 MiB `ext4` disks.
     fn vm_alpine_desktop(&mut self, args: &[&str], out: &mut dyn Write) -> Result<(), CmdError> {
         let (args, font2) = Self::split_font_scale(args)?;
+        let (args, ticks) = Self::split_ticks(args)?;
         if args == ["--tabs-test"] {
             let lay = DeskLayout::native(true)?;
             return Self::run_alpine_tabs_test(lay, out);
@@ -8246,8 +8317,9 @@ impl Dom0Backend {
             return self.run_alpine_sysnet_test(lay, out);
         }
         if args == ["--gui"] {
-            let lay = DeskLayout::native(font2)?;
-            return self.run_alpine_gui_live(lay, out);
+            let lay = DeskLayout::native(font2)
+                .map_err(|e| desktop_cmd_err(&mut Some(&mut *out), "DeskLayout::native", e))?;
+            return self.run_alpine_gui_live(lay, ticks, out);
         }
         if args == ["--gui-test"] {
             let lay = DeskLayout::native(true)?;
@@ -8287,8 +8359,9 @@ impl Dom0Backend {
         // read-only `gui-rootfs.ext4` attached; `--term` selects the legacy 2-pane `HVOS-TERM`
         // developer split instead.
         if args.is_empty() && Self::gui_workstation_available() {
-            let lay = DeskLayout::native(font2)?;
-            return self.run_alpine_gui_live(lay, out);
+            let lay = DeskLayout::native(font2)
+                .map_err(|e| desktop_cmd_err(&mut Some(&mut *out), "DeskLayout::native", e))?;
+            return self.run_alpine_gui_live(lay, ticks, out);
         }
         if args == ["--term"] {
             let lay = DeskLayout::native(font2)?;
@@ -13384,7 +13457,10 @@ impl Dom0Backend {
         use super::tabs::{TrustZone, ViewMode};
         let _ = Self::close_shell_tabs_if_any();
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
-        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+        let (fw, fh) = if info == ERR_NOENT {
+            DESK_BASE_FB
+        } else if info < 0 {
+            let _ = writeln!(out, "[desktop] FOCUS_FB_INFO failed: {info}");
             DESK_BASE_FB
         } else {
             ((info as u64 >> 32) as u32, info as u32)
@@ -13491,6 +13567,7 @@ impl Dom0Backend {
     fn run_alpine_gui_live(
         &mut self,
         lay: DeskLayout,
+        ticks: Option<u32>,
         out: &mut dyn Write,
     ) -> Result<(), CmdError> {
         if Self::desktop_session_present() {
@@ -13501,7 +13578,12 @@ impl Dom0Backend {
         } else {
             self.desktop_session_launch(lay, out)?;
         }
-        Self::desktop_session_run(None, TickEnd::Shutdown, out)?;
+        let end = if ticks.is_some() {
+            TickEnd::Detach
+        } else {
+            TickEnd::Shutdown
+        };
+        Self::desktop_session_run(ticks, end, out)?;
         Ok(())
     }
 
@@ -13550,7 +13632,10 @@ impl Dom0Backend {
         };
         let _ = Self::close_shell_tabs_if_any();
         let info = hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO);
-        let (fw, fh) = if info == ERR_NOENT || info < 0 {
+        let (fw, fh) = if info == ERR_NOENT {
+            DESK_BASE_FB
+        } else if info < 0 {
+            let _ = writeln!(out, "[desktop] FOCUS_FB_INFO failed: {info}");
             DESK_BASE_FB
         } else {
             ((info as u64 >> 32) as u32, info as u32)
@@ -13614,7 +13699,7 @@ impl Dom0Backend {
             LINUX_CMDLINE_TERM_NET_PERSIST
         };
         let (_, _, tab_w, tab_h) = sess.tm.tabbed_rect();
-        let tab_mode = Some((tab_w, tab_h));
+        let tab_mode = Some(virtio_gpu::clamp_mode(tab_w, tab_h));
         let (tab1_cmd, tab2_zone) = if xfce {
             let c1 = if live_net {
                 LINUX_CMDLINE_XFCE_LIVE_NET
@@ -13627,18 +13712,26 @@ impl Dom0Backend {
         };
         let built = (|| -> Result<(i64, i64), CmdError> {
             let gui_ram_mib = if xfce { Some(1024) } else { None };
-            let (_i1, d1, _p1) = sess.tab_open_custom_budget(
+            let (_i1, d1, _p1) = sess.tab_open_custom_budget_diag(
                 TrustZone::GuiWork,
                 true,
                 Some(tab1_cmd),
                 tab_mode,
                 gui_ram_mib,
                 None,
+                &mut Some(&mut *out),
             )?;
-            let (_i2, d2, _p2) =
-                sess.tab_open_custom(tab2_zone, true, Some(cmd_vault), tab_mode)?;
+            let (_i2, d2, _p2) = sess.tab_open_custom_budget_diag(
+                tab2_zone,
+                true,
+                Some(cmd_vault),
+                tab_mode,
+                None,
+                None,
+                &mut Some(&mut *out),
+            )?;
             let _ = sess.tm.select_tab(1);
-            let _ = Self::apply_tab_layout(&sess.tm)?;
+            let _ = Self::apply_tab_layout_diag(&sess.tm, &mut Some(&mut *out))?;
             Ok((d1 as i64, d2 as i64))
         })();
         let (gui_dom, vault_dom) = match built {
@@ -13681,10 +13774,12 @@ impl Dom0Backend {
             }
         };
         // (Re-)attach: redraw the tab bar and focused pane immediately before pumping.
-        let _ = Self::apply_tab_layout(&ds.sess.tm)?;
+        let _ = Self::apply_tab_layout_diag(&ds.sess.tm, &mut Some(&mut *out))?;
         let mut splash = SplashTracker::new();
         let mut br = HidBridge::new_tabbed(ds.sess.tm);
-        let _ = br.sync_tab_focus_and_layout()?;
+        let _ = br
+            .sync_tab_focus_and_layout()
+            .map_err(|e| desktop_cmd_err(&mut Some(&mut *out), "sync_tab_focus_and_layout", e))?;
         let mut n = 0u32;
         let tsc_khz = sysinfo()
             .map(|s| s.tsc_khz as u32)
@@ -14015,7 +14110,8 @@ impl Dom0Backend {
                  (launch with HVOS_GUI_TEMPLATE=xfce so xfce-rootfs.ext4 is attached)",
             ));
         }
-        let lay = DeskLayout::native(false)?;
+        let lay = DeskLayout::native(false)
+            .map_err(|e| desktop_cmd_err(&mut Some(&mut *out), "DeskLayout::native", e))?;
         if Self::desktop_session_present() {
             let _ = writeln!(
                 out,
@@ -26127,9 +26223,38 @@ impl Dom0Backend {
         mem_pages: u64,
         nr_vcpus: u32,
     ) -> Result<i64, CmdError> {
+        Self::spawn_linux_guest_vcpus_diag(
+            dom_name,
+            disk,
+            disk_cap_mib,
+            cmdline,
+            viewport,
+            mode,
+            mem_pages,
+            nr_vcpus,
+            &mut None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_linux_guest_vcpus_diag(
+        dom_name: &[u8],
+        disk: &'static [u8],
+        disk_cap_mib: u32,
+        cmdline: &[u8],
+        viewport: Option<((u32, u32, u32, u32), u32)>,
+        mode: Option<(u32, u32)>,
+        mem_pages: u64,
+        nr_vcpus: u32,
+        diag: &mut Option<&mut dyn Write>,
+    ) -> Result<i64, CmdError> {
         if LINUX_BZIMAGE_REAL.is_empty() || LINUX_INITRAMFS_REAL.is_empty() || disk.is_empty() {
-            return Err(CmdError::Msg(
-                "app guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
+            return Err(desktop_cmd_err(
+                diag,
+                "guest_images",
+                CmdError::Msg(
+                    "app guest not built: run `cargo xtask build-linux-guest`, then rebuild the ISO",
+                ),
             ));
         }
         let mut name = [0u8; 16];
@@ -26147,19 +26272,20 @@ impl Dom0Backend {
         unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
         let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
         if id < 0 {
-            return Err(errmsg(id));
+            return Err(desktop_hc_err(diag, "DomCreate", id));
         }
         if let Some((rect, border)) = viewport
             && let Err(e) = Self::set_viewport(id, rect, border)
         {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(e);
+            return Err(desktop_cmd_err(diag, "DomSetViewport", e));
         }
         if let Some((w, h)) = mode {
-            let r = hc3(Hc::DomGpuMode, id as u64, u64::from(w), u64::from(h));
+            let (cw, ch) = virtio_gpu::clamp_mode(w, h);
+            let r = hc3(Hc::DomGpuMode, id as u64, u64::from(cw), u64::from(ch));
             if r < 0 {
                 let _ = hc(Hc::DomDestroy, id as u64, 0);
-                return Err(errmsg(r));
+                return Err(desktop_hc_err(diag, "DomGpuMode", r));
             }
         }
         let mut cmdline_buf = [0u8; 512];
@@ -26213,7 +26339,7 @@ impl Dom0Backend {
         let r = hc(Hc::DomLoadLinux, LINUXREQ_GPA, 0);
         if r < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(r));
+            return Err(desktop_hc_err(diag, "DomLoadLinux", r));
         }
         Ok(id)
     }
@@ -26897,12 +27023,40 @@ impl TabSession {
         ram_mib_override: Option<u32>,
         vcpus_override: Option<u32>,
     ) -> Result<(usize, u32, u8), CmdError> {
-        let port = self
-            .tm
-            .alloc_free_net_port()
-            .ok_or(CmdError::Msg("tab-open: max 4 tabs reached"))?;
+        self.tab_open_custom_budget_diag(
+            zone,
+            persist,
+            cmdline_override,
+            gpu_mode,
+            ram_mib_override,
+            vcpus_override,
+            &mut None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tab_open_custom_budget_diag(
+        &mut self,
+        zone: super::tabs::TrustZone,
+        persist: bool,
+        cmdline_override: Option<&'static [u8]>,
+        gpu_mode: Option<(u32, u32)>,
+        ram_mib_override: Option<u32>,
+        vcpus_override: Option<u32>,
+        diag: &mut Option<&mut dyn Write>,
+    ) -> Result<(usize, u32, u8), CmdError> {
+        let port = self.tm.alloc_free_net_port().ok_or_else(|| {
+            desktop_cmd_err(
+                diag,
+                "alloc_net_port",
+                CmdError::Msg("tab-open: max 4 tabs reached"),
+            )
+        })?;
         let mut pd = if persist {
-            Some(PersistDisk::open(u64::from(port))?)
+            Some(
+                PersistDisk::open(u64::from(port))
+                    .map_err(|e| desktop_cmd_err(diag, "PersistDisk::open", e))?,
+            )
         } else {
             None
         };
@@ -26924,6 +27078,7 @@ impl TabSession {
                 || c == LINUX_CMDLINE_DIRTY_RECT
                 || c == LINUX_CMDLINE_XFCE_DESKTOP
                 || c == LINUX_CMDLINE_XFCE_LIVE
+                || c == LINUX_CMDLINE_XFCE_LIVE_NET
         });
         let ram_mib = ram_mib_override.unwrap_or_else(|| zone.guest_ram_mib());
         let vcpus = vcpus_override.unwrap_or_else(|| zone.guest_vcpus());
@@ -26951,9 +27106,10 @@ impl TabSession {
             LINUX_CMDLINE_TERM_NET
         });
         let (_, _, tw, th) = self.tm.tabbed_rect();
-        let eff_gpu_mode = gpu_mode.or(Some((tw, th)));
+        let (mw, mh) = gpu_mode.unwrap_or((tw, th));
+        let eff_gpu_mode = Some(virtio_gpu::clamp_mode(mw, mh));
         let ram_pages = u64::from(ram_mib) * 256;
-        let id = Dom0Backend::spawn_linux_guest_vcpus(
+        let id = Dom0Backend::spawn_linux_guest_vcpus_diag(
             zone.label(),
             disk,
             cap_mib,
@@ -26962,6 +27118,7 @@ impl TabSession {
             eff_gpu_mode,
             ram_pages,
             vcpus,
+            diag,
         )?;
         let cap_r = hc3(
             Hc::DomSetCaps,
@@ -26971,7 +27128,7 @@ impl TabSession {
         );
         if cap_r < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(cap_r));
+            return Err(desktop_hc_err(diag, "DomSetCaps", cap_r));
         }
         // Card 32.0 / 33.3: attach read-only `gui-rootfs.ext4` (`/dev/vdb`) and `virtio-snd`
         // (`00:08.0`) on `[GUI]` / `[DISP]` domains.
@@ -26984,14 +27141,24 @@ impl TabSession {
                     || c == LINUX_CMDLINE_XFCE_LIVE
                     || c == LINUX_CMDLINE_XFCE_LIVE_NET
             }));
-            let _ = hc4(
+            let gr = hc4(
                 Hc::DomSetDisk,
                 id as u64,
                 DISK_ATTACH_GUI_RO,
                 0,
                 prefer_xfce,
             );
-            let _ = hc4(Hc::DomSetDisk, id as u64, SND_ATTACH, 0, 0);
+            if gr < 0
+                && let Some(w) = diag.as_deref_mut()
+            {
+                let _ = writeln!(w, "[desktop] DISK_ATTACH_GUI_RO failed: {gr}");
+            }
+            let sr = hc4(Hc::DomSetDisk, id as u64, SND_ATTACH, 0, 0);
+            if sr < 0
+                && let Some(w) = diag.as_deref_mut()
+            {
+                let _ = writeln!(w, "[desktop] SND_ATTACH failed: {sr}");
+            }
         }
         // Card 45.0: expose the virtual `virtio-net` NIC (`00:06.0`) on `[1: GUI]` / `[2: WORK]`
         // tabs once the session is live-net wired; `[VAULT]`/`[DISP]`/`[DEV]` never get one.
@@ -27004,19 +27171,19 @@ impl TabSession {
             let nr = hc(Hc::NetAttach, id as u64, 0);
             if nr < 0 {
                 let _ = hc(Hc::DomDestroy, id as u64, 0);
-                return Err(errmsg(nr));
+                return Err(desktop_hc_err(diag, "NetAttach", nr));
             }
         }
         if let Some(ref mut d) = pd {
             let r = Dom0Backend::attach_persist(d, id);
             if r < 0 {
                 let _ = hc(Hc::DomDestroy, id as u64, 0);
-                return Err(errmsg(r));
+                return Err(desktop_hc_err(diag, "DomSetDisk(persist)", r));
             }
         }
         if let Err(e) = self.net.bind(port as usize, id) {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(e);
+            return Err(desktop_cmd_err(diag, "NetFabric::bind", e));
         }
         self.net.set_zone(port as usize, Self::fw_zone(zone));
         let slot_opt = if persist { Some(port) } else { None };
@@ -27027,7 +27194,11 @@ impl TabSession {
         else {
             self.net.unbind(port as usize);
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(CmdError::Msg("tab-open: tab table full"));
+            return Err(desktop_cmd_err(
+                diag,
+                "add_tab",
+                CmdError::Msg("tab-open: tab table full"),
+            ));
         };
         if ram_mib_override.is_some() || vcpus_override.is_some() {
             self.tm.set_tab_budget(idx, ram_mib, vcpus);
@@ -27035,7 +27206,7 @@ impl TabSession {
         if let Some(d) = pd {
             self.persist[port as usize] = Some(d);
         }
-        let _ = Dom0Backend::apply_tab_layout(&self.tm)?;
+        let _ = Dom0Backend::apply_tab_layout_diag(&self.tm, diag)?;
         Ok((idx, id as u32, port))
     }
 
@@ -27533,11 +27704,12 @@ impl HidBridge {
 
     fn new_tabbed(tm: super::tabs::TabManager) -> Self {
         let active = tm.active_slot();
+        let (fw, fh) = tm.fb_size();
         Self {
             kbd: virtio_input::Set1Decoder::new(),
             mouse: virtio_input::MouseDecoder::new(),
             hot: virtio_input::Hotkeys::new(),
-            cursor: virtio_input::Cursor::centered(),
+            cursor: virtio_input::Cursor::centered_in(fw as i32, fh as i32),
             win: [(0, (0, 0, 1, 1)); 2],
             tabs: Some(tm),
             focus: active,
@@ -28366,7 +28538,12 @@ impl HidBridge {
     }
 
     fn on_mouse(&mut self, p: &virtio_input::MousePacket) -> Result<(), CmdError> {
-        self.cursor.apply(p);
+        if let Some(tm) = self.tabs {
+            let (fw, fh) = tm.fb_size();
+            self.cursor.apply_in(p, fw as i32, fh as i32);
+        } else {
+            self.cursor.apply(p);
+        }
         if self.tabs.is_none() {
             return self.on_mouse_legacy(p);
         }
@@ -28379,7 +28556,7 @@ impl HidBridge {
         if self.launcher_open {
             if p.left && !self.left {
                 self.left = true;
-                let (fw, fh) = (DESK_BASE_FB.0, DESK_BASE_FB.1);
+                let (fw, fh) = self.tabs.map_or(DESK_BASE_FB, |tm| tm.fb_size());
                 let mx = fw.saturating_sub(420) / 2;
                 let my = fh.saturating_sub(232) / 2;
                 if cx >= mx + 16 && cx < mx + 404 && cy >= my + 52 {

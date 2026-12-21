@@ -1142,3 +1142,29 @@
     boots without `e1000e`/`virtio-net-pci` skip `sys-net` spawn and DHCP stalls immediately,
     report `[NET: OFF]`, and boot `[GUI]`, `[WORK]`/`[VAULT]`, `[DISP]`, and `Ctrl+Shift+B`
     cleanly offline. `dom0-rt` ELF ends at `0x192f5d8` (834 KiB headroom below `0x01A0_0000`).
+- 56.2 (Bare-Metal High-Res GOP `-EINVAL` Fix & Step-Specific Desktop Startup Diagnostics):
+  - **Root cause of `-EINVAL` on bare-metal Ryzen 9 7900X (`vm-xfce-desktop` and `vm-alpine-desktop`):**
+    Both commands print `no host NIC detected ([NET: OFF]; local/offline mode)`, then call
+    `desktop_session_launch_kind` -> `tab_open_custom_budget` -> `spawn_linux_guest_vcpus` ->
+    `Hc::DomGpuMode(id, tab_w, tab_h)` where `(tab_w, tab_h)` comes from `TabManager::tabbed_rect()`
+    on the host GOP framebuffer (`FOCUS_FB_INFO`). `virtio_modern::gpu::mode_is_valid(w, h)`
+    previously rejected any mode wider than `MODE_W_MAX = 1920` or taller than `MODE_H_MAX = 1200`
+    with `Errno::Inval` (`-22`). QEMU's `1280x800` framebuffer produced `1264x752` (within bounds),
+    whereas bare-metal 1440p (`2560x1440` -> `2544x1392`), ultrawide (`3440x1440` -> `3424x1392`),
+    and 4K (`3840x2160` -> `3824x2112`) immediately failed `DomGpuMode` with `-EINVAL`.
+  - **Secondary high-res GOP blitter & viewport fixes (`crates/virtio-modern/src/{gpu,gpu2d,input}.rs`):**
+    Raised `MODE_W_MAX = 7680`, `MODE_H_MAX = 4320`, `MAX_DIM = 8192`, `MAX_BACKING_ENTRIES = 16384`,
+    and added pure `gpu::clamp_mode(w, h)` (+2 host unit tests). Fixed `ScanoutViewport::is_fullscreen()`
+    to require `x == 0 && y == 0 && border_argb == 0` so >=1280x800 compositor viewports below the
+    top bar no longer take the `(0, 0)` fullscreen path and overwrite the top bar. Refactored
+    `blit_tiled` (1:1 and scaled paths) and `blit` to chunk rows horizontally in `ROW_PX = 1024`
+    (4 KiB stack) strips instead of returning early or truncating past `2048px`. Added `Cursor::centered_in`
+    / `apply_in` so `HidBridge` clamps to the real `(fb_w, fb_h)`.
+  - **Step-specific diagnostics (`crates/dom0-rt/src/{shell,tabs}.rs`):**
+    Added `[desktop] <step> failed: <errno>` logging around startup steps in `vm-xfce-desktop` and
+    `vm-alpine-desktop` (`DeskLayout::native`, `FOCUS_FB_INFO`, `PersistDisk::open`, `DomCreate`,
+    `DomSetViewport`, `DomGpuMode`, `DomLoadLinux`, `DomSetCaps`, `DISK_ATTACH_GUI_RO`, `SND_ATTACH`,
+    `NetAttach`, `DomSetDisk(persist)`, `NetFabric::bind`, `FOCUS_SET`, `FOCUS_DRAW_TABS`,
+    `sync_tab_focus_and_layout`), clamped `DomGpuMode` via `virtio_gpu::clamp_mode`, and added
+    optional `--ticks N` support to `vm-alpine-desktop`. `dom0-rt` ELF ends at `0x19315d8`
+    (826 KiB headroom below `0x01A0_0000`).
