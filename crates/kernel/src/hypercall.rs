@@ -1040,9 +1040,12 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
         hv_abi::FOCUS_BLIT_SURFACE => {
             let id = domid_arg(arg)?;
             let force_full = dom.vcpu.regs.rdx != 0;
-            crate::fb::yield_to_graphics();
             let mut t = crate::domain::TABLE.lock();
             let d = t.doms.iter_mut().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+            if !force_full && !d.virtio.gpu.g2d.has_pending_blit() {
+                return Ok(0);
+            }
+            crate::fb::yield_to_graphics();
             let ram = crate::virtio::GuestRam::new(&d.extents, hhdm);
             let blitted = crate::fb::with_host_fb(|fb| {
                 d.virtio.gpu.g2d.blit_dirty_or_full(&ram, fb, force_full)
@@ -1117,6 +1120,22 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
             gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, gpa, bytes)
                 .map_err(|_| Errno::Fault)?;
             Ok(rect.area())
+        }
+        hv_abi::FOCUS_SET_FB_SCALE => {
+            let mode = u32::try_from(dom.vcpu.regs.rdi).map_err(|_| Errno::Inval)?;
+            let apply = dom.vcpu.regs.rdx != 0;
+            let info = if apply {
+                if mode > 3 {
+                    return Err(Errno::Inval);
+                }
+                crate::fb::set_scale(mode)
+            } else {
+                crate::fb::scale_info()
+            };
+            let (scale, dst_x, dst_y) = info.ok_or(Errno::NoEnt)?;
+            Ok((u64::from(scale) << 32)
+                | (u64::from(dst_x & 0xFFFF) << 16)
+                | u64::from(dst_y & 0xFFFF))
         }
         hv_abi::FOCUS_PERF_STATS => {
             let id = domid_arg(arg)?;

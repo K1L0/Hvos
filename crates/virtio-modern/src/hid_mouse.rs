@@ -201,6 +201,153 @@ impl HidMouseState {
     }
 }
 
+/// Coalescing queue for USB HID Boot-Protocol Mouse reports.
+///
+/// Consecutive motion reports with an unchanged button mask are accumulated into a single
+/// `(dx, dy)` delta so high-rate USB mice (125–1000 Hz) deliver crisp pointer motion without
+/// flooding `FOCUS_POLL_HID` or starving guest slices. Button transitions always flush prior
+/// accumulated motion first and emit the click/release atomically in order, preserving exact
+/// hit-test coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct HidMouseCoalescer {
+    prev_buttons: u8,
+    pkts: [[u8; 3]; 16],
+    head: usize,
+    len: usize,
+    acc_dx: i32,
+    acc_dy: i32,
+    acc_buttons: u8,
+    has_acc: bool,
+    out_pkt: [u8; 3],
+    out_idx: u8,
+}
+
+impl Default for HidMouseCoalescer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HidMouseCoalescer {
+    pub const fn new() -> Self {
+        Self {
+            prev_buttons: 0,
+            pkts: [[0; 3]; 16],
+            head: 0,
+            len: 0,
+            acc_dx: 0,
+            acc_dy: 0,
+            acc_buttons: 0,
+            has_acc: false,
+            out_pkt: [0; 3],
+            out_idx: 3,
+        }
+    }
+
+    /// Clear all queued packets and pending accumulated motion (preserving button state if
+    /// needed is avoided on focus switches so stale clicks cannot leak).
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.acc_dx = 0;
+        self.acc_dy = 0;
+        self.has_acc = false;
+        self.out_idx = 3;
+    }
+
+    /// True while a 3-byte PS/2 packet is partway through being drained by `FOCUS_POLL_HID`.
+    #[inline]
+    pub const fn in_progress(&self) -> bool {
+        self.out_idx < 3
+    }
+
+    fn enqueue_pkt(&mut self, pkt: [u8; 3]) {
+        if self.len < self.pkts.len() {
+            let tail = (self.head + self.len) % self.pkts.len();
+            self.pkts[tail] = pkt;
+            self.len += 1;
+        }
+    }
+
+    fn dequeue_pkt(&mut self) -> Option<[u8; 3]> {
+        if self.len == 0 {
+            return None;
+        }
+        let pkt = self.pkts[self.head];
+        self.head = (self.head + 1) % self.pkts.len();
+        self.len -= 1;
+        Some(pkt)
+    }
+
+    /// Pop one chunk (`dx in -256..=255`, `usb_dy in -255..=256` -> `ps2_dy in -256..=255`)
+    /// from the accumulated same-button delta.
+    fn take_acc_chunk(&mut self) -> Option<[u8; 3]> {
+        if !self.has_acc {
+            return None;
+        }
+        if self.acc_dx == 0 && self.acc_dy == 0 {
+            self.has_acc = false;
+            return None;
+        }
+        let step_x = self.acc_dx.clamp(-256, 255);
+        let step_y = self.acc_dy.clamp(-255, 256);
+        self.acc_dx -= step_x;
+        self.acc_dy -= step_y;
+        if self.acc_dx == 0 && self.acc_dy == 0 {
+            self.has_acc = false;
+        }
+        Some(encode_ps2_mouse(step_x, step_y, self.acc_buttons))
+    }
+
+    fn flush_acc_to_queue(&mut self) {
+        while let Some(pkt) = self.take_acc_chunk() {
+            if self.len == self.pkts.len() {
+                break;
+            }
+            self.enqueue_pkt(pkt);
+        }
+    }
+
+    /// Ingest a raw 3-byte or 4-byte USB HID Boot Mouse report.
+    pub fn push_report(&mut self, report: &[u8]) {
+        if report.len() < 3 {
+            return;
+        }
+        let buttons = report[0] & 0x07;
+        let dx = i32::from(report[1] as i8);
+        let usb_dy_down = i32::from(report[2] as i8);
+
+        if buttons != self.prev_buttons {
+            // Flush prior motion at the old button state before emitting the button edge.
+            self.flush_acc_to_queue();
+            self.prev_buttons = buttons;
+            self.enqueue_pkt(encode_ps2_mouse(dx, usb_dy_down, buttons));
+            return;
+        }
+
+        if dx == 0 && usb_dy_down == 0 {
+            return;
+        }
+        self.acc_dx = self.acc_dx.saturating_add(dx);
+        self.acc_dy = self.acc_dy.saturating_add(usb_dy_down);
+        self.acc_buttons = buttons;
+        self.has_acc = true;
+    }
+
+    /// Pop the next PS/2 mouse byte for `FOCUS_POLL_HID` (emits complete 3-byte packets).
+    pub fn pop_byte(&mut self) -> Option<u8> {
+        if self.out_idx < 3 {
+            let b = self.out_pkt[self.out_idx as usize];
+            self.out_idx += 1;
+            return Some(b);
+        }
+        let next = self.dequeue_pkt().or_else(|| self.take_acc_chunk())?;
+        self.out_pkt = next;
+        self.out_idx = 1;
+        Some(next[0])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +470,97 @@ mod tests {
         let p4 = p4.unwrap();
         assert_eq!(p4.dx, 127);
         assert_eq!(p4.dy, -127);
+    }
+
+    #[test]
+    fn mouse_coalescer_merges_motion_preserves_clicks_and_splits_large_deltas() {
+        let mut coal = HidMouseCoalescer::new();
+        let mut dec = MouseDecoder::new();
+
+        let drain_packets = |c: &mut HidMouseCoalescer, d: &mut MouseDecoder| {
+            let mut out = alloc::vec::Vec::new();
+            while let Some(b) = c.pop_byte() {
+                if let Some(p) = d.feed(b) {
+                    out.push(p);
+                }
+            }
+            assert!(!c.in_progress());
+            out
+        };
+
+        // 10 consecutive same-button motion reports coalesce into ONE PS/2 packet.
+        for _ in 0..10 {
+            coal.push_report(&[0, 3, 2]);
+        }
+        let pkts = drain_packets(&mut coal, &mut dec);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(
+            pkts[0],
+            MousePacket {
+                dx: 30,
+                dy: -20,
+                left: false,
+                right: false,
+                middle: false,
+            }
+        );
+
+        // Motion followed by click press + drag motion + release preserves exact ordering.
+        coal.push_report(&[0, 10, 5]);
+        coal.push_report(&[0, 5, 5]);
+        coal.push_report(&[MOUSE_BTN_LEFT, 0, 0]);
+        coal.push_report(&[MOUSE_BTN_LEFT, 4, 2]);
+        coal.push_report(&[MOUSE_BTN_LEFT, 6, 3]);
+        coal.push_report(&[0, 0, 0]);
+        let pkts = drain_packets(&mut coal, &mut dec);
+        assert_eq!(
+            pkts,
+            alloc::vec![
+                MousePacket {
+                    dx: 15,
+                    dy: -10,
+                    left: false,
+                    right: false,
+                    middle: false
+                },
+                MousePacket {
+                    dx: 0,
+                    dy: 0,
+                    left: true,
+                    right: false,
+                    middle: false
+                },
+                MousePacket {
+                    dx: 10,
+                    dy: -5,
+                    left: true,
+                    right: false,
+                    middle: false
+                },
+                MousePacket {
+                    dx: 0,
+                    dy: 0,
+                    left: false,
+                    right: false,
+                    middle: false
+                },
+            ]
+        );
+
+        // Large accumulated motion (>255) splits cleanly across PS/2 9-bit packets without loss.
+        for _ in 0..4 {
+            coal.push_report(&[0, 100, (-100i8) as u8]);
+        }
+        let pkts = drain_packets(&mut coal, &mut dec);
+        assert_eq!(pkts.len(), 2);
+        let total_dx: i32 = pkts.iter().map(|p| p.dx).sum();
+        let total_dy: i32 = pkts.iter().map(|p| p.dy).sum();
+        assert_eq!(total_dx, 400);
+        assert_eq!(total_dy, 400); // USB -400 up -> PS/2 +400 up
+
+        // Cancelling same-button jitter emits zero packets.
+        coal.push_report(&[0, 7, (-3i8) as u8]);
+        coal.push_report(&[0, (-7i8) as u8, 3]);
+        assert_eq!(coal.pop_byte(), None);
     }
 }

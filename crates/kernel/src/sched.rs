@@ -89,12 +89,26 @@ pub fn run_selected(hhdm: u64, doms: &mut [Domain], only: Option<u32>) -> bool {
     true
 }
 
+/// Switch this CPU's periodic LAPIC timer to the calibrated ~500 us preemption tick while
+/// executing a real Linux guest (PIT ch0 or vLAPIC enabled).
+#[inline]
+fn ensure_fast_host_tick() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let cpu = crate::smp::current_cpu();
+    if !cpu.fast_host_tick.swap(true, Relaxed) {
+        arch_x86_64::lapic::set_initial_count(arch_x86_64::lapic::fast_initial_count());
+    }
+}
+
 /// Run one domain to completion (yields just continue it); records `Halted` or `Died`.
 /// With `max_preempts = Some(n)`, give up after `n` timer-preempted slices and leave the
 /// domain `Ready` (returns false); otherwise returns true once it halted or died.
 pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     timer_start(hhdm);
+    if d.pit.ch0_running() || d.vlapic.is_enabled() {
+        ensure_fast_host_tick();
+    }
     let mut preempts = 0u32;
     let cpu = crate::smp::current_cpu();
     let finished = loop {
@@ -315,16 +329,12 @@ pub(crate) fn run_slice(hhdm: u64, d: &mut Domain) -> Outcome {
 /// Raise legacy IRQ 0 (PIT channel 0 tick) once the guest has programmed channel 0. It is routed
 /// through the IOAPIC (GSI 2, the usual timer override) when unmasked, else through the 8259A.
 fn pit0_tick(hhdm: u64, d: &mut Domain) {
-    use core::sync::atomic::Ordering::Relaxed;
     if !d.pit.ch0_running() {
         return;
     }
-    // The 16 ms host tick is slower than a Linux guest's HZ; poll more often while a guest
-    // runs its system tick (the next `lapic::init` restores the default).
-    let cpu = crate::smp::current_cpu();
-    if !cpu.fast_host_tick.swap(true, Relaxed) {
-        arch_x86_64::lapic::set_initial_count(arch_x86_64::lapic::INITIAL_COUNT / 32);
-    }
+    // The default host tick is slower than a Linux guest's HZ; switch to the calibrated ~500 us
+    // tick while a guest runs its system tick (the next `lapic::init` restores the default).
+    ensure_fast_host_tick();
     // SAFETY: rdtsc has no memory effects and is permitted at CPL 0.
     let now = unsafe { core::arch::x86_64::_rdtsc() };
     let period = d.pit.ch0_period_tsc().max(1);

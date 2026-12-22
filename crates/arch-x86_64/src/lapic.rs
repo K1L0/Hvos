@@ -29,6 +29,7 @@ const REG_ICR_LO: usize = 0x300;
 const REG_ICR_HI: usize = 0x310;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_TIMER_INIT: usize = 0x380;
+const REG_TIMER_CURR: usize = 0x390;
 const REG_TIMER_DIV: usize = 0x3E0;
 
 const ICR_DELIVERY_PENDING: u32 = 1 << 12;
@@ -41,6 +42,10 @@ const LVT_PERIODIC: u32 = 1 << 17;
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static BASE: AtomicU64 = AtomicU64::new(0);
+/// Calibrated LAPIC timer initial count (div 16) for a ~500 us preemption tick while running
+/// real Linux guests. Defaults to `INITIAL_COUNT / 32` (exact 500 us on QEMU KVM's 1 GHz APIC
+/// bus; calibrated down to ~3,125 on bare-metal 100 MHz AM5/Zen 4 APIC buses so slices stay ~8 ms).
+static FAST_INITIAL_COUNT: AtomicU32 = AtomicU32::new(INITIAL_COUNT / 32);
 
 fn read(hhdm: u64, reg: usize) -> u32 {
     let p = (hhdm + APIC_PHYS + reg as u64) as *const u32;
@@ -135,6 +140,54 @@ pub fn init(hhdm: u64) {
 /// Change the periodic timer's initial count (takes effect at the next reload).
 pub fn set_initial_count(count: u32) {
     write(BASE.load(Ordering::Relaxed), REG_TIMER_INIT, count);
+}
+
+/// Calibrated LAPIC initial count (div 16) for a ~500 us host preemption tick.
+pub fn fast_initial_count() -> u32 {
+    FAST_INITIAL_COUNT.load(Ordering::Relaxed)
+}
+
+/// Measure this host's LAPIC timer bus clock against the calibrated host TSC (`tsc_khz`) over
+/// 2 ms (masked one-shot, div 16) and store the ~500 us preemption tick count.
+///
+/// Ensures bare-metal 100 MHz APIC buses (e.g. AMD Ryzen 7900X) use the same ~500 us guest
+/// preemption cadence as QEMU KVM's 1 GHz virtual LAPIC instead of stalling 10x longer per slice.
+pub fn calibrate_fast_count(hhdm: u64, tsc_khz: u32) -> u32 {
+    if tsc_khz < 100_000 {
+        return fast_initial_count();
+    }
+    enable_apic(hhdm);
+    write(hhdm, REG_LVT_TIMER, LVT_MASKED | TIMER_VECTOR as u32);
+    write(hhdm, REG_TIMER_DIV, 0x3);
+    write(hhdm, REG_TIMER_INIT, 0xFFFF_FFFF);
+
+    let wait_cycles = u64::from(tsc_khz).saturating_mul(2);
+    // SAFETY: RDTSC is unprivileged and side-effect free at CPL 0.
+    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    loop {
+        // SAFETY: as above.
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        if now.wrapping_sub(start) >= wait_cycles {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let curr = read(hhdm, REG_TIMER_CURR);
+    write(hhdm, REG_TIMER_INIT, 0);
+
+    let elapsed = 0xFFFF_FFFFu32.saturating_sub(curr);
+    let count = if elapsed >= 2_000 {
+        (elapsed / 4).clamp(1_000, INITIAL_COUNT / 8)
+    } else {
+        INITIAL_COUNT / 32
+    };
+    FAST_INITIAL_COUNT.store(count, Ordering::Relaxed);
+    crate::serial_println!(
+        "[lapic] timer cal: {} counts/2ms -> fast={} (~500us)",
+        elapsed,
+        count
+    );
+    count
 }
 
 /// Stop the timer (mask the LVT entry and zero the initial count).

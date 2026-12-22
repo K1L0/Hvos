@@ -1386,6 +1386,10 @@ pub const FOCUS_BLIT_RECT: u64 = 17;
 /// rectangle. `rdi` = dom_id, `rdx` = `dom0` GPA for a 24-byte `DirtyBounds`; returns the dirty
 /// area in pixels (`0` when nothing is pending). Does not blit anything.
 pub const FOCUS_TAKE_DIRTY_RECT: u64 = 18;
+/// `Hc::DomSetFocus` op (dom0-only): query (`rdx = 0`) or update (`rdx = 1`) the host framebuffer
+/// integer scale factor (`rdi = 0` for `auto`, `1..=3` for fixed integer scale). Returns packed
+/// `(scale << 32) | (dst_x << 16) | dst_y`, or `NoEnt` without a host framebuffer.
+pub const FOCUS_SET_FB_SCALE: u64 = 19;
 
 /// Request for `Hc::DomSetFocus` op `FOCUS_BLIT_RECT = 17` (28 bytes, `#[repr(C)]`).
 ///
@@ -2529,6 +2533,7 @@ mod linux_abi_tests {
         assert_eq!(FOCUS_DRAW_SPLASH, 16);
         assert_eq!(FOCUS_BLIT_RECT, 17);
         assert_eq!(FOCUS_TAKE_DIRTY_RECT, 18);
+        assert_eq!(FOCUS_SET_FB_SCALE, 19);
         assert_eq!(core::mem::size_of::<FocusBlitRect>(), 28);
         assert_eq!(core::mem::size_of::<DirtyBounds>(), 24);
         assert_eq!(core::mem::size_of::<PerfStats>(), 72);

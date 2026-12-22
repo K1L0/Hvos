@@ -681,15 +681,24 @@ pub fn enable_pat_wc() -> Option<u64> {
     Some(PAT_WC_VALUE)
 }
 
-/// Reload CR3 to flush non-global TLB entries after page-table attribute updates.
+/// Flush all TLB entries (including global entries when `CR4.PGE` is enabled) after
+/// page-table or PAT attribute updates.
 ///
 /// # Safety
 ///
 /// Caller must be at CPL 0 with a valid current CR3 page-table root.
 pub unsafe fn flush_tlb_all() {
-    // SAFETY: writing CR3 back with its own value flushes non-global TLB entries.
+    const CR4_PGE: u64 = 1 << 7;
+    // SAFETY: toggling CR4.PGE (when set) flushes global and non-global TLB entries;
+    // reloading CR3 flushes all non-global entries when PGE is clear.
     unsafe {
-        let cr3 = read_cr3();
-        asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack));
+        let cr4 = read_cr4();
+        if (cr4 & CR4_PGE) != 0 {
+            asm!("mov cr4, {}", in(reg) (cr4 & !CR4_PGE), options(nomem, nostack));
+            asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+        } else {
+            let cr3 = read_cr3();
+            asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack));
+        }
     }
 }

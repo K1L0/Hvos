@@ -18,7 +18,7 @@ use crate::smp::IrqSpinLock;
 use virtio_modern::hid_kbd::{
     BootKbdInterface, HidKbdState, encode_console_bytes, encode_set1, xhci_interrupt_interval,
 };
-use virtio_modern::hid_mouse::{BootMouseInterface, HidMouseState, parse_boot_hid_config};
+use virtio_modern::hid_mouse::{BootMouseInterface, HidMouseCoalescer, parse_boot_hid_config};
 
 const PCI_CONFIG_ADDR: u16 = 0x0CF8;
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
@@ -157,14 +157,10 @@ struct XhciHidHub {
     has_kbd: bool,
     has_mouse: bool,
     kbd_state: HidKbdState,
-    mouse_state: HidMouseState,
+    mouse_coal: HidMouseCoalescer,
     mode: ConsumerMode,
     ascii_q: ByteQueue<128>,
     set1_q: ByteQueue<256>,
-    /// Always stores complete 3-byte PS/2 mouse packets (`192 = 64 * 3`).
-    mouse_q: ByteQueue<192>,
-    /// Remaining bytes (`0..=2`) of an in-progress 3-byte mouse packet being drained by `FOCUS_POLL_HID`.
-    mouse_pkt_rem: u8,
 }
 
 impl XhciHidHub {
@@ -175,12 +171,10 @@ impl XhciHidHub {
             has_kbd: false,
             has_mouse: false,
             kbd_state: HidKbdState::new(),
-            mouse_state: HidMouseState::new(),
+            mouse_coal: HidMouseCoalescer::new(),
             mode: ConsumerMode::Ascii,
             ascii_q: ByteQueue::new(),
             set1_q: ByteQueue::new(),
-            mouse_q: ByteQueue::new(),
-            mouse_pkt_rem: 0,
         }
     }
 
@@ -193,10 +187,9 @@ impl XhciHidHub {
             ctrl.poll_events(
                 mode,
                 &mut self.kbd_state,
-                &mut self.mouse_state,
+                &mut self.mouse_coal,
                 &mut self.ascii_q,
                 &mut self.set1_q,
-                &mut self.mouse_q,
             );
         }
     }
@@ -273,8 +266,7 @@ pub fn clear_queues() {
     let mut hub = XHCI_STATE.lock();
     hub.ascii_q.clear();
     hub.set1_q.clear();
-    hub.mouse_q.clear();
-    hub.mouse_pkt_rem = 0;
+    hub.mouse_coal.clear();
 }
 
 /// Non-blocking poll for one ASCII/VT100 console byte (called by `Hc::ConsoleRead` when
@@ -308,15 +300,15 @@ pub fn poll_bg() {
     {
         hub.mode = ConsumerMode::Set1;
         hub.set1_q.clear();
-        hub.mouse_q.clear();
-        hub.mouse_pkt_rem = 0;
+        hub.mouse_coal.clear();
     }
     hub.poll_all();
 }
 
 /// Non-blocking poll for one HID byte in `FOCUS_POLL_HID` wire format:
 /// - Keyboard PS/2 Set-1 scancode byte: `byte` (bit 8 = 0)
-/// - Mouse PS/2 packet byte: `byte | (1 << 8)` (bit 8 = 1, emitted atomically in 3-byte frames)
+/// - Mouse PS/2 packet byte: `byte | (1 << 8)` (bit 8 = 1, emitted atomically in 3-byte frames
+///   with consecutive same-button motion deltas coalesced)
 pub fn try_read_hid() -> Option<u64> {
     if !XHCI_READY.load(Ordering::Acquire) {
         return None;
@@ -325,28 +317,19 @@ pub fn try_read_hid() -> Option<u64> {
     if hub.mode != ConsumerMode::Set1 {
         hub.mode = ConsumerMode::Set1;
         hub.set1_q.clear();
-        hub.mouse_q.clear();
-        hub.mouse_pkt_rem = 0;
+        hub.mouse_coal.clear();
     }
     hub.poll_all();
 
-    if hub.mouse_pkt_rem > 0 {
-        if let Some(b) = hub.mouse_q.pop() {
-            hub.mouse_pkt_rem -= 1;
+    if hub.mouse_coal.in_progress() {
+        if let Some(b) = hub.mouse_coal.pop_byte() {
             return Some(u64::from(b) | (1 << 8));
         }
-        hub.mouse_pkt_rem = 0;
     }
     if let Some(b) = hub.set1_q.pop() {
         return Some(u64::from(b));
     }
-    if hub.mouse_q.len >= 3 {
-        if let Some(b) = hub.mouse_q.pop() {
-            hub.mouse_pkt_rem = 2;
-            return Some(u64::from(b) | (1 << 8));
-        }
-    }
-    None
+    hub.mouse_coal.pop_byte().map(|b| u64::from(b) | (1 << 8))
 }
 
 impl XhciCtrl {
@@ -499,10 +482,9 @@ impl XhciCtrl {
         &mut self,
         mode: ConsumerMode,
         kbd_state: &mut HidKbdState,
-        mouse_state: &mut HidMouseState,
+        mouse_coal: &mut HidMouseCoalescer,
         ascii_q: &mut ByteQueue<128>,
         set1_q: &mut ByteQueue<256>,
-        mouse_q: &mut ByteQueue<192>,
     ) {
         for _ in 0..64 {
             let Some(ev) = self.pop_event() else {
@@ -577,12 +559,8 @@ impl XhciCtrl {
                                 *b = read_volatile(src.add(i));
                             }
                         }
-                        if let Some(pkt) = mouse_state.process_report(&report[..take]) {
-                            if mode == ConsumerMode::Set1 && mouse_q.free() >= 3 {
-                                mouse_q.push(pkt[0]);
-                                mouse_q.push(pkt[1]);
-                                mouse_q.push(pkt[2]);
-                            }
+                        if mode == ConsumerMode::Set1 {
+                            mouse_coal.push_report(&report[..take]);
                         }
                     }
                 }

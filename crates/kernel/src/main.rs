@@ -313,6 +313,7 @@ pub extern "C" fn _start() -> ! {
     // Phase 2 (SVM): probe and enable. Never panics when SVM is unsupported
     // or disabled by firmware (prints a skip message and returns).
     cpuid::host_init(hhdm.offset, acpi_hw.hpet_phys);
+    arch_x86_64::lapic::calibrate_fast_count(hhdm.offset, cpuid::tsc_khz());
     sec::init_bsp();
     pci::host_init(hhdm.offset, acpi_hw);
     smp::init(

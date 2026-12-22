@@ -18,6 +18,25 @@ pub enum BlkBackendPref {
     Virtio,
 }
 
+/// Integer display scale policy selected via `hvos_fb_scale=auto|1|2|3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FbScalePref {
+    /// Automatically pick the largest exact integer scale factor (`1..=3`, or `4` on 8K)
+    /// that fits `eff_w x eff_h` inside the raw GOP framebuffer, centered if there is a remainder.
+    #[default]
+    Auto,
+    /// Fixed integer scale factor (`1`, `2`, or `3`), clamped to fit inside the raw GOP surface.
+    Fixed(u32),
+}
+
+/// Computed integer scale factor and centered origin `(dst_x, dst_y)` in raw GOP pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbScaleLayout {
+    pub scale: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+}
+
 /// Parsed Limine kernel command-line flags governing bare-metal safety behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct BootFlags {
@@ -40,6 +59,9 @@ pub struct BootFlags {
     /// `hvos_fb_max=native` / `hvos_fb_max=0` / `hvos_fb_cap=native`: disable automatic bare-metal
     /// high-DPI framebuffer capping and use the full native GOP resolution.
     pub fb_native: bool,
+    /// `hvos_fb_scale=auto|1|2|3`: integer scaling applied when flushing the `eff_w x eff_h`
+    /// shadow buffer to a larger physical GOP surface (default `Auto`).
+    pub fb_scale: FbScalePref,
 }
 
 /// Default effective framebuffer cap applied on bare metal (`hypervisor=false`) when UEFI hands
@@ -98,6 +120,58 @@ pub const fn effective_fb_dims(
     (raw_w, raw_h)
 }
 
+/// Compute the exact integer display scale factor (`1..=4`) and centered raw-GOP destination
+/// origin `(dst_x, dst_y)` for rendering a logical `eff_w x eff_h` surface onto `raw_w x raw_h`.
+///
+/// `dst_x` is rounded down to an even pixel (`& !1`) so `dst_x * 4` stays 8-byte aligned for
+/// sequential `u64` WC VRAM stores.
+pub const fn compute_fb_scale(
+    raw_w: u32,
+    raw_h: u32,
+    eff_w: u32,
+    eff_h: u32,
+    pref: FbScalePref,
+) -> FbScaleLayout {
+    if eff_w == 0 || eff_h == 0 || raw_w < eff_w || raw_h < eff_h {
+        return FbScaleLayout {
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
+        };
+    }
+    let fit_x = raw_w / eff_w;
+    let fit_y = raw_h / eff_h;
+    let max_fit = if fit_x < fit_y { fit_x } else { fit_y };
+    let max_fit = if max_fit < 1 {
+        1
+    } else if max_fit > 4 {
+        4
+    } else {
+        max_fit
+    };
+    let scale = match pref {
+        FbScalePref::Auto => max_fit,
+        FbScalePref::Fixed(req) => {
+            if req < 1 {
+                1
+            } else if req > max_fit {
+                max_fit
+            } else {
+                req
+            }
+        }
+    };
+    let scaled_w = eff_w * scale;
+    let scaled_h = eff_h * scale;
+    let dst_x = ((raw_w - scaled_w) / 2) & !1;
+    let dst_y = (raw_h - scaled_h) / 2;
+    FbScaleLayout {
+        scale,
+        dst_x,
+        dst_y,
+    }
+}
+
 impl BootFlags {
     /// Parse whitespace-separated key/value tokens from a Limine kernel command line.
     pub fn parse(cmdline: &str) -> Self {
@@ -116,6 +190,10 @@ impl BootFlags {
                 "hvos_blk=nvme" => f.blk_pref = BlkBackendPref::Nvme,
                 "hvos_blk=ahci" => f.blk_pref = BlkBackendPref::Ahci,
                 "hvos_blk=virtio" => f.blk_pref = BlkBackendPref::Virtio,
+                "hvos_fb_scale=auto" => f.fb_scale = FbScalePref::Auto,
+                "hvos_fb_scale=1" => f.fb_scale = FbScalePref::Fixed(1),
+                "hvos_fb_scale=2" => f.fb_scale = FbScalePref::Fixed(2),
+                "hvos_fb_scale=3" => f.fb_scale = FbScalePref::Fixed(3),
                 _ => {
                     let fb_val = tok
                         .strip_prefix("hvos_fb_max=")
@@ -528,5 +606,94 @@ mod tests {
         // Invalid dimensions are ignored cleanly.
         let f_bad = BootFlags::parse("hvos_fb_max=0x0 hvos_fb_cap=bogus");
         assert_eq!(f_bad.fb_max, None);
+    }
+
+    #[test]
+    fn fb_integer_scale_cmdline_and_centering() {
+        assert_eq!(BootFlags::parse("").fb_scale, FbScalePref::Auto);
+        assert_eq!(
+            BootFlags::parse("hvos_fb_scale=1").fb_scale,
+            FbScalePref::Fixed(1)
+        );
+        assert_eq!(
+            BootFlags::parse("hvos_fb_scale=2").fb_scale,
+            FbScalePref::Fixed(2)
+        );
+        assert_eq!(
+            BootFlags::parse("hvos_fb_scale=3").fb_scale,
+            FbScalePref::Fixed(3)
+        );
+        assert_eq!(
+            BootFlags::parse("hvos_fb_scale=2 hvos_fb_scale=auto").fb_scale,
+            FbScalePref::Auto
+        );
+        assert_eq!(
+            BootFlags::parse("hvos_fb_scale=99 hvos_fb_scale=bogus").fb_scale,
+            FbScalePref::Auto
+        );
+
+        // 4K TV (3840x2160) with 1280x720 -> exact 3x full-screen fill, dst=(0,0).
+        assert_eq!(
+            compute_fb_scale(3840, 2160, 1280, 720, FbScalePref::Auto),
+            FbScaleLayout {
+                scale: 3,
+                dst_x: 0,
+                dst_y: 0
+            }
+        );
+        // 1440p (2560x1440) with 1280x720 -> exact 2x full-screen fill, dst=(0,0).
+        assert_eq!(
+            compute_fb_scale(2560, 1440, 1280, 720, FbScalePref::Auto),
+            FbScaleLayout {
+                scale: 2,
+                dst_x: 0,
+                dst_y: 0
+            }
+        );
+        // Ultrawide 3440x1440 with 1280x720 -> 2x centered horizontally at (440, 0).
+        assert_eq!(
+            compute_fb_scale(3440, 1440, 1280, 720, FbScalePref::Auto),
+            FbScaleLayout {
+                scale: 2,
+                dst_x: 440,
+                dst_y: 0
+            }
+        );
+        // Cinema 4K 4096x2160 with 1280x720 -> 3x centered at (128, 0).
+        assert_eq!(
+            compute_fb_scale(4096, 2160, 1280, 720, FbScalePref::Auto),
+            FbScaleLayout {
+                scale: 3,
+                dst_x: 128,
+                dst_y: 0
+            }
+        );
+        // Explicit 3x on 2560x1440 clamps safely to max_fit=2x.
+        assert_eq!(
+            compute_fb_scale(2560, 1440, 1280, 720, FbScalePref::Fixed(3)),
+            FbScaleLayout {
+                scale: 2,
+                dst_x: 0,
+                dst_y: 0
+            }
+        );
+        // Explicit 1x on 3840x2160 centers the 1280x720 box cleanly.
+        assert_eq!(
+            compute_fb_scale(3840, 2160, 1280, 720, FbScalePref::Fixed(1)),
+            FbScaleLayout {
+                scale: 1,
+                dst_x: 1280,
+                dst_y: 720
+            }
+        );
+        // Native 1280x800 stays 1x at (0,0).
+        assert_eq!(
+            compute_fb_scale(1280, 800, 1280, 800, FbScalePref::Auto),
+            FbScaleLayout {
+                scale: 1,
+                dst_x: 0,
+                dst_y: 0
+            }
+        );
     }
 }

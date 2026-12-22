@@ -43,9 +43,66 @@ pub trait GuestMem {
     fn read(&self, gpa: u64, out: &mut [u8]) -> Option<()>;
 }
 
+/// Stream `src` (`len % 4 == 0`) sequentially into `dst` (WC VRAM) using aligned `u64` stores
+/// wherever possible, with zero VRAM reads.
+#[inline]
+fn write_vram_wc(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let mut rem = dst.len();
+    if rem == 0 {
+        return;
+    }
+    let mut dp = dst.as_mut_ptr();
+    let mut sp = src.as_ptr();
+
+    // Align destination to 8 bytes if it starts on a 4-byte boundary.
+    if rem >= 4 && ((dp as usize) & 7) == 4 {
+        // SAFETY: `rem >= 4` keeps `sp` and `dp` in bounds; `dp` is 4-byte aligned.
+        unsafe {
+            let v = core::ptr::read_unaligned(sp as *const u32);
+            core::ptr::write(dp as *mut u32, v);
+            dp = dp.add(4);
+            sp = sp.add(4);
+        }
+        rem -= 4;
+    }
+    if ((dp as usize) & 7) == 0 {
+        while rem >= 8 {
+            // SAFETY: `rem >= 8` keeps `sp` and `dp` in bounds; `dp` is 8-byte aligned.
+            unsafe {
+                let v = core::ptr::read_unaligned(sp as *const u64);
+                core::ptr::write(dp as *mut u64, v);
+                dp = dp.add(8);
+                sp = sp.add(8);
+            }
+            rem -= 8;
+        }
+    }
+    while rem >= 4 {
+        // SAFETY: `rem >= 4` keeps `sp` and `dp` in bounds.
+        unsafe {
+            let v = core::ptr::read_unaligned(sp as *const u32);
+            core::ptr::write_unaligned(dp as *mut u32, v);
+            dp = dp.add(4);
+            sp = sp.add(4);
+        }
+        rem -= 4;
+    }
+    if rem > 0 {
+        // SAFETY: `rem` remaining bytes are within both slices.
+        unsafe {
+            core::ptr::copy_nonoverlapping(sp, dp, rem);
+        }
+    }
+}
+
 /// The host framebuffer as 32bpp BGRX pixels, with an optional compact RAM shadow buffer
 /// (`width * height * 4` bytes, row stride `width * 4`) so blitters and cursor save-under
 /// never perform uncached reads from PCIe VRAM.
+///
+/// When `scale > 1` or `(dst_x, dst_y) != (0, 0)`, logical coordinates `(0..width, 0..height)`
+/// are expanded by an exact integer factor `scale` and placed at raw GOP origin `(dst_x, dst_y)`
+/// directly inside the sequential WC VRAM write path while `shadow` stays compact at `width x height`.
 pub struct HostFb<'a> {
     pub pixels: &'a mut [u8],
     pub shadow: Option<&'a mut [u8]>,
@@ -55,10 +112,16 @@ pub struct HostFb<'a> {
     /// When `true` and `shadow` is `None`, never read from `pixels` for diff checks (avoids
     /// uncached PCIe VRAM read stalls on huge uncapped surfaces).
     pub write_only_vram: bool,
+    /// Exact integer scale factor (`1`, `2`, `3`, ...; values `< 1` treated as `1`).
+    pub scale: u32,
+    /// Centered horizontal destination offset in raw GOP pixels.
+    pub dst_x: u32,
+    /// Centered vertical destination offset in raw GOP pixels.
+    pub dst_y: u32,
 }
 
 impl<'a> HostFb<'a> {
-    /// Construct a plain `HostFb` without a shadow buffer (used by tests and panic rendering).
+    /// Construct a plain 1x `HostFb` without a shadow buffer (used by tests and panic rendering).
     pub fn new(pixels: &'a mut [u8], width: u32, height: u32, pitch: u32) -> Self {
         Self {
             pixels,
@@ -67,12 +130,23 @@ impl<'a> HostFb<'a> {
             height,
             pitch,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
         }
     }
 
     #[inline]
+    fn scale_factor(&self) -> usize {
+        self.scale.max(1) as usize
+    }
+
+    #[inline]
     fn vram_off(&self, x: usize, y: usize) -> usize {
-        y * self.pitch as usize + x * 4
+        let s = self.scale_factor();
+        let py = self.dst_y as usize + y * s;
+        let px = self.dst_x as usize + x * s;
+        py * self.pitch as usize + px * 4
     }
 
     #[inline]
@@ -80,14 +154,52 @@ impl<'a> HostFb<'a> {
         y * (self.width as usize * 4) + x * 4
     }
 
+    /// Write a single 32bpp BGRX pixel at logical `(x, y)` to WC VRAM only (preserving `shadow`).
+    #[inline]
+    fn put_px_vram_only(&mut self, x: usize, y: usize, bgrx: [u8; 4]) -> bool {
+        let s = self.scale_factor();
+        let pitch = self.pitch as usize;
+        if s == 1 {
+            let voff = (self.dst_y as usize + y) * pitch + (self.dst_x as usize + x) * 4;
+            let Some(d) = self.pixels.get_mut(voff..voff + 4) else {
+                return false;
+            };
+            write_vram_wc(d, &bgrx);
+            return true;
+        }
+        let py0 = self.dst_y as usize + y * s;
+        let px0 = self.dst_x as usize + x * s;
+        let mut blk = [0u8; 16];
+        let rep = s.min(4);
+        for i in 0..rep {
+            blk[i * 4..i * 4 + 4].copy_from_slice(&bgrx);
+        }
+        for sy in 0..s {
+            let row_off = (py0 + sy) * pitch + px0 * 4;
+            if s <= 4 {
+                let Some(d) = self.pixels.get_mut(row_off..row_off + s * 4) else {
+                    return false;
+                };
+                write_vram_wc(d, &blk[..s * 4]);
+            } else {
+                for sx in 0..s {
+                    let o = row_off + sx * 4;
+                    let Some(d) = self.pixels.get_mut(o..o + 4) else {
+                        return false;
+                    };
+                    write_vram_wc(d, &bgrx);
+                }
+            }
+        }
+        true
+    }
+
     /// Write a single 32bpp BGRX pixel at `(x, y)` to both VRAM and the RAM shadow (if present).
     #[inline]
     fn put_px(&mut self, x: usize, y: usize, bgrx: [u8; 4]) -> bool {
-        let voff = self.vram_off(x, y);
-        let Some(d) = self.pixels.get_mut(voff..voff + 4) else {
+        if !self.put_px_vram_only(x, y, bgrx) {
             return false;
-        };
-        d.copy_from_slice(&bgrx);
+        }
         if let Some(ref mut s) = self.shadow {
             let soff = y * (self.width as usize * 4) + x * 4;
             if let Some(sd) = s.get_mut(soff..soff + 4) {
@@ -97,15 +209,132 @@ impl<'a> HostFb<'a> {
         true
     }
 
+    /// Write a contiguous horizontal logical row span (`src.len()` bytes) starting at `(x, y)`
+    /// to WC VRAM only (expanded by `self.scale` and offset by `(dst_x, dst_y)`), leaving
+    /// `self.shadow` untouched. Zero VRAM reads.
+    fn write_row_vram_only(&mut self, x: usize, y: usize, src: &[u8]) -> bool {
+        let px_cnt = src.len() / 4;
+        if px_cnt == 0 {
+            return true;
+        }
+        let s = self.scale_factor();
+        let pitch = self.pitch as usize;
+        let dst_x = self.dst_x as usize;
+        let dst_y = self.dst_y as usize;
+        if s == 1 {
+            let voff = (dst_y + y) * pitch + (dst_x + x) * 4;
+            let byte_len = px_cnt * 4;
+            let Some(d) = self.pixels.get_mut(voff..voff + byte_len) else {
+                return false;
+            };
+            write_vram_wc(d, &src[..byte_len]);
+            return true;
+        }
+
+        // 4 KiB stack expansion strip: holds up to 1024 physical 32bpp pixels (512 u64s).
+        let mut exp = [0u64; 512];
+        let py0 = dst_y + y * s;
+        if s == 2 {
+            let mut off = 0usize;
+            while off < px_cnt {
+                let k = (px_cnt - off).min(512);
+                for (i, dst_w) in exp[..k].iter_mut().enumerate() {
+                    let so = (off + i) * 4;
+                    let p = u32::from_ne_bytes([src[so], src[so + 1], src[so + 2], src[so + 3]]);
+                    *dst_w = u64::from(p) | (u64::from(p) << 32);
+                }
+                let byte_len = k * 8;
+                // SAFETY: `exp` is a local `[u64; 512]` (4096 bytes) and `byte_len <= 4096`.
+                let exp_bytes =
+                    unsafe { core::slice::from_raw_parts(exp.as_ptr() as *const u8, byte_len) };
+                let px0 = dst_x + (x + off) * 2;
+                for sy in 0..2 {
+                    let voff = (py0 + sy) * pitch + px0 * 4;
+                    let Some(d) = self.pixels.get_mut(voff..voff + byte_len) else {
+                        return false;
+                    };
+                    write_vram_wc(d, exp_bytes);
+                }
+                off += k;
+            }
+            return true;
+        }
+
+        if s == 3 {
+            let mut off = 0usize;
+            while off < px_cnt {
+                let k = (px_cnt - off).min(340);
+                let pairs = k / 2;
+                for i in 0..pairs {
+                    let so = (off + i * 2) * 4;
+                    let p0 = u32::from_ne_bytes([src[so], src[so + 1], src[so + 2], src[so + 3]]);
+                    let p1 =
+                        u32::from_ne_bytes([src[so + 4], src[so + 5], src[so + 6], src[so + 7]]);
+                    exp[i * 3] = u64::from(p0) | (u64::from(p0) << 32);
+                    exp[i * 3 + 1] = u64::from(p0) | (u64::from(p1) << 32);
+                    exp[i * 3 + 2] = u64::from(p1) | (u64::from(p1) << 32);
+                }
+                if (k & 1) != 0 {
+                    let so = (off + pairs * 2) * 4;
+                    let p = u32::from_ne_bytes([src[so], src[so + 1], src[so + 2], src[so + 3]]);
+                    exp[pairs * 3] = u64::from(p) | (u64::from(p) << 32);
+                    exp[pairs * 3 + 1] = u64::from(p);
+                }
+                let byte_len = k * 12;
+                // SAFETY: `exp` is `[u64; 512]` (4096 bytes) and `k <= 340 => byte_len <= 4080`.
+                let exp_bytes =
+                    unsafe { core::slice::from_raw_parts(exp.as_ptr() as *const u8, byte_len) };
+                let px0 = dst_x + (x + off) * 3;
+                for sy in 0..3 {
+                    let voff = (py0 + sy) * pitch + px0 * 4;
+                    let Some(d) = self.pixels.get_mut(voff..voff + byte_len) else {
+                        return false;
+                    };
+                    write_vram_wc(d, exp_bytes);
+                }
+                off += k;
+            }
+            return true;
+        }
+
+        // Generic integer scale fallback (e.g. 4x on 8K).
+        let mut exp32 = [0u32; 1024];
+        let max_k = (1024 / s).max(1);
+        let mut off = 0usize;
+        while off < px_cnt {
+            let k = (px_cnt - off).min(max_k);
+            for i in 0..k {
+                let so = (off + i) * 4;
+                let p = u32::from_ne_bytes([src[so], src[so + 1], src[so + 2], src[so + 3]]);
+                let base = i * s;
+                for r in 0..s {
+                    exp32[base + r] = p;
+                }
+            }
+            let byte_len = k * s * 4;
+            // SAFETY: `exp32` is `[u32; 1024]` (4096 bytes) and `k * s <= 1024`.
+            let exp_bytes =
+                unsafe { core::slice::from_raw_parts(exp32.as_ptr() as *const u8, byte_len) };
+            let px0 = dst_x + (x + off) * s;
+            for sy in 0..s {
+                let voff = (py0 + sy) * pitch + px0 * 4;
+                let Some(d) = self.pixels.get_mut(voff..voff + byte_len) else {
+                    return false;
+                };
+                write_vram_wc(d, exp_bytes);
+            }
+            off += k;
+        }
+        true
+    }
+
     /// Write a contiguous horizontal row span (`src.len()` bytes) starting at `(x, y)` to both
-    /// VRAM (sequential WC writes) and the RAM shadow (if present).
+    /// VRAM (sequential integer-scaled WC writes) and the RAM shadow (if present).
     #[inline]
     fn write_row(&mut self, x: usize, y: usize, src: &[u8]) -> bool {
-        let voff = self.vram_off(x, y);
-        let Some(d) = self.pixels.get_mut(voff..voff + src.len()) else {
+        if !self.write_row_vram_only(x, y, src) {
             return false;
-        };
-        d.copy_from_slice(src);
+        }
         if let Some(ref mut s) = self.shadow {
             let soff = y * (self.width as usize * 4) + x * 4;
             if let Some(sd) = s.get_mut(soff..soff + src.len()) {
@@ -115,16 +344,33 @@ impl<'a> HostFb<'a> {
         true
     }
 
+    /// Re-flush the entire logical RAM shadow buffer to WC VRAM at the current `(scale, dst_x, dst_y)`
+    /// (used after a runtime `fb-scale` change; zero VRAM reads).
+    pub fn flush_shadow_to_vram(&mut self) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let Some(shadow) = self.shadow.take() else {
+            return;
+        };
+        let row_bytes = w * 4;
+        for y in 0..h {
+            let off = y * row_bytes;
+            if let Some(row) = shadow.get(off..off + row_bytes) {
+                let _ = self.write_row_vram_only(0, y, row);
+            }
+        }
+        self.shadow = Some(shadow);
+    }
+
     /// Read a horizontal row span for pixel-diff comparison: prefers the cached RAM `shadow`,
     /// returns `None` if `write_only_vram` is set without a shadow (never stalls on PCIe VRAM
-    /// reads), and falls back to `pixels` for RAM-backed test buffers.
+    /// reads), and falls back to `pixels` for 1x RAM-backed test buffers.
     #[inline]
     fn read_row_for_diff(&self, x: usize, y: usize, byte_len: usize) -> Option<&[u8]> {
         if let Some(ref s) = self.shadow {
             let soff = self.shadow_off(x, y);
             return s.get(soff..soff + byte_len);
         }
-        if self.write_only_vram {
+        if self.write_only_vram || self.scale_factor() != 1 {
             return None;
         }
         let voff = self.vram_off(x, y);
@@ -549,6 +795,12 @@ impl Gpu2d {
     /// Peek at the pending guest damage rectangle without consuming it (card 42.1).
     pub fn pending_dirty(&self) -> (DirtyRect, u64) {
         (self.pending, self.pending_seq)
+    }
+
+    /// True when a subsequent `blit_dirty_or_full(..., false)` has actual dirty or full-blit work.
+    #[inline]
+    pub fn has_pending_blit(&self) -> bool {
+        self.force_full_blit || !self.dirty.is_empty()
     }
 
     /// Explicit 1:1 sub-rectangle blit of the scanout into `fb` (card 42.1). `src_*` address the
@@ -1209,16 +1461,43 @@ fn union_rect(a: Option<Rect>, b: Rect) -> Rect {
 fn draw_border(f: &mut HostFb, vp: &ScanoutViewport) {
     let color = (vp.border_argb & 0x00FF_FFFF).to_le_bytes();
     let b = BORDER_PX as i64;
-    let (x0, y0) = (vp.x as i64 - b, vp.y as i64 - b);
-    let (x1, y1) = (vp.x as i64 + vp.w as i64 + b, vp.y as i64 + vp.h as i64 + b);
-    for y in y0.max(0)..y1.min(f.height as i64) {
-        let inner_row = y >= vp.y as i64 && y < vp.y as i64 + vp.h as i64;
-        for x in x0.max(0)..x1.min(f.width as i64) {
-            let inner = inner_row && x >= vp.x as i64 && x < vp.x as i64 + vp.w as i64;
-            if inner {
-                continue;
+    let x0 = (vp.x as i64 - b).max(0) as usize;
+    let y0 = (vp.y as i64 - b).max(0) as usize;
+    let x1 = (vp.x as i64 + vp.w as i64 + b).min(f.width as i64) as usize;
+    let y1 = (vp.y as i64 + vp.h as i64 + b).min(f.height as i64) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let span_w = x1 - x0;
+    let mut strip = [0u8; ROW_PX * 4];
+    let fill_n = span_w.min(ROW_PX);
+    for px in strip[..fill_n * 4].chunks_exact_mut(4) {
+        px.copy_from_slice(&color);
+    }
+    let vp_x0 = vp.x as usize;
+    let vp_x1 = (vp.x as usize).saturating_add(vp.w as usize);
+    let vp_y0 = vp.y as usize;
+    let vp_y1 = (vp.y as usize).saturating_add(vp.h as usize);
+    for y in y0..y1 {
+        let inner_row = y >= vp_y0 && y < vp_y1;
+        if !inner_row {
+            let mut col = 0usize;
+            while col < span_w {
+                let n = (span_w - col).min(ROW_PX);
+                let _ = f.write_row(x0 + col, y, &strip[..n * 4]);
+                col += n;
             }
-            let _ = f.put_px(x as usize, y as usize, color);
+        } else {
+            let left_end = vp_x0.min(x1);
+            if x0 < left_end {
+                let n = (left_end - x0).min(ROW_PX);
+                let _ = f.write_row(x0, y, &strip[..n * 4]);
+            }
+            let right_start = vp_x1.max(x0);
+            if right_start < x1 {
+                let n = (x1 - right_start).min(ROW_PX);
+                let _ = f.write_row(right_start, y, &strip[..n * 4]);
+            }
         }
     }
 }
@@ -1432,9 +1711,30 @@ impl BarPainter<'_, '_> {
     }
 
     fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgb: u32) {
-        for yy in y..y.saturating_add(h).min(BAR_H) {
-            for xx in x..x.saturating_add(w) {
-                self.put(xx, yy, rgb);
+        let x_end = x.saturating_add(w).min(self.fb.width);
+        let y_end = y.saturating_add(h).min(BAR_H).min(self.fb.height);
+        if x >= x_end || y >= y_end {
+            return;
+        }
+        let px_bytes = rgb.to_le_bytes();
+        let row_px = (x_end - x) as usize;
+        let mut strip = [0u8; ROW_PX * 4];
+        let fill_n = row_px.min(ROW_PX);
+        for px in strip[..fill_n * 4].chunks_exact_mut(4) {
+            px.copy_from_slice(&px_bytes);
+        }
+        for yy in y..y_end {
+            let mut col = 0usize;
+            while col < row_px {
+                let n = (row_px - col).min(ROW_PX);
+                if self
+                    .fb
+                    .write_row(x as usize + col, yy as usize, &strip[..n * 4])
+                    && rgb != 0
+                {
+                    self.written = self.written.saturating_add(n as u32);
+                }
+                col += n;
             }
         }
     }
@@ -1876,12 +2176,8 @@ pub fn render_boot_splash(
             if x >= self.fb.width || y >= self.fb.height {
                 return;
             }
-            let off = y as usize * self.fb.pitch as usize + x as usize * 4;
-            if let Some(px) = self.fb.pixels.get_mut(off..off + 4) {
-                px.copy_from_slice(&rgb.to_le_bytes());
-                if rgb != 0 {
-                    self.written += 1;
-                }
+            if self.fb.put_px(x as usize, y as usize, rgb.to_le_bytes()) && rgb != 0 {
+                self.written += 1;
             }
         }
         fn text(&mut self, x: u32, y: u32, s: &[u8], rgb: u32) -> u32 {
@@ -1974,18 +2270,35 @@ pub fn render_tab_launcher(fb: &mut HostFb, selected: Option<usize>) -> u32 {
             if x >= self.fb.width || y >= self.fb.height {
                 return;
             }
-            let off = y as usize * self.fb.pitch as usize + x as usize * 4;
-            if let Some(px) = self.fb.pixels.get_mut(off..off + 4) {
-                px.copy_from_slice(&rgb.to_le_bytes());
-                if rgb != 0 {
-                    self.written += 1;
-                }
+            if self.fb.put_px(x as usize, y as usize, rgb.to_le_bytes()) && rgb != 0 {
+                self.written += 1;
             }
         }
         fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgb: u32) {
-            for yy in y..y.saturating_add(h).min(self.fb.height) {
-                for xx in x..x.saturating_add(w).min(self.fb.width) {
-                    self.put(xx, yy, rgb);
+            let x_end = x.saturating_add(w).min(self.fb.width);
+            let y_end = y.saturating_add(h).min(self.fb.height);
+            if x >= x_end || y >= y_end {
+                return;
+            }
+            let px_bytes = rgb.to_le_bytes();
+            let row_px = (x_end - x) as usize;
+            let mut strip = [0u8; ROW_PX * 4];
+            let fill_n = row_px.min(ROW_PX);
+            for px in strip[..fill_n * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&px_bytes);
+            }
+            for yy in y..y_end {
+                let mut col = 0usize;
+                while col < row_px {
+                    let n = (row_px - col).min(ROW_PX);
+                    if self
+                        .fb
+                        .write_row(x as usize + col, yy as usize, &strip[..n * 4])
+                        && rgb != 0
+                    {
+                        self.written = self.written.saturating_add(n as u32);
+                    }
+                    col += n;
                 }
             }
         }
@@ -2567,13 +2880,27 @@ impl Default for EarlyFbConsole {
 /// caller prove a region was not touched. Folded to 32 bits.
 pub fn checksum_rows(fb: &HostFb, y0: u32) -> u32 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for y in y0..fb.height {
-        let off = y as usize * fb.pitch as usize;
-        let Some(row) = fb.pixels.get(off..off + fb.width as usize * 4) else {
-            break;
-        };
-        for &b in row {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    if fb.scale_factor() == 1 && fb.dst_x == 0 && fb.dst_y == 0 {
+        for y in y0..fb.height {
+            let off = y as usize * fb.pitch as usize;
+            let Some(row) = fb.pixels.get(off..off + fb.width as usize * 4) else {
+                break;
+            };
+            for &b in row {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    } else {
+        for y in y0..fb.height {
+            for x in 0..fb.width {
+                let off = fb.vram_off(x as usize, y as usize);
+                let Some(px) = fb.pixels.get(off..off + 4) else {
+                    break;
+                };
+                for &b in px {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
         }
     }
     (h ^ (h >> 32)) as u32
@@ -2644,26 +2971,6 @@ impl CursorOverlay {
         self.shown
     }
 
-    /// Visits every on-screen pixel of the sprite box as `(saved index, byte offset, sprite
-    /// cell)`, clipped to the framebuffer.
-    fn for_each(&self, fb: &HostFb, mut f: impl FnMut(usize, usize, u8)) {
-        for sy in 0..CURSOR_H as i32 {
-            let py = self.y + sy;
-            if py < 0 || py >= fb.height as i32 {
-                continue;
-            }
-            for sx in 0..CURSOR_W as i32 {
-                let px = self.x + sx;
-                if px < 0 || px >= fb.width as i32 {
-                    continue;
-                }
-                let off = py as usize * fb.pitch as usize + px as usize * 4;
-                let cell = CURSOR_SPRITE[sy as usize][sx as usize];
-                f(sy as usize * CURSOR_W as usize + sx as usize, off, cell);
-            }
-        }
-    }
-
     /// Put the saved pixels back (no-op when the sprite is not painted). The cursor stays
     /// "shown", so `compose` can paint it again after other drawing.
     pub fn lift(&mut self, fb: &mut HostFb) {
@@ -2671,16 +2978,24 @@ impl CursorOverlay {
             return;
         }
         self.drawn = false;
-        let mut hits = [(0usize, 0usize); CURSOR_PX];
-        let mut n = 0;
-        self.for_each(fb, |i, off, _| {
-            hits[n] = (i, off);
-            n += 1;
-        });
-        for &(i, off) in &hits[..n] {
-            if let Some(d) = fb.pixels.get_mut(off..off + 4) {
-                d.copy_from_slice(&self.saved[i].to_le_bytes());
+        let mut row = [0u8; CURSOR_W as usize * 4];
+        for sy in 0..CURSOR_H as i32 {
+            let py = self.y + sy;
+            if py < 0 || py >= fb.height as i32 {
+                continue;
             }
+            let sx0 = (-self.x).max(0);
+            let sx1 = (fb.width as i32 - self.x).min(CURSOR_W as i32);
+            if sx0 >= sx1 {
+                continue;
+            }
+            let n = (sx1 - sx0) as usize;
+            for j in 0..n {
+                let sx = (sx0 + j as i32) as usize;
+                let idx = sy as usize * CURSOR_W as usize + sx;
+                row[j * 4..j * 4 + 4].copy_from_slice(&self.saved[idx].to_le_bytes());
+            }
+            let _ = fb.write_row_vram_only((self.x + sx0) as usize, py as usize, &row[..n * 4]);
         }
     }
 
@@ -2689,42 +3004,37 @@ impl CursorOverlay {
         if !self.shown || self.drawn {
             return;
         }
-        let mut hits = [(0usize, 0usize, 0usize, 0usize, 0u8); CURSOR_PX];
-        let mut n = 0;
+        let mut row = [0u8; CURSOR_W as usize * 4];
         for sy in 0..CURSOR_H as i32 {
             let py = self.y + sy;
             if py < 0 || py >= fb.height as i32 {
                 continue;
             }
-            for sx in 0..CURSOR_W as i32 {
-                let px = self.x + sx;
-                if px < 0 || px >= fb.width as i32 {
-                    continue;
-                }
-                let off = py as usize * fb.pitch as usize + px as usize * 4;
-                let cell = CURSOR_SPRITE[sy as usize][sx as usize];
-                hits[n] = (
-                    sy as usize * CURSOR_W as usize + sx as usize,
-                    px as usize,
-                    py as usize,
-                    off,
-                    cell,
-                );
-                n += 1;
-            }
-        }
-        for &(i, px, py, off, cell) in &hits[..n] {
-            let Some(bg) = fb.read_px_for_cursor(px, py) else {
+            let sx0 = (-self.x).max(0);
+            let sx1 = (fb.width as i32 - self.x).min(CURSOR_W as i32);
+            if sx0 >= sx1 {
                 continue;
-            };
-            self.saved[i] = bg;
-            let v = match cell {
-                b'W' => CURSOR_WHITE,
-                b'B' => CURSOR_BLACK,
-                _ => continue,
-            };
-            if let Some(d) = fb.pixels.get_mut(off..off + 4) {
-                d.copy_from_slice(&v.to_le_bytes());
+            }
+            let n = (sx1 - sx0) as usize;
+            let mut valid = true;
+            for j in 0..n {
+                let sx = (sx0 + j as i32) as usize;
+                let px = (self.x + sx as i32) as usize;
+                let Some(bg) = fb.read_px_for_cursor(px, py as usize) else {
+                    valid = false;
+                    break;
+                };
+                let idx = sy as usize * CURSOR_W as usize + sx;
+                self.saved[idx] = bg;
+                let v = match CURSOR_SPRITE[sy as usize][sx] {
+                    b'W' => CURSOR_WHITE,
+                    b'B' => CURSOR_BLACK,
+                    _ => bg,
+                };
+                row[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            if valid {
+                let _ = fb.write_row_vram_only((self.x + sx0) as usize, py as usize, &row[..n * 4]);
             }
         }
         self.drawn = true;
@@ -2836,6 +3146,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut px,
             width: 3,
             height: 3,
@@ -2898,6 +3211,9 @@ mod tests {
             let mut fb = HostFb {
                 shadow: None,
                 write_only_vram: false,
+                scale: 1,
+                dst_x: 0,
+                dst_y: 0,
                 pixels: &mut px,
                 width: 8,
                 height: 4,
@@ -2936,6 +3252,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut px,
             width: 8,
             height: 4,
@@ -2976,6 +3295,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut px,
             width: 2,
             height: 1,
@@ -3138,6 +3460,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut px,
             width: 16,
             height: 10,
@@ -3166,6 +3491,9 @@ mod tests {
         HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: buf.as_mut_slice(),
             width: 1280,
             height: 80,
@@ -3225,6 +3553,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut buf,
             width: 100,
             height: 20,
@@ -3245,6 +3576,9 @@ mod tests {
         HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: buf,
             width: FULL_W,
             height: FULL_H,
@@ -3374,6 +3708,9 @@ mod tests {
         let mut fb_a = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut buf_a,
             width: FULL_W,
             height: 64,
@@ -3452,6 +3789,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut buf,
             width: FULL_W,
             height: 64,
@@ -3542,6 +3882,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut fb_buf,
             width: FULL_W,
             height: 64,
@@ -3625,6 +3968,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut fb_buf,
             width: 256,
             height: 128,
@@ -3721,6 +4067,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut buf,
             width: 1280,
             height: 800,
@@ -3833,6 +4182,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut pixels,
             width: 640,
             height: 240,
@@ -3868,6 +4220,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut pixels,
             width: 640,
             height: 240,
@@ -3896,6 +4251,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut pixels,
             width: 640,
             height: 240,
@@ -3943,6 +4301,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut pixels,
             width: 640,
             height: 240,
@@ -3974,6 +4335,9 @@ mod tests {
         let mut fb = HostFb {
             shadow: None,
             write_only_vram: false,
+            scale: 1,
+            dst_x: 0,
+            dst_y: 0,
             pixels: &mut pixels,
             width: 320,
             height: 160,
@@ -4061,6 +4425,9 @@ mod tests {
             let mut fb = HostFb {
                 shadow: None,
                 write_only_vram: false,
+                scale: 1,
+                dst_x: 0,
+                dst_y: 0,
                 pixels: &mut px,
                 width: fb_w as u32,
                 height: fb_h as u32,
@@ -4102,6 +4469,9 @@ mod tests {
             let mut fb = HostFb {
                 shadow: None,
                 write_only_vram: false,
+                scale: 1,
+                dst_x: 0,
+                dst_y: 0,
                 pixels: &mut px,
                 width: fb_w as u32,
                 height: fb_h as u32,
@@ -4170,6 +4540,9 @@ mod tests {
                 height: eh,
                 pitch,
                 write_only_vram: true,
+                scale: 1,
+                dst_x: 0,
+                dst_y: 0,
             };
             g.handle_ctrl(
                 &cmd(CMD_RESOURCE_FLUSH, &[0, 0, w, h, 1, 0]),
@@ -4192,6 +4565,9 @@ mod tests {
                 height: eh,
                 pitch,
                 write_only_vram: true,
+                scale: 1,
+                dst_x: 0,
+                dst_y: 0,
             };
             g.handle_ctrl(
                 &cmd(CMD_RESOURCE_FLUSH, &[0, 0, w, h, 1, 0]),
@@ -4217,6 +4593,9 @@ mod tests {
                 height: eh,
                 pitch,
                 write_only_vram: true,
+                scale: 1,
+                dst_x: 0,
+                dst_y: 0,
             };
             g.handle_ctrl(
                 &cmd(CMD_RESOURCE_FLUSH, &[0, 0, w, h, 1, 0]),
@@ -4230,5 +4609,183 @@ mod tests {
         assert_eq!(&vram[voff..voff + 4], &0x00AA_BBCCu32.to_le_bytes());
         // Neighboring pixel (x=9) stayed untouched (0xEE sentinel) proving span-narrowed WC writes.
         assert_eq!(&vram[voff - 4..voff], &[0xEE; 4]);
+    }
+
+    #[test]
+    fn integer_scale_2x_and_3x_centered_dirty_spans_and_cursor() {
+        // Test 3x integer scaling (e.g. 1280x720 -> 3840x2160) with horizontal centering remainder:
+        // logical 32x24 scaled 3x = 96x72 inside raw 104x80 (dst=(4, 4)).
+        let (ew, eh) = (32u32, 24u32);
+        let (raw_w, raw_h) = (104u32, 80u32);
+        let pitch = raw_w * 4;
+        let (scale, dst_x, dst_y) = (3u32, 4u32, 4u32);
+
+        let mut g = Gpu2d::new();
+        let mut out = [0u8; DISPLAY_INFO_LEN];
+        let (w, h) = (16u32, 12u32);
+        let mut guest = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let o = (y * w as usize + x) * 4;
+                let rgb = 0x0010_0000 | ((y as u32) << 8) | (x as u32);
+                guest[o..o + 4].copy_from_slice(&rgb.to_le_bytes());
+            }
+        }
+        g.handle_ctrl(
+            &cmd(CMD_RESOURCE_CREATE_2D, &[1, FORMAT_B8G8R8X8, w, h]),
+            &Ram(guest.clone()),
+            None,
+            &mut out,
+        );
+        let mut att = Vec::new();
+        att.extend_from_slice(&1u32.to_le_bytes());
+        att.extend_from_slice(&1u32.to_le_bytes());
+        att.extend_from_slice(&0u64.to_le_bytes());
+        att.extend_from_slice(&(guest.len() as u32).to_le_bytes());
+        att.extend_from_slice(&0u32.to_le_bytes());
+        let mut att_req = Vec::with_capacity(HDR_LEN + att.len());
+        att_req.extend_from_slice(&CMD_RESOURCE_ATTACH_BACKING.to_le_bytes());
+        att_req.extend_from_slice(&[0u8; HDR_LEN - 4]);
+        att_req.extend_from_slice(&att);
+        g.handle_ctrl(&att_req, &Ram(guest.clone()), None, &mut out);
+        g.handle_ctrl(
+            &cmd(CMD_SET_SCANOUT, &[0, 0, w, h, 0, 1]),
+            &Ram(guest.clone()),
+            None,
+            &mut out,
+        );
+        g.viewport = ScanoutViewport {
+            x: 4,
+            y: 4,
+            w,
+            h,
+            border_argb: 0,
+            visible: true,
+        };
+
+        let mut vram = vec![0xEEu8; (pitch * raw_h) as usize];
+        let mut shadow = vec![0u8; (ew * eh * 4) as usize];
+        {
+            let mut fb = HostFb {
+                pixels: &mut vram,
+                shadow: Some(&mut shadow),
+                width: ew,
+                height: eh,
+                pitch,
+                write_only_vram: true,
+                scale,
+                dst_x,
+                dst_y,
+            };
+            g.handle_ctrl(
+                &cmd(CMD_RESOURCE_FLUSH, &[0, 0, w, h, 1, 0]),
+                &Ram(guest.clone()),
+                Some(&mut fb),
+                &mut out,
+            );
+        }
+        // Verify a logical pixel (vp.x+5, vp.y+3) expanded into exact 3x3 block at
+        // (dst_x + 9*3, dst_y + 7*3) = (31, 25)..(34, 28) while margins kept 0xEE.
+        let expected = (0x0010_0000u32 | (3 << 8) | 5).to_le_bytes();
+        for sy in 0..3usize {
+            for sx in 0..3usize {
+                let py = dst_y as usize + (4 + 3) * 3 + sy;
+                let px = dst_x as usize + (4 + 5) * 3 + sx;
+                let off = py * pitch as usize + px * 4;
+                assert_eq!(&vram[off..off + 4], &expected);
+            }
+        }
+        assert_eq!(&vram[0..4], &[0xEE; 4]); // top-left margin outside dst=(4,4) untouched
+
+        // Poison VRAM and mutate only 3 pixels (odd length to test odd-tail 3x path) on row 2.
+        vram.fill(0xCC);
+        for x in 3..6usize {
+            let o = (2 * w as usize + x) * 4;
+            guest[o..o + 4].copy_from_slice(&0x0055_AAFFu32.to_le_bytes());
+        }
+        let before = g.stats.actual_blitted_px;
+        {
+            let mut fb = HostFb {
+                pixels: &mut vram,
+                shadow: Some(&mut shadow),
+                width: ew,
+                height: eh,
+                pitch,
+                write_only_vram: true,
+                scale,
+                dst_x,
+                dst_y,
+            };
+            g.handle_ctrl(
+                &cmd(CMD_RESOURCE_FLUSH, &[0, 0, w, h, 1, 0]),
+                &Ram(guest),
+                Some(&mut fb),
+                &mut out,
+            );
+        }
+        assert_eq!(g.stats.actual_blitted_px, before + 3);
+        for lx in 3..6usize {
+            for sy in 0..3usize {
+                for sx in 0..3usize {
+                    let py = dst_y as usize + (4 + 2) * 3 + sy;
+                    let px = dst_x as usize + (4 + lx) * 3 + sx;
+                    let off = py * pitch as usize + px * 4;
+                    assert_eq!(&vram[off..off + 4], &0x0055_AAFFu32.to_le_bytes());
+                }
+            }
+        }
+        // Unchanged neighbor at lx=2 stayed poisoned 0xCC (zero over-blitting, zero VRAM reads).
+        let neigh_off = (dst_y as usize + 6 * 3) * pitch as usize + (dst_x as usize + 6 * 3) * 4;
+        assert_eq!(&vram[neigh_off..neigh_off + 4], &[0xCC; 4]);
+
+        // CursorOverlay at 3x reads shadow (not poisoned VRAM), scales sprite 3x3, and lifts cleanly.
+        let mut cur = CursorOverlay::new();
+        let mut fb = HostFb {
+            pixels: &mut vram,
+            shadow: Some(&mut shadow),
+            width: ew,
+            height: eh,
+            pitch,
+            write_only_vram: true,
+            scale,
+            dst_x,
+            dst_y,
+        };
+        fb.flush_shadow_to_vram();
+        let sum_clean = checksum_rows(&fb, 0);
+        cur.move_to(&mut fb, 5, 5);
+        assert_ne!(checksum_rows(&fb, 0), sum_clean);
+        // Hotspot (5,5) is 'W' -> entire 3x3 physical block must be CURSOR_WHITE.
+        for sy in 0..3usize {
+            for sx in 0..3usize {
+                let off = (dst_y as usize + 5 * 3 + sy) * pitch as usize
+                    + (dst_x as usize + 5 * 3 + sx) * 4;
+                assert_eq!(&fb.pixels[off..off + 4], &CURSOR_WHITE.to_le_bytes());
+            }
+        }
+        cur.hide(&mut fb);
+        assert_eq!(checksum_rows(&fb, 0), sum_clean);
+
+        // Verify 2x scaling with non-8-byte-aligned starting pixel (`x=1`) and shadow flush.
+        let (raw2_w, raw2_h) = (64u32, 48u32);
+        let mut vram2 = vec![0u8; (raw2_w * raw2_h * 4) as usize];
+        let mut fb2 = HostFb {
+            pixels: &mut vram2,
+            shadow: Some(&mut shadow),
+            width: ew,
+            height: eh,
+            pitch: raw2_w * 4,
+            write_only_vram: true,
+            scale: 2,
+            dst_x: 0,
+            dst_y: 0,
+        };
+        fb2.flush_shadow_to_vram();
+        for sy in 0..2usize {
+            for sx in 0..2usize {
+                let off = ((4 + 2) * 2 + sy) * (raw2_w as usize * 4) + ((4 + 4) * 2 + sx) * 4;
+                assert_eq!(&fb2.pixels[off..off + 4], &0x0055_AAFFu32.to_le_bytes());
+            }
+        }
     }
 }

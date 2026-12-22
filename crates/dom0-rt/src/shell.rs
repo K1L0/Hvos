@@ -6,9 +6,9 @@ use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind,
 use hv_abi::{
     FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_SPLASH, FOCUS_DRAW_TABS,
     FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT, FOCUS_INJECT, FOCUS_NONE,
-    FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, FOCUS_TRACE_CLEAR, FOCUS_TRACE_DUMP, HW_CPU_AVIC,
-    HW_CPU_INVARIANT_TSC, HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM, HW_NIC_E1000E, HW_NIC_PCI_OTHER,
-    HW_NIC_VIRTIO, HwInfo, HwReport, SplashReq,
+    FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, FOCUS_SET_FB_SCALE, FOCUS_TRACE_CLEAR,
+    FOCUS_TRACE_DUMP, HW_CPU_AVIC, HW_CPU_INVARIANT_TSC, HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM,
+    HW_NIC_E1000E, HW_NIC_PCI_OTHER, HW_NIC_VIRTIO, HwInfo, HwReport, SplashReq,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 use hv_abi::{
@@ -189,12 +189,16 @@ struct SplashKey {
 /// the stale `Booting [DISP] desktop...` overlay can never survive the first flushed frame.
 struct SplashTracker {
     drawn: [Option<SplashKey>; super::tabs::MAX_TABS],
+    /// Domain id already confirmed to have flushed at least one scanout frame in this slot;
+    /// skips per-tick `FOCUS_PERF_STATS` hypercalls once the boot splash is gone.
+    flushed_dom: [u32; super::tabs::MAX_TABS],
 }
 
 impl SplashTracker {
     const fn new() -> Self {
         Self {
             drawn: [None; super::tabs::MAX_TABS],
+            flushed_dom: [0; super::tabs::MAX_TABS],
         }
     }
 }
@@ -2180,6 +2184,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "vm-kill",
             "vm-create",
             "hw-report",
+            "fb-scale",
             "hv-trace",
             "pci-ls",
             "host-nvme-probe",
@@ -2943,6 +2948,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "hw-report",
         usage: "hw-report",
         help: "print a live bare-metal hardware readiness report (CPU/SVM, RAM, ACPI/PCIe ECAM, NVMe safe_ro, and NIC link/MAC -> HVOS_HW_REPORT_OK)",
+    },
+    CmdSpec {
+        name: "fb-scale",
+        usage: "fb-scale [auto|1|2|3]",
+        help: "query or change the host GOP integer display scale factor at runtime (keeps eff WxH RAM shadow)",
     },
     CmdSpec {
         name: "vm-blk-persist-test",
@@ -7683,37 +7693,38 @@ impl Dom0Backend {
     /// a near-full or explicitly full repaint (tab switch via `FOCUS_SET`, viewport change, splash
     /// teardown) falls back to `FOCUS_BLIT_SURFACE`. Only 1:1 native viewports (`Tabbed`) and
     /// tabs whose splash is gone participate; Split mode is scaled and keeps the kernel flush path.
+    /// Returns `true` when non-empty damage was observed for the focused guest.
     fn tick_dirty_rects(
         tm: &super::tabs::TabManager,
         splash: &mut SplashTracker,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         if tm.view_mode() != super::tabs::ViewMode::Tabbed {
-            return Ok(());
+            return Ok(false);
         }
         let Some(slot) = tm.active_slot() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(tab) = tm.tab(slot) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some((_rect, _border, true)) = tm.compute_viewport(slot) else {
-            return Ok(());
+            return Ok(false);
         };
         if splash.drawn[slot].is_some() {
-            return Ok(()); // splash teardown already does one full-surface blit
+            return Ok(false); // splash teardown already does one full-surface blit
         }
         let bounds = match super::compositor::take_dirty_rect(tab.dom_id, DIRTY_BOUNDS_GPA) {
             Ok(b) => b,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(false),
         };
         if bounds.w == 0 || bounds.h == 0 {
-            return Ok(());
+            return Ok(false);
         }
         // Only blit unblitted coalesced damage (`g2d.dirty` is already cleared when
-        // `VirtioGpu::process_ctrl` performed the synchronous blit, so this avoids
-        // double-blitting every partial/full repaint on CPU 0).
+        // `VirtioGpu::process_ctrl` performed the synchronous blit, so the kernel skips locking
+        // `CURSOR` / lifting cursor when nothing remains unblitted).
         let _ = super::compositor::blit_surface(tab.dom_id, false);
-        Ok(())
+        Ok(true)
     }
 
     /// Renders a `dom0` boot-splash inside every *visible* tab whose guest has not flushed a single
@@ -7734,6 +7745,7 @@ impl Dom0Backend {
         for slot in 0..super::tabs::MAX_TABS {
             let Some(tab) = tm.tab(slot) else {
                 tracker.drawn[slot] = None;
+                tracker.flushed_dom[slot] = 0;
                 continue;
             };
             let Some((rect, _border, visible)) = tm.compute_viewport(slot) else {
@@ -7741,8 +7753,11 @@ impl Dom0Backend {
             };
             if !visible {
                 // Hidden panes are repainted by the compositor; force one splash repaint when the
-                // pane becomes visible again.
+                // pane becomes visible again (unless it has already flushed).
                 tracker.drawn[slot] = None;
+                continue;
+            }
+            if tracker.flushed_dom[slot] == tab.dom_id && tracker.drawn[slot].is_none() {
                 continue;
             }
             // `PerfStats.flushes` counts the guest's `RESOURCE_FLUSH` submissions: the first one
@@ -7752,6 +7767,7 @@ impl Dom0Backend {
                 Err(_) => 0,
             };
             if flushes != 0 {
+                tracker.flushed_dom[slot] = tab.dom_id;
                 if tracker.drawn[slot].take().is_some() {
                     // Repaint the pane from the guest's pixels exactly once, removing the overlay.
                     let _ = super::compositor::blit_surface(tab.dom_id, true);
@@ -13788,17 +13804,17 @@ impl Dom0Backend {
         let mut tick_start = Self::host_tsc();
         let res = (|| -> Result<(), CmdError> {
             while !br.exit && ds.sess.tm.count() > 0 && ticks.is_none_or(|t| n < t) {
-                br.pump_host()?;
+                let mut hid_active = br.pump_host()?;
                 if br.exit {
                     break;
                 }
                 let _ = br.drain_tab_actions(&mut ds.sess)?;
+                let mut had_damage = false;
                 if !br.launcher_open {
                     // Idle compositor tick: only repaints splashes whose state actually changed.
                     Self::tick_boot_splashes(&ds.sess.tm, &mut splash)?;
-                    // Card 42.1/43.0: blit only the focused guest's pending damage rectangle and
-                    // skip the blit entirely when the guest reports `dirty_w == 0`.
-                    Self::tick_dirty_rects(&ds.sess.tm, &mut splash)?;
+                    // Card 42.1/43.0: drain pending coalesced damage for the focused guest.
+                    had_damage |= Self::tick_dirty_rects(&ds.sess.tm, &mut splash)?;
                 }
                 // Card 43.0: prioritize the focused `[1: GUI]` tab (2 preemption quanta per
                 // tick, executed on spare host APs via `DomSmpRun`), throttling idle unfocused
@@ -13812,14 +13828,17 @@ impl Dom0Backend {
                         if br.exit || Self::is_dying(id)? {
                             break;
                         }
-                        Self::run_ap_slice_pumped(id, tsc_khz, 1000, &mut ds.sess)?;
-                        // Domain is back in `TABLE`: drain all xHCI/i8042 events captured during
-                        // the AP slice immediately so hotkeys and mouse motion stay snappy.
-                        br.pump_host()?;
+                        Self::run_ap_slice_pumped(id, tsc_khz, 150, &mut ds.sess)?;
+                        // Domain is back in `TABLE`: drain all coalesced xHCI/i8042 events
+                        // captured during the AP slice immediately so hotkeys and cursor stay crisp.
+                        hid_active |= br.pump_host()?;
                         if br.exit {
                             break;
                         }
                         if slice_i == 0 {
+                            if !br.launcher_open {
+                                had_damage |= Self::tick_dirty_rects(&ds.sess.tm, &mut splash)?;
+                            }
                             ds.sess.pump_net_async()?;
                         }
                     }
@@ -13838,8 +13857,8 @@ impl Dom0Backend {
                         if let Some(tab) = ds.sess.tm.tab(slot) {
                             let id = tab.dom_id as i64;
                             if !Self::is_dying(id)? {
-                                Self::run_ap_slice_pumped(id, tsc_khz, 1000, &mut ds.sess)?;
-                                br.pump_host()?;
+                                Self::run_ap_slice_pumped(id, tsc_khz, 250, &mut ds.sess)?;
+                                hid_active |= br.pump_host()?;
                             }
                         }
                     }
@@ -13856,21 +13875,22 @@ impl Dom0Backend {
                     .unwrap_or(FOCUS_NONE);
                 let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
                 br.tick_clip_flash();
-                // Pace the compositor while continuing to poll HID so early HLT yields cannot
-                // spin CPU 0 or delay hotkeys/mouse packets.
-                let min_cycles = u64::from(tsc_khz) * 4;
-                let step_cycles = (u64::from(tsc_khz) / 2).max(1);
-                loop {
-                    let elapsed = Self::host_tsc().wrapping_sub(tick_start);
-                    if elapsed >= min_cycles || br.exit {
-                        break;
+                // Only apply idle compositor pacing when neither HID input nor GPU frame damage
+                // occurred this tick, and wake immediately if a new mouse/key report arrives.
+                if !hid_active && !had_damage {
+                    let min_cycles = u64::from(tsc_khz) * 2;
+                    let step_cycles = (u64::from(tsc_khz) / 4).max(1);
+                    loop {
+                        let elapsed = Self::host_tsc().wrapping_sub(tick_start);
+                        if elapsed >= min_cycles || br.exit {
+                            break;
+                        }
+                        if br.pump_host()? || br.exit {
+                            break;
+                        }
+                        let rem = min_cycles - elapsed;
+                        Self::delay_cycles(rem.min(step_cycles));
                     }
-                    br.pump_host()?;
-                    if br.exit {
-                        break;
-                    }
-                    let rem = min_cycles - elapsed;
-                    Self::delay_cycles(rem.min(step_cycles));
                 }
                 tick_start = Self::host_tsc();
                 n += 1;
@@ -27675,6 +27695,8 @@ struct HidBridge {
     clip_flash_ticks: u16,
     /// True while the host software cursor sprite is shown (top bar / launcher / terminal tab).
     host_cursor_shown: bool,
+    /// Last logical `(x, y)` sent to `FOCUS_DRAW_CURSOR` while `host_cursor_shown` is true.
+    last_host_cursor: Option<(u32, u32)>,
 }
 
 /// `Errno::NoEnt` as returned by a hypercall.
@@ -27719,6 +27741,7 @@ impl HidBridge {
             guest_ptr_buttons: 0,
             clip_flash_ticks: 0,
             host_cursor_shown: false,
+            last_host_cursor: None,
         }
     }
 
@@ -27762,6 +27785,7 @@ impl HidBridge {
             guest_ptr_buttons: 0,
             clip_flash_ticks: 0,
             host_cursor_shown: false,
+            last_host_cursor: None,
         }
     }
 
@@ -28199,21 +28223,24 @@ impl HidBridge {
 
     /// Pulls pending host HID bytes (`FOCUS_POLL_HID`: i8042 PS/2 or xHCI USB kbd/mouse)
     /// through the bridge, bounded per tick. Stops immediately once an exit/detach hotkey fires.
-    fn pump_host(&mut self) -> Result<(), CmdError> {
+    /// Returns `true` if at least one HID byte was consumed.
+    fn pump_host(&mut self) -> Result<bool, CmdError> {
+        let mut got = false;
         for _ in 0..64 {
             if self.exit {
-                return Ok(());
+                return Ok(got);
             }
             let r = hc(Hc::DomSetFocus, 0, FOCUS_POLL_HID);
             if r == ERR_NOENT {
-                return Ok(());
+                return Ok(got);
             }
             if r < 0 {
                 return Err(errmsg(r));
             }
+            got = true;
             self.feed((r & 0xFF) as u8, r & 0x100 != 0)?;
         }
-        Ok(())
+        Ok(got)
     }
 
     /// Feeds one host byte (`aux` = it came from the mouse port).
@@ -28622,12 +28649,16 @@ impl HidBridge {
         let cy = self.cursor.y.max(0) as u32;
         let want_host_cursor = cy < 36 || self.launcher_open || self.focused_is_terminal();
         if want_host_cursor {
-            let pos = (u64::from(cy) << 16) | u64::from(cx & 0xFFFF);
-            let _ = hc3(Hc::DomSetFocus, pos, FOCUS_DRAW_CURSOR, 1);
-            self.host_cursor_shown = true;
+            if !self.host_cursor_shown || self.last_host_cursor != Some((cx, cy)) {
+                let pos = (u64::from(cy) << 16) | u64::from(cx & 0xFFFF);
+                let _ = hc3(Hc::DomSetFocus, pos, FOCUS_DRAW_CURSOR, 1);
+                self.host_cursor_shown = true;
+                self.last_host_cursor = Some((cx, cy));
+            }
         } else if self.host_cursor_shown {
             let _ = hc3(Hc::DomSetFocus, 0, FOCUS_DRAW_CURSOR, 0);
             self.host_cursor_shown = false;
+            self.last_host_cursor = None;
         }
         let mask = u8::from(p.left) | (u8::from(p.right) << 1) | (u8::from(p.middle) << 2);
         if self.launcher_open {
@@ -30022,6 +30053,34 @@ impl Backend for Dom0Backend {
                     hw.bridge_vendor,
                     hw.bridge_device,
                     hw.tsc_khz,
+                );
+                Ok(())
+            }
+            "fb-scale" => {
+                let (mode, apply) = match args {
+                    [] => (0u64, 0u64),
+                    ["auto"] => (0, 1),
+                    ["1"] => (1, 1),
+                    ["2"] => (2, 1),
+                    ["3"] => (3, 1),
+                    _ => return Err(CmdError::Usage),
+                };
+                let r = hc3(Hc::DomSetFocus, mode, FOCUS_SET_FB_SCALE, apply);
+                if r < 0 {
+                    return Err(errmsg(r));
+                }
+                let raw = r as u64;
+                let scale = (raw >> 32) as u32;
+                let dst_x = ((raw >> 16) & 0xFFFF) as u32;
+                let dst_y = (raw & 0xFFFF) as u32;
+                let (ew, eh) = match hc(Hc::DomSetFocus, 0, FOCUS_FB_INFO) {
+                    v if v >= 0 => ((v as u64 >> 32) as u32, (v as u64 & 0xFFFF_FFFF) as u32),
+                    _ => (0, 0),
+                };
+                let _ = writeln!(
+                    out,
+                    "fb-scale: eff={}x{} scale={}x dst=({},{})",
+                    ew, eh, scale, dst_x, dst_y
                 );
                 Ok(())
             }
