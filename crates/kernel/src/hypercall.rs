@@ -1137,6 +1137,47 @@ fn dom_set_focus(hhdm: u64, dom: &mut Domain) -> HvResult {
                 | (u64::from(dst_x & 0xFFFF) << 16)
                 | u64::from(dst_y & 0xFFFF))
         }
+        hv_abi::FOCUS_DOM_DIAG => {
+            let id = domid_arg(arg)?;
+            let gpa = dom.vcpu.regs.rdx;
+            let cap = (dom.vcpu.regs.r10 as usize).min(256);
+            let mut out = [0u8; 256];
+            let mut len = 0usize;
+            let mut push = |s: &str| {
+                let rem = out.len().saturating_sub(len);
+                let n = s.len().min(rem);
+                out[len..len + n].copy_from_slice(&s.as_bytes()[..n]);
+                len += n;
+            };
+            let fill = |target: &Domain, push: &mut dyn FnMut(&str)| {
+                let reason = target.exit_reason_str();
+                let tty = target.uart.diag_summary();
+                if !reason.is_empty() {
+                    push("reason=");
+                    push(reason);
+                }
+                if !tty.is_empty() {
+                    if !reason.is_empty() {
+                        push(" | ");
+                    }
+                    push("tty=");
+                    push(tty);
+                }
+            };
+            if id == dom.id {
+                fill(dom, &mut push);
+            } else {
+                let t = crate::domain::TABLE.lock();
+                let target = t.doms.iter().find(|d| d.id == id).ok_or(Errno::NoEnt)?;
+                fill(target, &mut push);
+            }
+            let copy_len = len.min(cap);
+            if copy_len > 0 {
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, gpa, &out[..copy_len])
+                    .map_err(|_| Errno::Fault)?;
+            }
+            Ok(copy_len as u64)
+        }
         hv_abi::FOCUS_PERF_STATS => {
             let id = domid_arg(arg)?;
             let gpa = dom.vcpu.regs.rdx;

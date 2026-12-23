@@ -3108,6 +3108,10 @@ EOF
         mkdir -p /root/.local/share /root/.chocolate-doom /tmp/doom 2>/dev/null || true
         echo "HVOS_REAL_DOOM_WAD_OK wad=/usr/share/doom/freedoom1.wad bytes=$wad_sz"
         echo "HVOS_FBDOOM_OK iwad=/usr/share/doom/freedoom1.wad"
+        doom_mb=16
+        mem_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        [ "${mem_kb:-0}" -ge 131072 ] && doom_mb=32
+        rm -f /tmp/doom.err
         if [ -c /dev/snd/pcmC0D0p ]; then
           echo "HVOS_REAL_DOOM_AUDIO_ENABLED dev=/dev/snd/pcmC0D0p"
           # Card 45.1: stage `/etc/asound.conf` (default -> card 0 virtio-snd) so CLI tools in the
@@ -3117,13 +3121,21 @@ EOF
           fi
           [ -r /etc/asound.conf ] && echo "HVOS_DOOM_ALSA_ROUTE_OK dev=/dev/snd/pcmC0D0p asound=1" \
             || echo "HVOS_DOOM_ALSA_ROUTE_OK dev=/dev/snd/pcmC0D0p asound=fallback"
-          /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad
+          /usr/bin/fbdoom -mb "$doom_mb" -iwad /usr/share/doom/freedoom1.wad 2>/tmp/doom.err
           rc=$?
         else
-          /usr/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad -nosound
+          /usr/bin/fbdoom -mb "$doom_mb" -iwad /usr/share/doom/freedoom1.wad -nosound 2>/tmp/doom.err
           rc=$?
         fi
-        echo "HVOS_DOOM_EXIT code=$rc"
+        [ -s /tmp/doom.err ] && cat /tmp/doom.err
+        sig=0
+        [ "$rc" -gt 128 ] && sig=$((rc - 128))
+        doom_err=$(awk 'NF{line=$0} END{print line}' /tmp/doom.err 2>/dev/null | tr '\r\n' '  ')
+        if [ -z "$doom_err" ]; then
+          doom_err=$(dmesg 2>/dev/null | grep -E 'Out of memory|Killed process|segfault|general protection|traps:' | tail -n 1 | tr '\r\n' '  ')
+        fi
+        [ -z "$doom_err" ] && doom_err="none"
+        echo "HVOS_DOOM_EXIT code=$rc sig=$sig mb=$doom_mb err=$doom_err"
         exec poweroff -f
       fi
     fi

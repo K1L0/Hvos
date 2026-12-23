@@ -24,33 +24,80 @@ pub const REG_TNPDS_LO: usize = 0x20;
 pub const REG_TNPDS_HI: usize = 0x24;
 pub const REG_THPDS_LO: usize = 0x28;
 pub const REG_THPDS_HI: usize = 0x2C;
+pub const REG_INT_CFG0_8125: usize = 0x34;
 pub const REG_CHIP_CMD: usize = 0x37;
 pub const REG_IMR0_8125: usize = 0x38;
 pub const REG_ISR0_8125: usize = 0x3C;
 pub const REG_TX_CONFIG: usize = 0x40;
 pub const REG_RX_CONFIG: usize = 0x44;
 pub const REG_CFG9346: usize = 0x50;
+pub const REG_CONFIG1: usize = 0x52;
+pub const REG_CONFIG2: usize = 0x53;
+pub const REG_CONFIG5: usize = 0x56;
 pub const REG_PHY_STATUS: usize = 0x6C;
+/// RTL8125 16-bit transmit doorbell register (`TxPoll_8125` / OpenBSD `RGE_TXSTART`).
 pub const REG_TPPOLL_8125: usize = 0x90;
+/// Indirect MAC OCP access register (`OCPDR`, 32-bit).
+pub const REG_OCPDR: usize = 0xB0;
+/// Microcontroller / OOB & shared-FIFO status register (`MCU`, 8-bit).
+pub const REG_MCU: usize = 0xD3;
 pub const REG_RX_MAX_SIZE: usize = 0xDA;
 pub const REG_CPLUS_CMD: usize = 0xE0;
 pub const REG_RDSAR_LO: usize = 0xE4;
 pub const REG_RDSAR_HI: usize = 0xE8;
 pub const REG_MTPS: usize = 0xEC;
 pub const REG_MISC: usize = 0xF0;
+/// RTL8125 common init control word (`RTL_W16(0x382, 0x221b)`).
+pub const REG_382_8125: usize = 0x382;
+/// RTL8125B interrupt mitigation table range (`0xA00..0xA80`, zeroed to disable coalescing).
+pub const REG_INT_MITI_START_8125: usize = 0x0A00;
+pub const REG_INT_MITI_END_8125: usize = 0x0A80;
 pub const REG_RSS_CTRL_8125: usize = 0x4500;
+/// RTL8125 queue-number control register (`0` = single RX/TX queue 0).
+pub const REG_Q_NUM_CTRL_8125: usize = 0x4800;
 
 // ChipCmd (`0x37`) bits.
 pub const CMD_TX_ENB: u8 = 1 << 2;
 pub const CMD_RX_ENB: u8 = 1 << 3;
 pub const CMD_RESET: u8 = 1 << 4;
 
-// TxPoll_8125 (`0x90`) bits.
-pub const TPPOLL_NPQ: u8 = 1 << 0;
+// TxPoll_8125 (`0x90`, 16-bit) bits: bit 0 kicks normal-priority queue 0 (unlike legacy RTL8168
+// `TxPoll` at `0x38` which used 8-bit `0x40`). Both Linux `r8169` (`RTL_W16(TxPoll_8125, BIT(0))`)
+// and OpenBSD/FreeBSD `if_rge` (`RGE_WRITE_2(RGE_TXSTART, 0x0001)`) perform a 16-bit write.
+pub const TPPOLL_NPQ_8125: u16 = 1 << 0;
 
 // Cfg9346 (`0x50`) values.
 pub const CFG9346_LOCK: u8 = 0x00;
 pub const CFG9346_UNLOCK: u8 = 0xC0;
+
+// Config1/2/5 bits cleared during polling init to prevent PM/ASPM/ClkReq stalls.
+pub const CFG1_PM_EN: u8 = 0x10;
+pub const CFG2_CLKREQ_EN: u8 = 1 << 7;
+pub const CFG5_ASPM_EN: u8 = 1 << 0;
+
+// MCU (`0xD3`) bits.
+pub const MCU_LINK_LIST_RDY: u8 = 1 << 1;
+pub const MCU_NOW_IS_OOB: u8 = 1 << 7;
+
+// Indirect MAC OCP (`OCPDR = 0xB0`) constants & RTL8125B register addresses.
+pub const OCPAR_WRITE_FLAG: u32 = 1 << 31;
+pub const OCP_LL_SHARE_FIFO: u16 = 0xE8DE;
+pub const OCP_LL_SHARE_FIFO_DIS: u16 = 1 << 14;
+pub const OCP_FIFO_INIT_1: u16 = 0xC0AA;
+pub const OCP_FIFO_INIT_1_VAL: u16 = 0x07D0;
+pub const OCP_FIFO_INIT_2: u16 = 0xC0A6;
+pub const OCP_FIFO_INIT_2_VAL: u16 = 0x0150;
+pub const OCP_FIFO_INIT_3: u16 = 0xC01E;
+pub const OCP_FIFO_INIT_3_VAL: u16 = 0x5555;
+pub const OCP_UPS_CTRL: u16 = 0xD40A;
+pub const OCP_UPS_EN: u16 = 0x0010;
+pub const OCP_L12_CTRL: u16 = 0xE092;
+pub const OCP_L12_MASK: u16 = 0x00FF;
+/// MAC OCP `0xEB58`: bit 0 enables the new 32-byte TX descriptor format; clear for 16-byte `Desc`.
+pub const OCP_TX_DESC_FMT: u16 = 0xEB58;
+pub const OCP_TX_DESC_FMT_NEW: u16 = 0x0001;
+
+pub const REG_382_8125_VAL: u16 = 0x221B;
 
 // TxConfig (`0x40`) bits.
 pub const TXCFG_AUTO_FIFO: u32 = 1 << 7;
@@ -64,15 +111,17 @@ pub const RXCFG_APM: u32 = 1 << 1;
 pub const RXCFG_AM: u32 = 1 << 2;
 pub const RXCFG_AB: u32 = 1 << 3;
 pub const RXCFG_MAX_DMA_UNLIMITED: u32 = 7 << 8;
-pub const RXCFG_EARLY_OFF_V2: u32 = 1 << 11;
+/// Pause-slot enable on RTL8125B (`RX_PAUSE_SLOT_ON`, same bit position as `RX_EARLY_OFF_V2`).
+pub const RXCFG_PAUSE_SLOT_ON: u32 = 1 << 11;
+pub const RXCFG_EARLY_OFF_V2: u32 = RXCFG_PAUSE_SLOT_ON;
 pub const RXCFG_FIFO_NONE: u32 = 7 << 13;
 pub const RXCFG_FETCH_DFLT_8125: u32 = 8 << 27;
 
 // MISC (`0xF0`) bits.
 pub const MISC_RXDV_GATED_EN: u32 = 1 << 19;
 
-// MTPS (`0xEC`) default value (59 * 128 B = 7552 B).
-pub const MTPS_DEFAULT: u8 = 0x3B;
+// MTPS (`0xEC`) standard-MTU value (`0x3F`, matches Linux `r8169` `MaxTxPacketSize`).
+pub const MTPS_DEFAULT: u8 = 0x3F;
 
 // PHYstatus (`0x6C`) bits.
 pub const PHYSTAT_FULL_DUP: u32 = 1 << 0;
@@ -268,22 +317,44 @@ pub const fn decode_phy_status(phystat: u32) -> (bool, u16) {
     (true, speed)
 }
 
+/// Encode an indirect MAC OCP read command word for `OCPDR` (`0xB0`).
+///
+/// Register addresses must be 16-bit aligned (`reg & 1 == 0`), matching Linux `r8169`
+/// (`rtl_ocp_reg_failure`).
+#[inline]
+pub const fn ocp_read_cmd(reg: u16) -> Option<u32> {
+    if (reg & 1) != 0 {
+        return None;
+    }
+    Some((reg as u32) << 15)
+}
+
+/// Encode an indirect MAC OCP write command word for `OCPDR` (`0xB0`).
+#[inline]
+pub const fn ocp_write_cmd(reg: u16, data: u16) -> Option<u32> {
+    if (reg & 1) != 0 {
+        return None;
+    }
+    Some(OCPAR_WRITE_FLAG | ((reg as u32) << 15) | (data as u32))
+}
+
+/// Rate-limit predicate for TX error diagnostics: log the first 8 errors, then every 64th.
+#[inline]
+pub const fn should_log_tx_err(err_num: u64) -> bool {
+    err_num <= 8 || (err_num & 63) == 0
+}
+
 /// Recommended `TxConfig` (`0x40`) value for polling RTL8125 operation.
 #[inline]
 pub const fn tx_config_val() -> u32 {
     TXCFG_IFG_STD | TXCFG_MAX_DMA_UNLIMITED | TXCFG_AUTO_FIFO
 }
 
-/// Recommended `RxConfig` (`0x44`) value for polling RTL8125 operation (unicast + broadcast,
-/// store-and-forward, unlimited DMA burst, single RX queue).
+/// Recommended `RxConfig` (`0x44`) value for polling RTL8125B operation (unicast + broadcast,
+/// unlimited DMA burst, pause-slot enable, default 8125 fetch count, single RX queue).
 #[inline]
 pub const fn rx_config_val() -> u32 {
-    RXCFG_FETCH_DFLT_8125
-        | RXCFG_FIFO_NONE
-        | RXCFG_EARLY_OFF_V2
-        | RXCFG_MAX_DMA_UNLIMITED
-        | RXCFG_AB
-        | RXCFG_APM
+    RXCFG_FETCH_DFLT_8125 | RXCFG_PAUSE_SLOT_ON | RXCFG_MAX_DMA_UNLIMITED | RXCFG_AB | RXCFG_APM
 }
 
 /// Validate a TX Ethernet frame length (`14..=NET_FRAME_MAX`) and return the wire-padded length
@@ -464,5 +535,35 @@ mod tests {
             decode_rx_opts1(DESC_FS | DESC_LS | ((NET_FRAME_MAX + 5) as u32), BUF_SIZE),
             RxStatus::Error
         );
+    }
+
+    #[test]
+    fn ocp_commands_and_rtl8125b_config_bits() {
+        assert_eq!(ocp_read_cmd(0xEB59), None);
+        assert_eq!(ocp_write_cmd(0xEB59, 0), None);
+        assert_eq!(ocp_read_cmd(OCP_TX_DESC_FMT), Some(0xEB58u32 << 15));
+        assert_eq!(
+            ocp_write_cmd(OCP_FIFO_INIT_1, OCP_FIFO_INIT_1_VAL),
+            Some(OCPAR_WRITE_FLAG | (0xC0AAu32 << 15) | 0x07D0)
+        );
+        assert_eq!(TPPOLL_NPQ_8125, 0x0001u16);
+        assert_eq!(MTPS_DEFAULT, 0x3F);
+        assert_eq!(
+            tx_config_val(),
+            TXCFG_IFG_STD | TXCFG_MAX_DMA_UNLIMITED | TXCFG_AUTO_FIFO
+        );
+        assert_eq!(
+            rx_config_val(),
+            RXCFG_FETCH_DFLT_8125
+                | RXCFG_PAUSE_SLOT_ON
+                | RXCFG_MAX_DMA_UNLIMITED
+                | RXCFG_AB
+                | RXCFG_APM
+        );
+        assert!(should_log_tx_err(1));
+        assert!(should_log_tx_err(8));
+        assert!(!should_log_tx_err(9));
+        assert!(should_log_tx_err(64));
+        assert!(!should_log_tx_err(65));
     }
 }

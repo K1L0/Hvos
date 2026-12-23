@@ -133,12 +133,14 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                 Outcome::Halt => {
                     d.state = hv_abi::DomState::Dying;
                     d.status = Status::Halted;
+                    d.log_exit_summary();
                     break true;
                 }
                 Outcome::Fatal => {
                     arch_x86_64::serial_println!("[sched] d{} died: fatal exit", d.id);
                     d.state = hv_abi::DomState::Dying;
                     d.status = Status::Died;
+                    d.log_exit_summary();
                     break true;
                 }
             }
@@ -172,8 +174,10 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                 }
                 if d.ap_fatal.load(Acquire) {
                     arch_x86_64::serial_println!("[sched] d{} died: AP fatal exit", d.id);
+                    d.set_exit_reason(format_args!("ap-fatal"));
                     d.state = hv_abi::DomState::Dying;
                     d.status = Status::Died;
+                    d.log_exit_summary();
                     break true;
                 }
                 if d.bsp_state == crate::domain::VcpuState::Runnable {
@@ -184,6 +188,7 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                             arch_x86_64::serial_println!("[sched] d{} died: fatal exit", d.id);
                             d.state = hv_abi::DomState::Dying;
                             d.status = Status::Died;
+                            d.log_exit_summary();
                             break true;
                         }
                     }
@@ -200,6 +205,7 @@ pub(crate) fn run_to_end(hhdm: u64, d: &mut Domain, max_preempts: Option<u32>) -
                 if !any_runnable {
                     d.state = hv_abi::DomState::Dying;
                     d.status = Status::Halted;
+                    d.log_exit_summary();
                     break true;
                 }
                 if cpu.preempted.swap(false, Relaxed) {
@@ -617,6 +623,13 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 {
                     if io.string || io.rep || io.size == 0 {
                         arch_x86_64::serial_println!("[p3] unexpected exit {:#x}", code);
+                        d.set_exit_reason(format_args!(
+                            "io port={:#x} str={} rep={} sz={}",
+                            io.port,
+                            u8::from(io.string),
+                            u8::from(io.rep),
+                            io.size
+                        ));
                         return Outcome::Fatal;
                     }
                     let _dom_guard = d.dom_guard();
@@ -701,6 +714,13 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                         io.string,
                         io.rep
                     );
+                    d.set_exit_reason(format_args!(
+                        "io port={:#x} in={} sz={} rip={:#x}",
+                        io.port,
+                        u8::from(io.is_in),
+                        io.size,
+                        d.vcpu.view().u64_at(svm_defs::OFF_RIP)
+                    ));
                     return Outcome::Fatal;
                 }
                 let rax = d.vcpu.rax();
@@ -798,10 +818,15 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 if d.vcpu.view().u64_at(svm_defs::OFF_RFLAGS) & svm_defs::RFLAGS_IF == 0 {
                     let id = d.id;
                     d.uart.flush(id);
+                    d.set_exit_reason(format_args!("clean-halt"));
                     return Outcome::Halt;
                 }
                 // SAFETY: NPT guests need nRIP; advance_rip refuses the unsafe fallback then.
                 if !unsafe { d.vcpu.advance_rip() } {
+                    d.set_exit_reason(format_args!(
+                        "hlt-no-nrip rip={:#x}",
+                        d.vcpu.view().u64_at(svm_defs::OFF_RIP)
+                    ));
                     return Outcome::Fatal;
                 }
                 vlapic_sync(d);
@@ -825,10 +850,12 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                 return Outcome::Yield;
             }
             svm_defs::EXIT_SHUTDOWN => {
+                let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
                 arch_x86_64::serial_println!(
                     "[sched] d{} died: guest shutdown (triple fault)",
                     d.id
                 );
+                d.set_exit_reason(format_args!("triple-fault rip={:#x}", rip));
                 return Outcome::Fatal;
             }
             svm_defs::EXIT_NPF => {
@@ -880,12 +907,13 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     continue;
                 }
                 // Record unhandled/fatal page fault for flight recorder (card 36.0).
+                let rip = d.vcpu.view().u64_at(svm_defs::OFF_RIP);
                 crate::trace::record_fault(
                     d.id as u16,
                     d.active_vcpu as u8,
                     0x0E, // #PF vector
                     info1,
-                    d.vcpu.view().u64_at(svm_defs::OFF_RIP),
+                    rip,
                 );
                 arch_x86_64::serial_println!(
                     "[npf] gpa={:#x} present={} write={} fetch={}",
@@ -894,6 +922,13 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     n.write,
                     n.fetch
                 );
+                d.set_exit_reason(format_args!(
+                    "npf gpa={:#x} w={} f={} rip={:#x}",
+                    n.gpa,
+                    u8::from(n.write),
+                    u8::from(n.fetch),
+                    rip
+                ));
                 return Outcome::Fatal;
             }
             _ => {
@@ -912,6 +947,10 @@ fn run_slice_inner(hhdm: u64, d: &mut Domain) -> Outcome {
                     ret_addr,
                     &bytes[..8]
                 );
+                d.set_exit_reason(format_args!(
+                    "vmexit={:#x} rip={:#x} insn={:02x}{:02x}{:02x}{:02x}",
+                    code, rip, bytes[0], bytes[1], bytes[2], bytes[3]
+                ));
                 return Outcome::Fatal;
             }
         }

@@ -1390,6 +1390,10 @@ pub const FOCUS_TAKE_DIRTY_RECT: u64 = 18;
 /// integer scale factor (`rdi = 0` for `auto`, `1..=3` for fixed integer scale). Returns packed
 /// `(scale << 32) | (dst_x << 16) | dst_y`, or `NoEnt` without a host framebuffer.
 pub const FOCUS_SET_FB_SCALE: u64 = 19;
+/// `Hc::DomSetFocus` op (dom0-only): query the last exit/fault reason and captured `ttyS0`
+/// diagnostic line for `rdi = dom_id`, copying up to `r10` bytes (UTF-8) into `rdx = dst_gpa`.
+/// Returns bytes written (`0` if none recorded yet), or `NoEnt` for an unknown domain.
+pub const FOCUS_DOM_DIAG: u64 = 20;
 
 /// Request for `Hc::DomSetFocus` op `FOCUS_BLIT_RECT = 17` (28 bytes, `#[repr(C)]`).
 ///

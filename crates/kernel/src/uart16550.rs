@@ -25,6 +25,12 @@ pub struct Uart16550 {
     /// Line buffer used under SMP (`online_cpus() > 1`) so concurrent APs emit atomic lines.
     line: [u8; 256],
     line_len: usize,
+    /// Last non-empty line emitted on `ttyS0` (for bare-metal exit diagnostics).
+    last_line: [u8; 160],
+    last_len: usize,
+    /// Last high-signal exit/error/OOM/signal line emitted on `ttyS0` (never clobbered by poweroff).
+    diag_line: [u8; 160],
+    diag_len: usize,
 }
 
 impl Uart16550 {
@@ -44,6 +50,55 @@ impl Uart16550 {
             mid_line: false,
             line: [0; 256],
             line_len: 0,
+            last_line: [0; 160],
+            last_len: 0,
+            diag_line: [0; 160],
+            diag_len: 0,
+        }
+    }
+
+    /// Last high-signal `ttyS0` diagnostic line (or the last non-empty line if none matched).
+    pub fn diag_summary(&self) -> &str {
+        if self.diag_len > 0 {
+            core::str::from_utf8(&self.diag_line[..self.diag_len]).unwrap_or("")
+        } else if self.last_len > 0 {
+            core::str::from_utf8(&self.last_line[..self.last_len]).unwrap_or("")
+        } else {
+            ""
+        }
+    }
+
+    fn capture_line(&mut self) {
+        let raw = core::str::from_utf8(&self.line[..self.line_len]).unwrap_or("");
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let b = trimmed.as_bytes();
+        let n = b.len().min(self.last_line.len());
+        self.last_line[..n].copy_from_slice(&b[..n]);
+        self.last_len = n;
+        let is_diag = trimmed.contains("HVOS_DOOM_EXIT")
+            || trimmed.contains("HVOS_FBDOOM_FAIL")
+            || trimmed.contains("HVOS_REAL_XFCE_FAIL")
+            || trimmed.contains("I_Error")
+            || trimmed.contains("Error:")
+            || trimmed.contains("error:")
+            || trimmed.contains("Out of memory")
+            || trimmed.contains("oom-killer")
+            || trimmed.contains("Killed")
+            || trimmed.contains("segfault")
+            || trimmed.contains("Z_Malloc")
+            || trimmed.contains("visplane")
+            || trimmed.contains("Kernel panic")
+            || trimmed.contains("BUG:")
+            || trimmed.contains("SIGSEGV")
+            || trimmed.contains("SIGKILL")
+            || trimmed.contains("SIGILL")
+            || trimmed.contains("SIGABRT");
+        if is_diag {
+            self.diag_line[..n].copy_from_slice(&b[..n]);
+            self.diag_len = n;
         }
     }
 
@@ -179,6 +234,7 @@ impl Uart16550 {
         if self.line_len == 0 {
             return;
         }
+        self.capture_line();
         let s = core::str::from_utf8(&self.line[..self.line_len]).unwrap_or("");
         arch_x86_64::serial_println!("[linux-ttyS0] (d{}) {}", dom_id, s);
         self.line_len = 0;
@@ -190,6 +246,7 @@ impl Uart16550 {
             match b {
                 b'\r' => {}
                 b'\n' => {
+                    self.capture_line();
                     let s = core::str::from_utf8(&self.line[..self.line_len]).unwrap_or("");
                     arch_x86_64::serial_println!("[linux-ttyS0] (d{}) {}", dom_id, s);
                     self.line_len = 0;
@@ -207,6 +264,8 @@ impl Uart16550 {
         match b {
             b'\r' => {}
             b'\n' => {
+                self.capture_line();
+                self.line_len = 0;
                 if !self.mid_line {
                     arch_x86_64::serial_print!("[linux-ttyS0] (d{}) ", dom_id);
                 }
@@ -214,6 +273,10 @@ impl Uart16550 {
                 self.mid_line = false;
             }
             _ => {
+                if self.line_len < self.line.len() {
+                    self.line[self.line_len] = b;
+                    self.line_len += 1;
+                }
                 // Byte-immediate: the prefix opens each line, then bytes go out as they arrive.
                 if !self.mid_line {
                     arch_x86_64::serial_print!("[linux-ttyS0] (d{}) ", dom_id);
@@ -226,8 +289,13 @@ impl Uart16550 {
 
     /// Terminate a partially printed line (guest halted or died mid-line).
     pub fn flush(&mut self, dom_id: u32) {
-        if self.line_len > 0 {
-            self.flush_line(dom_id);
+        if crate::smp::online_cpus() > 1 {
+            if self.line_len > 0 {
+                self.flush_line(dom_id);
+            }
+        } else if self.line_len > 0 {
+            self.capture_line();
+            self.line_len = 0;
         }
         if self.mid_line {
             arch_x86_64::serial_println!();

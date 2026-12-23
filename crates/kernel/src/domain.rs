@@ -123,6 +123,9 @@ pub struct Domain {
     pub ap_running_count: core::sync::atomic::AtomicU32,
     /// Set if any concurrently executing AP vCPU hit a fatal exit.
     pub ap_fatal: core::sync::atomic::AtomicBool,
+    /// Concise hypervisor exit/fault reason captured when this domain transitions to `Dying`.
+    pub exit_reason: [u8; 96],
+    pub exit_reason_len: usize,
 }
 
 /// Per-domain interrupt-routing & cross-vCPU lock pool (indexed by `dom_id % MAX_LIVE_DOMAINS`).
@@ -453,6 +456,70 @@ impl Domain {
             ap_stop: core::sync::atomic::AtomicBool::new(false),
             ap_running_count: core::sync::atomic::AtomicU32::new(0),
             ap_fatal: core::sync::atomic::AtomicBool::new(false),
+            exit_reason: [0u8; 96],
+            exit_reason_len: 0,
+        }
+    }
+
+    /// Record the first exit/fault reason when the domain stops running.
+    pub fn set_exit_reason(&mut self, args: core::fmt::Arguments<'_>) {
+        if self.exit_reason_len > 0 {
+            return;
+        }
+        struct SliceWriter<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for SliceWriter<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let rem = self.buf.len().saturating_sub(self.len);
+                let n = s.len().min(rem);
+                self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mut w = SliceWriter {
+            buf: &mut self.exit_reason,
+            len: 0,
+        };
+        let _ = core::fmt::write(&mut w, args);
+        self.exit_reason_len = w.len;
+    }
+
+    /// Last recorded hypervisor exit/fault reason (empty while still live).
+    pub fn exit_reason_str(&self) -> &str {
+        core::str::from_utf8(&self.exit_reason[..self.exit_reason_len]).unwrap_or("")
+    }
+
+    /// Emit a single structured `[dom-exit]` summary line to serial when a Linux/faulted domain dies.
+    pub fn log_exit_summary(&self) {
+        if !self.uart.tx_seen() && self.status != Status::Died {
+            return;
+        }
+        let reason = if self.exit_reason_len > 0 {
+            self.exit_reason_str()
+        } else if self.status == Status::Died {
+            "fatal"
+        } else {
+            "halt"
+        };
+        let tty = self.uart.diag_summary();
+        if tty.is_empty() {
+            arch_x86_64::serial_println!(
+                "[dom-exit] d{} ({}) reason={}",
+                self.id,
+                self.name,
+                reason
+            );
+        } else {
+            arch_x86_64::serial_println!(
+                "[dom-exit] d{} ({}) reason={} tty={}",
+                self.id,
+                self.name,
+                reason,
+                tty
+            );
         }
     }
 
@@ -518,6 +585,8 @@ impl Domain {
             ap_stop: core::sync::atomic::AtomicBool::new(false),
             ap_running_count: core::sync::atomic::AtomicU32::new(0),
             ap_fatal: core::sync::atomic::AtomicBool::new(false),
+            exit_reason: [0u8; 96],
+            exit_reason_len: 0,
         })
     }
 

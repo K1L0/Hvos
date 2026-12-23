@@ -4,9 +4,9 @@ use core::fmt::{self, Write};
 
 use hv_abi::{ABI_VERSION, DomBuild, DomCreate, DomInfo, DomState, Hc, ImageKind, SysInfo};
 use hv_abi::{
-    FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_SPLASH, FOCUS_DRAW_TABS,
-    FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT, FOCUS_INJECT, FOCUS_NONE,
-    FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, FOCUS_SET_FB_SCALE, FOCUS_TRACE_CLEAR,
+    FOCUS_DOM_DIAG, FOCUS_DRAW_BAR, FOCUS_DRAW_CURSOR, FOCUS_DRAW_LAUNCHER, FOCUS_DRAW_SPLASH,
+    FOCUS_DRAW_TABS, FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT, FOCUS_INJECT,
+    FOCUS_NONE, FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, FOCUS_SET_FB_SCALE, FOCUS_TRACE_CLEAR,
     FOCUS_TRACE_DUMP, HW_CPU_AVIC, HW_CPU_INVARIANT_TSC, HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM,
     HW_NIC_E1000E, HW_NIC_PCI_OTHER, HW_NIC_R8125, HW_NIC_VIRTIO, HwInfo, HwReport, SplashReq,
 };
@@ -13896,6 +13896,40 @@ impl Dom0Backend {
             .sync_tab_focus_and_layout()
             .map_err(|e| desktop_cmd_err(&mut Some(&mut *out), "sync_tab_focus_and_layout", e))?;
         let mut n = 0u32;
+        let mut dead_reported = [0u32; super::tabs::MAX_TABS];
+        let mut last_exit_dom = 0u32;
+        let mut last_exit_label = [0u8; 16];
+        let mut last_exit_label_len = 0usize;
+        let mut last_exit_diag = [0u8; 256];
+        let mut last_exit_len = 0usize;
+        let mut record_dead_tab =
+            |slot: usize, tab: &super::tabs::TabEntry, out: &mut dyn Write| {
+                if dead_reported[slot] == tab.dom_id {
+                    return;
+                }
+                dead_reported[slot] = tab.dom_id;
+                let mut buf = [0u8; 256];
+                let dlen = Self::dom_diag(tab.dom_id, &mut buf);
+                let diag = if dlen > 0 {
+                    core::str::from_utf8(&buf[..dlen]).unwrap_or("exited")
+                } else {
+                    "exited (no diag)"
+                };
+                let lbl = core::str::from_utf8(tab.label_bytes()).unwrap_or("?");
+                let _ = writeln!(
+                    out,
+                    "[desktop] tab {} d{} ({lbl}) exited: {diag}",
+                    slot + 1,
+                    tab.dom_id
+                );
+                last_exit_dom = tab.dom_id;
+                let ln = lbl.len().min(last_exit_label.len());
+                last_exit_label[..ln].copy_from_slice(&lbl.as_bytes()[..ln]);
+                last_exit_label_len = ln;
+                let dn = diag.len().min(last_exit_diag.len());
+                last_exit_diag[..dn].copy_from_slice(&diag.as_bytes()[..dn]);
+                last_exit_len = dn;
+            };
         let tsc_khz = sysinfo()
             .map(|s| s.tsc_khz as u32)
             .unwrap_or(4_500_000)
@@ -13920,14 +13954,21 @@ impl Dom0Backend {
                 // tabs to one slice every 8 ticks so CPU 0 only runs dom0's compositor work.
                 let active_slot = ds.sess.tm.active_slot();
                 if let Some(slot) = active_slot
-                    && let Some(tab) = ds.sess.tm.tab(slot)
+                    && let Some(tab) = ds.sess.tm.tab(slot).copied()
                 {
                     let id = tab.dom_id as i64;
                     for slice_i in 0..2 {
-                        if br.exit || Self::is_dying(id)? {
+                        if br.exit {
+                            break;
+                        }
+                        if Self::is_dying(id)? {
+                            record_dead_tab(slot, &tab, out);
                             break;
                         }
                         Self::run_ap_slice_pumped(id, tsc_khz, 150, &mut ds.sess)?;
+                        if Self::is_dying(id)? {
+                            record_dead_tab(slot, &tab, out);
+                        }
                         // Domain is back in `TABLE`: drain all coalesced xHCI/i8042 events
                         // captured during the AP slice immediately so hotkeys and cursor stay crisp.
                         hid_active |= br.pump_host()?;
@@ -13953,10 +13994,15 @@ impl Dom0Backend {
                         if active_slot == Some(slot) {
                             continue;
                         }
-                        if let Some(tab) = ds.sess.tm.tab(slot) {
+                        if let Some(tab) = ds.sess.tm.tab(slot).copied() {
                             let id = tab.dom_id as i64;
-                            if !Self::is_dying(id)? {
+                            if Self::is_dying(id)? {
+                                record_dead_tab(slot, &tab, out);
+                            } else {
                                 Self::run_ap_slice_pumped(id, tsc_khz, 250, &mut ds.sess)?;
+                                if Self::is_dying(id)? {
+                                    record_dead_tab(slot, &tab, out);
+                                }
                                 hid_active |= br.pump_host()?;
                             }
                         }
@@ -14029,6 +14075,16 @@ impl Dom0Backend {
         if detach || (tick_limit && tick_end == TickEnd::Detach) {
             let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
             drain_i8042_bounded();
+            if last_exit_len > 0 {
+                let lbl =
+                    core::str::from_utf8(&last_exit_label[..last_exit_label_len]).unwrap_or("?");
+                let diag =
+                    core::str::from_utf8(&last_exit_diag[..last_exit_len]).unwrap_or("exited");
+                let _ = writeln!(
+                    out,
+                    "[desktop] last tab exit: d{last_exit_dom} ({lbl}): {diag}"
+                );
+            }
             match disp_dom {
                 Some(d) => {
                     let _ = writeln!(
@@ -14056,11 +14112,39 @@ impl Dom0Backend {
         let _ = hc(Hc::DomSetFocus, u64::from(FOCUS_NONE), FOCUS_SET);
         drain_i8042_bounded();
         close_res?;
+        if last_exit_len > 0 {
+            let lbl = core::str::from_utf8(&last_exit_label[..last_exit_label_len]).unwrap_or("?");
+            let diag = core::str::from_utf8(&last_exit_diag[..last_exit_len]).unwrap_or("exited");
+            let _ = writeln!(
+                out,
+                "[desktop] last tab exit: d{last_exit_dom} ({lbl}): {diag}"
+            );
+        }
         let _ = writeln!(
             out,
             "alpine-gui: returned to dom0> (gui=d{gui_dom} vault=d{vault_dom} nvme_flushed={flushes} hotkeys={hotkeys})"
         );
         Ok(DesktopExit::Shutdown)
+    }
+
+    /// Query the kernel's last exit/fault reason and `ttyS0` diagnostic line for `dom_id`.
+    fn dom_diag(dom_id: u32, dst: &mut [u8; 256]) -> usize {
+        let r = hc4(
+            Hc::DomSetFocus,
+            u64::from(dom_id),
+            FOCUS_DOM_DIAG,
+            NETSTATS_GPA,
+            dst.len() as u64,
+        );
+        if r <= 0 {
+            return 0;
+        }
+        let n = (r as usize).min(dst.len());
+        // SAFETY: `NETSTATS_GPA` is identity-mapped dom0 staging RAM populated by `FOCUS_DOM_DIAG`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(NETSTATS_GPA as *const u8, dst.as_mut_ptr(), n);
+        }
+        n
     }
 
     /// `dom0> vm-attach [--ticks N]` (card 42.0): re-enters the compositor loop attached to the
@@ -26975,12 +27059,19 @@ impl TabSession {
     /// attaches `gui0` (`DISK_ATTACH_GUI_RO`, arg=0) + `SND_ATTACH` (never `deb0`).
     fn doom_tab_open(&mut self) -> Result<(usize, u32, u8), CmdError> {
         let (_, _, tw, th) = self.tm.tabbed_rect();
+        // Give Freedoom 192 MiB on bare-metal / large-RAM hosts so the 28 MiB WAD + 32 MiB Doom
+        // zone heap + page cache never hit the Linux OOM killer; keep 96 MiB on tight QEMU `-m 1536M`.
+        let doom_ram_mib = if sysinfo().map(|s| s.pool_free_pages).unwrap_or(0) >= 192_000 {
+            192
+        } else {
+            96
+        };
         let (idx, id, port) = self.tab_open_custom_budget(
             super::tabs::TrustZone::Disposable,
             false,
             Some(LINUX_CMDLINE_GUI_DOOM_LIVE),
             Some((tw, th)),
-            Some(96),
+            Some(doom_ram_mib),
             Some(1),
         )?;
         self.tm.set_tab_profile(idx, super::tabs::TabProfile::Doom);
