@@ -153,6 +153,29 @@ pub fn dispatch(hhdm: u64, dom: &mut Domain) -> Outcome {
         dom.vcpu.regs.rdi,
         dom.vcpu.regs.rsi,
     );
+    if let Err(err) = res {
+        let log_unexpected = matches!(
+            (Hc::from_u64(hc_num), err),
+            (
+                Some(Hc::GrantMap | Hc::GrantUnmap),
+                Errno::Exist | Errno::Fault | Errno::NoMem
+            ) | (
+                Some(Hc::DomCreate | Hc::DomBuild | Hc::DomDestroy | Hc::DomLoadLinux),
+                Errno::Fault | Errno::Exist | Errno::NoMem
+            )
+        );
+        if log_unexpected {
+            arch_x86_64::serial_println!(
+                "[hc] err op={}({}) dom={} arg0={:#x} err={}({})",
+                Hc::name_from_u64(hc_num),
+                hc_num,
+                dom.id,
+                dom.vcpu.regs.rdi,
+                err as i64,
+                err.reason()
+            );
+        }
+    }
     dom.vcpu.set_rax(hv_abi::encode(res) as u64);
     // SAFETY: NPT is enabled and nrips was checked, so nRIP is used (no byte decoding).
     if !unsafe { dom.vcpu.advance_rip() } {

@@ -88,6 +88,12 @@ unsafe extern "C" {
     static hello_end: u8;
 }
 
+/// Last failed hypercall metadata recorded by `hc`/`hc3`/`hc4`/`hc6` for verbose diagnostics.
+#[cfg(feature = "shell")]
+pub(crate) static mut LAST_HC_OP: u64 = 0;
+#[cfg(feature = "shell")]
+pub(crate) static mut LAST_HC_DOM: u64 = 0;
+
 /// Issue a hypercall (VMMCALL at CPL 0). Returns the raw RAX.
 fn hc(n: Hc, a0: u64, a1: u64) -> i64 {
     let mut rax = n as u64;
@@ -97,7 +103,25 @@ fn hc(n: Hc, a0: u64, a1: u64) -> i64 {
         asm!("vmmcall", inout("rax") rax, in("rdi") a0, in("rsi") a1,
              in("rdx") 0u64, in("r10") 0u64, in("r8") 0u64, options(nostack));
     }
-    rax as i64
+    let r = rax as i64;
+    #[cfg(feature = "shell")]
+    if r < 0 {
+        // SAFETY: dom0 is single-threaded; records the most recent failing hypercall metadata.
+        unsafe {
+            LAST_HC_OP = n as u64;
+            LAST_HC_DOM = match n {
+                Hc::DomUnpause
+                | Hc::DomPause
+                | Hc::DomDestroy
+                | Hc::DomConsoleInput
+                | Hc::DomGpuMode
+                | Hc::NetAttach => a0,
+                Hc::DomSmpRun => a1,
+                _ => 0,
+            };
+        }
+    }
+    r
 }
 
 fn puts(s: &[u8]) {
@@ -112,9 +136,21 @@ fn shutdown() -> ! {
     }
 }
 
-fn check(r: i64) {
+fn check(op: Hc, dom: u64, r: i64) {
     if r < 0 {
-        puts(b"[dom0] hypercall failed\n");
+        let mut line = Line::new();
+        line.str(b"[dom0] op=")
+            .str(op.name().as_bytes())
+            .str(b"(")
+            .num(op as u64)
+            .str(b") dom=")
+            .num(dom)
+            .str(b" err=-")
+            .num(r.unsigned_abs())
+            .str(b"(")
+            .str(hv_abi::Errno::reason_i64(r).as_bytes())
+            .str(b")\n")
+            .print();
         shutdown();
     }
 }
@@ -168,7 +204,7 @@ impl Line {
 
 fn sysinfo() -> SysInfo {
     let r = hc(Hc::SysInfo, SYSINFO_GPA, 0);
-    check(r);
+    check(Hc::SysInfo, 0, r);
     // SAFETY: SYSINFO_GPA is identity-mapped RAM inside dom0, the hypervisor just filled it
     // with a repr(C) SysInfo, and nothing else aliases it.
     unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) }
@@ -210,7 +246,7 @@ extern "C" fn dom0_main() -> ! {
     // SAFETY: DOMCREATE_GPA is identity-mapped dom0 RAM reserved for this request.
     unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut hv_abi::DomCreate, create) };
     let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
-    check(id);
+    check(Hc::DomCreate, 0, id);
 
     let src = &raw const hello_start as u64;
     let len = &raw const hello_end as u64 - src;
@@ -223,7 +259,7 @@ extern "C" fn dom0_main() -> ! {
     };
     // SAFETY: DOMBUILD_GPA is identity-mapped dom0 RAM reserved for this request.
     unsafe { core::ptr::write_volatile(DOMBUILD_GPA as *mut hv_abi::DomBuild, build) };
-    check(hc(Hc::DomBuild, DOMBUILD_GPA, 0));
+    check(Hc::DomBuild, id as u64, hc(Hc::DomBuild, DOMBUILD_GPA, 0));
     Line::new()
         .str(b"[dom0] spawned dom")
         .num(id as u64)
@@ -231,8 +267,8 @@ extern "C" fn dom0_main() -> ! {
         .print();
 
     // Runs the child until it halts.
-    check(hc(Hc::DomUnpause, id as u64, 0));
-    check(hc(Hc::DomDestroy, id as u64, 0));
+    check(Hc::DomUnpause, id as u64, hc(Hc::DomUnpause, id as u64, 0));
+    check(Hc::DomDestroy, id as u64, hc(Hc::DomDestroy, id as u64, 0));
 
     let after = sysinfo();
     if after.pool_free_pages != before.pool_free_pages {

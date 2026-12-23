@@ -44,8 +44,8 @@ pub const ETH_HDR_LEN: usize = 14;
 pub const FRAME_MAX: usize = 1518;
 /// A header plus the largest frame: the biggest buffer content in either direction.
 pub const BUF_MAX: usize = HDR_LEN + FRAME_MAX;
-/// Frames each ring (RX and TX) can hold.
-pub const RING_FRAMES: usize = 16;
+/// Frames each ring (RX and TX) can hold (matches `QUEUE_MAX = 64` for high-rate bursts).
+pub const RING_FRAMES: usize = 64;
 
 /// Deterministic MAC of a domain's virtio-net: `52:54:00:12:34:<dom_id>`.
 pub const fn mac_for_domain(dom_id: u32) -> [u8; 6] {

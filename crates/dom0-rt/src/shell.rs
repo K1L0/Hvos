@@ -118,7 +118,11 @@ pub(super) fn hc3(n: Hc, a0: u64, a1: u64, a2: u64) -> i64 {
         asm!("vmmcall", inout("rax") rax, in("rdi") a0, in("rsi") a1,
              in("rdx") a2, in("r10") 0u64, in("r8") 0u64, options(nostack));
     }
-    rax as i64
+    let r = rax as i64;
+    if r < 0 {
+        record_hc_fail(n, a0, a1);
+    }
+    r
 }
 
 /// Hypercall with a third and fourth argument (RDX, R10).
@@ -129,7 +133,11 @@ fn hc4(n: Hc, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
         asm!("vmmcall", inout("rax") rax, in("rdi") a0, in("rsi") a1,
              in("rdx") a2, in("r10") a3, in("r8") 0u64, options(nostack));
     }
-    rax as i64
+    let r = rax as i64;
+    if r < 0 {
+        record_hc_fail(n, a0, a1);
+    }
+    r
 }
 
 /// Hypercall with five arguments (RDX, R10, R8, R9) — the `Hc::DomPkgOp` register convention.
@@ -140,7 +148,34 @@ fn hc6(n: Hc, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
         asm!("vmmcall", inout("rax") rax, in("rdi") a0, in("rsi") a1,
              in("rdx") a2, in("r10") a3, in("r8") a4, in("r9") a5, options(nostack));
     }
-    rax as i64
+    let r = rax as i64;
+    if r < 0 {
+        record_hc_fail(n, a0, a1);
+    }
+    r
+}
+
+#[inline]
+fn record_hc_fail(n: Hc, a0: u64, a1: u64) {
+    let dom = match n {
+        Hc::DomNetIo
+        | Hc::DomSetDisk
+        | Hc::DomSetVcpus
+        | Hc::DomSendInput
+        | Hc::DomGpuMode
+        | Hc::DomUnpause
+        | Hc::DomPause
+        | Hc::DomDestroy
+        | Hc::DomConsoleInput
+        | Hc::NetAttach => a0,
+        Hc::DomSetCaps | Hc::DomSmpRun | Hc::DomFileXfer | Hc::DomClipboard => a1,
+        _ => 0,
+    };
+    // SAFETY: dom0 is single-threaded and exclusively records the last failing hypercall metadata.
+    unsafe {
+        super::LAST_HC_OP = n as u64;
+        super::LAST_HC_DOM = dom;
+    }
 }
 
 /// Largest ConsoleWrite/ConsoleRead chunk the hypervisor accepts.
@@ -319,7 +354,104 @@ const SYSNET_ASYNC_TAIL_STRIDE: u8 = 2;
 const HVCHAN_ETH_NEED: usize = NET_FRAME_MAX + 2;
 const HVCHAN_VPN_NEED: usize = vpn::TUNNEL_MAX + 2;
 
-const UPLINK_RX_BURST: u32 = 16;
+/// Bounded per-poll batch limit for NIC / `hvchan` / `virtio-net` frame draining (64 frames
+/// matches `VirtioNet` `RING_FRAMES` / `QUEUE_MAX` and `r8125::DESC_COUNT`).
+const UPLINK_RX_BURST: u32 = 64;
+
+/// Dedicated dom0 RAM staging rings for lock-free Core 0 / Core 1 async RX & TX batching
+/// (64 x 2048 B = 128 KiB each, sitting between `SNAPSTORE_DIR_GPA` `0x01E9_2000` and the
+/// dom0 stack at `0x01FF_0000`, adding zero bytes to the `dom0-rt` ELF/BSS image).
+const NET_STAGE_CAP: usize = 64;
+const NET_STAGE_SLOT_STRIDE: usize = 2048;
+const NET_STAGE_RX_GPA: u64 = 0x01EA_0000;
+const NET_STAGE_TX_GPA: u64 = 0x01EC_0000;
+
+struct NetStageRing {
+    base_gpa: u64,
+    head: usize,
+    len: usize,
+    lens: [u16; NET_STAGE_CAP],
+}
+
+impl NetStageRing {
+    const fn new(base_gpa: u64) -> Self {
+        Self {
+            base_gpa,
+            head: 0,
+            len: 0,
+            lens: [0; NET_STAGE_CAP],
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.len >= NET_STAGE_CAP
+    }
+
+    fn push(&mut self, frame: &[u8]) -> bool {
+        if self.len >= NET_STAGE_CAP || frame.is_empty() || frame.len() > NET_FRAME_MAX {
+            return false;
+        }
+        let slot = (self.head + self.len) % NET_STAGE_CAP;
+        let dst = (self.base_gpa + (slot * NET_STAGE_SLOT_STRIDE) as u64) as *mut u8;
+        // SAFETY: `base_gpa..base_gpa + 128 KiB` is dedicated identity-mapped dom0 staging RAM
+        // and `frame.len() <= NET_FRAME_MAX < NET_STAGE_SLOT_STRIDE`.
+        unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), dst, frame.len()) };
+        self.lens[slot] = frame.len() as u16;
+        self.len += 1;
+        true
+    }
+
+    fn peek(&self, out: &mut [u8]) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let n = usize::from(self.lens[self.head]);
+        if n == 0 || n > out.len() {
+            return None;
+        }
+        let src = (self.base_gpa + (self.head * NET_STAGE_SLOT_STRIDE) as u64) as *const u8;
+        // SAFETY: `self.head < NET_STAGE_CAP` holds a valid staged frame of length `n`.
+        unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n) };
+        Some(n)
+    }
+
+    fn pop(&mut self, out: &mut [u8]) -> Option<usize> {
+        let n = self.peek(out)?;
+        self.head = (self.head + 1) % NET_STAGE_CAP;
+        self.len -= 1;
+        Some(n)
+    }
+
+    fn discard(&mut self) {
+        if self.len > 0 {
+            self.head = (self.head + 1) % NET_STAGE_CAP;
+            self.len -= 1;
+        }
+    }
+}
+
+static mut NET_STAGE_RX: NetStageRing = NetStageRing::new(NET_STAGE_RX_GPA);
+static mut NET_STAGE_TX: NetStageRing = NetStageRing::new(NET_STAGE_TX_GPA);
+
+fn clear_net_stage() {
+    // SAFETY: dom0 is single-threaded and exclusively accesses `NET_STAGE_{RX,TX}`.
+    unsafe {
+        (*(&raw mut NET_STAGE_RX)).clear();
+        (*(&raw mut NET_STAGE_TX)).clear();
+    }
+}
 /// `win-layout tile`: viewport (x, y, w, h) and trust border colour of the next graphical guest.
 const TILE_VIEWPORT: (u32, u32, u32, u32) = (40, 60, 580, 680);
 const TILE_BORDER_ARGB: u32 = 0x0022_AAFF;
@@ -2208,6 +2340,8 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "vm-boot-img",
             "sys-net-restart",
             "sys-firewall-restart",
+            "net-status",
+            "net-diag",
             "vpn-status",
             "vpn-conf",
             "vm-conf",
@@ -2500,6 +2634,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "sys-net-restart",
         usage: "sys-net-restart",
         help: "destroy and respawn the unprivileged sys-net driver domain (CAP_NET_DRV), re-run DHCP/ARP gateway discovery, and reattach active TabSession network ports without interrupting running tabs",
+    },
+    CmdSpec {
+        name: "net-diag",
+        usage: "net-diag",
+        help: "one-shot network diagnostic: host NIC link/counters, DHCP lease, sys-firewall DNS + tcp/udp 443 match, sys-vpn state, and live DNS + HTTP HEAD probe",
     },
     CmdSpec {
         name: "vm-gui-profile-test",
@@ -3103,15 +3242,58 @@ const COMMANDS: &[CmdSpec] = &[
     },
 ];
 
+/// Fixed single-threaded staging buffer for formatted verbose hypercall error strings
+/// (`op=<name|num> dom=<id> err=<code|reason>`). Consumed immediately by `hvsh::dispatch`.
+static mut HC_ERR_BUF: [u8; 96] = [0; 96];
+
+struct FixedBuf<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> Write for FixedBuf<'a> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let rem = self.buf.len().saturating_sub(self.len);
+        let n = s.len().min(rem);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn format_hc_err_raw(op_num: u64, dom: u64, r: i64) -> CmdError {
+    let op_name = Hc::name_from_u64(op_num);
+    let reason = hv_abi::Errno::reason_i64(r);
+    // SAFETY: dom0 is single-threaded; `HC_ERR_BUF` is formatted and immediately printed by
+    // `hvsh::dispatch` before any subsequent hypercall error overwrites it.
+    unsafe {
+        let buf = &mut *(&raw mut HC_ERR_BUF);
+        let mut w = FixedBuf { buf, len: 0 };
+        let _ = write!(w, "op={op_name}({op_num}) dom={dom} err={r}({reason})");
+        let n = w.len;
+        let slice = core::slice::from_raw_parts((&raw const HC_ERR_BUF).cast::<u8>(), n);
+        CmdError::Msg(core::str::from_utf8(slice).unwrap_or("op=unknown err=unknown"))
+    }
+}
+
+/// Format an explicit hypercall failure as `op=<name>(<num>) dom=<id> err=<code>(<reason>)`.
+pub(super) fn hc_err(op: Hc, dom: u64, r: i64) -> CmdError {
+    format_hc_err_raw(op as u64, dom, r)
+}
+
 pub(super) fn errmsg(r: i64) -> CmdError {
-    CmdError::Msg(match r {
-        -1 => "permission denied",
-        -2 => "no such domain",
-        -12 => "out of memory",
-        -16 => "domain busy",
-        -22 => "invalid argument",
-        _ => "hypercall failed",
-    })
+    match r {
+        -1 => CmdError::Msg("permission denied"),
+        -2 => CmdError::Msg("no such domain"),
+        -12 => CmdError::Msg("out of memory"),
+        -16 => CmdError::Msg("domain busy"),
+        -22 => CmdError::Msg("invalid argument"),
+        _ => {
+            // SAFETY: dom0 is single-threaded and reads the last failed hypercall metadata.
+            let (op_num, dom) = unsafe { (super::LAST_HC_OP, super::LAST_HC_DOM) };
+            format_hc_err_raw(op_num, dom, r)
+        }
+    }
 }
 
 /// Emit a concise `[desktop] <step> failed: <errno>` diagnostic when a desktop startup hypercall
@@ -4180,16 +4362,16 @@ impl NetFabric {
 
     /// Non-blocking service-domain pump for `desktop_session_run` (card 47.3).
     ///
-    /// Exchanges frames over the lock-free atomic `hvchan` SPSC rings with bounded per-tick
-    /// bursts and kicks `sys-vpn` / `sys-firewall` / `sys-net` asynchronously on Core 1 via
-    /// `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)` (never calling synchronous `Hc::DomUnpause` on
-    /// Core 0 and never double-submitting an already-in-flight service domain).
+    /// Exchanges frames over the lock-free atomic `hvchan` SPSC rings + 64-slot dom0 RAM staging
+    /// rings with bounded per-tick bursts (`UPLINK_RX_BURST = 64`) and kicks `sys-vpn` /
+    /// `sys-firewall` / `sys-net` asynchronously on Core 1 via `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)`.
+    /// Returns `Ok(true)` when any RX or TX frame moved (used to bypass idle sleep).
     fn pump_sysnet_async(
         &mut self,
         sys_net: &super::sys_net::NetVmSession,
         vpn: Option<&super::sys_vpn::VpnVmSession>,
         firewall: Option<&super::sys_firewall::FirewallVmSession>,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         let mut rx = [0u8; NET_FRAME_MAX];
         let mut relay_buf = [0u8; NET_FRAME_MAX];
         let mut outer_buf = [0u8; NET_FRAME_MAX];
@@ -4216,6 +4398,10 @@ impl NetFabric {
         let mut sn_work = false;
         let mut fw_work = false;
         let mut vpn_work = false;
+        let mut any_io = false;
+        // SAFETY: dom0 is single-threaded and exclusively accesses `NET_STAGE_{RX,TX}`.
+        let (rx_stage, tx_stage) =
+            unsafe { (&mut *(&raw mut NET_STAGE_RX), &mut *(&raw mut NET_STAGE_TX)) };
 
         // 0. Non-blocking WireGuard Noise_IK handshake/keepalive/rekey timers on Core 1.
         if let (Some(vpn_sess), Some(outer)) =
@@ -4262,7 +4448,8 @@ impl NetFabric {
             }
         }
 
-        // 1. Drain completed `sys-firewall` echoed frames -> non-blocking `sys_net.tx_frame`.
+        // 1. Drain completed `sys-firewall` echoed frames -> `sys_net.tx_frame`, and feed
+        //    queued `tx_stage` policy-approved frames into `sys-firewall` / `sys-net`.
         if let Some(fw) = firewall {
             for _ in 0..UPLINK_RX_BURST {
                 if !sys_net.tx_has_space(HVCHAN_ETH_NEED) {
@@ -4278,6 +4465,38 @@ impl NetFabric {
                         *vpn_net_tx += 1;
                     }
                     sn_work = true;
+                    any_io = true;
+                }
+            }
+            for _ in 0..UPLINK_RX_BURST {
+                if tx_stage.is_empty() || !fw.tx_has_space(HVCHAN_ETH_NEED) {
+                    break;
+                }
+                if let Some(m) = tx_stage.peek(&mut relay_buf)
+                    && fw.tx_frame(&relay_buf[..m])
+                {
+                    tx_stage.discard();
+                    async_pump.on_fw_tx();
+                    fw_work = true;
+                    any_io = true;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            for _ in 0..UPLINK_RX_BURST {
+                if tx_stage.is_empty() || !sys_net.tx_has_space(HVCHAN_ETH_NEED) {
+                    break;
+                }
+                if let Some(m) = tx_stage.peek(&mut relay_buf)
+                    && sys_net.tx_frame(&relay_buf[..m])
+                {
+                    tx_stage.discard();
+                    async_pump.tx_frames += 1;
+                    sn_work = true;
+                    any_io = true;
+                } else {
+                    break;
                 }
             }
         }
@@ -4297,6 +4516,7 @@ impl NetFabric {
                 let Some(m) = vpn_sess.rx_frame(&mut vpn_buf) else {
                     break;
                 };
+                any_io = true;
                 let Some(dir) = async_pump.pop_vpn_dir() else {
                     continue;
                 };
@@ -4358,7 +4578,8 @@ impl NetFabric {
             }
         }
 
-        // 3. Drain guest `virtio-net` egress -> policy check -> non-blocking service rings.
+        // 3. Drain guest `virtio-net` egress -> policy check -> non-blocking service rings
+        //    (overflowing into the 64-slot `tx_stage` FIFO so full-MTU bursts never stall at 1 frame).
         for port in 0..net_gw::SWITCH_PORTS {
             let id = ids[port];
             if id < 0 || Dom0Backend::is_dying(id)? {
@@ -4366,13 +4587,11 @@ impl NetFabric {
             }
             let zone = zones[port];
             for _ in 0..UPLINK_RX_BURST {
-                // Backpressure: ensure the next service-domain ring has room for a full frame
-                // before popping from the guest's virtio-net TX ring so bursts never drop packets.
                 let tx_space_ok = if !*vpn_killswitch && vpn.is_none() {
                     if let Some(fw) = firewall {
-                        fw.tx_has_space(HVCHAN_ETH_NEED)
+                        fw.tx_has_space(HVCHAN_ETH_NEED) || !tx_stage.is_full()
                     } else {
-                        sys_net.tx_has_space(HVCHAN_ETH_NEED)
+                        sys_net.tx_has_space(HVCHAN_ETH_NEED) || !tx_stage.is_full()
                     }
                 } else if let Some(vpn_sess) = vpn.filter(|_| wg_session.is_established()) {
                     async_pump.can_push_vpn() && vpn_sess.tx_has_space(HVCHAN_VPN_NEED)
@@ -4385,6 +4604,7 @@ impl NetFabric {
                 let Some(n) = Dom0Backend::net_pop(id, &mut rx)? else {
                     break;
                 };
+                any_io = true;
                 sw.ingress(port, &rx[..n], &mut |to, frame| {
                     if to == net_gw::PORT_UPLINK {
                         if !*vpn_killswitch && vpn.is_none() {
@@ -4407,12 +4627,16 @@ impl NetFabric {
                                     );
                                     return Ok(());
                                 }
-                                if fw.tx_frame(frame) {
+                                if tx_stage.is_empty() && fw.tx_frame(frame) {
                                     async_pump.on_fw_tx();
                                     fw_work = true;
+                                } else if tx_stage.push(frame) {
+                                    fw_work = true;
                                 }
-                            } else if sys_net.tx_frame(frame) {
+                            } else if tx_stage.is_empty() && sys_net.tx_frame(frame) {
                                 async_pump.tx_frames += 1;
+                                sn_work = true;
+                            } else if tx_stage.push(frame) {
                                 sn_work = true;
                             }
                             return Ok(());
@@ -4509,7 +4733,8 @@ impl NetFabric {
             }
         }
 
-        // 4. Drain completed `sys-net` RX frames (non-blocking) -> guests or `sys-vpn`.
+        // 4. Drain staged RX frames (accumulated while the guest ran on Core 2) + live `sys-net`
+        //    RX frames -> guests or `sys-vpn` in a bounded 64-frame burst.
         let mut rx_seen = false;
         for _ in 0..UPLINK_RX_BURST {
             if let Some(vpn_sess) = vpn.filter(|_| wg_session.is_configured())
@@ -4517,11 +4742,16 @@ impl NetFabric {
             {
                 break;
             }
-            let Some(n) = sys_net.rx_frame(&mut rx) else {
+            let n = if let Some(n) = rx_stage.pop(&mut rx) {
+                n
+            } else if let Some(n) = sys_net.rx_frame(&mut rx) {
+                async_pump.rx_frames += 1;
+                n
+            } else {
                 break;
             };
             rx_seen = true;
-            async_pump.rx_frames += 1;
+            any_io = true;
             if let (Some(vpn_sess), Some(outer)) =
                 (vpn.filter(|_| wg_session.is_configured()), *wg_outer)
             {
@@ -4558,7 +4788,8 @@ impl NetFabric {
         }
 
         // 5. Kick Core 1 service domains asynchronously (zero `DomUnpause`, no double-submit).
-        if sn_work || fw_work || vpn_work || rx_seen {
+        let tx_pending = !tx_stage.is_empty();
+        if sn_work || fw_work || vpn_work || rx_seen || tx_pending {
             *sysnet_budget = SYSNET_POLL_WINDOW;
         }
         if let Some(vpn_sess) = vpn.filter(|_| wg_session.is_configured()) {
@@ -4569,7 +4800,7 @@ impl NetFabric {
             }
         }
         if let Some(fw) = firewall {
-            if (fw_work || async_pump.need_fw_kick()) && !fw.rx_pending() {
+            if (fw_work || tx_pending || async_pump.need_fw_kick()) && !fw.rx_pending() {
                 if fw.kick_async()? {
                     async_pump.kicks_fw += 1;
                 }
@@ -4580,27 +4811,28 @@ impl NetFabric {
             *sysnet_budget = rem - 1;
             let should_step = sn_work
                 || rx_seen
+                || tx_pending
                 || rem > SYSNET_POLL_WINDOW.saturating_sub(SYSNET_ASYNC_IMMEDIATE_TICKS)
                 || rem % SYSNET_ASYNC_TAIL_STRIDE == 0;
             if should_step && (sn_work || !sys_net.rx_pending()) && sys_net.kick_async()? {
                 async_pump.kicks_sn += 1;
             }
         }
-        Ok(())
+        Ok(any_io)
     }
 
     /// Lightweight Core 0 -> Core 1 `hvchan` SPSC ring pump safe to call while a guest domain
-    /// is running on Cores 2+ (never issues `DomNetIo` against guest domains). Moves completed
-    /// `sys-firewall` frames directly into `sys-net` and kicks Core 1 asynchronously so packets
-    /// cross `sys-firewall -> sys-net -> SLIRP` within the same guest slice instead of waiting
-    /// multiple full compositor ticks. Zero hypercalls when idle.
+    /// is running on Cores 2+ (never issues `DomNetIo` against guest domains). Continuously
+    /// drains `sys-net` RX into `NET_STAGE_RX` and feeds `NET_STAGE_TX -> sys-firewall -> sys-net`
+    /// so `r8125` and `sys-net` stay drained at full wire rate during the guest's 8 ms slice.
+    /// Returns `Ok(true)` when frames moved (caller skips the 150 us poll sleep while active).
     fn pump_svc_rings_async(
         &mut self,
         sys_net: &super::sys_net::NetVmSession,
         vpn: Option<&super::sys_vpn::VpnVmSession>,
         firewall: Option<&super::sys_firewall::FirewallVmSession>,
         poll_sn: bool,
-    ) -> Result<(), CmdError> {
+    ) -> Result<bool, CmdError> {
         let mut relay_buf = [0u8; NET_FRAME_MAX];
         let NetFabric {
             uplink,
@@ -4610,7 +4842,12 @@ impl NetFabric {
             async_pump,
             ..
         } = self;
+        // SAFETY: dom0 is single-threaded and exclusively accesses `NET_STAGE_{RX,TX}`.
+        let (rx_stage, tx_stage) =
+            unsafe { (&mut *(&raw mut NET_STAGE_RX), &mut *(&raw mut NET_STAGE_TX)) };
         let mut sn_work = false;
+        let mut fw_work = false;
+        let mut rx_work = false;
         if let Some(fw) = firewall {
             for _ in 0..UPLINK_RX_BURST {
                 if !fw.rx_pending() || !sys_net.tx_has_space(HVCHAN_ETH_NEED) {
@@ -4628,8 +4865,54 @@ impl NetFabric {
                     sn_work = true;
                 }
             }
+            for _ in 0..UPLINK_RX_BURST {
+                if tx_stage.is_empty() || !fw.tx_has_space(HVCHAN_ETH_NEED) {
+                    break;
+                }
+                if let Some(m) = tx_stage.peek(&mut relay_buf)
+                    && fw.tx_frame(&relay_buf[..m])
+                {
+                    tx_stage.discard();
+                    async_pump.on_fw_tx();
+                    fw_work = true;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            for _ in 0..UPLINK_RX_BURST {
+                if tx_stage.is_empty() || !sys_net.tx_has_space(HVCHAN_ETH_NEED) {
+                    break;
+                }
+                if let Some(m) = tx_stage.peek(&mut relay_buf)
+                    && sys_net.tx_frame(&relay_buf[..m])
+                {
+                    tx_stage.discard();
+                    async_pump.tx_frames += 1;
+                    sn_work = true;
+                } else {
+                    break;
+                }
+            }
         }
-        if sn_work {
+        // Drain `sys-net` Ring A into `NET_STAGE_RX` while the guest runs on Core 2 so `r8125`
+        // can receive up to 64 full-size frames per guest slice instead of stalling at 1 frame.
+        if *uplink {
+            for _ in 0..UPLINK_RX_BURST {
+                if rx_stage.is_full() || !sys_net.rx_pending() {
+                    break;
+                }
+                let Some(n) = sys_net.rx_frame(&mut relay_buf) else {
+                    break;
+                };
+                if rx_stage.push(&relay_buf[..n]) {
+                    async_pump.rx_frames += 1;
+                    rx_work = true;
+                }
+            }
+        }
+        let worked = sn_work || fw_work || rx_work;
+        if worked {
             *sysnet_budget = SYSNET_POLL_WINDOW;
         }
         if let Some(vpn_sess) = vpn.filter(|_| wg_session.is_configured()) {
@@ -4638,17 +4921,19 @@ impl NetFabric {
             }
         }
         if let Some(fw) = firewall {
-            if async_pump.need_fw_kick() && !fw.rx_pending() && fw.kick_async()? {
+            if (fw_work || async_pump.need_fw_kick()) && !fw.rx_pending() && fw.kick_async()? {
                 async_pump.kicks_fw += 1;
             }
         }
         if *uplink
-            && (sn_work || (poll_sn && *sysnet_budget > 0 && !sys_net.rx_pending()))
+            && (sn_work
+                || rx_work
+                || (poll_sn && *sysnet_budget > 0 && !rx_stage.is_full() && !sys_net.rx_pending()))
             && sys_net.kick_async()?
         {
             async_pump.kicks_sn += 1;
         }
-        Ok(())
+        Ok(worked)
     }
 }
 
@@ -7751,9 +8036,13 @@ impl Dom0Backend {
     /// `dom0> net-status`: display active host NIC VID:DID, MAC, live link state, RX/TX packet
     /// counters, and all class `0x020000` PCI Ethernet controllers discovered at boot.
     fn cmd_net_status(&self, out: &mut dyn Write) -> Result<(), CmdError> {
-        let st = Self::host_net_status().ok_or(CmdError::Msg(
-            "net-status: HOST_NET_STATUS hypercall failed",
-        ))?;
+        let st = match Self::host_net_status() {
+            Some(st) => st,
+            None => {
+                let r = hc4(Hc::HostNetIo, HOST_NET_STATUS, NETSTATS_GPA, 0, 0);
+                return Err(hc_err(Hc::HostNetIo, 0, r));
+            }
+        };
         let drv = match st.backend {
             HW_NIC_E1000E => "e1000e",
             HW_NIC_R8125 => "r8125",
@@ -7816,9 +8105,13 @@ impl Dom0Backend {
         use super::dhcp_client::DhcpClient;
         use super::sys_net::NetVmSession;
 
-        let st = Self::host_net_status().ok_or(CmdError::Msg(
-            "net-dhcp-test: HOST_NET_STATUS hypercall failed",
-        ))?;
+        let st = match Self::host_net_status() {
+            Some(st) => st,
+            None => {
+                let r = hc4(Hc::HostNetIo, HOST_NET_STATUS, NETSTATS_GPA, 0, 0);
+                return Err(hc_err(Hc::HostNetIo, 0, r));
+            }
+        };
         let drv = match st.backend {
             HW_NIC_E1000E => "e1000e",
             HW_NIC_R8125 => "r8125",
@@ -7835,24 +8128,46 @@ impl Dom0Backend {
             return Ok(());
         }
 
-        // Reuse an already-running `SHELL_SYSNET` if present; otherwise spawn a temporary one
-        // and tear it down unconditionally so free frames return to baseline.
-        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_SYSNET` / `SHELL_SYSNET_XID`.
-        let (xid, existing_running) = unsafe {
+        // Reuse an already-running `DESKTOP_SESSION` or `SHELL_SYSNET` `sys-net` if present;
+        // otherwise spawn a temporary one and tear it down unconditionally so free frames return
+        // to baseline.
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION` / `SHELL_SYSNET`.
+        let (xid, desk_running, shell_running) = unsafe {
             let xid_ptr = &raw mut SHELL_SYSNET_XID;
             *xid_ptr = (*xid_ptr).wrapping_add(1);
-            (*xid_ptr, (*(&raw const SHELL_SYSNET)).is_some())
+            if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut() {
+                ds.sess.wait_svc_idle();
+            }
+            (
+                *xid_ptr,
+                (*(&raw const DESKTOP_SESSION))
+                    .as_ref()
+                    .is_some_and(|ds| ds.sess.sys_net.is_some()),
+                (*(&raw const SHELL_SYSNET)).is_some(),
+            )
         };
 
         let mut owned_sn: Option<NetVmSession> = None;
-        let (res, diag) = if existing_running {
+        let (res, diag) = if desk_running {
+            // SAFETY: dom0 is single-threaded and `DESKTOP_SESSION.sess.sys_net` is `Some`.
+            let sn = unsafe {
+                (*(&raw const DESKTOP_SESSION))
+                    .as_ref()
+                    .unwrap()
+                    .sess
+                    .sys_net
+                    .as_ref()
+                    .unwrap()
+            };
+            DhcpClient::new(sn.mac, xid).acquire_with_diag(sn)
+        } else if shell_running {
             // SAFETY: dom0 is single-threaded and `SHELL_SYSNET` is `Some`.
             let sn = unsafe { (*(&raw const SHELL_SYSNET)).as_ref().unwrap() };
             DhcpClient::new(sn.mac, xid).acquire_with_diag(sn)
         } else {
             let grant_ref = self.next_ref;
-            self.next_ref = self.next_ref.wrapping_add(1);
             let sn = NetVmSession::start(grant_ref)?;
+            self.next_ref = sn.grant_ref.wrapping_add(1);
             let out_pair = DhcpClient::new(sn.mac, xid).acquire_with_diag(&sn);
             owned_sn = Some(sn);
             out_pair
@@ -7861,6 +8176,10 @@ impl Dom0Backend {
         let rx_diag = Self::host_net_rx_diag();
         if let Some(sn) = owned_sn {
             sn.stop()?;
+        }
+        if let Ok(l) = res {
+            // SAFETY: dom0 is single-threaded and caches the latest acquired lease.
+            unsafe { *(&raw mut SHELL_SYSNET_LEASE) = Some(l) };
         }
 
         let m = st.mac;
@@ -7952,6 +8271,420 @@ impl Dom0Backend {
         Ok(())
     }
 
+    /// `dom0> net-diag`: concise one-shot network diagnostic covering host NIC link/counters,
+    /// DHCP lease, `sys-firewall` DNS + `tcp/udp 443` policy checks, `sys-vpn` state, and a
+    /// live DNS A-query + HTTP HEAD probe (zero guest VM spawn, zero leaked frames).
+    fn cmd_net_diag(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::dhcp_client::DhcpClient;
+        use super::sys_net::NetVmSession;
+
+        let st = match Self::host_net_status() {
+            Some(st) => st,
+            None => {
+                let r = hc4(Hc::HostNetIo, HOST_NET_STATUS, NETSTATS_GPA, 0, 0);
+                return Err(hc_err(Hc::HostNetIo, 0, r));
+            }
+        };
+        let drv = match st.backend {
+            HW_NIC_E1000E => "e1000e",
+            HW_NIC_R8125 => "r8125",
+            HW_NIC_VIRTIO => "virtio-net",
+            HW_NIC_PCI_OTHER => "pci-other",
+            _ => "none",
+        };
+        let link = if st.link_up != 0 { "up" } else { "down" };
+        let m = st.mac;
+        let _ = writeln!(
+            out,
+            "net-diag: nic={drv} bdf={:02x}:{:02x}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={link} speed={}M tx={} rx={} tx_err={} rx_err={}",
+            st.bus,
+            st.dev,
+            st.func,
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            st.speed_mbps,
+            st.tx_packets,
+            st.rx_packets,
+            st.tx_errors,
+            st.rx_errors,
+        );
+
+        // Locate or temporarily spawn `sys-net` when link is up (always stop temp `sys-net`!).
+        let mut owned_sn: Option<NetVmSession> = None;
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION` / `SHELL_*`.
+        let (xid, desk_has_sn, shell_has_sn, mut lease_opt) = unsafe {
+            let xid_ptr = &raw mut SHELL_SYSNET_XID;
+            *xid_ptr = (*xid_ptr).wrapping_add(1);
+            if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut() {
+                ds.sess.wait_svc_idle();
+            }
+            let dl = (*(&raw const DESKTOP_SESSION))
+                .as_ref()
+                .and_then(|ds| ds.sess.live_lease);
+            let sl = *(&raw const SHELL_SYSNET_LEASE);
+            (
+                *xid_ptr,
+                (*(&raw const DESKTOP_SESSION))
+                    .as_ref()
+                    .is_some_and(|ds| ds.sess.sys_net.is_some()),
+                (*(&raw const SHELL_SYSNET)).is_some(),
+                dl.or(sl),
+            )
+        };
+
+        let link_ready = st.present != 0 && st.link_up != 0;
+        if link_ready && !desk_has_sn && !shell_has_sn {
+            let sn = NetVmSession::start(self.next_ref)?;
+            self.next_ref = sn.grant_ref.wrapping_add(1);
+            owned_sn = Some(sn);
+        }
+
+        let probe_res = (|| -> Result<(), CmdError> {
+            // SAFETY: dom0 is single-threaded; chosen `NetVmSession` lives for this closure.
+            let sn_ref: Option<&NetVmSession> = if desk_has_sn {
+                unsafe {
+                    (*(&raw const DESKTOP_SESSION))
+                        .as_ref()
+                        .and_then(|ds| ds.sess.sys_net.as_ref())
+                }
+            } else if shell_has_sn {
+                unsafe { (*(&raw const SHELL_SYSNET)).as_ref() }
+            } else {
+                owned_sn.as_ref()
+            };
+
+            if link_ready
+                && lease_opt.is_none()
+                && let Some(sn) = sn_ref
+            {
+                if let Ok(l) = DhcpClient::new(sn.mac, xid).acquire(sn) {
+                    fw_policy().set_leased_dns(l.dns);
+                    // SAFETY: dom0 is single-threaded.
+                    unsafe { *(&raw mut SHELL_SYSNET_LEASE) = Some(l) };
+                    lease_opt = Some(l);
+                }
+            }
+
+            if let Some(l) = lease_opt {
+                let _ = writeln!(
+                    out,
+                    "net-diag: dhcp ip={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} gw_mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} lease={}s",
+                    l.ip[0],
+                    l.ip[1],
+                    l.ip[2],
+                    l.ip[3],
+                    l.gateway[0],
+                    l.gateway[1],
+                    l.gateway[2],
+                    l.gateway[3],
+                    l.dns[0],
+                    l.dns[1],
+                    l.dns[2],
+                    l.dns[3],
+                    l.gateway_mac[0],
+                    l.gateway_mac[1],
+                    l.gateway_mac[2],
+                    l.gateway_mac[3],
+                    l.gateway_mac[4],
+                    l.gateway_mac[5],
+                    l.lease_secs,
+                );
+            } else {
+                let _ = writeln!(out, "net-diag: dhcp=none");
+            }
+
+            // Firewall summary & live policy match checks.
+            let pol = fw_policy();
+            let dyn_dns_rules = pol.rules().iter().filter(|r| r.dynamic_dns).count();
+            let dns_check_ip = lease_opt
+                .map(|l| l.dns)
+                .filter(|&ip| ip != [0; 4])
+                .unwrap_or([1, 1, 1, 1]);
+            let gui_dns_udp = pol
+                .check(
+                    firewall::ZONE_GUI,
+                    2,
+                    &firewall::FwPacket {
+                        proto: firewall::PROTO_UDP,
+                        dst: dns_check_ip,
+                        port: 53,
+                    },
+                )
+                .allow;
+            let gui_dns_tcp = pol
+                .check(
+                    firewall::ZONE_GUI,
+                    2,
+                    &firewall::FwPacket {
+                        proto: firewall::PROTO_TCP,
+                        dst: dns_check_ip,
+                        port: 53,
+                    },
+                )
+                .allow;
+            let gui_tcp443 = pol
+                .check(
+                    firewall::ZONE_GUI,
+                    2,
+                    &firewall::FwPacket {
+                        proto: firewall::PROTO_TCP,
+                        dst: [1, 1, 1, 1],
+                        port: 443,
+                    },
+                )
+                .allow;
+            let gui_udp443 = pol
+                .check(
+                    firewall::ZONE_GUI,
+                    2,
+                    &firewall::FwPacket {
+                        proto: firewall::PROTO_UDP,
+                        dst: [1, 1, 1, 1],
+                        port: 443,
+                    },
+                )
+                .allow;
+            let vault_udp443 = pol
+                .check(
+                    firewall::ZONE_VAULT,
+                    3,
+                    &firewall::FwPacket {
+                        proto: firewall::PROTO_UDP,
+                        dst: [1, 1, 1, 1],
+                        port: 443,
+                    },
+                )
+                .allow;
+            let yn = |b: bool| if b { "allow" } else { "deny" };
+            let _ = writeln!(
+                out,
+                "net-diag: fw rules={} dhcp_dns={} gui_dns={}/{} gui_tcp443={} gui_udp443={} vault_udp443={}",
+                pol.len(),
+                dyn_dns_rules,
+                yn(gui_dns_udp),
+                yn(gui_dns_tcp),
+                yn(gui_tcp443),
+                yn(gui_udp443),
+                yn(vault_udp443),
+            );
+
+            // `sys-vpn` compartment + WireGuard state.
+            // SAFETY: dom0 is single-threaded.
+            let (vpn_dom, wg_state, ks_on) = unsafe {
+                let desk_vpn = (*(&raw const DESKTOP_SESSION))
+                    .as_ref()
+                    .and_then(|ds| ds.sess.vpn.as_ref().map(|v| v.dom_id));
+                let shell_vpn = (*(&raw const SHELL_VPN)).as_ref().map(|v| v.dom_id);
+                let (wgs, ks) = if let Some(ds) = (*(&raw const DESKTOP_SESSION)).as_ref() {
+                    let s = if ds.sess.net.wg_session.is_established() {
+                        "established"
+                    } else if ds.sess.net.wg_session.is_configured() {
+                        "configured"
+                    } else {
+                        "unconfigured"
+                    };
+                    (s, ds.sess.net.vpn_killswitch)
+                } else if (*(&raw const SHELL_WG_CONF)).is_some() {
+                    ("configured", true)
+                } else {
+                    ("unconfigured", false)
+                };
+                (desk_vpn.or(shell_vpn), wgs, ks)
+            };
+            match vpn_dom {
+                Some(id) if id > 0 => {
+                    let _ = writeln!(
+                        out,
+                        "net-diag: vpn=up(d{id}) wg={wg_state} killswitch={}",
+                        if ks_on { "on" } else { "off" }
+                    );
+                }
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "net-diag: vpn=down wg={wg_state} killswitch={}",
+                        if ks_on { "on" } else { "off" }
+                    );
+                }
+            }
+
+            // Quick live DNS A-record + HTTP HEAD probe when link + lease are available.
+            let Some((sn, l)) = sn_ref.zip(lease_opt) else {
+                let _ = writeln!(out, "net-diag: probe=skipped(offline)");
+                return Ok(());
+            };
+            let tsc_khz = sysinfo()
+                .map(|s| s.tsc_khz)
+                .unwrap_or(2_500_000)
+                .max(100_000);
+            let dns_ip = if l.dns != [0; 4] { l.dns } else { [1, 1, 1, 1] };
+            let mut tx = [0u8; 256];
+            let mut rx = [0u8; NET_FRAME_MAX];
+            let dns_sport = 53100u16.wrapping_add((xid & 0xFF) as u16);
+            let dns_txid = (xid & 0xFFFF) as u16;
+            let mut resolved_ip: Option<[u8; 4]> = None;
+            let mut dns_rcode: Option<u8> = None;
+            let dns_t0 = Self::host_tsc();
+            if let Some(qlen) = net_gw::build_diag_dns_query(
+                sn.mac,
+                l.gateway_mac,
+                l.ip,
+                dns_ip,
+                dns_sport,
+                dns_txid,
+                "example.com",
+                &mut tx,
+            ) {
+                let _ = sn.tx_frame(&tx[..qlen]);
+                let dl = dns_t0.wrapping_add(tsc_khz.saturating_mul(1_500));
+                while (Self::host_tsc().wrapping_sub(dl) as i64) < 0 {
+                    sn.step()?;
+                    while let Some(n) = sn.rx_frame(&mut rx) {
+                        if let Some(rep) =
+                            net_gw::parse_diag_dns_reply(&rx[..n], dns_ip, dns_sport, dns_txid)
+                        {
+                            dns_rcode = Some(rep.rcode);
+                            resolved_ip = rep.answer_ip;
+                            break;
+                        }
+                    }
+                    if dns_rcode.is_some() {
+                        break;
+                    }
+                }
+            }
+            let dns_ms = Self::host_tsc().wrapping_sub(dns_t0) / tsc_khz;
+
+            let mut http_buf = [0u8; 64];
+            let mut http_len = 0usize;
+            let mut http_ms = 0u64;
+            if let Some(dst_ip) = resolved_ip {
+                let http_t0 = Self::host_tsc();
+                let tcp_sport = 44100u16.wrapping_add((xid & 0xFF) as u16);
+                let mut seq = 0x5850_0001u32.wrapping_add(xid);
+                if let Some(slen) = net_gw::build_diag_tcp_frame(
+                    sn.mac,
+                    l.gateway_mac,
+                    l.ip,
+                    dst_ip,
+                    tcp_sport,
+                    80,
+                    seq,
+                    0,
+                    net_gw::DIAG_TCP_SYN,
+                    &[],
+                    &mut tx,
+                ) {
+                    let _ = sn.tx_frame(&tx[..slen]);
+                    let dl = http_t0.wrapping_add(tsc_khz.saturating_mul(1_500));
+                    let mut established = false;
+                    let mut peer_seq = 0u32;
+                    while (Self::host_tsc().wrapping_sub(dl) as i64) < 0 && http_len == 0 {
+                        sn.step()?;
+                        while let Some(n) = sn.rx_frame(&mut rx) {
+                            let Some(seg) =
+                                net_gw::parse_diag_tcp_frame(&rx[..n], dst_ip, 80, tcp_sport)
+                            else {
+                                continue;
+                            };
+                            if (seg.flags & net_gw::DIAG_TCP_RST) != 0 {
+                                break;
+                            }
+                            if !established
+                                && (seg.flags & (net_gw::DIAG_TCP_SYN | net_gw::DIAG_TCP_ACK))
+                                    == (net_gw::DIAG_TCP_SYN | net_gw::DIAG_TCP_ACK)
+                            {
+                                established = true;
+                                seq = seg.ack;
+                                peer_seq = seg.seq.wrapping_add(1);
+                                let req = b"HEAD / HTTP/1.0\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+                                if let Some(rlen) = net_gw::build_diag_tcp_frame(
+                                    sn.mac,
+                                    l.gateway_mac,
+                                    l.ip,
+                                    dst_ip,
+                                    tcp_sport,
+                                    80,
+                                    seq,
+                                    peer_seq,
+                                    net_gw::DIAG_TCP_ACK | net_gw::DIAG_TCP_PSH,
+                                    req,
+                                    &mut tx,
+                                ) {
+                                    let _ = sn.tx_frame(&tx[..rlen]);
+                                    seq = seq.wrapping_add(req.len() as u32);
+                                }
+                            } else if established && seg.payload_len > 0 {
+                                let payload =
+                                    &rx[seg.payload_off..seg.payload_off + seg.payload_len];
+                                if let Some(line) = net_gw::extract_http_status_line(payload) {
+                                    http_len = line.len().min(http_buf.len());
+                                    http_buf[..http_len].copy_from_slice(&line[..http_len]);
+                                    // Best-effort FIN/RST close.
+                                    if let Some(flen) = net_gw::build_diag_tcp_frame(
+                                        sn.mac,
+                                        l.gateway_mac,
+                                        l.ip,
+                                        dst_ip,
+                                        tcp_sport,
+                                        80,
+                                        seq,
+                                        seg.seq.wrapping_add(seg.payload_len as u32),
+                                        net_gw::DIAG_TCP_FIN | net_gw::DIAG_TCP_ACK,
+                                        &[],
+                                        &mut tx,
+                                    ) {
+                                        let _ = sn.tx_frame(&tx[..flen]);
+                                        let _ = sn.step();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                http_ms = Self::host_tsc().wrapping_sub(http_t0) / tsc_khz;
+            }
+
+            let _ = write!(out, "net-diag: probe dns=");
+            match (dns_rcode, resolved_ip) {
+                (Some(0), Some(ip)) => {
+                    let _ = write!(
+                        out,
+                        "ok({}.{}.{}.{},{dns_ms}ms)",
+                        ip[0], ip[1], ip[2], ip[3]
+                    );
+                }
+                (Some(rc), _) => {
+                    let _ = write!(out, "rcode={rc}({dns_ms}ms)");
+                }
+                (None, _) => {
+                    let _ = write!(out, "timeout({dns_ms}ms)");
+                }
+            }
+            if http_len > 0 {
+                let s = core::str::from_utf8(&http_buf[..http_len]).unwrap_or("HTTP");
+                let _ = writeln!(out, " http=\"{s}\"({http_ms}ms)");
+            } else if resolved_ip.is_some() {
+                let _ = writeln!(out, " http=timeout({http_ms}ms)");
+            } else {
+                let _ = writeln!(out, " http=skipped(no_dns)");
+            }
+            Ok(())
+        })();
+
+        if let Some(sn) = owned_sn {
+            sn.stop()?;
+        }
+        probe_res?;
+        let _ = writeln!(out, "HVOS_NET_DIAG_OK drv={drv} link={link}");
+        Ok(())
+    }
+
     /// Query detailed host audio backend status (`AUDIO_MIX_OP_STATUS = 3`).
     fn host_audio_status() -> Option<HostAudioStatus> {
         let r = hc4(
@@ -7990,9 +8723,19 @@ impl Dom0Backend {
     /// `dom0> audio-status`: display active host audio backend (`ac97`/`hda`/`null`), detected
     /// class `0x040300` PCI HDA controllers, codec/DAC/Pin routing, live `LPIB`, and counters.
     fn cmd_audio_status(&self, out: &mut dyn Write) -> Result<(), CmdError> {
-        let st = Self::host_audio_status().ok_or(CmdError::Msg(
-            "audio-status: AUDIO_MIX_OP_STATUS hypercall failed",
-        ))?;
+        let st = match Self::host_audio_status() {
+            Some(st) => st,
+            None => {
+                let r = hc4(
+                    Hc::DomSetDisk,
+                    u64::from(FOCUS_NONE),
+                    AUDIO_MIX_OP,
+                    NETSTATS_GPA,
+                    AUDIO_MIX_OP_STATUS,
+                );
+                return Err(hc_err(Hc::DomSetDisk, u64::from(FOCUS_NONE), r));
+            }
+        };
         let drv = Self::audio_drv_name(st.backend);
         if st.backend == AUDIO_BACKEND_HDA {
             let pkind = Self::audio_pin_name(st.pin_dev);
@@ -11583,43 +12326,154 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `sys-net-restart` (card 29.3): cleanly destroys the active `sys-net` domain (if any),
-    /// spawns a fresh `sys-net` (`CAP_NET_DRV`), re-runs DHCP + ARP gateway discovery, and
-    /// reattaches active `TabSession` network ports without interrupting running tabs.
+    /// Synchronize a `TabSession`'s WireGuard / fail-closed kill-switch state when `sys-vpn` is
+    /// brought up or reattached after `sys-net-restart`.
+    fn sync_session_vpn_up(sess: &mut TabSession) {
+        sess.net.vpn_killswitch = true;
+        if let (Some(sn), Some(lease)) = (sess.sys_net.as_ref(), sess.live_lease) {
+            let cfg_opt = if let Some(c) = Self::shell_wg_conf() {
+                Some(c)
+            } else if let Some(wg_port) = lease.wg_peer_port {
+                let mut conf_buf = [0u8; 512];
+                let parsed = wg::format_local_slirp_conf(lease.gateway, wg_port, &mut conf_buf)
+                    .and_then(|s| wg::parse_wg_conf(s).ok());
+                wg::zeroize(&mut conf_buf);
+                parsed
+            } else {
+                None
+            };
+            if let Some(cfg) = cfg_opt {
+                let _ = fw_policy().add(
+                    firewall::FwSrc::Zone(firewall::ZONE_WORK),
+                    true,
+                    firewall::PROTO_UDP,
+                    cfg.endpoint_ip,
+                    32,
+                    cfg.endpoint_port,
+                );
+                let _ = fw_policy().add(
+                    firewall::FwSrc::Zone(firewall::ZONE_GUI),
+                    true,
+                    firewall::PROTO_UDP,
+                    cfg.endpoint_ip,
+                    32,
+                    cfg.endpoint_port,
+                );
+                sess.net
+                    .configure_wg_conf(cfg, sn.mac, lease.gateway_mac, lease.ip);
+            }
+        }
+    }
+
+    /// `sys-net-restart` (card 29.3): cleanly destroys the active `sys-net` domain (owned by
+    /// either a detached `DESKTOP_SESSION` or `SHELL_SYSNET`), spawns a fresh `sys-net`
+    /// (`CAP_NET_DRV`), re-runs DHCP + ARP gateway discovery, updates `[dhcp-dns]` without
+    /// duplicating rules, and reattaches active `TabSession` + `sys-vpn` state cleanly.
     fn cmd_sys_net_restart(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         use super::dhcp_client::DhcpClient;
         use super::sys_net::NetVmSession;
 
-        let grant_ref = self.next_ref;
-        self.next_ref += 1;
-        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_SYSNET` / `SHELL_SYSNET_XID`.
+        if !Self::host_net_present() {
+            return Err(CmdError::Msg("sys-net-restart: no host NIC or link down"));
+        }
+
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION` / `SHELL_*`.
         let (old_id, new_id, lease, tabs_reattached) = unsafe {
             let xid_ptr = &raw mut SHELL_SYSNET_XID;
             *xid_ptr = (*xid_ptr).wrapping_add(1);
             let xid = *xid_ptr;
-            let slot = &mut *(&raw mut SHELL_SYSNET);
-            let (old_id, lease) = if let Some(sn) = slot.as_mut() {
-                sn.restart(grant_ref, xid)?
-            } else {
-                let sn = NetVmSession::start(grant_ref)?;
-                let lease = match DhcpClient::new(sn.mac, xid).acquire(&sn) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        let _ = sn.stop();
-                        return Err(e);
+
+            if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut() {
+                // Quiesce all Core 1 service domains (`sys-net`, `sys-firewall`, `sys-vpn`)
+                // and clear staging rings BEFORE touching `FOREIGN_GPA` or destroying `sys-net`.
+                ds.sess.wait_svc_idle();
+                // Release any stale `SHELL_SYSNET` so `FOREIGN_GPA` cannot collide (`-EEXIST`).
+                if let Some(stale) = (*(&raw mut SHELL_SYSNET)).take() {
+                    let _ = stale.stop();
+                }
+                let grant_ref = self.next_ref;
+                let (old_id, lease) = if let Some(sn) = ds.sess.sys_net.as_mut() {
+                    match sn.restart(grant_ref, xid) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            ds.sess.sys_net = None;
+                            ds.sess.live_lease = None;
+                            ds.sess.live_net_active = false;
+                            *(&raw mut SHELL_SYSNET_LEASE) = None;
+                            return Err(e);
+                        }
                     }
+                } else {
+                    let sn = NetVmSession::start(grant_ref)?;
+                    self.next_ref = sn.grant_ref.wrapping_add(1);
+                    let lease = match DhcpClient::new(sn.mac, xid).acquire(&sn) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ = sn.stop();
+                            return Err(e);
+                        }
+                    };
+                    ds.sess.sys_net = Some(sn);
+                    (0, lease)
                 };
-                *slot = Some(sn);
-                (0, lease)
-            };
-            let sn = slot.as_ref().unwrap();
-            fw_policy().set_leased_dns(lease.dns);
-            let mut reattached = 0usize;
-            if let Some(sess) = (&mut *(&raw mut SHELL_TABS)).as_mut() {
-                sess.attach_sysnet(sn, &lease, &mut self.next_ref)?;
-                reattached = sess.tm.count();
+                let sn = ds.sess.sys_net.as_ref().unwrap();
+                self.next_ref = sn.grant_ref.wrapping_add(1);
+                let new_id = sn.dom_id;
+                ds.sess.live_lease = Some(lease);
+                *(&raw mut SHELL_SYSNET_LEASE) = Some(lease);
+                fw_policy().set_leased_dns(lease.dns);
+                let mut next_ref = self.next_ref;
+                ds.sess.ensure_firewall(&mut next_ref)?;
+                self.next_ref = next_ref;
+                let sn_ref = ds.sess.sys_net.as_ref().unwrap();
+                ds.sess.net.attach_sysnet(sn_ref, &lease)?;
+                ds.sess.live_net_active = true;
+                // Keep `sys-vpn` fail-closed / re-bound to the new `sys-net` MAC + IP + gateway.
+                if ds.sess.vpn.is_some() || (*(&raw const SHELL_VPN)).is_some() {
+                    Self::sync_session_vpn_up(&mut ds.sess);
+                } else if ds.sess.net.vpn_killswitch {
+                    ds.sess.net.clear_vpn_peer();
+                }
+                (old_id, new_id, lease, ds.sess.tm.count())
+            } else {
+                if let Some(sess) = (*(&raw mut SHELL_TABS)).as_mut() {
+                    sess.wait_svc_idle();
+                }
+                let grant_ref = self.next_ref;
+                let slot = &mut *(&raw mut SHELL_SYSNET);
+                let (old_id, lease) = if let Some(sn) = slot.as_mut() {
+                    match sn.restart(grant_ref, xid) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            *slot = None;
+                            *(&raw mut SHELL_SYSNET_LEASE) = None;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let sn = NetVmSession::start(grant_ref)?;
+                    self.next_ref = sn.grant_ref.wrapping_add(1);
+                    let lease = match DhcpClient::new(sn.mac, xid).acquire(&sn) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ = sn.stop();
+                            return Err(e);
+                        }
+                    };
+                    *slot = Some(sn);
+                    (0, lease)
+                };
+                let sn = slot.as_ref().unwrap();
+                self.next_ref = sn.grant_ref.wrapping_add(1);
+                *(&raw mut SHELL_SYSNET_LEASE) = Some(lease);
+                fw_policy().set_leased_dns(lease.dns);
+                let mut reattached = 0usize;
+                if let Some(sess) = (&mut *(&raw mut SHELL_TABS)).as_mut() {
+                    sess.attach_sysnet(sn, &lease, &mut self.next_ref)?;
+                    reattached = sess.tm.count();
+                }
+                (old_id, sn.dom_id, lease, reattached)
             }
-            (old_id, sn.dom_id, lease, reattached)
         };
         let _ = writeln!(
             out,
@@ -11747,19 +12601,47 @@ impl Dom0Backend {
     /// `sys-firewall` compartment while preserving the active `fw-rule` policy.
     fn cmd_sys_firewall_restart(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         let grant_ref = self.next_ref;
-        self.next_ref += 1;
         let rules = fw_policy().len();
-        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_FIREWALL`.
+        // SAFETY: dom0 is single-threaded and exclusively accesses `DESKTOP_SESSION` / `SHELL_FIREWALL`.
         let (old_id, new_id) = unsafe {
-            let slot = &mut *(&raw mut SHELL_FIREWALL);
-            if let Some(fw) = slot.as_mut() {
-                let old = fw.restart(grant_ref)?;
-                (old, fw.dom_id)
+            if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut()
+                && ds.sess.firewall.is_some()
+            {
+                ds.sess.wait_svc_idle();
+                if let Some(stale) = (*(&raw mut SHELL_FIREWALL)).take() {
+                    let _ = stale.stop();
+                }
+                let fw = ds.sess.firewall.as_mut().unwrap();
+                match fw.restart(grant_ref) {
+                    Ok(old) => {
+                        self.next_ref = fw.grant_ref.wrapping_add(1);
+                        (old, fw.dom_id)
+                    }
+                    Err(e) => {
+                        ds.sess.firewall = None;
+                        return Err(e);
+                    }
+                }
             } else {
-                let fw = super::sys_firewall::FirewallVmSession::start(grant_ref)?;
-                let id = fw.dom_id;
-                *slot = Some(fw);
-                (0, id)
+                let slot = &mut *(&raw mut SHELL_FIREWALL);
+                if let Some(fw) = slot.as_mut() {
+                    match fw.restart(grant_ref) {
+                        Ok(old) => {
+                            self.next_ref = fw.grant_ref.wrapping_add(1);
+                            (old, fw.dom_id)
+                        }
+                        Err(e) => {
+                            *slot = None;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let fw = super::sys_firewall::FirewallVmSession::start(grant_ref)?;
+                    self.next_ref = fw.grant_ref.wrapping_add(1);
+                    let id = fw.dom_id;
+                    *slot = Some(fw);
+                    (0, id)
+                }
             }
         };
         let _ = writeln!(
@@ -12247,15 +13129,21 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `vpn-up` (card 43.2): start the unprivileged `sys-vpn` tunnel compartment.
+    /// `vpn-up` (card 43.2): start the unprivileged `sys-vpn` tunnel compartment and wire any
+    /// detached `DESKTOP_SESSION` to enforce fail-closed WireGuard routing.
     fn cmd_vpn_up(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         let grant_ref = self.next_ref;
-        self.next_ref = self.next_ref.wrapping_add(1);
-        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN` / `DESKTOP_SESSION`.
         unsafe {
             let slot = &mut *(&raw mut SHELL_VPN);
             if slot.is_none() {
-                *slot = Some(super::sys_vpn::VpnVmSession::start(grant_ref)?);
+                let v = super::sys_vpn::VpnVmSession::start(grant_ref)?;
+                self.next_ref = v.grant_ref.wrapping_add(1);
+                *slot = Some(v);
+            }
+            if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut() {
+                ds.sess.wait_svc_idle();
+                Self::sync_session_vpn_up(&mut ds.sess);
             }
             let id = slot.as_ref().map(|v| v.dom_id).unwrap_or(0);
             let _ = writeln!(out, "vpn-up: sys-vpn d{id} tunnel up");
@@ -12263,10 +13151,17 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `vpn-down` (card 43.2): tear down the tunnel; the fail-closed kill-switch is engaged.
+    /// `vpn-down` (card 43.2): quiesce Core 1, tear down the tunnel, and engage the fail-closed
+    /// kill-switch on any active session.
     fn cmd_vpn_down(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
-        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
-        let vpn = unsafe { (*(&raw mut SHELL_VPN)).take() };
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN` / `DESKTOP_SESSION`.
+        let vpn = unsafe {
+            if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut() {
+                ds.sess.wait_svc_idle();
+                ds.sess.net.clear_vpn_peer();
+            }
+            (*(&raw mut SHELL_VPN)).take()
+        };
         match vpn {
             Some(v) => {
                 let id = v.dom_id;
@@ -12283,18 +13178,31 @@ impl Dom0Backend {
         Ok(())
     }
 
-    /// `sys-vpn-restart` (card 43.2): destroy and respawn the tunnel compartment.
+    /// `sys-vpn-restart` (card 43.2): quiesce Core 1, re-enter the fail-closed kill-switched
+    /// state, and destroy/respawn the tunnel compartment.
     fn cmd_sys_vpn_restart(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
         let grant_ref = self.next_ref;
-        self.next_ref = self.next_ref.wrapping_add(1);
-        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN` / `DESKTOP_SESSION`.
         let (old_id, new_id) = unsafe {
+            if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut() {
+                ds.sess.wait_svc_idle();
+                ds.sess.net.clear_vpn_peer();
+            }
             let slot = &mut *(&raw mut SHELL_VPN);
             if let Some(v) = slot.as_mut() {
-                let old = v.restart(grant_ref)?;
-                (old, v.dom_id)
+                match v.restart(grant_ref) {
+                    Ok(old) => {
+                        self.next_ref = v.grant_ref.wrapping_add(1);
+                        (old, v.dom_id)
+                    }
+                    Err(e) => {
+                        *slot = None;
+                        return Err(e);
+                    }
+                }
             } else {
                 let v = super::sys_vpn::VpnVmSession::start(grant_ref)?;
+                self.next_ref = v.grant_ref.wrapping_add(1);
                 let id = v.dom_id;
                 *slot = Some(v);
                 (0, id)
@@ -14261,6 +15169,7 @@ impl Dom0Backend {
                 }
                 let _ = br.drain_tab_actions(&mut ds.sess)?;
                 let mut had_damage = false;
+                let mut net_active = false;
                 if !br.launcher_open {
                     // Idle compositor tick: only repaints splashes whose state actually changed.
                     Self::tick_boot_splashes(&ds.sess.tm, &mut splash)?;
@@ -14297,7 +15206,7 @@ impl Dom0Backend {
                             if !br.launcher_open {
                                 had_damage |= Self::tick_dirty_rects(&ds.sess.tm, &mut splash)?;
                             }
-                            ds.sess.pump_net_async()?;
+                            net_active |= ds.sess.pump_net_async()?;
                         }
                     }
                     if br.exit {
@@ -14329,7 +15238,7 @@ impl Dom0Backend {
                 if br.exit {
                     break;
                 }
-                ds.sess.pump_net_async()?;
+                net_active |= ds.sess.pump_net_async()?;
                 let focused_dom = ds
                     .sess
                     .tm
@@ -14338,9 +15247,9 @@ impl Dom0Backend {
                     .unwrap_or(FOCUS_NONE);
                 let _ = hc4(Hc::DomSetDisk, u64::from(focused_dom), SND_PUMP, 0, 0);
                 br.tick_clip_flash();
-                // Only apply idle compositor pacing when neither HID input nor GPU frame damage
-                // occurred this tick, and wake immediately if a new mouse/key report arrives.
-                if !hid_active && !had_damage {
+                // Only apply idle compositor pacing when no HID input, GPU frame damage, or
+                // network traffic occurred this tick, and wake immediately on HID input.
+                if !hid_active && !had_damage && !net_active {
                     let min_cycles = u64::from(tsc_khz) * 2;
                     let step_cycles = (u64::from(tsc_khz) / 4).max(1);
                     loop {
@@ -17074,11 +17983,13 @@ impl Dom0Backend {
                 return Ok(());
             }
             if p != hv_abi::Errno::Busy as i64 {
-                return Err(errmsg(p));
+                return Err(hc_err(Hc::DomSmpRun, id as u64, p));
             }
-            sess.pump_svc_rings_async(polls % 2 == 0)?;
+            let worked = sess.pump_svc_rings_async(polls % 2 == 0)?;
             polls = polls.wrapping_add(1);
-            Self::delay_cycles(poll_cycles);
+            if !worked {
+                Self::delay_cycles(poll_cycles);
+            }
         }
     }
 
@@ -21146,8 +22057,11 @@ impl Dom0Backend {
 
     /// Stop the persistent `sys-net` compartment (card 44.2 `poweroff`).
     fn stop_shell_sysnet() -> Result<bool, CmdError> {
-        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_SYSNET`.
-        let sn = unsafe { (*(&raw mut SHELL_SYSNET)).take() };
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_SYSNET` / `SHELL_SYSNET_LEASE`.
+        let sn = unsafe {
+            *(&raw mut SHELL_SYSNET_LEASE) = None;
+            (*(&raw mut SHELL_SYSNET)).take()
+        };
         match sn {
             Some(sn) => {
                 sn.stop()?;
@@ -27329,6 +28243,7 @@ static mut DESKTOP_SESSION: Option<DesktopSession> = None;
 
 /// Interactive `dom0>` shell `sys-net` driver domain backing `sys-net-restart`.
 static mut SHELL_SYSNET: Option<super::sys_net::NetVmSession> = None;
+static mut SHELL_SYSNET_LEASE: Option<super::dhcp_client::DhcpLease> = None;
 static mut SHELL_SYSNET_XID: u32 = 0x2903_1000;
 /// Interactive `dom0>` shell `sys-firewall` compartment backing `sys-firewall-restart`.
 static mut SHELL_FIREWALL: Option<super::sys_firewall::FirewallVmSession> = None;
@@ -28022,7 +28937,7 @@ impl TabSession {
     }
 
     /// Non-blocking service-domain network pump for `desktop_session_run` (card 47.3).
-    fn pump_net_async(&mut self) -> Result<(), CmdError> {
+    fn pump_net_async(&mut self) -> Result<bool, CmdError> {
         if let Some(sn) = self.sys_net.as_ref() {
             // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
             let vpn_ref = self
@@ -28033,11 +28948,12 @@ impl TabSession {
                 .net
                 .pump_sysnet_async(sn, vpn_ref, self.firewall.as_ref());
         }
-        self.net.pump()
+        self.net.pump()?;
+        Ok(false)
     }
 
     /// Forward lock-free Core 1 service-domain `hvchan` rings while a guest slice is in flight.
-    fn pump_svc_rings_async(&mut self, poll_sn: bool) -> Result<(), CmdError> {
+    fn pump_svc_rings_async(&mut self, poll_sn: bool) -> Result<bool, CmdError> {
         if let Some(sn) = self.sys_net.as_ref() {
             // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_VPN`.
             let vpn_ref = self
@@ -28048,7 +28964,7 @@ impl TabSession {
                 .net
                 .pump_svc_rings_async(sn, vpn_ref, self.firewall.as_ref(), poll_sn);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Quiesce any in-flight Core 1 service-domain slices before detaching or tearing down
@@ -28068,6 +28984,7 @@ impl TabSession {
             v.wait_idle();
         }
         self.net.async_pump.clear_in_flight();
+        clear_net_stage();
     }
 
     /// Card 45.0: brings up the live desktop internet path for this session. Starts an
@@ -28081,9 +28998,11 @@ impl TabSession {
             return Err(CmdError::Msg("no host NIC or link down ([NET: OFF])"));
         }
         if self.sys_net.is_none() {
+            // Stop any lingering shell-level `sys-net` first so `FOREIGN_GPA` cannot collide (`-EEXIST`).
+            let _ = Dom0Backend::stop_shell_sysnet();
             let grant_net = *next_ref;
-            *next_ref = next_ref.wrapping_add(1);
             let sn = super::sys_net::NetVmSession::start(grant_net)?;
+            *next_ref = sn.grant_ref.wrapping_add(1);
             // Shell-side DHCP client xid namespace (distinct from the sys-net DHCP lease).
             let xid = unsafe { (*(&raw const SHELL_SYSNET_XID)).wrapping_add(1) };
             // SAFETY: dom0 is single-threaded and exclusively owns `SHELL_SYSNET_XID`.
@@ -28097,6 +29016,8 @@ impl TabSession {
                     return Err(e);
                 }
             };
+            // SAFETY: dom0 is single-threaded and caches the latest acquired lease.
+            unsafe { *(&raw mut SHELL_SYSNET_LEASE) = Some(lease) };
             self.live_lease = Some(lease);
             self.sys_net = Some(sn);
         }
@@ -28108,6 +29029,10 @@ impl TabSession {
         let sn = self.sys_net.as_ref().unwrap();
         self.net.attach_sysnet(sn, &lease)?;
         self.live_net_active = true;
+        // If `sys-vpn` was already started via `vpn-up`, bind fail-closed WireGuard routing now.
+        if Dom0Backend::vpn_is_up() {
+            Dom0Backend::sync_session_vpn_up(self);
+        }
         let sn_id = self.sys_net.as_ref().map(|s| s.dom_id).unwrap_or(0);
         let fw_id = self.firewall.as_ref().map(|f| f.dom_id).unwrap_or(0);
         Ok((sn_id, fw_id))
@@ -28117,9 +29042,12 @@ impl TabSession {
     /// consuming the next grant reference from `next_ref`.
     fn ensure_firewall(&mut self, next_ref: &mut u32) -> Result<(), CmdError> {
         if self.firewall.is_none() {
+            // Stop any lingering shell-level `sys-firewall` first so `FW_GPA` cannot collide (`-EEXIST`).
+            let _ = Dom0Backend::stop_shell_firewall();
             let grant_ref = *next_ref;
-            *next_ref = next_ref.wrapping_add(1);
-            self.firewall = Some(super::sys_firewall::FirewallVmSession::start(grant_ref)?);
+            let fw = super::sys_firewall::FirewallVmSession::start(grant_ref)?;
+            *next_ref = fw.grant_ref.wrapping_add(1);
+            self.firewall = Some(fw);
         }
         Ok(())
     }
@@ -28539,6 +29467,7 @@ impl HidBridge {
             unsafe {
                 let slot = &mut *(&raw mut SHELL_VPN);
                 if let Some(v) = slot.take() {
+                    sess.wait_svc_idle();
                     let id = v.dom_id;
                     let _ = v.stop();
                     sess.net.clear_vpn_peer();
@@ -28555,47 +29484,7 @@ impl HidBridge {
                         TOPBAR_GRANT_REF = v.grant_ref.wrapping_add(1);
                         let id = v.dom_id;
                         *slot = Some(v);
-                        if let (Some(sn), Some(lease)) = (sess.sys_net.as_ref(), sess.live_lease) {
-                            let cfg_opt = if let Some(c) = Dom0Backend::shell_wg_conf() {
-                                Some(c)
-                            } else if let Some(wg_port) = lease.wg_peer_port {
-                                let mut conf_buf = [0u8; 512];
-                                let parsed = wg::format_local_slirp_conf(
-                                    lease.gateway,
-                                    wg_port,
-                                    &mut conf_buf,
-                                )
-                                .and_then(|s| wg::parse_wg_conf(s).ok());
-                                wg::zeroize(&mut conf_buf);
-                                parsed
-                            } else {
-                                None
-                            };
-                            if let Some(cfg) = cfg_opt {
-                                let _ = fw_policy().add(
-                                    firewall::FwSrc::Zone(firewall::ZONE_WORK),
-                                    true,
-                                    firewall::PROTO_UDP,
-                                    cfg.endpoint_ip,
-                                    32,
-                                    cfg.endpoint_port,
-                                );
-                                let _ = fw_policy().add(
-                                    firewall::FwSrc::Zone(firewall::ZONE_GUI),
-                                    true,
-                                    firewall::PROTO_UDP,
-                                    cfg.endpoint_ip,
-                                    32,
-                                    cfg.endpoint_port,
-                                );
-                                sess.net.configure_wg_conf(
-                                    cfg,
-                                    sn.mac,
-                                    lease.gateway_mac,
-                                    lease.ip,
-                                );
-                            }
-                        }
+                        Dom0Backend::sync_session_vpn_up(sess);
                         let _ = hc4(
                             Hc::DomSetCaps,
                             hv_abi::CAPS_AUDIT_LOG,
@@ -30934,6 +31823,7 @@ impl Backend for Dom0Backend {
             "sys-net-test" => self.sys_net_test(out),
             "net-status" => self.cmd_net_status(out),
             "net-dhcp-test" => self.cmd_net_dhcp_test(out),
+            "net-diag" => self.cmd_net_diag(out),
             "audio-status" => self.cmd_audio_status(out),
             "host-e1000e-probe" => self.host_e1000e_probe(out),
             "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),

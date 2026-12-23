@@ -158,8 +158,9 @@ pub const ETH_HDR_LEN: usize = 14;
 /// Ethernet FCS (CRC32) appended by Realtek hardware into RX DMA buffers.
 pub const ETH_FCS_LEN: usize = 4;
 
-/// Number of RX and TX descriptors in each ring (matches `e1000e`).
-pub const DESC_COUNT: usize = 32;
+/// Number of RX and TX descriptors in each ring (64 slots x 2 KiB = 128 KiB per direction;
+/// 64 * 16 B = 1024 B descriptor ring fits in a single 4 KiB page and absorbs high-rate bursts).
+pub const DESC_COUNT: usize = 64;
 /// Per-descriptor DMA packet buffer size (2 KiB).
 pub const BUF_SIZE: usize = 2048;
 

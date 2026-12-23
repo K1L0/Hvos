@@ -21,7 +21,7 @@ use hvchan::Channel;
 
 use hvsh::CmdError;
 
-use super::shell::{GRANTREQ_GPA, errmsg, hc3};
+use super::shell::{GRANTREQ_GPA, hc_err, hc3};
 use super::{DOMBUILD_GPA, DOMCREATE_GPA, hc};
 
 /// Fixed dom0 virtual address where `sys-vpn`'s granted `hvchan` page is mapped.
@@ -61,6 +61,8 @@ sys_vpn_drv_start:
     js .Lvpn_die
 
 .Lvpn_loop:
+    xor r14d, r14d
+.Lvpn_batch:
     # Backpressure: only pop a frame from Ring B (0x80800) when Ring A (0x80000) has room for a
     # maximum-size WireGuard tunnel payload (1636 + 2 = 1638 bytes).
     mov rbx, 0x80000
@@ -84,6 +86,9 @@ sys_vpn_drv_start:
     mov rdi, 0x82000
     mov rsi, rax
     call .Lvpn_ring_a_send
+    inc r14d
+    cmp r14d, 64
+    jb .Lvpn_batch
 
 .Lvpn_yield:
     mov eax, 3                  # Hc::SchedYield
@@ -236,7 +241,7 @@ impl VpnVmSession {
         unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
         let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
         if id < 0 {
-            return Err(errmsg(id));
+            return Err(hc_err(Hc::DomCreate, 0, id));
         }
 
         let start = (&raw const sys_vpn_drv_start) as u64;
@@ -253,29 +258,29 @@ impl VpnVmSession {
         let r = hc(Hc::DomBuild, DOMBUILD_GPA, 0);
         if r < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(r));
+            return Err(hc_err(Hc::DomBuild, id as u64, r));
         }
 
         // Unprivileged compartment: CAP_ALL (grant-offer allowed) without CAP_NET_DRV.
         let cr = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id as u64, hv_abi::CAP_ALL);
         if cr < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(cr));
+            return Err(hc_err(Hc::DomSetCaps, id as u64, cr));
         }
 
         // One slice so the domain initializes its rings and offers its grant page.
         let ur = hc(Hc::DomUnpause, id as u64, 0);
         if ur < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(ur));
+            return Err(hc_err(Hc::DomUnpause, id as u64, ur));
         }
 
-        // Probe `grant_ref_hint..hint+64` for `owner_domid == id` so interactive top-bar toggles
-        // still map `sys-vpn`'s offered grant even when earlier compartments (`sys-net`,
-        // `sys-firewall`) advanced the kernel's monotonic grant-ref counter ahead of the hint.
+        // Probe `grant_ref_hint..hint+128` (and fallback `1..`) for `owner_domid == id` so
+        // interactive top-bar toggles still map `sys-vpn`'s offered grant even when earlier
+        // compartments advanced the kernel's monotonic grant-ref counter ahead of the hint.
         let mut matched_ref = 0u32;
-        let mut mr = -2i64;
-        for delta in 0..64u32 {
+        let mut mr = hv_abi::Errno::NoEnt as i64;
+        for delta in 0..128u32 {
             let cand = grant_ref_hint.wrapping_add(delta);
             if cand == 0 {
                 continue;
@@ -292,10 +297,32 @@ impl VpnVmSession {
                 matched_ref = cand;
                 break;
             }
+            if mr != hv_abi::Errno::NoEnt as i64 {
+                break;
+            }
+        }
+        if mr == hv_abi::Errno::NoEnt as i64 && grant_ref_hint > 1 {
+            for cand in 1..grant_ref_hint.min(128) {
+                let map_req = GrantMapReq {
+                    owner_domid: id as u32,
+                    grant_ref: cand,
+                    local_gpa: VPN_GPA,
+                };
+                // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
+                unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
+                mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+                if mr >= 0 {
+                    matched_ref = cand;
+                    break;
+                }
+                if mr != hv_abi::Errno::NoEnt as i64 {
+                    break;
+                }
+            }
         }
         if mr < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(mr));
+            return Err(hc_err(Hc::GrantMap, id as u64, mr));
         }
 
         // SAFETY: VPN_GPA is mapped RW from sys-vpn's grant page.
@@ -364,7 +391,11 @@ impl VpnVmSession {
 
     pub fn step(&self) -> Result<(), CmdError> {
         let r = hc(Hc::DomUnpause, self.dom_id as u64, 0);
-        if r < 0 { Err(errmsg(r)) } else { Ok(()) }
+        if r < 0 {
+            Err(hc_err(Hc::DomUnpause, self.dom_id as u64, r))
+        } else {
+            Ok(())
+        }
     }
 
     /// Non-blocking async kick onto Core 1 via `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)` (card 47.3).
@@ -375,14 +406,18 @@ impl VpnVmSession {
             return Ok(false);
         }
         if p < 0 {
-            return Err(errmsg(p));
+            return Err(hc_err(Hc::DomSmpRun, self.dom_id as u64, p));
         }
         let r = hc(
             Hc::DomSmpRun,
             hv_abi::SMP_RUN_SUBMIT_SLICE,
             self.dom_id as u64,
         );
-        if r < 0 { Err(errmsg(r)) } else { Ok(true) }
+        if r < 0 {
+            Err(hc_err(Hc::DomSmpRun, self.dom_id as u64, r))
+        } else {
+            Ok(true)
+        }
     }
 
     /// Wait until any in-flight Core 1 slice completes and returns `sys-vpn` to `TABLE`.
@@ -425,8 +460,9 @@ impl VpnVmSession {
         if old_id > 0 {
             let r = hc(Hc::DomDestroy, old_id as u64, 0);
             self.dom_id = 0;
+            self.grant_ref = 0;
             if r < 0 {
-                return Err(errmsg(r));
+                return Err(hc_err(Hc::DomDestroy, old_id as u64, r));
             }
         }
         let fresh = Self::start(grant_ref_hint)?;
@@ -445,9 +481,10 @@ impl VpnVmSession {
         if self.dom_id > 0 {
             let id = self.dom_id;
             self.dom_id = 0;
+            self.grant_ref = 0;
             let r = hc(Hc::DomDestroy, id as u64, 0);
             if r < 0 {
-                return Err(errmsg(r));
+                return Err(hc_err(Hc::DomDestroy, id as u64, r));
             }
         }
         Ok(())

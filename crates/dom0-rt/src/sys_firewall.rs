@@ -14,7 +14,7 @@ use hvchan::Channel;
 
 use hvsh::CmdError;
 
-use super::shell::{GRANTREQ_GPA, errmsg, hc3};
+use super::shell::{GRANTREQ_GPA, hc_err, hc3};
 use super::{DOMBUILD_GPA, DOMCREATE_GPA, hc};
 
 /// Fixed dom0 virtual address where `sys-firewall`'s granted `hvchan` page is mapped.
@@ -56,6 +56,8 @@ sys_firewall_drv_start:
     js .Lfw_die
 
 .Lfw_loop:
+    xor r14d, r14d
+.Lfw_batch:
     # Backpressure: only pop a frame from Ring B (0x80800) when Ring A (0x80000) has room for a
     # maximum-size Ethernet frame (1518 + 2 = 1520 bytes) so bursts never drop frames.
     mov rbx, 0x80000
@@ -80,6 +82,9 @@ sys_firewall_drv_start:
     mov rdi, 0x82000
     mov rsi, rax
     call .Lfw_ring_a_send
+    inc r14d
+    cmp r14d, 64
+    jb .Lfw_batch
 
 .Lfw_yield:
     mov eax, 3                  # Hc::SchedYield
@@ -211,6 +216,7 @@ unsafe extern "C" {
 /// Unprivileged `sys-firewall` compartment session (card 43.1).
 pub struct FirewallVmSession {
     pub dom_id: i64,
+    pub grant_ref: u32,
     pub grant_mapped: bool,
 }
 
@@ -231,7 +237,7 @@ impl FirewallVmSession {
         unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
         let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
         if id < 0 {
-            return Err(errmsg(id));
+            return Err(hc_err(Hc::DomCreate, 0, id));
         }
 
         let start = (&raw const sys_firewall_drv_start) as u64;
@@ -248,34 +254,68 @@ impl FirewallVmSession {
         let r = hc(Hc::DomBuild, DOMBUILD_GPA, 0);
         if r < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(r));
+            return Err(hc_err(Hc::DomBuild, id as u64, r));
         }
 
         // Unprivileged compartment: CAP_ALL (grant-offer allowed) without CAP_NET_DRV.
         let cr = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id as u64, hv_abi::CAP_ALL);
         if cr < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(cr));
+            return Err(hc_err(Hc::DomSetCaps, id as u64, cr));
         }
 
         // One slice so the domain initializes its rings and offers its grant page.
         let ur = hc(Hc::DomUnpause, id as u64, 0);
         if ur < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(ur));
+            return Err(hc_err(Hc::DomUnpause, id as u64, ur));
         }
 
-        let map_req = GrantMapReq {
-            owner_domid: id as u32,
-            grant_ref: grant_ref_hint,
-            local_gpa: FW_GPA,
-        };
-        // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
-        unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
-        let mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+        let mut matched_ref = 0u32;
+        let mut mr = hv_abi::Errno::NoEnt as i64;
+        for delta in 0..128u32 {
+            let cand = grant_ref_hint.wrapping_add(delta);
+            if cand == 0 {
+                continue;
+            }
+            let map_req = GrantMapReq {
+                owner_domid: id as u32,
+                grant_ref: cand,
+                local_gpa: FW_GPA,
+            };
+            // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
+            unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
+            mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+            if mr >= 0 {
+                matched_ref = cand;
+                break;
+            }
+            if mr != hv_abi::Errno::NoEnt as i64 {
+                break;
+            }
+        }
+        if mr == hv_abi::Errno::NoEnt as i64 && grant_ref_hint > 1 {
+            for cand in 1..grant_ref_hint.min(128) {
+                let map_req = GrantMapReq {
+                    owner_domid: id as u32,
+                    grant_ref: cand,
+                    local_gpa: FW_GPA,
+                };
+                // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
+                unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
+                mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+                if mr >= 0 {
+                    matched_ref = cand;
+                    break;
+                }
+                if mr != hv_abi::Errno::NoEnt as i64 {
+                    break;
+                }
+            }
+        }
         if mr < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(mr));
+            return Err(hc_err(Hc::GrantMap, id as u64, mr));
         }
 
         // SAFETY: FW_GPA is mapped RW from sys-firewall's grant page.
@@ -288,6 +328,7 @@ impl FirewallVmSession {
 
         Ok(Self {
             dom_id: id,
+            grant_ref: matched_ref,
             grant_mapped: true,
         })
     }
@@ -343,7 +384,11 @@ impl FirewallVmSession {
 
     pub fn step(&self) -> Result<(), CmdError> {
         let r = hc(Hc::DomUnpause, self.dom_id as u64, 0);
-        if r < 0 { Err(errmsg(r)) } else { Ok(()) }
+        if r < 0 {
+            Err(hc_err(Hc::DomUnpause, self.dom_id as u64, r))
+        } else {
+            Ok(())
+        }
     }
 
     /// Non-blocking async kick onto Core 1 via `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)` (card 47.3).
@@ -354,14 +399,18 @@ impl FirewallVmSession {
             return Ok(false);
         }
         if p < 0 {
-            return Err(errmsg(p));
+            return Err(hc_err(Hc::DomSmpRun, self.dom_id as u64, p));
         }
         let r = hc(
             Hc::DomSmpRun,
             hv_abi::SMP_RUN_SUBMIT_SLICE,
             self.dom_id as u64,
         );
-        if r < 0 { Err(errmsg(r)) } else { Ok(true) }
+        if r < 0 {
+            Err(hc_err(Hc::DomSmpRun, self.dom_id as u64, r))
+        } else {
+            Ok(true)
+        }
     }
 
     /// Wait until any in-flight Core 1 slice completes and returns `sys-firewall` to `TABLE`.
@@ -404,12 +453,14 @@ impl FirewallVmSession {
         if old_id > 0 {
             let r = hc(Hc::DomDestroy, old_id as u64, 0);
             self.dom_id = 0;
+            self.grant_ref = 0;
             if r < 0 {
-                return Err(errmsg(r));
+                return Err(hc_err(Hc::DomDestroy, old_id as u64, r));
             }
         }
         let fresh = Self::start(grant_ref_hint)?;
         self.dom_id = fresh.dom_id;
+        self.grant_ref = fresh.grant_ref;
         self.grant_mapped = fresh.grant_mapped;
         Ok(old_id)
     }
@@ -423,9 +474,10 @@ impl FirewallVmSession {
         if self.dom_id > 0 {
             let id = self.dom_id;
             self.dom_id = 0;
+            self.grant_ref = 0;
             let r = hc(Hc::DomDestroy, id as u64, 0);
             if r < 0 {
-                return Err(errmsg(r));
+                return Err(hc_err(Hc::DomDestroy, id as u64, r));
             }
         }
         Ok(())

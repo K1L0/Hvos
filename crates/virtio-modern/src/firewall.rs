@@ -167,9 +167,14 @@ impl FwPolicy {
             // Daily-driver per-zone defaults (evaluated after RFC1918 denies above).
             match zone {
                 ZONE_GUI => {
-                    // Alt HTTP (e.g., speed tests) and NTP.
+                    // QUIC/HTTP/3, alt HTTP (e.g., speed tests), and NTP.
+                    self.push_builtin(zone, true, PROTO_UDP, [0; 4], 0, 443);
                     self.push_builtin(zone, true, PROTO_TCP, [0; 4], 0, 8080);
                     self.push_builtin(zone, true, PROTO_UDP, [0; 4], 0, 123);
+                }
+                ZONE_DISP => {
+                    // QUIC/HTTP/3 for disposable browser tabs (RFC1918/link-local still denied).
+                    self.push_builtin(zone, true, PROTO_UDP, [0; 4], 0, 443);
                 }
                 ZONE_WORK | ZONE_DEV => {
                     // NTP and external ICMP diagnostics.
@@ -614,13 +619,13 @@ mod tests {
                     .allow
             );
         }
-        assert_eq!(p.len(), 51);
+        assert_eq!(p.len(), 53);
     }
 
     #[test]
     fn zone_gui_dns_to_slirp_allowed_and_rfc1918_denied() {
         let p = FwPolicy::new();
-        assert_eq!(p.len(), 51);
+        assert_eq!(p.len(), 53);
         // `[1: GUI]` (`ZONE_GUI`) may query SLIRP DNS (`10.0.2.3:53` UDP/TCP) before the
         // `10.0.0.0/8` RFC1918 deny rule, matching `ZONE_WORK`.
         assert!(
@@ -881,5 +886,47 @@ mod tests {
         assert_eq!(p.set_leased_dns([10, 0, 2, 3]), 0);
         assert_eq!(p.len(), with_custom);
         assert!(!p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, dns2, 53)).allow);
+    }
+
+    #[test]
+    fn quic_udp_443_allowed_for_gui_and_disp_denied_for_vault_and_rfc1918() {
+        let mut p = FwPolicy::new();
+        let ext = [1, 1, 1, 1];
+        let ext2 = [93, 184, 216, 34];
+
+        // GUI and DISP allow external QUIC/HTTP/3 (UDP 443).
+        for zone in [ZONE_GUI, ZONE_DISP] {
+            assert!(p.check(zone, 2, &pkt(PROTO_UDP, ext, 443)).allow);
+            assert!(p.check(zone, 2, &pkt(PROTO_UDP, ext2, 443)).allow);
+            // RFC1918 and link-local remain strictly denied even on UDP 443.
+            for lan in [
+                [10, 0, 2, 100],
+                [10, 1, 2, 3],
+                [172, 16, 0, 1],
+                [192, 168, 1, 1],
+                [169, 254, 169, 254],
+            ] {
+                assert!(!p.check(zone, 2, &pkt(PROTO_UDP, lan, 443)).allow);
+            }
+        }
+
+        // VAULT strictly denies UDP 443 (and everything else), before and after DHCP DNS update.
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_UDP, ext, 443)).allow);
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_TCP, ext, 443)).allow);
+        assert_eq!(p.set_leased_dns([192, 168, 1, 1]), 8);
+        assert!(
+            p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, [192, 168, 1, 1], 53))
+                .allow
+        );
+        assert!(
+            !p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, [192, 168, 1, 1], 443))
+                .allow
+        );
+        assert!(p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, ext, 443)).allow);
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_UDP, ext, 443)).allow);
+        assert!(
+            !p.check(ZONE_VAULT, 2, &pkt(PROTO_UDP, [192, 168, 1, 1], 53))
+                .allow
+        );
     }
 }

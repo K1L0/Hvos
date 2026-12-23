@@ -2841,9 +2841,350 @@ impl AsyncSvcPumpState {
     }
 }
 
+/// Decoded DNS A-record response returned by [`parse_diag_dns_reply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagDnsReply {
+    pub rcode: u8,
+    pub answer_ip: Option<[u8; 4]>,
+}
+
+/// Decoded TCP segment header/payload span returned by [`parse_diag_tcp_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagTcpReply {
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub payload_off: usize,
+    pub payload_len: usize,
+}
+
+pub const DIAG_TCP_FIN: u8 = TCP_FIN;
+pub const DIAG_TCP_SYN: u8 = TCP_SYN;
+pub const DIAG_TCP_RST: u8 = TCP_RST;
+pub const DIAG_TCP_PSH: u8 = TCP_PSH;
+pub const DIAG_TCP_ACK: u8 = TCP_ACK;
+
+/// Build an Ethernet + IPv4 + UDP DNS A-record query frame for `domain` (e.g. `"example.com"`).
+pub fn build_diag_dns_query(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dns_ip: [u8; 4],
+    src_port: u16,
+    txid: u16,
+    domain: &str,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut dns = [0u8; 128];
+    dns[0..2].copy_from_slice(&txid.to_be_bytes());
+    dns[2..4].copy_from_slice(&0x0100u16.to_be_bytes()); // standard query, RD=1
+    dns[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    let mut pos = 12usize;
+    for label in domain.split('.') {
+        let lb = label.as_bytes();
+        if lb.is_empty() || lb.len() > 63 || pos + 1 + lb.len() + 5 > dns.len() {
+            return None;
+        }
+        dns[pos] = lb.len() as u8;
+        pos += 1;
+        dns[pos..pos + lb.len()].copy_from_slice(lb);
+        pos += lb.len();
+    }
+    dns[pos] = 0; // root label
+    pos += 1;
+    dns[pos..pos + 2].copy_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+    dns[pos + 2..pos + 4].copy_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+    pos += 4;
+
+    let udp_len = UDP_HLEN + pos;
+    let ip_total = IP_HLEN + udp_len;
+    let frame_len = (ETH_HLEN + ip_total).max(ETH_MIN);
+    if out.len() < frame_len {
+        return None;
+    }
+    out[..frame_len].fill(0);
+    out[0..6].copy_from_slice(&dst_mac);
+    out[6..12].copy_from_slice(&src_mac);
+    out[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    ip_header(&mut out[ETH_HLEN..], PROTO_UDP, ip_total, src_ip, dns_ip);
+    let u = &mut out[ETH_HLEN + IP_HLEN..ETH_HLEN + IP_HLEN + udp_len];
+    u[0..2].copy_from_slice(&src_port.to_be_bytes());
+    u[2..4].copy_from_slice(&53u16.to_be_bytes());
+    u[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    u[6..8].copy_from_slice(&0u16.to_be_bytes());
+    u[UDP_HLEN..].copy_from_slice(&dns[..pos]);
+    let pseudo =
+        checksum_sum(&src_ip, 0) + checksum_sum(&dns_ip, 0) + u32::from(PROTO_UDP) + udp_len as u32;
+    let sum = checksum(u, pseudo);
+    let sum = if sum == 0 { 0xFFFF } else { sum };
+    u[6..8].copy_from_slice(&sum.to_be_bytes());
+    Some(frame_len)
+}
+
+fn skip_dns_name(dns: &[u8], mut off: usize) -> Option<usize> {
+    let mut jumps = 0usize;
+    while off < dns.len() && jumps < 64 {
+        let len = dns[off];
+        if len == 0 {
+            return Some(off + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if off + 2 > dns.len() {
+                return None;
+            }
+            return Some(off + 2);
+        }
+        off = off.checked_add(1 + usize::from(len))?;
+        jumps += 1;
+    }
+    None
+}
+
+/// Parse an Ethernet + IPv4 + UDP DNS reply matching `(dns_ip, dst_port, txid)`.
+pub fn parse_diag_dns_reply(
+    frame: &[u8],
+    dns_ip: [u8; 4],
+    dst_port: u16,
+    txid: u16,
+) -> Option<DiagDnsReply> {
+    if frame.len() < ETH_HLEN + IP_HLEN + UDP_HLEN + 12
+        || frame[12..14] != ETHERTYPE_IPV4.to_be_bytes()
+    {
+        return None;
+    }
+    let ip = &frame[ETH_HLEN..];
+    if (ip[0] >> 4) != 4 || ip[9] != PROTO_UDP {
+        return None;
+    }
+    let ihl = usize::from(ip[0] & 0x0F) * 4;
+    let ip_total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    if ihl < IP_HLEN || ip_total < ihl + UDP_HLEN + 12 || ip.len() < ip_total {
+        return None;
+    }
+    if ip[12..16] != dns_ip {
+        return None;
+    }
+    let udp = &ip[ihl..ip_total];
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    if sport != 53 || dport != dst_port {
+        return None;
+    }
+    let ulen = usize::from(u16::from_be_bytes([udp[4], udp[5]])).min(udp.len());
+    if ulen < UDP_HLEN + 12 {
+        return None;
+    }
+    let dns = &udp[UDP_HLEN..ulen];
+    if u16::from_be_bytes([dns[0], dns[1]]) != txid {
+        return None;
+    }
+    if (dns[2] & 0x80) == 0 {
+        return None; // not a response
+    }
+    let rcode = dns[3] & 0x0F;
+    let qdcount = u16::from_be_bytes([dns[4], dns[5]]);
+    let ancount = u16::from_be_bytes([dns[6], dns[7]]);
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        off = skip_dns_name(dns, off)?;
+        off = off.checked_add(4)?;
+        if off > dns.len() {
+            return None;
+        }
+    }
+    let mut answer_ip = None;
+    for _ in 0..ancount {
+        off = skip_dns_name(dns, off)?;
+        if off + 10 > dns.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([dns[off], dns[off + 1]]);
+        let rclass = u16::from_be_bytes([dns[off + 2], dns[off + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([dns[off + 8], dns[off + 9]]));
+        off += 10;
+        if off + rdlen > dns.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 && answer_ip.is_none() {
+            answer_ip = Some([dns[off], dns[off + 1], dns[off + 2], dns[off + 3]]);
+        }
+        off += rdlen;
+    }
+    Some(DiagDnsReply { rcode, answer_ip })
+}
+
+/// Build an Ethernet + IPv4 + 20-byte TCP frame for the `net-diag` HTTP HEAD probe.
+#[allow(clippy::too_many_arguments)]
+pub fn build_diag_tcp_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let tcp_len = TCP_HLEN + payload.len();
+    let ip_total = IP_HLEN + tcp_len;
+    let frame_len = (ETH_HLEN + ip_total).max(ETH_MIN);
+    if frame_len > ETH_MAX || out.len() < frame_len {
+        return None;
+    }
+    out[..frame_len].fill(0);
+    out[0..6].copy_from_slice(&dst_mac);
+    out[6..12].copy_from_slice(&src_mac);
+    out[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    ip_header(&mut out[ETH_HLEN..], PROTO_TCP, ip_total, src_ip, dst_ip);
+    let t = &mut out[ETH_HLEN + IP_HLEN..ETH_HLEN + IP_HLEN + tcp_len];
+    t[0..2].copy_from_slice(&src_port.to_be_bytes());
+    t[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    t[4..8].copy_from_slice(&seq.to_be_bytes());
+    t[8..12].copy_from_slice(&ack.to_be_bytes());
+    t[12] = (TCP_HLEN as u8 / 4) << 4;
+    t[13] = flags;
+    t[14..16].copy_from_slice(&TCP_WINDOW.to_be_bytes());
+    t[TCP_HLEN..].copy_from_slice(payload);
+    let pseudo =
+        checksum_sum(&src_ip, 0) + checksum_sum(&dst_ip, 0) + u32::from(PROTO_TCP) + tcp_len as u32;
+    let sum = checksum(t, pseudo);
+    t[16..18].copy_from_slice(&sum.to_be_bytes());
+    Some(frame_len)
+}
+
+/// Parse an Ethernet + IPv4 + TCP segment matching `(peer_ip, peer_port, local_port)`.
+pub fn parse_diag_tcp_frame(
+    frame: &[u8],
+    peer_ip: [u8; 4],
+    peer_port: u16,
+    local_port: u16,
+) -> Option<DiagTcpReply> {
+    if frame.len() < ETH_HLEN + IP_HLEN + TCP_HLEN || frame[12..14] != ETHERTYPE_IPV4.to_be_bytes()
+    {
+        return None;
+    }
+    let ip = &frame[ETH_HLEN..];
+    if (ip[0] >> 4) != 4 || ip[9] != PROTO_TCP {
+        return None;
+    }
+    let ihl = usize::from(ip[0] & 0x0F) * 4;
+    let ip_total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    if ihl < IP_HLEN || ip_total < ihl + TCP_HLEN || ip.len() < ip_total {
+        return None;
+    }
+    if ip[12..16] != peer_ip {
+        return None;
+    }
+    let tcp = &ip[ihl..ip_total];
+    let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
+    if sport != peer_port || dport != local_port {
+        return None;
+    }
+    let data_off = usize::from(tcp[12] >> 4) * 4;
+    if data_off < TCP_HLEN || data_off > tcp.len() {
+        return None;
+    }
+    Some(DiagTcpReply {
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+        flags: tcp[13],
+        payload_off: ETH_HLEN + ihl + data_off,
+        payload_len: tcp.len() - data_off,
+    })
+}
+
+/// Extract the first `HTTP/1.x ...` status line from a raw TCP payload (trimmed of `\r\n`).
+pub fn extract_http_status_line(payload: &[u8]) -> Option<&[u8]> {
+    if !payload.starts_with(b"HTTP/") {
+        return None;
+    }
+    let end = payload
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(payload.len())
+        .min(64);
+    Some(&payload[..end])
+}
+
 #[cfg(test)]
 mod async_pump_tests {
     use super::*;
+
+    #[test]
+    fn diag_dns_and_tcp_http_roundtrip() {
+        let mut q = [0u8; 256];
+        let qlen = build_diag_dns_query(
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+            [192, 168, 1, 50],
+            [192, 168, 1, 1],
+            53001,
+            0x1234,
+            "example.com",
+            &mut q,
+        )
+        .unwrap();
+        assert!(qlen >= ETH_MIN);
+        assert_eq!(q[12..14], [0x08, 0x00]);
+        assert_eq!(q[ETH_HLEN + 9], PROTO_UDP);
+
+        // Synthesize a compressed DNS A-record response (`0xC0 0x0C -> 93.184.216.34`).
+        let mut r = [0u8; 256];
+        let dns_resp: &[u8] = &[
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 7, b'e', b'x',
+            b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1, 0xC0, 0x0C, 0, 1, 0,
+            1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+        ];
+        let udp_len = UDP_HLEN + dns_resp.len();
+        let ip_total = IP_HLEN + udp_len;
+        r[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        ip_header(
+            &mut r[ETH_HLEN..],
+            PROTO_UDP,
+            ip_total,
+            [192, 168, 1, 1],
+            [192, 168, 1, 50],
+        );
+        let u = &mut r[ETH_HLEN + IP_HLEN..ETH_HLEN + IP_HLEN + udp_len];
+        u[0..2].copy_from_slice(&53u16.to_be_bytes());
+        u[2..4].copy_from_slice(&53001u16.to_be_bytes());
+        u[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        u[UDP_HLEN..].copy_from_slice(dns_resp);
+        let parsed =
+            parse_diag_dns_reply(&r[..ETH_HLEN + ip_total], [192, 168, 1, 1], 53001, 0x1234)
+                .unwrap();
+        assert_eq!(parsed.rcode, 0);
+        assert_eq!(parsed.answer_ip, Some([93, 184, 216, 34]));
+
+        // TCP HTTP HEAD response parsing.
+        let mut t = [0u8; 256];
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let tlen = build_diag_tcp_frame(
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            [93, 184, 216, 34],
+            [192, 168, 1, 50],
+            80,
+            40123,
+            100,
+            200,
+            DIAG_TCP_ACK | DIAG_TCP_PSH,
+            resp,
+            &mut t,
+        )
+        .unwrap();
+        let tr = parse_diag_tcp_frame(&t[..tlen], [93, 184, 216, 34], 80, 40123).unwrap();
+        assert_eq!(tr.seq, 100);
+        assert_eq!(tr.ack, 200);
+        assert_eq!(
+            extract_http_status_line(&t[tr.payload_off..tr.payload_off + tr.payload_len]),
+            Some(&b"HTTP/1.1 200 OK"[..])
+        );
+    }
 
     #[test]
     fn vpn_dir_fifo_preserves_order_and_bounds_capacity() {

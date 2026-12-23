@@ -118,6 +118,57 @@ impl Hc {
             _ => return None,
         })
     }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Version => "Version",
+            Self::ConsoleWrite => "ConsoleWrite",
+            Self::ConsoleRead => "ConsoleRead",
+            Self::SchedYield => "SchedYield",
+            Self::SysInfo => "SysInfo",
+            Self::DomCreate => "DomCreate",
+            Self::DomBuild => "DomBuild",
+            Self::DomUnpause => "DomUnpause",
+            Self::DomPause => "DomPause",
+            Self::DomDestroy => "DomDestroy",
+            Self::DomList => "DomList",
+            Self::GrantOffer => "GrantOffer",
+            Self::GrantMap => "GrantMap",
+            Self::GrantUnmap => "GrantUnmap",
+            Self::GrantRevoke => "GrantRevoke",
+            Self::EventBind => "EventBind",
+            Self::EventSend => "EventSend",
+            Self::VirqInject => "VirqInject",
+            Self::DomLoadLinux => "DomLoadLinux",
+            Self::Shutdown => "Shutdown",
+            Self::DomConsoleInput => "DomConsoleInput",
+            Self::DomSetViewport => "DomSetViewport",
+            Self::DomSetFocus => "DomSetFocus",
+            Self::DomSendInput => "DomSendInput",
+            Self::DomNetIo => "DomNetIo",
+            Self::HostNetIo => "HostNetIo",
+            Self::HostBlkIo => "HostBlkIo",
+            Self::DomSetDisk => "DomSetDisk",
+            Self::DomGpuMode => "DomGpuMode",
+            Self::SmpInfo => "SmpInfo",
+            Self::DomSmpRun => "DomSmpRun",
+            Self::DomSetCaps => "DomSetCaps",
+            Self::DomClipboard => "DomClipboard",
+            Self::DomFileXfer => "DomFileXfer",
+            Self::DomSetVcpus => "DomSetVcpus",
+            Self::DomClipboardOp => "DomClipboardOp",
+            Self::DomFileDiodeOp => "DomFileDiodeOp",
+            Self::DomSnapshotOp => "DomSnapshotOp",
+            Self::DomPkgOp => "DomPkgOp",
+            Self::DomTemplateOp => "DomTemplateOp",
+            Self::DomUsbOp => "DomUsbOp",
+            Self::NetAttach => "NetAttach",
+        }
+    }
+
+    pub fn name_from_u64(v: u64) -> &'static str {
+        Self::from_u64(v).map(Self::name).unwrap_or("unknown")
+    }
 }
 
 #[repr(u64)]
@@ -1001,6 +1052,23 @@ impl Errno {
             -38 => Self::NoSys,
             _ => return None,
         })
+    }
+
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Perm => "perm",
+            Self::NoEnt => "noent",
+            Self::NoMem => "nomem",
+            Self::Fault => "fault",
+            Self::Busy => "busy",
+            Self::Exist => "exist",
+            Self::Inval => "inval",
+            Self::NoSys => "nosys",
+        }
+    }
+
+    pub fn reason_i64(v: i64) -> &'static str {
+        Self::from_i64(v).map(Self::reason).unwrap_or("unknown")
     }
 }
 
@@ -3282,5 +3350,17 @@ mod sha256_tests {
         assert_eq!(core::mem::size_of::<HostAudioStatus>(), 200);
         assert_eq!(core::mem::align_of::<HostAudioStatus>(), 8);
         assert_eq!(AUDIO_MIX_OP_STATUS, 3);
+    }
+
+    #[test]
+    fn hc_and_errno_names() {
+        assert_eq!(Hc::GrantMap.name(), "GrantMap");
+        assert_eq!(Hc::name_from_u64(23), "GrantMap");
+        assert_eq!(Hc::name_from_u64(999), "unknown");
+        assert_eq!(Errno::Exist.reason(), "exist");
+        assert_eq!(Errno::reason_i64(-17), "exist");
+        assert_eq!(Errno::reason_i64(-14), "fault");
+        assert_eq!(Errno::reason_i64(-38), "nosys");
+        assert_eq!(Errno::reason_i64(-999), "unknown");
     }
 }

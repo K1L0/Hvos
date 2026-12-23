@@ -35,7 +35,7 @@ use virtio_modern::r8125::{
 use crate::smp::IrqSpinLock;
 
 const PAGE: usize = 4096;
-const BUF_PAGES: usize = (DESC_COUNT * BUF_SIZE) / PAGE; // 16 pages = 64 KiB
+const BUF_PAGES: usize = (DESC_COUNT * BUF_SIZE) / PAGE; // 32 pages = 128 KiB
 const RESET_TIMEOUT_MS: u64 = 100;
 const FIFO_READY_TIMEOUT_MS: u64 = 5;
 const TX_TIMEOUT_MS: u64 = 20;
@@ -49,6 +49,7 @@ struct R8125 {
     rx_bufs: *mut u8,
     rx_bufs_pa: u64,
     rx_cur: usize,
+    rx_empty_polls: u32,
     tx_ring: *mut Desc,
     tx_bufs: *mut u8,
     tx_bufs_pa: u64,
@@ -286,11 +287,14 @@ pub fn recv_frame(buf: &mut [u8]) -> Option<usize> {
             let opts1 = read_volatile(&raw const (*desc).opts1);
             match decode_rx_opts1(opts1, BUF_SIZE) {
                 RxStatus::Pending => {
-                    let isr = n.rd32(REG_ISR0_8125);
-                    if rearmed || (isr & ISR0_RX_OVERFLOW_MASK) != 0 {
-                        let ack = isr & ISR0_RX_ACK_MASK;
-                        if ack != 0 {
-                            n.wr32(REG_ISR0_8125, ack);
+                    n.rx_empty_polls = n.rx_empty_polls.wrapping_add(1);
+                    if rearmed || (n.rx_empty_polls & 0x1F) == 0 {
+                        let isr = n.rd32(REG_ISR0_8125);
+                        if rearmed || (isr & ISR0_RX_OVERFLOW_MASK) != 0 {
+                            let ack = isr & ISR0_RX_ACK_MASK;
+                            if ack != 0 {
+                                n.wr32(REG_ISR0_8125, ack);
+                            }
                         }
                     }
                     return None;
@@ -322,9 +326,12 @@ pub fn recv_frame(buf: &mut [u8]) -> Option<usize> {
                     core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), copy_len);
                     rearm_rx_desc(desc, n.rx_bufs_pa, idx);
                     n.rx_cur = (idx + 1) % DESC_COUNT;
-                    let isr = n.rd32(REG_ISR0_8125) & ISR0_RX_OVERFLOW_MASK;
-                    if isr != 0 {
-                        n.wr32(REG_ISR0_8125, isr);
+                    n.rx_empty_polls = 0;
+                    if rearmed {
+                        let isr = n.rd32(REG_ISR0_8125) & ISR0_RX_OVERFLOW_MASK;
+                        if isr != 0 {
+                            n.wr32(REG_ISR0_8125, isr);
+                        }
                     }
                     return Some(copy_len);
                 }
@@ -529,6 +536,7 @@ pub fn init_from_pci(hhdm: u64, dev: HostNetPciDev) -> bool {
         rx_bufs: (hhdm + rx_bufs_pa) as *mut u8,
         rx_bufs_pa,
         rx_cur: 0,
+        rx_empty_polls: 0,
         tx_ring: (hhdm + tx_ring_pa) as *mut Desc,
         tx_bufs: (hhdm + tx_bufs_pa) as *mut u8,
         tx_bufs_pa,

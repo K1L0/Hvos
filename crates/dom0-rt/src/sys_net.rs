@@ -13,7 +13,7 @@ use hvchan::Channel;
 
 use hvsh::CmdError;
 
-use super::shell::{FOREIGN_GPA, GRANTREQ_GPA, errmsg, hc3};
+use super::shell::{FOREIGN_GPA, GRANTREQ_GPA, hc_err, hc3};
 use super::{DOMBUILD_GPA, DOMCREATE_GPA, hc};
 
 // Flat x86_64 `sys-net` driver domain payload:
@@ -82,6 +82,9 @@ sys_net_drv_start:
     call .Lring_a_send
 
 .Lloop:
+    xor r14d, r14d
+.Lbatch:
+    xor r15d, r15d
     # Backpressure: only poll HostNetIo(HOST_NET_RX) when Ring A (0x80000) has room for a
     # maximum-size Ethernet frame (1518 + 2 = 1520 bytes) so bursts stay buffered in host_net's
     # RX ring instead of being popped and dropped by .Lring_a_send.
@@ -110,18 +113,27 @@ sys_net_drv_start:
     mov rdi, 0x82000
     mov rsi, rax
     call .Lring_a_send
+    mov r15d, 1
 
 .Lcheck_tx:
     # Poll Ring B (0x80800) for outbound frame from dom0
     mov rdi, 0x82000
     call .Lring_b_recv
     test rax, rax
-    jle .Lyield
+    jle .Lbatch_next
     mov rdx, rax                # len
     mov eax, 37                 # Hc::HostNetIo
     mov edi, 1                  # HOST_NET_TX = 1
     mov rsi, 0x82000
     vmmcall
+    mov r15d, 1
+
+.Lbatch_next:
+    test r15d, r15d
+    jz .Lyield
+    inc r14d
+    cmp r14d, 64
+    jb .Lbatch
 
 .Lyield:
     mov eax, 3                  # Hc::SchedYield
@@ -257,6 +269,7 @@ unsafe extern "C" {
 /// Unprivileged `sys-net` driver domain session (card 29.0).
 pub struct NetVmSession {
     pub dom_id: i64,
+    pub grant_ref: u32,
     pub grant_mapped: bool,
     pub mac: [u8; 6],
 }
@@ -279,7 +292,7 @@ impl NetVmSession {
         unsafe { core::ptr::write_volatile(DOMCREATE_GPA as *mut DomCreate, req) };
         let id = hc(Hc::DomCreate, DOMCREATE_GPA, 0);
         if id < 0 {
-            return Err(errmsg(id));
+            return Err(hc_err(Hc::DomCreate, 0, id));
         }
 
         let start = (&raw const sys_net_drv_start) as u64;
@@ -296,7 +309,7 @@ impl NetVmSession {
         let r = hc(Hc::DomBuild, DOMBUILD_GPA, 0);
         if r < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(r));
+            return Err(hc_err(Hc::DomBuild, id as u64, r));
         }
 
         // Grant CAP_NET_DRV + CAP_GRANT_OFFER (explicitly delegated by dom0).
@@ -304,34 +317,74 @@ impl NetVmSession {
         let cr = hc3(Hc::DomSetCaps, hv_abi::CAPS_SET, id as u64, caps);
         if cr < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(cr));
+            return Err(hc_err(Hc::DomSetCaps, id as u64, cr));
         }
 
         // Run sys-net one slice so it offers its grant page at 0x80000 and sends the MAC.
         let ur = hc(Hc::DomUnpause, id as u64, 0);
         if ur < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(ur));
+            return Err(hc_err(Hc::DomUnpause, id as u64, ur));
         }
 
-        let map_req = GrantMapReq {
-            owner_domid: id as u32,
-            grant_ref: grant_ref_hint,
-            local_gpa: FOREIGN_GPA,
-        };
-        // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
-        unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
-        let mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+        // Probe `grant_ref_hint..hint+128` (and fallback `1..`) for `owner_domid == id` so
+        // `sys-net-restart` still maps the freshly offered grant even if earlier compartments
+        // (`sys-firewall`, `sys-vpn`, `sys-usb`) advanced the kernel's monotonic grant counter.
+        // Stop immediately on any non-`NoEnt` error (e.g. `Exist` if `FOREIGN_GPA` is busy).
+        let mut matched_ref = 0u32;
+        let mut mr = hv_abi::Errno::NoEnt as i64;
+        for delta in 0..128u32 {
+            let cand = grant_ref_hint.wrapping_add(delta);
+            if cand == 0 {
+                continue;
+            }
+            let map_req = GrantMapReq {
+                owner_domid: id as u32,
+                grant_ref: cand,
+                local_gpa: FOREIGN_GPA,
+            };
+            // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
+            unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
+            mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+            if mr >= 0 {
+                matched_ref = cand;
+                break;
+            }
+            if mr != hv_abi::Errno::NoEnt as i64 {
+                break;
+            }
+        }
+        if mr == hv_abi::Errno::NoEnt as i64 && grant_ref_hint > 1 {
+            for cand in 1..grant_ref_hint.min(128) {
+                let map_req = GrantMapReq {
+                    owner_domid: id as u32,
+                    grant_ref: cand,
+                    local_gpa: FOREIGN_GPA,
+                };
+                // SAFETY: GRANTREQ_GPA is identity-mapped dom0 staging RAM.
+                unsafe { core::ptr::write_volatile(GRANTREQ_GPA as *mut GrantMapReq, map_req) };
+                mr = hc(Hc::GrantMap, GRANTREQ_GPA, 0);
+                if mr >= 0 {
+                    matched_ref = cand;
+                    break;
+                }
+                if mr != hv_abi::Errno::NoEnt as i64 {
+                    break;
+                }
+            }
+        }
         if mr < 0 {
             let _ = hc(Hc::DomDestroy, id as u64, 0);
-            return Err(errmsg(mr));
+            return Err(hc_err(Hc::GrantMap, id as u64, mr));
         }
 
-        // Initialize the Channel headers on the mapped page? sys-net already wrote the MAC
-        // into Ring A; ensure Ring B header is initialized for dom0 -> sys-net TX.
         // SAFETY: FOREIGN_GPA is mapped RW from sys-net's grant page.
-        let (ring_a, _ring_b) = unsafe { Channel::from_page(FOREIGN_GPA as *mut u8) }
-            .ok_or(CmdError::Msg("sys-net: invalid hvchan header"))?;
+        let Some((ring_a, _ring_b)) = (unsafe { Channel::from_page(FOREIGN_GPA as *mut u8) })
+        else {
+            let _ = hc(Hc::GrantUnmap, FOREIGN_GPA, 0);
+            let _ = hc(Hc::DomDestroy, id as u64, 0);
+            return Err(CmdError::Msg("sys-net: invalid hvchan header"));
+        };
         let mut mac = [0u8; 6];
         let mut got_mac = false;
         for _ in 0..8 {
@@ -351,6 +404,7 @@ impl NetVmSession {
 
         Ok(Self {
             dom_id: id,
+            grant_ref: matched_ref,
             grant_mapped: true,
             mac,
         })
@@ -408,7 +462,11 @@ impl NetVmSession {
 
     pub fn step(&self) -> Result<(), CmdError> {
         let r = hc(Hc::DomUnpause, self.dom_id as u64, 0);
-        if r < 0 { Err(errmsg(r)) } else { Ok(()) }
+        if r < 0 {
+            Err(hc_err(Hc::DomUnpause, self.dom_id as u64, r))
+        } else {
+            Ok(())
+        }
     }
 
     /// Non-blocking async kick onto Core 1 via `Hc::DomSmpRun(SMP_RUN_SUBMIT_SLICE)` (card 47.3).
@@ -420,14 +478,18 @@ impl NetVmSession {
             return Ok(false);
         }
         if p < 0 {
-            return Err(errmsg(p));
+            return Err(hc_err(Hc::DomSmpRun, self.dom_id as u64, p));
         }
         let r = hc(
             Hc::DomSmpRun,
             hv_abi::SMP_RUN_SUBMIT_SLICE,
             self.dom_id as u64,
         );
-        if r < 0 { Err(errmsg(r)) } else { Ok(true) }
+        if r < 0 {
+            Err(hc_err(Hc::DomSmpRun, self.dom_id as u64, r))
+        } else {
+            Ok(true)
+        }
     }
 
     /// Wait until any in-flight Core 1 slice completes and returns `sys-net` to `TABLE` (card 47.3).
@@ -446,9 +508,10 @@ impl NetVmSession {
 
     /// Cleanly destroys the active `sys-net` domain, reclaims its `hvchan` grant page and
     /// frames, spawns a fresh `sys-net` domain (`CAP_NET_DRV`), and re-runs `DhcpClient` / ARP
-    /// gateway discovery over the host NIC (`e1000e` or `virtio-net`).
+    /// gateway discovery over the host NIC (`e1000e`, `r8125`, or `virtio-net`).
     ///
-    /// Returns `(old_dom_id, lease)`. Active `TabSession` domains are untouched.
+    /// Returns `(old_dom_id, lease)`. Active `TabSession` domains are untouched. On error after
+    /// teardown, leaves `self.dom_id == 0` with zero leaked grants or frames.
     pub fn restart(
         &mut self,
         grant_ref_hint: u32,
@@ -463,16 +526,24 @@ impl NetVmSession {
         if old_id > 0 {
             let r = hc(Hc::DomDestroy, old_id as u64, 0);
             self.dom_id = 0;
+            self.grant_ref = 0;
             if r < 0 {
-                return Err(errmsg(r));
+                return Err(hc_err(Hc::DomDestroy, old_id as u64, r));
             }
         }
         let fresh = Self::start(grant_ref_hint)?;
+        let dhcp = super::dhcp_client::DhcpClient::new(fresh.mac, xid);
+        let lease = match dhcp.acquire(&fresh) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = fresh.stop();
+                return Err(e);
+            }
+        };
         self.dom_id = fresh.dom_id;
+        self.grant_ref = fresh.grant_ref;
         self.grant_mapped = fresh.grant_mapped;
         self.mac = fresh.mac;
-        let dhcp = super::dhcp_client::DhcpClient::new(self.mac, xid);
-        let lease = dhcp.acquire(self)?;
         Ok((old_id, lease))
     }
 
@@ -485,9 +556,10 @@ impl NetVmSession {
         if self.dom_id > 0 {
             let id = self.dom_id;
             self.dom_id = 0;
+            self.grant_ref = 0;
             let r = hc(Hc::DomDestroy, id as u64, 0);
             if r < 0 {
-                return Err(errmsg(r));
+                return Err(hc_err(Hc::DomDestroy, id as u64, r));
             }
         }
         Ok(())
