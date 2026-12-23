@@ -17,7 +17,6 @@ const PCI_CONFIG_DATA: u16 = 0x0CFC;
 
 const INTEL_VENDOR: u16 = 0x8086;
 const DEV_AC97: u16 = 0x2415;
-const DEV_HDA: u16 = 0x2668;
 
 // AC97 Mixer (NAMBAR / BAR0) registers.
 const AC97_MIXER_RESET: u16 = 0x00;
@@ -52,6 +51,9 @@ struct Ac97BdlEntry {
 }
 
 struct Ac97Hw {
+    bus: u8,
+    dev: u8,
+    rev: u8,
     nambar: u16,
     nabmbar: u16,
     bdl_va: *mut Ac97BdlEntry,
@@ -146,6 +148,7 @@ unsafe impl Send for Ac97Hw {}
 struct HostAudioState {
     backend: u32,
     ac97: Option<Ac97Hw>,
+    hda: Option<crate::hda::HdaHw>,
     focused_bytes: u64,
     focused_nonzero: u64,
     muted_bg_bytes: u64,
@@ -160,6 +163,7 @@ impl HostAudioState {
         Self {
             backend: hv_abi::AUDIO_BACKEND_NONE,
             ac97: None,
+            hda: None,
             focused_bytes: 0,
             focused_nonzero: 0,
             muted_bg_bytes: 0,
@@ -244,22 +248,22 @@ fn outl(port: u16, val: u32) {
     }
 }
 
-/// Probe host PCI buses `0..8` for Intel AC97 (`8086:2415`) or Intel HDA (`8086:2668`).
-/// Allocates AC97 DMA buffers once at boot so runtime audio never alters the free-frame count.
+/// Probe host PCI/PCIe buses in safe order: `AC97 (8086:2415)` -> `HDA (class 0x040300)` ->
+/// `null` fallback. Always scans PCIe ECAM for all class `0x040300` HDA controllers for
+/// `audio-status` / `hw-report`, and allocates DMA buffers once at boot.
 pub fn init(hhdm: u64) {
-    let mut found_ac97: Option<(u8, u8)> = None;
-    let mut found_hda: Option<(u8, u8)> = None;
+    let hda_count = crate::hda::scan_pci();
+
+    let mut found_ac97: Option<(u8, u8, u8)> = None;
     for bus in 0u8..8 {
         for dev in 0u8..32 {
             let id = pci_read32(bus, dev, 0, 0x00);
             let vendor = (id & 0xFFFF) as u16;
             let device = (id >> 16) as u16;
             if vendor == INTEL_VENDOR && device == DEV_AC97 {
-                found_ac97 = Some((bus, dev));
+                let rev = (pci_read32(bus, dev, 0, 0x08) & 0xFF) as u8;
+                found_ac97 = Some((bus, dev, rev));
                 break;
-            }
-            if vendor == INTEL_VENDOR && device == DEV_HDA && found_hda.is_none() {
-                found_hda = Some((bus, dev));
             }
         }
         if found_ac97.is_some() {
@@ -267,7 +271,7 @@ pub fn init(hhdm: u64) {
         }
     }
 
-    if let Some((bus, dev)) = found_ac97 {
+    if let Some((bus, dev, rev)) = found_ac97 {
         let cmd = pci_read32(bus, dev, 0, 0x04);
         pci_write32(bus, dev, 0, 0x04, cmd | 0x05); // I/O Space + Bus Master
         let bar0 = pci_read32(bus, dev, 0, 0x10);
@@ -318,6 +322,9 @@ pub fn init(hhdm: u64) {
             let mut st = HOST_AUDIO.lock();
             st.backend = hv_abi::AUDIO_BACKEND_AC97;
             st.ac97 = Some(Ac97Hw {
+                bus,
+                dev,
+                rev,
                 nambar,
                 nabmbar,
                 bdl_va,
@@ -341,11 +348,25 @@ pub fn init(hhdm: u64) {
         }
     }
 
-    if let Some((bus, dev)) = found_hda {
+    if hda_count > 0
+        && let Some(hw) = crate::hda::init_first(hhdm)
+    {
+        let info = hw.info();
         let mut st = HOST_AUDIO.lock();
         st.backend = hv_abi::AUDIO_BACKEND_HDA;
+        st.hda = Some(hw);
         drop(st);
-        arch_x86_64::serial_println!("[host-audio] intel-hda {:02x}:{:02x}.0 detected", bus, dev);
+        arch_x86_64::serial_println!(
+            "[host-audio] backend=hda {:02x}:{:02x}.{} vid:did={:04x}:{:04x} codec={} dac={} pin={} rate=48000 ch=2",
+            info.pci.bus,
+            info.pci.dev,
+            info.pci.func,
+            info.pci.vendor,
+            info.pci.device,
+            info.codec_addr,
+            info.dac_nid,
+            info.pin_nid
+        );
         return;
     }
 
@@ -400,16 +421,20 @@ pub fn is_muted() -> bool {
     HOST_AUDIO.lock().mixer.muted
 }
 
-/// Immediately halt AC97 DMA (`PO_CR = 0x00`) and zero all BDL DMA buffers.
+/// Immediately halt active host audio DMA (AC97 or HDA) and zero all BDL DMA buffers.
 pub fn stop() {
     let mut st = HOST_AUDIO.lock();
     if let Some(hw) = st.ac97.as_mut() {
         hw.stop_and_zero();
         hw.active_dom = hv_abi::FOCUS_NONE;
     }
+    if let Some(hw) = st.hda.as_mut() {
+        hw.stop_and_zero();
+        hw.active_dom = hv_abi::FOCUS_NONE;
+    }
 }
 
-/// Halt AC97 DMA and zero all BDL DMA buffers if `dom_id` currently owns host audio playback.
+/// Halt host audio DMA and zero all BDL DMA buffers if `dom_id` currently owns playback.
 pub fn stop_for_dom(dom_id: u32) {
     let mut st = HOST_AUDIO.lock();
     if let Some(hw) = st.ac97.as_mut()
@@ -418,6 +443,75 @@ pub fn stop_for_dom(dom_id: u32) {
         hw.stop_and_zero();
         hw.active_dom = hv_abi::FOCUS_NONE;
     }
+    if let Some(hw) = st.hda.as_mut()
+        && hw.active_dom == dom_id
+    {
+        hw.stop_and_zero();
+        hw.active_dom = hv_abi::FOCUS_NONE;
+    }
+}
+
+/// Snapshot detailed host audio status (`AUDIO_MIX_OP_STATUS = 3`) including active backend,
+/// detected class `0x040300` PCI HDA controllers, codec/route NIDs, `LPIB`, and counters.
+pub fn detailed_status() -> hv_abi::HostAudioStatus {
+    let (pci_devs, pci_count) = crate::hda::pci_devs();
+    let st = HOST_AUDIO.lock();
+    let mut out = hv_abi::HostAudioStatus {
+        backend: st.backend,
+        lpib: 0,
+        vendor: 0,
+        device: 0,
+        bus: 0,
+        dev: 0,
+        func: 0,
+        rev: 0,
+        codec_addr: 0xFF,
+        dac_nid: 0,
+        pin_nid: 0,
+        pin_dev: 0xFF,
+        routes: 0,
+        running: 0,
+        muted: u8::from(st.mixer.muted),
+        pci_count: pci_count as u8,
+        frames_submitted: st.focused_bytes / 4,
+        focused_bytes: st.focused_bytes,
+        muted_bg_bytes: st.muted_bg_bytes,
+        corb_err: 0,
+        dma_submits: st.dma_submits,
+        codec_id: 0,
+        stream_fmt: virtio_modern::hda::FMT_48KHZ_16BIT_STEREO,
+        _pad: 0,
+        pci_devs,
+    };
+    if let Some(hw) = st.ac97.as_ref() {
+        out.vendor = INTEL_VENDOR;
+        out.device = DEV_AC97;
+        out.bus = hw.bus;
+        out.dev = hw.dev;
+        out.func = 0;
+        out.rev = hw.rev;
+        out.running = u8::from(hw.running);
+        let civ = (inb(hw.nabmbar + AC97_PO_CIV) as u32) % (BDL_ENTRIES as u32);
+        out.lpib = civ * (SLOT_BYTES as u32);
+    } else if let Some(hw) = st.hda.as_ref() {
+        let info = hw.info();
+        out.vendor = info.pci.vendor;
+        out.device = info.pci.device;
+        out.bus = info.pci.bus;
+        out.dev = info.pci.dev;
+        out.func = info.pci.func;
+        out.rev = info.pci.rev;
+        out.codec_addr = info.codec_addr;
+        out.codec_id = info.codec_id;
+        out.dac_nid = info.dac_nid;
+        out.pin_nid = info.pin_nid;
+        out.pin_dev = info.pin_dev;
+        out.routes = info.routes;
+        out.running = u8::from(info.running);
+        out.lpib = info.lpib;
+        out.corb_err = info.corb_err;
+    }
+    out
 }
 
 /// Submit S16_LE stereo 48 kHz PCM bytes from the focused domain to the host audio sink.
@@ -460,6 +554,8 @@ pub fn submit_pcm(data: &[u8]) {
             submits += 1;
             off += copy_len;
         }
+    } else if let Some(hw) = st.hda.as_mut() {
+        submits = hw.submit_pcm(data);
     } else {
         submits = 1;
     }
@@ -518,6 +614,16 @@ pub fn host_audio_pump(doms: &mut [crate::domain::Domain], focused_dom_id: u32) 
                 focused_dom_id
             };
         }
+        if let Some(hw) = st.hda.as_mut()
+            && (hw.active_dom != focused_dom_id || muted)
+        {
+            hw.stop_and_zero();
+            hw.active_dom = if muted {
+                hv_abi::FOCUS_NONE
+            } else {
+                focused_dom_id
+            };
+        }
         muted
     };
     let mut buf = [0u8; 4096];
@@ -556,6 +662,13 @@ pub fn host_audio_pump(doms: &mut [crate::domain::Domain], focused_dom_id: u32) 
     }
     let mut st = HOST_AUDIO.lock();
     if let Some(hw) = st.ac97.as_mut() {
+        if muted || (!focused_active && focused_drained == 0) {
+            hw.stop_and_zero();
+        } else if focused_active && focused_drained == 0 {
+            hw.pad_silence_if_underrun();
+        }
+    }
+    if let Some(hw) = st.hda.as_mut() {
         if muted || (!focused_active && focused_drained == 0) {
             hw.stop_and_zero();
         } else if focused_active && focused_drained == 0 {

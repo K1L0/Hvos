@@ -27,9 +27,10 @@ mod virtio_gpu;
 mod virtio_input;
 
 use hv_abi::{
-    AUDIO_BACKEND_AC97, DISK_ATTACH_CATALOG_IMG, DISK_ATTACH_COW_SLICE, DISK_ATTACH_GUI_RO,
-    DISK_ATTACH_HOME_SLICE, DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR,
-    DISK_WRITE_SECTOR, HostAudioStats, SND_ATTACH, SND_DRAIN, SND_PUMP, SND_STATS, SndStats,
+    AUDIO_BACKEND_AC97, AUDIO_BACKEND_HDA, AUDIO_MIX_OP, AUDIO_MIX_OP_STATUS,
+    DISK_ATTACH_CATALOG_IMG, DISK_ATTACH_COW_SLICE, DISK_ATTACH_GUI_RO, DISK_ATTACH_HOME_SLICE,
+    DISK_DIRTY_BITMAP, DISK_DIRTY_BITMAP_BYTES, DISK_READ_SECTOR, DISK_WRITE_SECTOR,
+    HostAudioStats, HostAudioStatus, SND_ATTACH, SND_DRAIN, SND_PUMP, SND_STATS, SndStats,
 };
 use hv_abi::{
     AhciFormatReq, AhciInfo, HOST_BLK_AHCI_FORMAT, HOST_BLK_AHCI_FORMAT_CONFIRM_MAGIC,
@@ -2185,6 +2186,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "vm-create",
             "hw-report",
             "net-status",
+            "audio-status",
             "fb-scale",
             "hv-trace",
             "pci-ls",
@@ -2954,6 +2956,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "net-status",
         usage: "net-status",
         help: "show active host NIC driver, VID:DID, MAC, link state, RX/TX counters, and all class 0x020000 PCI Ethernet controllers",
+    },
+    CmdSpec {
+        name: "audio-status",
+        usage: "audio-status",
+        help: "show active host audio backend (ac97/hda/null), detected class 0x040300 HDA controllers, codec/pin routing, LPIB, and PCM counters",
     },
     CmdSpec {
         name: "fb-scale",
@@ -7772,6 +7779,126 @@ impl Dom0Backend {
             }
         }
         let _ = writeln!(out, "HVOS_NET_STATUS_OK drv={drv} link={link} pci={n}");
+        Ok(())
+    }
+
+    /// Query detailed host audio backend status (`AUDIO_MIX_OP_STATUS = 3`).
+    fn host_audio_status() -> Option<HostAudioStatus> {
+        let r = hc4(
+            Hc::DomSetDisk,
+            u64::from(FOCUS_NONE),
+            AUDIO_MIX_OP,
+            NETSTATS_GPA,
+            AUDIO_MIX_OP_STATUS,
+        );
+        if r < 0 {
+            return None;
+        }
+        // SAFETY: `NETSTATS_GPA` is identity-mapped dom0 staging RAM populated by `AUDIO_MIX_OP_STATUS`.
+        Some(unsafe { core::ptr::read_volatile(NETSTATS_GPA as *const HostAudioStatus) })
+    }
+
+    fn audio_drv_name(backend: u32) -> &'static str {
+        match backend {
+            AUDIO_BACKEND_AC97 => "ac97",
+            AUDIO_BACKEND_HDA => "hda",
+            _ => "null",
+        }
+    }
+
+    fn audio_pin_name(pin_dev: u8) -> &'static str {
+        match pin_dev {
+            0x0 => "line-out",
+            0x1 => "speaker",
+            0x2 => "hp-out",
+            0x4 => "spdif",
+            0x5 => "hdmi-dig",
+            _ => "none",
+        }
+    }
+
+    /// `dom0> audio-status`: display active host audio backend (`ac97`/`hda`/`null`), detected
+    /// class `0x040300` PCI HDA controllers, codec/DAC/Pin routing, live `LPIB`, and counters.
+    fn cmd_audio_status(&self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let st = Self::host_audio_status().ok_or(CmdError::Msg(
+            "audio-status: AUDIO_MIX_OP_STATUS hypercall failed",
+        ))?;
+        let drv = Self::audio_drv_name(st.backend);
+        if st.backend == AUDIO_BACKEND_HDA {
+            let pkind = Self::audio_pin_name(st.pin_dev);
+            let _ = writeln!(
+                out,
+                "audio-status: drv=hda bdf={:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} codec={} id={:#010x} dac={} pin={}({}) routes={} fmt={:#06x} run={} mute={} lpib={} frames_submitted={} bytes={} muted_bg_bytes={} corb_err={} submits={}",
+                st.bus,
+                st.dev,
+                st.func,
+                st.vendor,
+                st.device,
+                st.rev,
+                st.codec_addr,
+                st.codec_id,
+                st.dac_nid,
+                st.pin_nid,
+                pkind,
+                st.routes,
+                st.stream_fmt,
+                st.running,
+                st.muted,
+                st.lpib,
+                st.frames_submitted,
+                st.focused_bytes,
+                st.muted_bg_bytes,
+                st.corb_err,
+                st.dma_submits,
+            );
+        } else if st.backend == AUDIO_BACKEND_AC97 {
+            let _ = writeln!(
+                out,
+                "audio-status: drv=ac97 bdf={:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} run={} mute={} lpib={} frames_submitted={} bytes={} muted_bg_bytes={} corb_err={} submits={}",
+                st.bus,
+                st.dev,
+                st.func,
+                st.vendor,
+                st.device,
+                st.rev,
+                st.running,
+                st.muted,
+                st.lpib,
+                st.frames_submitted,
+                st.focused_bytes,
+                st.muted_bg_bytes,
+                st.corb_err,
+                st.dma_submits,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "audio-status: drv=null mute={} lpib=0 frames_submitted={} bytes={} muted_bg_bytes={} corb_err={} submits={}",
+                st.muted,
+                st.frames_submitted,
+                st.focused_bytes,
+                st.muted_bg_bytes,
+                st.corb_err,
+                st.dma_submits,
+            );
+        }
+        let n = usize::from(st.pci_count).min(st.pci_devs.len());
+        if n == 0 {
+            let _ = writeln!(out, "hda-pci: none");
+        } else {
+            for (i, d) in st.pci_devs[..n].iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "hda-pci[{i}]: {:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} bar0={:#x}",
+                    d.bus, d.dev, d.func, d.vendor, d.device, d.rev, d.bar0,
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "HVOS_AUDIO_STATUS_OK drv={drv} pci={n} lpib={} frames={} corb_err={}",
+            st.lpib, st.frames_submitted, st.corb_err
+        );
         Ok(())
     }
 
@@ -18025,7 +18152,7 @@ impl Dom0Backend {
             // SAFETY: `HOST_AUDIO_STATS_GPA` is a mapped staging address inside dom0 RAM
             // populated by `SND_PUMP` with a `#[repr(C)]` `HostAudioStats`.
             let st = unsafe { *(HOST_AUDIO_STATS_GPA as *const HostAudioStats) };
-            if st.backend != AUDIO_BACKEND_AC97
+            if (st.backend != AUDIO_BACKEND_AC97 && st.backend != AUDIO_BACKEND_HDA)
                 || st.focused_bytes == 0
                 || st.focused_nonzero == 0
                 || st.dma_submits == 0
@@ -23669,7 +23796,7 @@ impl Dom0Backend {
             // SAFETY: `HOST_AUDIO_STATS_GPA` is a mapped staging address inside dom0 RAM
             // populated by `SND_PUMP` with a `#[repr(C)]` `HostAudioStats`.
             let st = unsafe { *(HOST_AUDIO_STATS_GPA as *const HostAudioStats) };
-            if st.backend != AUDIO_BACKEND_AC97
+            if (st.backend != AUDIO_BACKEND_AC97 && st.backend != AUDIO_BACKEND_HDA)
                 || st.focused_bytes == 0
                 || st.focused_nonzero == 0
                 || st.dma_submits == 0
@@ -30459,6 +30586,47 @@ impl Backend for Dom0Backend {
                 } else {
                     let _ = writeln!(out, "NIC: none");
                 }
+                if let Some(aud) = Self::host_audio_status() {
+                    let adrv = Self::audio_drv_name(aud.backend);
+                    if aud.backend == AUDIO_BACKEND_HDA {
+                        let _ = writeln!(
+                            out,
+                            "Audio: drv=hda {:02x}:{:02x}.{} {:04x}:{:04x} codec={} dac={} pin={}({}) lpib={} frames={} corb_err={} hda_pci={}",
+                            aud.bus,
+                            aud.dev,
+                            aud.func,
+                            aud.vendor,
+                            aud.device,
+                            aud.codec_addr,
+                            aud.dac_nid,
+                            aud.pin_nid,
+                            Self::audio_pin_name(aud.pin_dev),
+                            aud.lpib,
+                            aud.frames_submitted,
+                            aud.corb_err,
+                            aud.pci_count,
+                        );
+                    } else if aud.backend == AUDIO_BACKEND_AC97 {
+                        let _ = writeln!(
+                            out,
+                            "Audio: drv=ac97 {:02x}:{:02x}.{} {:04x}:{:04x} lpib={} frames={} hda_pci={}",
+                            aud.bus,
+                            aud.dev,
+                            aud.func,
+                            aud.vendor,
+                            aud.device,
+                            aud.lpib,
+                            aud.frames_submitted,
+                            aud.pci_count,
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "Audio: drv={adrv} frames={} bytes={} hda_pci={}",
+                            aud.frames_submitted, aud.focused_bytes, aud.pci_count,
+                        );
+                    }
+                }
                 let _ = writeln!(
                     out,
                     "HVOS_HW_REPORT_OK cpus={} ram_mib={}/{} nvme={} nic={}",
@@ -30519,6 +30687,7 @@ impl Backend for Dom0Backend {
             | "vm-dispvm-test"
             | "sys-net-test"
             | "net-status"
+            | "audio-status"
             | "host-e1000e-probe"
             | "sys-net-dhcp-test"
             | "sys-net-restart"
@@ -30557,6 +30726,7 @@ impl Backend for Dom0Backend {
             "vm-dispvm-test" => self.vm_dispvm_test(out),
             "sys-net-test" => self.sys_net_test(out),
             "net-status" => self.cmd_net_status(out),
+            "audio-status" => self.cmd_audio_status(out),
             "host-e1000e-probe" => self.host_e1000e_probe(out),
             "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),
             "sys-net-restart" => self.cmd_sys_net_restart(out),

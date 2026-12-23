@@ -435,9 +435,24 @@ fn dom_set_disk(hhdm: u64, dom: &mut Domain) -> HvResult {
     }
     let mut t = crate::domain::TABLE.lock();
     if op == hv_abi::AUDIO_MIX_OP {
-        // Card 45.1: global desktop audio mixer control (mute/query). `rdi` is `FOCUS_NONE`.
+        // Card 45.1 / Batch 58: global desktop audio mixer control & detailed status (`rdi` = `FOCUS_NONE`).
         let sub = dom.vcpu.regs.r10;
         let mix_arg = dom.vcpu.regs.r8;
+        if sub == hv_abi::AUDIO_MIX_OP_STATUS {
+            let st = crate::host_audio::detailed_status();
+            if arg != 0 {
+                // SAFETY: `HostAudioStatus` is `#[repr(C)]` with no uninitialized padding.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&st as *const hv_abi::HostAudioStatus) as *const u8,
+                        core::mem::size_of::<hv_abi::HostAudioStatus>(),
+                    )
+                };
+                gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, arg, bytes)
+                    .map_err(|_| Errno::Fault)?;
+            }
+            return Ok(u64::from(st.backend));
+        }
         let muted = crate::host_audio::mix_op(sub, mix_arg);
         if arg != 0 {
             if sub == hv_abi::AUDIO_MIX_OP_QUERY {

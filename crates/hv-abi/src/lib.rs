@@ -1178,6 +1178,72 @@ pub const AUDIO_MIX_OP: u64 = 16;
 pub const AUDIO_MIX_OP_QUERY: u64 = 0;
 pub const AUDIO_MIX_OP_SET_MUTE: u64 = 1;
 pub const AUDIO_MIX_OP_TOGGLE_MUTE: u64 = 2;
+/// Copy [`HostAudioStatus`] (200 bytes, including detected class `0x040300` PCI HDA devices,
+/// codec/NID routing, `LPIB`, `corb_err`, and frame/byte counters) to `rdx` and return the
+/// active `AUDIO_BACKEND_*` code.
+pub const AUDIO_MIX_OP_STATUS: u64 = 3;
+
+/// Maximum number of host PCI class `0x040300` HDA controllers recorded in [`HostAudioStatus`].
+pub const HOST_AUDIO_PCI_MAX: usize = 8;
+
+/// One discovered host PCI High Definition Audio controller (`class=0x04, sub=0x03, if=0x00`, 16 B).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostAudioPciDev {
+    pub bar0: u64,
+    pub vendor: u16,
+    pub device: u16,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub rev: u8,
+}
+
+/// Detailed host audio backend, codec/stream state, diagnostic counters, and PCI HDA inventory
+/// returned by `AUDIO_MIX_OP_STATUS` (200 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostAudioStatus {
+    /// Active backend (`AUDIO_BACKEND_NONE`, `AUDIO_BACKEND_AC97`, `AUDIO_BACKEND_HDA`).
+    pub backend: u32,
+    /// Live DMA playback byte position (`SD_LPIB` on HDA, `CIV * 2048` on AC97, `0` on null).
+    pub lpib: u32,
+    pub vendor: u16,
+    pub device: u16,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub rev: u8,
+    /// Bound HDA codec address (`0..=14`, or `0xFF` when not HDA).
+    pub codec_addr: u8,
+    /// Primary HDA Audio Output (DAC) widget NID (`0` when not HDA).
+    pub dac_nid: u8,
+    /// Primary HDA output Pin Complex widget NID (`0` when not HDA).
+    pub pin_nid: u8,
+    /// Primary HDA output Pin default device code (`0`=line-out, `1`=speaker, `2`=hp, `5`=hdmi).
+    pub pin_dev: u8,
+    /// Number of active HDA output pin routes enabled on Stream 1.
+    pub routes: u8,
+    /// `1` when DMA output stream is currently running.
+    pub running: u8,
+    /// `1` when the global desktop mixer is muted.
+    pub muted: u8,
+    /// Number of valid entries in `pci_devs` (`0..=HOST_AUDIO_PCI_MAX`).
+    pub pci_count: u8,
+    /// Total stereo 48 kHz frames submitted to the active host audio sink.
+    pub frames_submitted: u64,
+    pub focused_bytes: u64,
+    pub muted_bg_bytes: u64,
+    /// Cumulative HDA CORB/RIRB verb timeout/error count.
+    pub corb_err: u64,
+    pub dma_submits: u64,
+    /// Bound HDA codec Vendor:Device ID (`0` when AC97 or null).
+    pub codec_id: u32,
+    /// Configured HDA stream format (`0x0011` = 48 kHz 16-bit stereo).
+    pub stream_fmt: u16,
+    pub _pad: u16,
+    pub pci_devs: [HostAudioPciDev; HOST_AUDIO_PCI_MAX],
+}
 /// Desktop audio mixer snapshot returned by `AUDIO_MIX_OP` (32 bytes, `#[repr(C)]`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3182,5 +3248,14 @@ mod sha256_tests {
         assert_eq!(core::mem::align_of::<HostNetStatus>(), 8);
         assert_eq!(HOST_NET_STATUS, 3);
         assert_eq!(HW_NIC_R8125, 4);
+    }
+
+    #[test]
+    fn host_audio_status_layout() {
+        assert_eq!(core::mem::size_of::<HostAudioPciDev>(), 16);
+        assert_eq!(core::mem::align_of::<HostAudioPciDev>(), 8);
+        assert_eq!(core::mem::size_of::<HostAudioStatus>(), 200);
+        assert_eq!(core::mem::align_of::<HostAudioStatus>(), 8);
+        assert_eq!(AUDIO_MIX_OP_STATUS, 3);
     }
 }

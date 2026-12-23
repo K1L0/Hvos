@@ -31,6 +31,8 @@ mod grant;
 #[cfg(not(test))]
 mod guest;
 #[cfg(not(test))]
+mod hda;
+#[cfg(not(test))]
 mod heap;
 #[cfg(not(test))]
 mod host_audio;
