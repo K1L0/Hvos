@@ -115,7 +115,19 @@ pub const RXCFG_MAX_DMA_UNLIMITED: u32 = 7 << 8;
 pub const RXCFG_PAUSE_SLOT_ON: u32 = 1 << 11;
 pub const RXCFG_EARLY_OFF_V2: u32 = RXCFG_PAUSE_SLOT_ON;
 pub const RXCFG_FIFO_NONE: u32 = 7 << 13;
+/// RTL8125 Type-3 (32-byte) RX descriptor enable bit in `RxConfig` (must stay 0 for 16-byte `Desc`).
+pub const RXCFG_DESC_V3: u32 = 1 << 24;
 pub const RXCFG_FETCH_DFLT_8125: u32 = 8 << 27;
+
+// ISR0_8125 (`0x3C`, 32-bit) RX status/overflow bits.
+pub const ISR0_ROK: u32 = 1 << 0;
+pub const ISR0_RER: u32 = 1 << 1;
+pub const ISR0_RDU: u32 = 1 << 4;
+pub const ISR0_FOVW: u32 = 1 << 6;
+/// RX ring-stall / overflow status bits cleared after re-arming RX descriptors.
+pub const ISR0_RX_OVERFLOW_MASK: u32 = ISR0_RDU | ISR0_FOVW;
+/// All RX-related `ISR0_8125` status bits safe to acknowledge during polling.
+pub const ISR0_RX_ACK_MASK: u32 = ISR0_ROK | ISR0_RER | ISR0_RDU | ISR0_FOVW;
 
 // MISC (`0xF0`) bits.
 pub const MISC_RXDV_GATED_EN: u32 = 1 << 19;
@@ -344,17 +356,30 @@ pub const fn should_log_tx_err(err_num: u64) -> bool {
     err_num <= 8 || (err_num & 63) == 0
 }
 
+/// Rate-limit predicate for RX error diagnostics: log the first 8 errors, then every 64th.
+#[inline]
+pub const fn should_log_rx_err(err_num: u64) -> bool {
+    err_num <= 8 || (err_num & 63) == 0
+}
+
 /// Recommended `TxConfig` (`0x40`) value for polling RTL8125 operation.
 #[inline]
 pub const fn tx_config_val() -> u32 {
     TXCFG_IFG_STD | TXCFG_MAX_DMA_UNLIMITED | TXCFG_AUTO_FIFO
 }
 
+/// Pre-enable `RxConfig` (`0x44`) DMA/fetch/pause-slot value written while `CFG9346` is unlocked
+/// and BEFORE `ChipCmd.RE` is enabled (explicitly leaves `RXCFG_DESC_V3` and accept bits clear).
+#[inline]
+pub const fn rx_config_base_val() -> u32 {
+    RXCFG_FETCH_DFLT_8125 | RXCFG_PAUSE_SLOT_ON | RXCFG_MAX_DMA_UNLIMITED
+}
+
 /// Recommended `RxConfig` (`0x44`) value for polling RTL8125B operation (unicast + broadcast,
-/// unlimited DMA burst, pause-slot enable, default 8125 fetch count, single RX queue).
+/// unlimited DMA burst, pause-slot enable, default 8125 fetch count, single 16-byte RX queue).
 #[inline]
 pub const fn rx_config_val() -> u32 {
-    RXCFG_FETCH_DFLT_8125 | RXCFG_PAUSE_SLOT_ON | RXCFG_MAX_DMA_UNLIMITED | RXCFG_AB | RXCFG_APM
+    rx_config_base_val() | RXCFG_AB | RXCFG_APM
 }
 
 /// Validate a TX Ethernet frame length (`14..=NET_FRAME_MAX`) and return the wire-padded length
@@ -535,6 +560,13 @@ mod tests {
             decode_rx_opts1(DESC_FS | DESC_LS | ((NET_FRAME_MAX + 5) as u32), BUF_SIZE),
             RxStatus::Error
         );
+        // Hardware checksum/protocol/broadcast/unicast/EOR status bits must NOT cause drops.
+        let status_flags =
+            DESC_EOR | DESC_FS | DESC_LS | (1 << 26) | (1 << 25) | (3 << 17) | (7 << 14);
+        assert_eq!(
+            decode_rx_opts1(status_flags | 346, BUF_SIZE),
+            RxStatus::Frame(342)
+        );
     }
 
     #[test]
@@ -553,6 +585,12 @@ mod tests {
             TXCFG_IFG_STD | TXCFG_MAX_DMA_UNLIMITED | TXCFG_AUTO_FIFO
         );
         assert_eq!(
+            rx_config_base_val(),
+            RXCFG_FETCH_DFLT_8125 | RXCFG_PAUSE_SLOT_ON | RXCFG_MAX_DMA_UNLIMITED
+        );
+        assert_eq!(rx_config_base_val() & RXCFG_DESC_V3, 0);
+        assert_eq!(rx_config_base_val() & (RXCFG_AB | RXCFG_APM | RXCFG_AM), 0);
+        assert_eq!(
             rx_config_val(),
             RXCFG_FETCH_DFLT_8125
                 | RXCFG_PAUSE_SLOT_ON
@@ -560,10 +598,16 @@ mod tests {
                 | RXCFG_AB
                 | RXCFG_APM
         );
+        assert_eq!(rx_config_val() & RXCFG_DESC_V3, 0);
+        assert_eq!(ISR0_RX_OVERFLOW_MASK, ISR0_RDU | ISR0_FOVW);
         assert!(should_log_tx_err(1));
         assert!(should_log_tx_err(8));
         assert!(!should_log_tx_err(9));
         assert!(should_log_tx_err(64));
         assert!(!should_log_tx_err(65));
+        assert!(should_log_rx_err(1));
+        assert!(should_log_rx_err(8));
+        assert!(!should_log_rx_err(9));
+        assert!(should_log_rx_err(64));
     }
 }

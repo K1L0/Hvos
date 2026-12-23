@@ -93,7 +93,10 @@ mod vpn;
 #[path = "../../virtio-modern/src/wg.rs"]
 #[allow(dead_code)]
 mod wg;
-use hv_abi::{HOST_NET_INFO, HOST_NET_RX, HOST_NET_STATUS, HOST_NET_TX, HostNetStatus};
+use hv_abi::{
+    HOST_NET_INFO, HOST_NET_RX, HOST_NET_RX_DIAG, HOST_NET_STATUS, HOST_NET_TX, HostNetRxDiag,
+    HostNetStatus,
+};
 use hv_abi::{NET_FRAME_MAX, NET_RX_PUSH, NET_STATS, NET_TX_POP, NetStats};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, HelpGroup, LineEditor, Outcome};
 
@@ -2186,6 +2189,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "vm-create",
             "hw-report",
             "net-status",
+            "net-dhcp-test",
             "audio-status",
             "fb-scale",
             "hv-trace",
@@ -2956,6 +2960,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "net-status",
         usage: "net-status",
         help: "show active host NIC driver, VID:DID, MAC, link state, RX/TX counters, and all class 0x020000 PCI Ethernet controllers",
+    },
+    CmdSpec {
+        name: "net-dhcp-test",
+        usage: "net-dhcp-test",
+        help: "send a 1-shot DHCP discover over sys-net/host NIC and print TX/RX/drop counters, r8125 RX descriptor opts1, and acquired lease",
     },
     CmdSpec {
         name: "audio-status",
@@ -7707,6 +7716,23 @@ impl Dom0Backend {
         Some(unsafe { core::ptr::read_volatile(NETSTATS_GPA as *const HostNetStatus) })
     }
 
+    /// Snapshot live host NIC hardware RX registers and descriptor `opts1` words.
+    fn host_net_rx_diag() -> Option<HostNetRxDiag> {
+        let r = hc4(Hc::HostNetIo, HOST_NET_RX_DIAG, NETSTATS_GPA, 0, 0);
+        if r != 0 {
+            return None;
+        }
+        // SAFETY: `NETSTATS_GPA` is a 4 KiB staging page in dom0 RAM and the kernel just wrote a
+        // valid `#[repr(C)]` `HostNetRxDiag` (40 bytes) into it.
+        Some(unsafe { core::ptr::read_volatile(NETSTATS_GPA as *const HostNetRxDiag) })
+    }
+
+    /// True when the active host NIC is a bare-metal Realtek `r8125` with link up.
+    fn host_net_is_r8125() -> bool {
+        Self::host_net_status()
+            .is_some_and(|st| st.backend == HW_NIC_R8125 && st.present != 0 && st.link_up != 0)
+    }
+
     /// True when the kernel initialized a supported host NIC (`e1000e`, `r8125`, or
     /// `virtio-net-pci`) AND its live link is up (keeps offline/link-down boots in `[NET: OFF]`).
     fn host_net_present() -> bool {
@@ -7779,6 +7805,149 @@ impl Dom0Backend {
             }
         }
         let _ = writeln!(out, "HVOS_NET_STATUS_OK drv={drv} link={link} pci={n}");
+        Ok(())
+    }
+
+    /// `dom0> net-dhcp-test`: 1-shot real-LAN / QEMU DHCP diagnostic over the active `sys-net`
+    /// host NIC path. Prints exact `tx_dhcp`, `rx_total`, `rx_arp`, `rx_udp`, `rx_dhcp`, dropped
+    /// frame EtherType/head bytes, `r8125` RX descriptor `opts1`, and the leased IP/gateway/DNS.
+    fn cmd_net_dhcp_test(&mut self, out: &mut dyn Write) -> Result<(), CmdError> {
+        use super::dhcp_client::DhcpClient;
+        use super::sys_net::NetVmSession;
+
+        let st = Self::host_net_status().ok_or(CmdError::Msg(
+            "net-dhcp-test: HOST_NET_STATUS hypercall failed",
+        ))?;
+        let drv = match st.backend {
+            HW_NIC_E1000E => "e1000e",
+            HW_NIC_R8125 => "r8125",
+            HW_NIC_VIRTIO => "virtio-net",
+            HW_NIC_PCI_OTHER => "pci-other",
+            _ => "none",
+        };
+        if st.present == 0 || st.link_up == 0 {
+            let link = if st.link_up != 0 { "up" } else { "down" };
+            let _ = writeln!(
+                out,
+                "net-dhcp-test: drv={drv} link={link} ([NET: OFF]; no active uplink NIC)"
+            );
+            return Ok(());
+        }
+
+        // Reuse an already-running `SHELL_SYSNET` if present; otherwise spawn a temporary one
+        // and tear it down unconditionally so free frames return to baseline.
+        // SAFETY: dom0 is single-threaded and exclusively accesses `SHELL_SYSNET` / `SHELL_SYSNET_XID`.
+        let (xid, existing_running) = unsafe {
+            let xid_ptr = &raw mut SHELL_SYSNET_XID;
+            *xid_ptr = (*xid_ptr).wrapping_add(1);
+            (*xid_ptr, (*(&raw const SHELL_SYSNET)).is_some())
+        };
+
+        let mut owned_sn: Option<NetVmSession> = None;
+        let (res, diag) = if existing_running {
+            // SAFETY: dom0 is single-threaded and `SHELL_SYSNET` is `Some`.
+            let sn = unsafe { (*(&raw const SHELL_SYSNET)).as_ref().unwrap() };
+            DhcpClient::new(sn.mac, xid).acquire_with_diag(sn)
+        } else {
+            let grant_ref = self.next_ref;
+            self.next_ref = self.next_ref.wrapping_add(1);
+            let sn = NetVmSession::start(grant_ref)?;
+            let out_pair = DhcpClient::new(sn.mac, xid).acquire_with_diag(&sn);
+            owned_sn = Some(sn);
+            out_pair
+        };
+
+        let rx_diag = Self::host_net_rx_diag();
+        if let Some(sn) = owned_sn {
+            sn.stop()?;
+        }
+
+        let m = st.mac;
+        let _ = writeln!(
+            out,
+            "net-dhcp-test: drv={drv} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} tx_dhcp={} tx_arp={} rx_total={} rx_arp={} rx_udp={} rx_dhcp={} rx_drop={}",
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            diag.tx_dhcp,
+            diag.tx_arp,
+            diag.rx_total,
+            diag.rx_arp,
+            diag.rx_udp,
+            diag.rx_dhcp,
+            diag.rx_dropped,
+        );
+        if diag.rx_dropped > 0 {
+            let n = usize::from(diag.drop_len).min(diag.drop_head.len());
+            let _ = write!(
+                out,
+                "net-dhcp-test: dropped len={} ethertype={:#06x} head=",
+                diag.drop_len, diag.drop_ethertype
+            );
+            for (i, b) in diag.drop_head[..n].iter().enumerate() {
+                let _ = write!(out, "{}{:02x}", if i == 0 { "" } else { " " }, b);
+            }
+            let _ = writeln!(out);
+        }
+        if let Some(d) = rx_diag {
+            if d.backend == HW_NIC_R8125 || d.hw_rx_errors > 0 {
+                let _ = writeln!(
+                    out,
+                    "net-dhcp-test: hw cmd={:#04x} rcr={:#010x} rms={:#06x} cplus={:#06x} misc={:#010x} isr0={:#010x} rx_cur={} cur_opts1={:#010x} ok_opts1={:#010x} err_opts1={:#010x} hw_rx_err={}",
+                    d.chip_cmd,
+                    d.rcr,
+                    d.rms,
+                    d.cplus_cmd,
+                    d.misc,
+                    d.isr0,
+                    d.rx_cur,
+                    d.cur_opts1,
+                    d.last_ok_opts1,
+                    d.last_err_opts1,
+                    d.hw_rx_errors,
+                );
+            }
+        }
+        match res {
+            Ok(l) => {
+                let _ = writeln!(
+                    out,
+                    "HVOS_NET_DHCP_OK ip={}.{}.{}.{} mask={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} gw_mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} lease={}s",
+                    l.ip[0],
+                    l.ip[1],
+                    l.ip[2],
+                    l.ip[3],
+                    l.mask[0],
+                    l.mask[1],
+                    l.mask[2],
+                    l.mask[3],
+                    l.gateway[0],
+                    l.gateway[1],
+                    l.gateway[2],
+                    l.gateway[3],
+                    l.dns[0],
+                    l.dns[1],
+                    l.dns[2],
+                    l.dns[3],
+                    l.gateway_mac[0],
+                    l.gateway_mac[1],
+                    l.gateway_mac[2],
+                    l.gateway_mac[3],
+                    l.gateway_mac[4],
+                    l.gateway_mac[5],
+                    l.lease_secs,
+                );
+            }
+            Err(CmdError::Msg(reason)) => {
+                let _ = writeln!(out, "net-dhcp-test: FAIL ({reason})");
+            }
+            Err(CmdError::Usage) => {
+                let _ = writeln!(out, "net-dhcp-test: FAIL (usage)");
+            }
+        }
         Ok(())
     }
 
@@ -13895,6 +14064,7 @@ impl Dom0Backend {
                 );
             }
         } else {
+            let is_r8125 = Self::host_net_is_r8125();
             if xfce {
                 let mut next_ref = self.next_ref;
                 let r = sess.ensure_live_net(&mut next_ref);
@@ -13907,15 +14077,26 @@ impl Dom0Backend {
                             "{tag}: live internet wired (sys-firewall=d{fw_id} sys-net=d{sn_id} slave=slirp)"
                         );
                     }
-                    Err(_e) => {
-                        let _ = writeln!(
-                            out,
-                            "{tag}: live internet unavailable; host uplink fallback"
-                        );
+                    Err(e) => {
+                        let reason = match e {
+                            CmdError::Msg(m) => m,
+                            CmdError::Usage => "usage error",
+                        };
+                        if is_r8125 {
+                            let _ = writeln!(
+                                out,
+                                "{tag}: live LAN DHCP failed on r8125 ({reason}); [NET: OFF] (run net-dhcp-test)"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "{tag}: live internet unavailable ({reason}); host uplink fallback"
+                            );
+                        }
                     }
                 }
             }
-            if !live_net {
+            if !live_net && !is_r8125 {
                 match sess.net.enable_uplink() {
                     Ok(()) => {
                         let _ = writeln!(out, "{tag}: host uplink enabled");
@@ -30687,6 +30868,7 @@ impl Backend for Dom0Backend {
             | "vm-dispvm-test"
             | "sys-net-test"
             | "net-status"
+            | "net-dhcp-test"
             | "audio-status"
             | "host-e1000e-probe"
             | "sys-net-dhcp-test"
@@ -30726,6 +30908,7 @@ impl Backend for Dom0Backend {
             "vm-dispvm-test" => self.vm_dispvm_test(out),
             "sys-net-test" => self.sys_net_test(out),
             "net-status" => self.cmd_net_status(out),
+            "net-dhcp-test" => self.cmd_net_dhcp_test(out),
             "audio-status" => self.cmd_audio_status(out),
             "host-e1000e-probe" => self.host_e1000e_probe(out),
             "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),

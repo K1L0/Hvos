@@ -1805,6 +1805,9 @@ pub const HOST_NET_RX: u64 = 2;
 /// live link state, RX/TX counters, and all discovered class `0x020000` PCI Ethernet controllers)
 /// to `rsi` and return `0`. Always succeeds for `dom0` even when no host NIC is bound.
 pub const HOST_NET_STATUS: u64 = 3;
+/// `Hc::HostNetIo` op: write a [`HostNetRxDiag`] snapshot (live controller RX register readback,
+/// RX descriptor `opts1` words, and hardware RX error count) to `rsi` and return `0`.
+pub const HOST_NET_RX_DIAG: u64 = 4;
 
 /// Maximum number of host PCI class `0x020000` Ethernet controllers recorded in [`HostNetStatus`].
 pub const HOST_NET_PCI_MAX: usize = 8;
@@ -1853,6 +1856,25 @@ pub struct HostNetStatus {
     pub tx_errors: u64,
     pub rx_errors: u64,
     pub pci_devs: [HostNetPciDev; HOST_NET_PCI_MAX],
+}
+
+/// Live host NIC RX register & descriptor diagnostic snapshot returned by `HOST_NET_RX_DIAG`
+/// (40 bytes, `#[repr(C)]`, zero implicit padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostNetRxDiag {
+    pub backend: u8,
+    pub chip_cmd: u8,
+    pub rx_cur: u16,
+    pub rms: u16,
+    pub cplus_cmd: u16,
+    pub rcr: u32,
+    pub misc: u32,
+    pub isr0: u32,
+    pub cur_opts1: u32,
+    pub last_ok_opts1: u32,
+    pub last_err_opts1: u32,
+    pub hw_rx_errors: u64,
 }
 /// `Hc::NetAttach` (rdi = dom_id): expose the virtual `virtio-net` NIC (`00:06.0`, BAR4
 /// `0xFE00_8004`, GSI 15) on the target domain (card 45.0). Returns `0`; the guest reads the
@@ -3247,6 +3269,9 @@ mod sha256_tests {
         assert_eq!(core::mem::size_of::<HostNetStatus>(), 248);
         assert_eq!(core::mem::align_of::<HostNetStatus>(), 8);
         assert_eq!(HOST_NET_STATUS, 3);
+        assert_eq!(HOST_NET_RX_DIAG, 4);
+        assert_eq!(core::mem::size_of::<HostNetRxDiag>(), 40);
+        assert_eq!(core::mem::align_of::<HostNetRxDiag>(), 8);
         assert_eq!(HW_NIC_R8125, 4);
     }
 

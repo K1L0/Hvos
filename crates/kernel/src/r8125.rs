@@ -11,24 +11,25 @@
 //! of the hypervisor so runtime TX/RX never changes the free-frame count.
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-use hv_abi::{Errno, HostNetPciDev};
+use hv_abi::{Errno, HW_NIC_R8125, HostNetPciDev, HostNetRxDiag};
 use virtio_modern::r8125::{
     BUF_SIZE, CFG1_PM_EN, CFG2_CLKREQ_EN, CFG5_ASPM_EN, CFG9346_LOCK, CFG9346_UNLOCK, CMD_RESET,
-    CMD_RX_ENB, CMD_TX_ENB, DESC_COUNT, DESC_EOR, DESC_OWN, Desc, MCU_LINK_LIST_RDY,
-    MCU_NOW_IS_OOB, MISC_RXDV_GATED_EN, MTPS_DEFAULT, OCP_FIFO_INIT_1, OCP_FIFO_INIT_1_VAL,
-    OCP_FIFO_INIT_2, OCP_FIFO_INIT_2_VAL, OCP_FIFO_INIT_3, OCP_FIFO_INIT_3_VAL, OCP_L12_CTRL,
-    OCP_L12_MASK, OCP_LL_SHARE_FIFO, OCP_LL_SHARE_FIFO_DIS, OCP_TX_DESC_FMT, OCP_TX_DESC_FMT_NEW,
-    OCP_UPS_CTRL, OCP_UPS_EN, REG_382_8125, REG_382_8125_VAL, REG_CFG9346, REG_CHIP_CMD,
-    REG_CONFIG1, REG_CONFIG2, REG_CONFIG5, REG_CPLUS_CMD, REG_IDR0, REG_IDR4, REG_IMR0_8125,
-    REG_INT_CFG0_8125, REG_INT_MITI_END_8125, REG_INT_MITI_START_8125, REG_ISR0_8125, REG_MAR0,
-    REG_MAR4, REG_MCU, REG_MISC, REG_MTPS, REG_OCPDR, REG_PHY_STATUS, REG_Q_NUM_CTRL_8125,
-    REG_RDSAR_HI, REG_RDSAR_LO, REG_RSS_CTRL_8125, REG_RX_CONFIG, REG_RX_MAX_SIZE, REG_THPDS_HI,
-    REG_THPDS_LO, REG_TNPDS_HI, REG_TNPDS_LO, REG_TPPOLL_8125, REG_TX_CONFIG, RxStatus,
-    TPPOLL_NPQ_8125, TXCFG_EMPTY, TXCFG_HWREV_MASK, decode_mac, decode_phy_status, decode_rx_opts1,
-    is_r8125_id, mac_is_valid, ocp_read_cmd, ocp_write_cmd, rx_arm_opts1, rx_config_val,
-    should_log_tx_err, tx_config_val, tx_opts1, tx_pad_len,
+    CMD_RX_ENB, CMD_TX_ENB, DESC_COUNT, DESC_EOR, DESC_OWN, Desc, ISR0_RX_ACK_MASK,
+    ISR0_RX_OVERFLOW_MASK, MCU_LINK_LIST_RDY, MCU_NOW_IS_OOB, MISC_RXDV_GATED_EN, MTPS_DEFAULT,
+    OCP_FIFO_INIT_1, OCP_FIFO_INIT_1_VAL, OCP_FIFO_INIT_2, OCP_FIFO_INIT_2_VAL, OCP_FIFO_INIT_3,
+    OCP_FIFO_INIT_3_VAL, OCP_L12_CTRL, OCP_L12_MASK, OCP_LL_SHARE_FIFO, OCP_LL_SHARE_FIFO_DIS,
+    OCP_TX_DESC_FMT, OCP_TX_DESC_FMT_NEW, OCP_UPS_CTRL, OCP_UPS_EN, REG_382_8125, REG_382_8125_VAL,
+    REG_CFG9346, REG_CHIP_CMD, REG_CONFIG1, REG_CONFIG2, REG_CONFIG5, REG_CPLUS_CMD, REG_IDR0,
+    REG_IDR4, REG_IMR0_8125, REG_INT_CFG0_8125, REG_INT_MITI_END_8125, REG_INT_MITI_START_8125,
+    REG_ISR0_8125, REG_MAR0, REG_MAR4, REG_MCU, REG_MISC, REG_MTPS, REG_OCPDR, REG_PHY_STATUS,
+    REG_Q_NUM_CTRL_8125, REG_RDSAR_HI, REG_RDSAR_LO, REG_RSS_CTRL_8125, REG_RX_CONFIG,
+    REG_RX_MAX_SIZE, REG_THPDS_HI, REG_THPDS_LO, REG_TNPDS_HI, REG_TNPDS_LO, REG_TPPOLL_8125,
+    REG_TX_CONFIG, RxStatus, TPPOLL_NPQ_8125, TXCFG_EMPTY, TXCFG_HWREV_MASK, decode_mac,
+    decode_phy_status, decode_rx_opts1, is_r8125_id, mac_is_valid, ocp_read_cmd, ocp_write_cmd,
+    rx_arm_opts1, rx_config_base_val, rx_config_val, should_log_rx_err, should_log_tx_err,
+    tx_config_val, tx_opts1, tx_pad_len,
 };
 
 use crate::smp::IrqSpinLock;
@@ -60,6 +61,8 @@ unsafe impl Send for R8125 {}
 
 static NIC: IrqSpinLock<Option<R8125>> = IrqSpinLock::new(None);
 static HW_RX_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LAST_RX_OK_OPTS1: AtomicU32 = AtomicU32::new(0);
+static LAST_RX_ERR_OPTS1: AtomicU32 = AtomicU32::new(0);
 static TX_ERR_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 
 impl R8125 {
@@ -185,6 +188,31 @@ pub fn hw_rx_errors() -> u64 {
     HW_RX_ERRORS.load(Ordering::Relaxed)
 }
 
+/// Snapshot live RX hardware registers and descriptor `opts1` state for `net-dhcp-test`.
+pub fn rx_diag() -> HostNetRxDiag {
+    let g = NIC.lock();
+    let Some(n) = g.as_ref() else {
+        return HostNetRxDiag::default();
+    };
+    let idx = n.rx_cur;
+    // SAFETY: `idx < DESC_COUNT` and `rx_ring` is an owned DMA descriptor ring of `R8125`.
+    let cur_opts1 = unsafe { read_volatile(&raw const (*n.rx_ring.add(idx)).opts1) };
+    HostNetRxDiag {
+        backend: HW_NIC_R8125,
+        chip_cmd: n.rd8(REG_CHIP_CMD),
+        rx_cur: idx as u16,
+        rms: n.rd16(REG_RX_MAX_SIZE),
+        cplus_cmd: n.rd16(REG_CPLUS_CMD),
+        rcr: n.rd32(REG_RX_CONFIG),
+        misc: n.rd32(REG_MISC),
+        isr0: n.rd32(REG_ISR0_8125),
+        cur_opts1,
+        last_ok_opts1: LAST_RX_OK_OPTS1.load(Ordering::Relaxed),
+        last_err_opts1: LAST_RX_ERR_OPTS1.load(Ordering::Relaxed),
+        hw_rx_errors: HW_RX_ERRORS.load(Ordering::Relaxed),
+    }
+}
+
 /// Transmit one Ethernet frame (`14..=NET_FRAME_MAX` bytes) and wait for `DESC_OWN` to clear.
 pub fn send_frame(frame: &[u8]) -> Result<u64, Errno> {
     let mut g = NIC.lock();
@@ -249,6 +277,7 @@ pub fn send_frame(frame: &[u8]) -> Result<u64, Errno> {
 pub fn recv_frame(buf: &mut [u8]) -> Option<usize> {
     let mut g = NIC.lock();
     let n = g.as_mut()?;
+    let mut rearmed = false;
     for _ in 0..DESC_COUNT {
         let idx = n.rx_cur;
         // SAFETY: `idx < DESC_COUNT` and `rx_ring` / `rx_bufs` are owned DMA buffers of `R8125`.
@@ -256,22 +285,56 @@ pub fn recv_frame(buf: &mut [u8]) -> Option<usize> {
             let desc = n.rx_ring.add(idx);
             let opts1 = read_volatile(&raw const (*desc).opts1);
             match decode_rx_opts1(opts1, BUF_SIZE) {
-                RxStatus::Pending => return None,
+                RxStatus::Pending => {
+                    let isr = n.rd32(REG_ISR0_8125);
+                    if rearmed || (isr & ISR0_RX_OVERFLOW_MASK) != 0 {
+                        let ack = isr & ISR0_RX_ACK_MASK;
+                        if ack != 0 {
+                            n.wr32(REG_ISR0_8125, ack);
+                        }
+                    }
+                    return None;
+                }
                 RxStatus::Error => {
-                    HW_RX_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    let count = HW_RX_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                    LAST_RX_ERR_OPTS1.store(opts1, Ordering::Relaxed);
+                    if should_log_rx_err(count) {
+                        let isr = n.rd32(REG_ISR0_8125);
+                        let rcr = n.rd32(REG_RX_CONFIG);
+                        arch_x86_64::serial_println!(
+                            "[r8125] rx err #{} idx={} opts1={:#010x} isr0={:#010x} rcr={:#010x}",
+                            count,
+                            idx,
+                            opts1,
+                            isr,
+                            rcr
+                        );
+                    }
                     rearm_rx_desc(desc, n.rx_bufs_pa, idx);
                     n.rx_cur = (idx + 1) % DESC_COUNT;
+                    rearmed = true;
                 }
                 RxStatus::Frame(frame_len) => {
                     fence(Ordering::SeqCst);
+                    LAST_RX_OK_OPTS1.store(opts1, Ordering::Relaxed);
                     let copy_len = frame_len.min(buf.len());
                     let src = n.rx_bufs.add(idx * BUF_SIZE);
                     core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), copy_len);
                     rearm_rx_desc(desc, n.rx_bufs_pa, idx);
                     n.rx_cur = (idx + 1) % DESC_COUNT;
+                    let isr = n.rd32(REG_ISR0_8125) & ISR0_RX_OVERFLOW_MASK;
+                    if isr != 0 {
+                        n.wr32(REG_ISR0_8125, isr);
+                    }
                     return Some(copy_len);
                 }
             }
+        }
+    }
+    if rearmed {
+        let ack = n.rd32(REG_ISR0_8125) & ISR0_RX_ACK_MASK;
+        if ack != 0 {
+            n.wr32(REG_ISR0_8125, ack);
         }
     }
     None
@@ -532,6 +595,11 @@ pub fn init_from_pci(hhdm: u64, dev: HostNetPciDev) -> bool {
     nic.wr16(REG_RX_MAX_SIZE, BUF_SIZE as u16);
     nic.wr8(REG_MTPS, MTPS_DEFAULT);
 
+    // Program base RxConfig (DMA burst / fetch / pause-slot, EnableRxDescV3=0, accept bits=0)
+    // and TxConfig while CFG9346 is unlocked and BEFORE enabling ChipCmd.TE/RE (Linux r8169 order).
+    nic.wr32(REG_RX_CONFIG, rx_config_base_val());
+    nic.wr32(REG_TX_CONFIG, tx_config_val());
+
     // Clear multicast hash filter to prevent home-LAN multicast floods on the polling ring.
     nic.wr32(REG_MAR0, 0);
     nic.wr32(REG_MAR4, 0);
@@ -547,19 +615,24 @@ pub fn init_from_pci(hhdm: u64, dev: HostNetPciDev) -> bool {
     nic.wr8(REG_CFG9346, CFG9346_LOCK);
     let _ = nic.rd8(REG_CFG9346); // PCI posted-write commit
 
-    // Enable transmitter and receiver FIRST, then apply RxConfig/TxConfig and ungate RX.
+    // Enable transmitter and receiver, then enable unicast/broadcast accept filter and ungate RX.
     nic.wr8(REG_CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
+    let _ = nic.rd8(REG_CHIP_CMD);
     nic.wr32(REG_RX_CONFIG, rx_config_val());
-    nic.wr32(REG_TX_CONFIG, tx_config_val());
+    let _ = nic.rd32(REG_RX_CONFIG);
     nic.wr32(REG_MISC, nic.rd32(REG_MISC) & !MISC_RXDV_GATED_EN);
+    let misc_rb = nic.rd32(REG_MISC);
 
     nic.wr32(REG_IMR0_8125, 0);
     nic.wr32(REG_ISR0_8125, 0xFFFF_FFFF);
     let chip_cmd_rb = nic.rd8(REG_CHIP_CMD);
+    let rcr_rb = nic.rd32(REG_RX_CONFIG);
+    let rms_rb = nic.rd16(REG_RX_MAX_SIZE);
+    let cplus_rb = nic.rd16(REG_CPLUS_CMD);
 
     let (lu, speed) = decode_phy_status(nic.rd32(REG_PHY_STATUS));
     arch_x86_64::serial_println!(
-        "[r8125] {:02x}:{:02x}.{} id={:04x}:{:04x} rev={:#04x} hwrev={:#010x} bar{}={:#x} pci_cmd={:#06x} cmd={:#04x} eb58={:#06x} txr={:#x} rxr={:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} speed={}M",
+        "[r8125] {:02x}:{:02x}.{} id={:04x}:{:04x} rev={:#04x} hwrev={:#010x} bar{}={:#x} pci_cmd={:#06x} cmd={:#04x} rcr={:#010x} rms={:#06x} cplus={:#06x} misc={:#010x} eb58={:#06x} txr={:#x} rxr={:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} speed={}M",
         dev.bus,
         dev.dev,
         dev.func,
@@ -571,6 +644,10 @@ pub fn init_from_pci(hhdm: u64, dev: HostNetPciDev) -> bool {
         dev.bar,
         pci_cmd_rb,
         chip_cmd_rb,
+        rcr_rb,
+        rms_rb,
+        cplus_rb,
+        misc_rb,
         ocp_eb58,
         tx_ring_pa,
         rx_ring_pa,

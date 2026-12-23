@@ -16,12 +16,36 @@ const ETH_HLEN: usize = 14;
 const IP_HLEN: usize = 20;
 const UDP_HLEN: usize = 8;
 const BOOTP_FIXED: usize = 236;
+/// RFC 1542 §2.1 minimum BOOTP/DHCP payload length (236-byte header + 64-byte vendor/options).
+/// Many home routers (`dnsmasq`, `udhcpd`, `isc-dhcpd`) silently drop shorter DHCP frames.
+const DHCP_MIN_PAYLOAD: usize = 300;
 const DHCP_COOKIE: [u8; 4] = [99, 130, 83, 99];
 
 const DHCP_DISCOVER: u8 = 1;
 const DHCP_OFFER: u8 = 2;
 const DHCP_REQUEST: u8 = 3;
 const DHCP_ACK: u8 = 5;
+
+const DHCP_ATTEMPTS: usize = 3;
+const DHCP_WAIT_MS: u64 = 1_500;
+const ARP_ATTEMPTS: usize = 3;
+const ARP_WAIT_MS: u64 = 1_000;
+
+/// Packet counters and first dropped RX frame sample captured during a DHCP/ARP exchange.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DhcpDiag {
+    pub tx_dhcp: u32,
+    pub tx_arp: u32,
+    pub rx_total: u32,
+    pub rx_arp: u32,
+    pub rx_udp: u32,
+    pub rx_dhcp: u32,
+    pub rx_dropped: u32,
+    pub drop_len: u16,
+    pub drop_ethertype: u16,
+    pub drop_head: [u8; 16],
+    drop_was_dhcp: bool,
+}
 
 /// Dynamic IPv4 lease and resolved router MAC acquired by [`DhcpClient`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,25 +92,42 @@ impl DhcpClient {
     /// Runs `DHCPDISCOVER -> DHCPOFFER -> DHCPREQUEST -> DHCPACK` and resolves `lease.gateway`
     /// to `lease.gateway_mac` via ARP over `sys_net`.
     pub fn acquire(&self, sys_net: &NetVmSession) -> Result<DhcpLease, CmdError> {
+        self.acquire_with_diag(sys_net).0
+    }
+
+    /// Runs `DHCPDISCOVER -> DHCPOFFER -> DHCPREQUEST -> DHCPACK` + gateway ARP and returns both
+    /// the lease result and detailed TX/RX/drop counters (`net-dhcp-test`).
+    pub fn acquire_with_diag(
+        &self,
+        sys_net: &NetVmSession,
+    ) -> (Result<DhcpLease, CmdError>, DhcpDiag) {
+        let mut diag = DhcpDiag::default();
         let mut tx = [0u8; 512];
         let mut rx = [0u8; NET_FRAME_MAX];
         let tsc_khz = Self::tsc_khz();
 
-        // 1. DHCPDISCOVER -> DHCPOFFER (instant on SLIRP; up to ~2s total on bare-metal LAN).
-        let dlen = self.build_discover(&mut tx);
+        // 1. DHCPDISCOVER -> DHCPOFFER (instant on SLIRP; up to 3 * 1.5s on real home routers).
         let mut offer = None;
-        for _ in 0..4 {
-            let _ = sys_net.tx_frame(&tx[..dlen]);
-            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(500));
+        for attempt in 0..DHCP_ATTEMPTS {
+            let secs = (attempt as u16).saturating_mul(2);
+            let dlen = self.build_discover(secs, &mut tx);
+            if sys_net.tx_frame(&tx[..dlen]) {
+                diag.tx_dhcp = diag.tx_dhcp.saturating_add(1);
+            }
+            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(DHCP_WAIT_MS));
             let mut steps = 0u32;
             while steps < 16 || (Self::rdtsc().wrapping_sub(deadline) as i64) < 0 {
-                sys_net.step()?;
+                if let Err(e) = sys_net.step() {
+                    return (Err(e), diag);
+                }
                 steps = steps.saturating_add(1);
                 while let Some(n) = sys_net.rx_frame(&mut rx) {
+                    let is_dhcp = Self::classify_rx(&mut diag, &rx[..n]);
                     if let Some(o) = self.parse_reply(&rx[..n], DHCP_OFFER) {
                         offer = Some(o);
                         break;
                     }
+                    Self::record_drop(&mut diag, &rx[..n], is_dhcp);
                 }
                 if offer.is_some() {
                     break;
@@ -96,23 +137,35 @@ impl DhcpClient {
                 break;
             }
         }
-        let offer = offer.ok_or(CmdError::Msg("dhcp-client: no DHCPOFFER received"))?;
+        let Some(offer) = offer else {
+            return (
+                Err(CmdError::Msg("dhcp-client: no DHCPOFFER received")),
+                diag,
+            );
+        };
 
         // 2. DHCPREQUEST -> DHCPACK
-        let rlen = self.build_request(&offer, &mut tx);
         let mut ack = None;
-        for _ in 0..4 {
-            let _ = sys_net.tx_frame(&tx[..rlen]);
-            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(500));
+        for attempt in 0..DHCP_ATTEMPTS {
+            let secs = (attempt as u16).saturating_mul(2);
+            let rlen = self.build_request(&offer, secs, &mut tx);
+            if sys_net.tx_frame(&tx[..rlen]) {
+                diag.tx_dhcp = diag.tx_dhcp.saturating_add(1);
+            }
+            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(DHCP_WAIT_MS));
             let mut steps = 0u32;
             while steps < 16 || (Self::rdtsc().wrapping_sub(deadline) as i64) < 0 {
-                sys_net.step()?;
+                if let Err(e) = sys_net.step() {
+                    return (Err(e), diag);
+                }
                 steps = steps.saturating_add(1);
                 while let Some(n) = sys_net.rx_frame(&mut rx) {
+                    let is_dhcp = Self::classify_rx(&mut diag, &rx[..n]);
                     if let Some(a) = self.parse_reply(&rx[..n], DHCP_ACK) {
                         ack = Some(a);
                         break;
                     }
+                    Self::record_drop(&mut diag, &rx[..n], is_dhcp);
                 }
                 if ack.is_some() {
                     break;
@@ -122,15 +175,26 @@ impl DhcpClient {
                 break;
             }
         }
-        let mut lease = ack.ok_or(CmdError::Msg("dhcp-client: no DHCPACK received"))?;
+        let Some(mut lease) = ack else {
+            return (Err(CmdError::Msg("dhcp-client: no DHCPACK received")), diag);
+        };
         if lease.gateway == [0; 4] {
             lease.gateway = offer.gateway;
+        }
+        if lease.gateway == [0; 4] {
+            lease.gateway = lease.server_id;
         }
         if lease.dns == [0; 4] {
             lease.dns = offer.dns;
         }
+        if lease.dns == [0; 4] {
+            lease.dns = lease.gateway;
+        }
         if lease.mask == [0; 4] {
             lease.mask = offer.mask;
+        }
+        if lease.mask == [0; 4] {
+            lease.mask = [255, 255, 255, 0];
         }
         if lease.lease_secs == 0 {
             lease.lease_secs = offer.lease_secs;
@@ -142,18 +206,24 @@ impl DhcpClient {
         // 3. Dynamically resolve upstream router MAC via ARP.
         let alen = self.build_arp_request(lease.ip, lease.gateway, &mut tx);
         let mut gw_mac = None;
-        for _ in 0..4 {
-            let _ = sys_net.tx_frame(&tx[..alen]);
-            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(250));
+        for _ in 0..ARP_ATTEMPTS {
+            if sys_net.tx_frame(&tx[..alen]) {
+                diag.tx_arp = diag.tx_arp.saturating_add(1);
+            }
+            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(ARP_WAIT_MS));
             let mut steps = 0u32;
             while steps < 16 || (Self::rdtsc().wrapping_sub(deadline) as i64) < 0 {
-                sys_net.step()?;
+                if let Err(e) = sys_net.step() {
+                    return (Err(e), diag);
+                }
                 steps = steps.saturating_add(1);
                 while let Some(n) = sys_net.rx_frame(&mut rx) {
+                    let is_dhcp = Self::classify_rx(&mut diag, &rx[..n]);
                     if let Some(m) = Self::parse_arp_reply(&rx[..n], lease.gateway) {
                         gw_mac = Some(m);
                         break;
                     }
+                    Self::record_drop(&mut diag, &rx[..n], is_dhcp);
                 }
                 if gw_mac.is_some() {
                     break;
@@ -163,32 +233,90 @@ impl DhcpClient {
                 break;
             }
         }
-        lease.gateway_mac = gw_mac.ok_or(CmdError::Msg(
-            "dhcp-client: failed to resolve gateway MAC via ARP",
-        ))?;
-        Ok(lease)
+        let Some(gw_mac) = gw_mac else {
+            return (
+                Err(CmdError::Msg(
+                    "dhcp-client: failed to resolve gateway MAC via ARP",
+                )),
+                diag,
+            );
+        };
+        lease.gateway_mac = gw_mac;
+        (Ok(lease), diag)
     }
 
-    fn build_discover(&self, out: &mut [u8]) -> usize {
-        let mut opts = [0u8; 32];
+    fn classify_rx(diag: &mut DhcpDiag, frame: &[u8]) -> bool {
+        diag.rx_total = diag.rx_total.saturating_add(1);
+        if frame.len() < ETH_HLEN {
+            return false;
+        }
+        let et = u16::from_be_bytes([frame[12], frame[13]]);
+        if et == 0x0806 {
+            diag.rx_arp = diag.rx_arp.saturating_add(1);
+            return false;
+        }
+        if et == 0x0800 && frame.len() >= ETH_HLEN + IP_HLEN {
+            let ip = &frame[ETH_HLEN..];
+            let ihl = usize::from(ip[0] & 0x0F) * 4;
+            if (ip[0] >> 4) == 4 && ihl >= IP_HLEN && ip[9] == 17 && ip.len() >= ihl + UDP_HLEN {
+                diag.rx_udp = diag.rx_udp.saturating_add(1);
+                let udp = &ip[ihl..];
+                let sport = u16::from_be_bytes([udp[0], udp[1]]);
+                let dport = u16::from_be_bytes([udp[2], udp[3]]);
+                if (sport == 67 && dport == 68) || (sport == 68 && dport == 67) {
+                    diag.rx_dhcp = diag.rx_dhcp.saturating_add(1);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_drop(diag: &mut DhcpDiag, frame: &[u8], is_dhcp: bool) {
+        let first = diag.rx_dropped == 0;
+        diag.rx_dropped = diag.rx_dropped.saturating_add(1);
+        if first || (is_dhcp && !diag.drop_was_dhcp) {
+            diag.drop_len = frame.len().min(u16::MAX as usize) as u16;
+            diag.drop_ethertype = if frame.len() >= ETH_HLEN {
+                u16::from_be_bytes([frame[12], frame[13]])
+            } else {
+                0
+            };
+            diag.drop_head = [0; 16];
+            let copy = frame.len().min(diag.drop_head.len());
+            diag.drop_head[..copy].copy_from_slice(&frame[..copy]);
+            diag.drop_was_dhcp = is_dhcp;
+        }
+    }
+
+    fn build_discover(&self, secs: u16, out: &mut [u8]) -> usize {
+        let mut opts = [0u8; 64];
         let mut n = 0;
         // Option 53: DHCP Message Type = DISCOVER (1)
         opts[n..n + 3].copy_from_slice(&[53, 1, DHCP_DISCOVER]);
         n += 3;
+        // Option 61: Client Identifier (type 1 = Ethernet + 6-byte MAC)
+        opts[n..n + 3].copy_from_slice(&[61, 7, 1]);
+        opts[n + 3..n + 9].copy_from_slice(&self.mac);
+        n += 9;
         // Option 55: Parameter Request List (1=mask, 3=router, 6=dns, 51=lease)
         opts[n..n + 6].copy_from_slice(&[55, 4, 1, 3, 6, 51]);
         n += 6;
         opts[n] = 255;
         n += 1;
-        self.build_dhcp_frame(&opts[..n], out)
+        self.build_dhcp_frame(&opts[..n], secs, out)
     }
 
-    fn build_request(&self, offer: &DhcpLease, out: &mut [u8]) -> usize {
-        let mut opts = [0u8; 48];
+    fn build_request(&self, offer: &DhcpLease, secs: u16, out: &mut [u8]) -> usize {
+        let mut opts = [0u8; 64];
         let mut n = 0;
         // Option 53: DHCP Message Type = REQUEST (3)
         opts[n..n + 3].copy_from_slice(&[53, 1, DHCP_REQUEST]);
         n += 3;
+        // Option 61: Client Identifier (type 1 = Ethernet + 6-byte MAC)
+        opts[n..n + 3].copy_from_slice(&[61, 7, 1]);
+        opts[n + 3..n + 9].copy_from_slice(&self.mac);
+        n += 9;
         // Option 50: Requested IP Address
         opts[n..n + 2].copy_from_slice(&[50, 4]);
         opts[n + 2..n + 6].copy_from_slice(&offer.ip);
@@ -204,11 +332,11 @@ impl DhcpClient {
         n += 6;
         opts[n] = 255;
         n += 1;
-        self.build_dhcp_frame(&opts[..n], out)
+        self.build_dhcp_frame(&opts[..n], secs, out)
     }
 
-    fn build_dhcp_frame(&self, opts: &[u8], out: &mut [u8]) -> usize {
-        let dhcp_len = BOOTP_FIXED + 4 + opts.len();
+    fn build_dhcp_frame(&self, opts: &[u8], secs: u16, out: &mut [u8]) -> usize {
+        let dhcp_len = (BOOTP_FIXED + 4 + opts.len()).max(DHCP_MIN_PAYLOAD);
         let udp_len = UDP_HLEN + dhcp_len;
         let ip_len = IP_HLEN + udp_len;
         let total = ETH_HLEN + ip_len;
@@ -220,31 +348,39 @@ impl DhcpClient {
         out[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
 
         // IPv4 header: 0.0.0.0 -> 255.255.255.255, UDP (17).
+        let src_ip = [0u8; 4];
+        let dst_ip = [255u8; 4];
         let ip = &mut out[ETH_HLEN..ETH_HLEN + IP_HLEN];
         ip[0] = 0x45;
         ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
         ip[8] = 64;
         ip[9] = 17;
-        ip[16..20].copy_from_slice(&[255; 4]);
+        ip[12..16].copy_from_slice(&src_ip);
+        ip[16..20].copy_from_slice(&dst_ip);
         let csum = ipv4_checksum(ip);
         ip[10..12].copy_from_slice(&csum.to_be_bytes());
 
-        // UDP header: sport 68 -> dport 67, checksum 0 (optional in IPv4).
-        let udp = &mut out[ETH_HLEN + IP_HLEN..ETH_HLEN + IP_HLEN + UDP_HLEN];
-        udp[0..2].copy_from_slice(&68u16.to_be_bytes());
-        udp[2..4].copy_from_slice(&67u16.to_be_bytes());
-        udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        // BOOTP + DHCP options (zero-padded to at least 300 bytes per RFC 1542 §2.1).
+        let udp_off = ETH_HLEN + IP_HLEN;
+        {
+            let b = &mut out[udp_off + UDP_HLEN..total];
+            b[0] = 1; // BOOTREQUEST
+            b[1] = 1; // Ethernet
+            b[2] = 6; // MAC len
+            b[4..8].copy_from_slice(&self.xid.to_be_bytes());
+            b[8..10].copy_from_slice(&secs.to_be_bytes());
+            b[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
+            b[28..34].copy_from_slice(&self.mac);
+            b[BOOTP_FIXED..BOOTP_FIXED + 4].copy_from_slice(&DHCP_COOKIE);
+            b[BOOTP_FIXED + 4..BOOTP_FIXED + 4 + opts.len()].copy_from_slice(opts);
+        }
 
-        // BOOTP + DHCP options.
-        let b = &mut out[ETH_HLEN + IP_HLEN + UDP_HLEN..total];
-        b[0] = 1; // BOOTREQUEST
-        b[1] = 1; // Ethernet
-        b[2] = 6; // MAC len
-        b[4..8].copy_from_slice(&self.xid.to_be_bytes());
-        b[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
-        b[28..34].copy_from_slice(&self.mac);
-        b[BOOTP_FIXED..BOOTP_FIXED + 4].copy_from_slice(&DHCP_COOKIE);
-        b[BOOTP_FIXED + 4..BOOTP_FIXED + 4 + opts.len()].copy_from_slice(opts);
+        // UDP header: sport 68 -> dport 67 with computed RFC 768 checksum.
+        out[udp_off..udp_off + 2].copy_from_slice(&68u16.to_be_bytes());
+        out[udp_off + 2..udp_off + 4].copy_from_slice(&67u16.to_be_bytes());
+        out[udp_off + 4..udp_off + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        let ucsum = udp_ipv4_checksum(src_ip, dst_ip, &out[udp_off..total]);
+        out[udp_off + 6..udp_off + 8].copy_from_slice(&ucsum.to_be_bytes());
 
         total
     }
@@ -395,4 +531,26 @@ fn ipv4_checksum(hdr: &[u8]) -> u16 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+fn udp_ipv4_checksum(src: [u8; 4], dst: [u8; 4], udp_seg: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    sum += u32::from(u16::from_be_bytes([src[0], src[1]]));
+    sum += u32::from(u16::from_be_bytes([src[2], src[3]]));
+    sum += u32::from(u16::from_be_bytes([dst[0], dst[1]]));
+    sum += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
+    sum += 17u32;
+    sum += (udp_seg.len() as u16) as u32;
+    let mut chunks = udp_seg.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum += u32::from(last) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let c = !(sum as u16);
+    if c == 0 { 0xFFFF } else { c }
 }

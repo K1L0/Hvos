@@ -1496,6 +1496,19 @@ fn host_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
             .map_err(|_| Errno::Fault)?;
         return Ok(0);
     }
+    if op == hv_abi::HOST_NET_RX_DIAG {
+        let diag = crate::host_net::rx_diag();
+        // SAFETY: `HostNetRxDiag` is `#[repr(C)]` with zero implicit padding; its byte view is valid.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&diag as *const hv_abi::HostNetRxDiag).cast::<u8>(),
+                core::mem::size_of::<hv_abi::HostNetRxDiag>(),
+            )
+        };
+        gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, bytes)
+            .map_err(|_| Errno::Fault)?;
+        return Ok(0);
+    }
     if !crate::host_net::present() {
         return Err(Errno::NoSys);
     }

@@ -12,7 +12,7 @@ use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
-use hv_abi::{Errno, HOST_NET_PCI_MAX, HostNetPciDev, HostNetStatus};
+use hv_abi::{Errno, HOST_NET_PCI_MAX, HostNetPciDev, HostNetRxDiag, HostNetStatus};
 use spin::Mutex;
 use virtio_modern::r8125::{is_ethernet_class, is_r8125_id, pci_rev_id, select_primary_bar};
 
@@ -284,6 +284,25 @@ pub fn status() -> HostNetStatus {
         tx_errors,
         rx_errors,
         pci_devs,
+    }
+}
+
+/// Live hardware RX diagnostic snapshot (`HOST_NET_RX_DIAG = 4`).
+pub fn rx_diag() -> HostNetRxDiag {
+    if crate::r8125::present() {
+        return crate::r8125::rx_diag();
+    }
+    let backend = if crate::e1000e::present() {
+        hv_abi::HW_NIC_E1000E
+    } else if NIC.lock().is_some() {
+        hv_abi::HW_NIC_VIRTIO
+    } else {
+        hv_abi::HW_NIC_NONE
+    };
+    HostNetRxDiag {
+        backend,
+        hw_rx_errors: RX_ERRORS.load(Ordering::Relaxed),
+        ..HostNetRxDiag::default()
     }
 }
 
