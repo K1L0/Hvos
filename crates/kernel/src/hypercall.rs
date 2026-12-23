@@ -1417,15 +1417,29 @@ fn dom_send_input(hhdm: u64, dom: &mut Domain) -> HvResult {
     Ok(got)
 }
 
-/// `HostNetIo`: rdi = op (`HOST_NET_INFO`/`TX`/`RX`), rsi = GPA of a dom0 buffer, rdx = frame length
-/// (`TX`). Dom0-only. Drives the host uplink `virtio-net` NIC (`host_net.rs`); `NoSys` when no
-/// such NIC was found at boot.
+/// `HostNetIo`: rdi = op (`HOST_NET_INFO`/`TX`/`RX`/`STATUS`), rsi = GPA of a dom0 buffer,
+/// rdx = frame length (`TX`). Dom0-only (or `CAP_NET_DRV`). Drives the active host uplink NIC
+/// (`e1000e`, `r8125`, or `virtio-net`, `host_net.rs`); `HOST_NET_STATUS` always succeeds even
+/// when no NIC is bound, while `INFO`/`TX`/`RX` return `NoSys` when no NIC was found at boot.
 fn host_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
     if !dom.privileged && (dom.caps & hv_abi::CAP_NET_DRV == 0) {
         audit_deny(dom.id, Hc::HostNetIo as u32, hv_abi::CAP_NET_DRV);
         return Err(Errno::Perm);
     }
     let (op, buf_gpa, len) = (dom.vcpu.regs.rdi, dom.vcpu.regs.rsi, dom.vcpu.regs.rdx);
+    if op == hv_abi::HOST_NET_STATUS {
+        let st = crate::host_net::status();
+        // SAFETY: `HostNetStatus` is `#[repr(C)]` with explicit padding; its byte view is valid.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&st as *const hv_abi::HostNetStatus).cast::<u8>(),
+                core::mem::size_of::<hv_abi::HostNetStatus>(),
+            )
+        };
+        gmem::copy_to_guest(&dom.extents, &mut HhdmMem { hhdm }, buf_gpa, bytes)
+            .map_err(|_| Errno::Fault)?;
+        return Ok(0);
+    }
     if !crate::host_net::present() {
         return Err(Errno::NoSys);
     }

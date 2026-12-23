@@ -69,6 +69,8 @@ mod pci;
 #[cfg(not(test))]
 mod pkg;
 #[cfg(not(test))]
+mod r8125;
+#[cfg(not(test))]
 mod sched;
 #[cfg(not(test))]
 mod sec;

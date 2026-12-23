@@ -6,10 +6,11 @@
 //! router's Ethernet MAC via ARP.
 #![allow(dead_code)]
 
-use hv_abi::NET_FRAME_MAX;
+use hv_abi::{Hc, NET_FRAME_MAX, SysInfo};
 use hvsh::CmdError;
 
 use super::sys_net::NetVmSession;
+use super::{SYSINFO_GPA, hc};
 
 const ETH_HLEN: usize = 14;
 const IP_HLEN: usize = 20;
@@ -47,19 +48,40 @@ impl DhcpClient {
         Self { mac, xid }
     }
 
+    fn tsc_khz() -> u64 {
+        if hc(Hc::SysInfo, SYSINFO_GPA, 0) == 0 {
+            // SAFETY: `SYSINFO_GPA` is identity-mapped dom0 staging RAM populated by `Hc::SysInfo`.
+            let si = unsafe { core::ptr::read_volatile(SYSINFO_GPA as *const SysInfo) };
+            if si.tsc_khz >= 100_000 {
+                return si.tsc_khz;
+            }
+        }
+        2_500_000
+    }
+
+    #[inline]
+    fn rdtsc() -> u64 {
+        // SAFETY: `rdtsc` is unprivileged and always available on x86_64.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
     /// Runs `DHCPDISCOVER -> DHCPOFFER -> DHCPREQUEST -> DHCPACK` and resolves `lease.gateway`
     /// to `lease.gateway_mac` via ARP over `sys_net`.
     pub fn acquire(&self, sys_net: &NetVmSession) -> Result<DhcpLease, CmdError> {
         let mut tx = [0u8; 512];
         let mut rx = [0u8; NET_FRAME_MAX];
+        let tsc_khz = Self::tsc_khz();
 
-        // 1. DHCPDISCOVER -> DHCPOFFER
+        // 1. DHCPDISCOVER -> DHCPOFFER (instant on SLIRP; up to ~2s total on bare-metal LAN).
         let dlen = self.build_discover(&mut tx);
         let mut offer = None;
-        for _ in 0..8 {
+        for _ in 0..4 {
             let _ = sys_net.tx_frame(&tx[..dlen]);
-            for _ in 0..16 {
+            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(500));
+            let mut steps = 0u32;
+            while steps < 16 || (Self::rdtsc().wrapping_sub(deadline) as i64) < 0 {
                 sys_net.step()?;
+                steps = steps.saturating_add(1);
                 while let Some(n) = sys_net.rx_frame(&mut rx) {
                     if let Some(o) = self.parse_reply(&rx[..n], DHCP_OFFER) {
                         offer = Some(o);
@@ -79,10 +101,13 @@ impl DhcpClient {
         // 2. DHCPREQUEST -> DHCPACK
         let rlen = self.build_request(&offer, &mut tx);
         let mut ack = None;
-        for _ in 0..8 {
+        for _ in 0..4 {
             let _ = sys_net.tx_frame(&tx[..rlen]);
-            for _ in 0..16 {
+            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(500));
+            let mut steps = 0u32;
+            while steps < 16 || (Self::rdtsc().wrapping_sub(deadline) as i64) < 0 {
                 sys_net.step()?;
+                steps = steps.saturating_add(1);
                 while let Some(n) = sys_net.rx_frame(&mut rx) {
                     if let Some(a) = self.parse_reply(&rx[..n], DHCP_ACK) {
                         ack = Some(a);
@@ -117,10 +142,13 @@ impl DhcpClient {
         // 3. Dynamically resolve upstream router MAC via ARP.
         let alen = self.build_arp_request(lease.ip, lease.gateway, &mut tx);
         let mut gw_mac = None;
-        for _ in 0..8 {
+        for _ in 0..4 {
             let _ = sys_net.tx_frame(&tx[..alen]);
-            for _ in 0..16 {
+            let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(250));
+            let mut steps = 0u32;
+            while steps < 16 || (Self::rdtsc().wrapping_sub(deadline) as i64) < 0 {
                 sys_net.step()?;
+                steps = steps.saturating_add(1);
                 while let Some(n) = sys_net.rx_frame(&mut rx) {
                     if let Some(m) = Self::parse_arp_reply(&rx[..n], lease.gateway) {
                         gw_mac = Some(m);

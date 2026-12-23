@@ -8,7 +8,7 @@ use hv_abi::{
     FOCUS_FB_INFO, FOCUS_FB_SUM, FOCUS_HW_INFO, FOCUS_HW_REPORT, FOCUS_INJECT, FOCUS_NONE,
     FOCUS_POLL_HID, FOCUS_QUERY, FOCUS_SET, FOCUS_SET_FB_SCALE, FOCUS_TRACE_CLEAR,
     FOCUS_TRACE_DUMP, HW_CPU_AVIC, HW_CPU_INVARIANT_TSC, HW_CPU_NPT, HW_CPU_NRIPS, HW_CPU_SVM,
-    HW_NIC_E1000E, HW_NIC_PCI_OTHER, HW_NIC_VIRTIO, HwInfo, HwReport, SplashReq,
+    HW_NIC_E1000E, HW_NIC_PCI_OTHER, HW_NIC_R8125, HW_NIC_VIRTIO, HwInfo, HwReport, SplashReq,
 };
 use hv_abi::{GrantMapReq, LinuxLoadReq, VIEWPORT_QUERY, VIEWPORT_VISIBLE, ViewportReq};
 use hv_abi::{
@@ -92,7 +92,7 @@ mod vpn;
 #[path = "../../virtio-modern/src/wg.rs"]
 #[allow(dead_code)]
 mod wg;
-use hv_abi::{HOST_NET_INFO, HOST_NET_RX, HOST_NET_TX};
+use hv_abi::{HOST_NET_INFO, HOST_NET_RX, HOST_NET_STATUS, HOST_NET_TX, HostNetStatus};
 use hv_abi::{NET_FRAME_MAX, NET_RX_PUSH, NET_STATS, NET_TX_POP, NetStats};
 use hvsh::{Backend, CmdError, CmdSpec, Feed, HelpGroup, LineEditor, Outcome};
 
@@ -2184,6 +2184,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
             "vm-kill",
             "vm-create",
             "hw-report",
+            "net-status",
             "fb-scale",
             "hv-trace",
             "pci-ls",
@@ -2948,6 +2949,11 @@ const COMMANDS: &[CmdSpec] = &[
         name: "hw-report",
         usage: "hw-report",
         help: "print a live bare-metal hardware readiness report (CPU/SVM, RAM, ACPI/PCIe ECAM, NVMe safe_ro, and NIC link/MAC -> HVOS_HW_REPORT_OK)",
+    },
+    CmdSpec {
+        name: "net-status",
+        usage: "net-status",
+        help: "show active host NIC driver, VID:DID, MAC, link state, RX/TX counters, and all class 0x020000 PCI Ethernet controllers",
     },
     CmdSpec {
         name: "fb-scale",
@@ -7683,9 +7689,90 @@ impl Dom0Backend {
         gui > 0
     }
 
-    /// True when the kernel initialized a supported host NIC (`e1000e` or `virtio-net-pci`).
+    /// Snapshot the host NIC driver status, packet counters, and discovered PCI Ethernet devices.
+    fn host_net_status() -> Option<HostNetStatus> {
+        let r = hc4(Hc::HostNetIo, HOST_NET_STATUS, NETSTATS_GPA, 0, 0);
+        if r != 0 {
+            return None;
+        }
+        // SAFETY: `NETSTATS_GPA` is a 4 KiB staging page in dom0 RAM and the kernel just wrote a
+        // valid `#[repr(C)]` `HostNetStatus` (248 bytes) into it.
+        Some(unsafe { core::ptr::read_volatile(NETSTATS_GPA as *const HostNetStatus) })
+    }
+
+    /// True when the kernel initialized a supported host NIC (`e1000e`, `r8125`, or
+    /// `virtio-net-pci`) AND its live link is up (keeps offline/link-down boots in `[NET: OFF]`).
     fn host_net_present() -> bool {
+        if let Some(st) = Self::host_net_status() {
+            return st.present != 0 && st.link_up != 0;
+        }
         hc4(Hc::HostNetIo, HOST_NET_INFO, NETSTATS_GPA, 0, 0) == 6
+    }
+
+    /// True when a supported host NIC is bound by a kernel driver but its Ethernet link is down.
+    fn host_net_link_down() -> bool {
+        Self::host_net_status().is_some_and(|st| st.present != 0 && st.link_up == 0)
+    }
+
+    /// `dom0> net-status`: display active host NIC VID:DID, MAC, live link state, RX/TX packet
+    /// counters, and all class `0x020000` PCI Ethernet controllers discovered at boot.
+    fn cmd_net_status(&self, out: &mut dyn Write) -> Result<(), CmdError> {
+        let st = Self::host_net_status().ok_or(CmdError::Msg(
+            "net-status: HOST_NET_STATUS hypercall failed",
+        ))?;
+        let drv = match st.backend {
+            HW_NIC_E1000E => "e1000e",
+            HW_NIC_R8125 => "r8125",
+            HW_NIC_VIRTIO => "virtio-net",
+            HW_NIC_PCI_OTHER => "pci-other",
+            _ => "none",
+        };
+        let link = if st.link_up != 0 { "up" } else { "down" };
+        if st.present != 0 {
+            let m = st.mac;
+            let _ = writeln!(
+                out,
+                "net-status: drv={drv} bdf={:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={link} speed={}M tx={} rx={} tx_err={} rx_err={}",
+                st.bus,
+                st.dev,
+                st.func,
+                st.vendor,
+                st.device,
+                st.rev,
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5],
+                st.speed_mbps,
+                st.tx_packets,
+                st.rx_packets,
+                st.tx_errors,
+                st.rx_errors,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "net-status: drv=none ([NET: OFF]) tx={} rx={} tx_err={} rx_err={}",
+                st.tx_packets, st.rx_packets, st.tx_errors, st.rx_errors,
+            );
+        }
+        let n = usize::from(st.pci_count).min(st.pci_devs.len());
+        if n == 0 {
+            let _ = writeln!(out, "net-pci: none");
+        } else {
+            for (i, d) in st.pci_devs[..n].iter().enumerate() {
+                let kind = if d.bar_is_io != 0 { "io" } else { "mmio" };
+                let _ = writeln!(
+                    out,
+                    "net-pci[{i}]: {:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} bar={:#x} (bar{} {kind})",
+                    d.bus, d.dev, d.func, d.vendor, d.device, d.rev, d.bar, d.bar_idx,
+                );
+            }
+        }
+        let _ = writeln!(out, "HVOS_NET_STATUS_OK drv={drv} link={link} pci={n}");
+        Ok(())
     }
 
     /// Dirty-rect compositor fast path (card 42.1). Each tick, consume the focused guest's
@@ -13493,6 +13580,11 @@ impl Dom0Backend {
                 }
                 Err(e) => return Err(e),
             }
+        } else if Self::host_net_link_down() {
+            let _ = writeln!(
+                out,
+                "alpine-tabs: host NIC link down ([NET: OFF]; local/offline mode)"
+            );
         } else {
             let _ = writeln!(
                 out,
@@ -13664,10 +13756,17 @@ impl Dom0Backend {
         let mut live_net = false;
         let has_host_nic = Self::host_net_present();
         if !has_host_nic {
-            let _ = writeln!(
-                out,
-                "{tag}: no host NIC detected ([NET: OFF]; local/offline mode)"
-            );
+            if Self::host_net_link_down() {
+                let _ = writeln!(
+                    out,
+                    "{tag}: host NIC link down ([NET: OFF]; local/offline mode)"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{tag}: no host NIC detected ([NET: OFF]; local/offline mode)"
+                );
+            }
         } else {
             if xfce {
                 let mut next_ref = self.next_ref;
@@ -27555,7 +27654,7 @@ impl TabSession {
     fn ensure_live_net(&mut self, next_ref: &mut u32) -> Result<(i64, i64), CmdError> {
         use super::dhcp_client::DhcpClient;
         if !Dom0Backend::host_net_present() {
-            return Err(CmdError::Msg("no host NIC ([NET: OFF])"));
+            return Err(CmdError::Msg("no host NIC or link down ([NET: OFF])"));
         }
         if self.sys_net.is_none() {
             let grant_net = *next_ref;
@@ -30242,6 +30341,7 @@ impl Backend for Dom0Backend {
                 if rep.nic_present != 0 {
                     let drv = match rep.nic_backend {
                         HW_NIC_E1000E => "e1000e",
+                        HW_NIC_R8125 => "r8125",
                         HW_NIC_VIRTIO => "virtio-net",
                         HW_NIC_PCI_OTHER => "pci-other",
                         _ => "none",
@@ -30327,6 +30427,7 @@ impl Backend for Dom0Backend {
             | "dispvm-open"
             | "vm-dispvm-test"
             | "sys-net-test"
+            | "net-status"
             | "host-e1000e-probe"
             | "sys-net-dhcp-test"
             | "sys-net-restart"
@@ -30364,6 +30465,7 @@ impl Backend for Dom0Backend {
             "dispvm-open" => self.cmd_dispvm_open(out),
             "vm-dispvm-test" => self.vm_dispvm_test(out),
             "sys-net-test" => self.sys_net_test(out),
+            "net-status" => self.cmd_net_status(out),
             "host-e1000e-probe" => self.host_e1000e_probe(out),
             "sys-net-dhcp-test" => self.sys_net_dhcp_test(out),
             "sys-net-restart" => self.cmd_sys_net_restart(out),

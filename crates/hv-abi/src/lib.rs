@@ -1456,6 +1456,7 @@ pub const HW_NIC_NONE: u8 = 0;
 pub const HW_NIC_VIRTIO: u8 = 1;
 pub const HW_NIC_E1000E: u8 = 2;
 pub const HW_NIC_PCI_OTHER: u8 = 3;
+pub const HW_NIC_R8125: u8 = 4;
 
 /// Live bare-metal hardware diagnostics report returned by `FOCUS_HW_REPORT` (128 bytes,
 /// `#[repr(C)]`, card 35.2).
@@ -1730,6 +1731,59 @@ pub const HOST_NET_TX: u64 = 1;
 /// `Hc::HostNetIo` op: pop the oldest received Ethernet frame into the buffer at `rsi`, which must
 /// hold `NET_FRAME_MAX` bytes. Returns the frame length, or `NoEnt` when none is pending.
 pub const HOST_NET_RX: u64 = 2;
+/// `Hc::HostNetIo` op: write a [`HostNetStatus`] snapshot (active host NIC backend, VID:DID, MAC,
+/// live link state, RX/TX counters, and all discovered class `0x020000` PCI Ethernet controllers)
+/// to `rsi` and return `0`. Always succeeds for `dom0` even when no host NIC is bound.
+pub const HOST_NET_STATUS: u64 = 3;
+
+/// Maximum number of host PCI class `0x020000` Ethernet controllers recorded in [`HostNetStatus`].
+pub const HOST_NET_PCI_MAX: usize = 8;
+
+/// One discovered host PCI Ethernet controller (`class=0x02, subclass=0x00, prog_if=0x00`, 24 B).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostNetPciDev {
+    pub bar: u64,
+    pub vendor: u16,
+    pub device: u16,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub rev: u8,
+    pub bar_idx: u8,
+    pub bar_is_io: u8,
+    pub _pad: [u8; 6],
+}
+
+/// Host networking status & PCI Ethernet controller inventory returned by `HOST_NET_STATUS`
+/// (248 bytes, `#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostNetStatus {
+    /// Active backend (`HW_NIC_NONE`, `HW_NIC_VIRTIO`, `HW_NIC_E1000E`, `HW_NIC_R8125`).
+    pub backend: u8,
+    /// `1` when a supported host NIC driver initialized cleanly.
+    pub present: u8,
+    /// Live link state (`1` = up, `0` = down / no NIC).
+    pub link_up: u8,
+    /// Number of valid entries in `pci_devs` (`0..=HOST_NET_PCI_MAX`).
+    pub pci_count: u8,
+    pub vendor: u16,
+    pub device: u16,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub rev: u8,
+    pub mac: [u8; 6],
+    /// Negotiated link speed in Mbps (`0` if unknown/down, `10`/`100`/`1000`/`2500`).
+    pub speed_mbps: u16,
+    pub _pad: u32,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub tx_errors: u64,
+    pub rx_errors: u64,
+    pub pci_devs: [HostNetPciDev; HOST_NET_PCI_MAX],
+}
 /// `Hc::NetAttach` (rdi = dom_id): expose the virtual `virtio-net` NIC (`00:06.0`, BAR4
 /// `0xFE00_8004`, GSI 15) on the target domain (card 45.0). Returns `0`; the guest reads the
 /// MAC (`52:54:00:12:34:<dom_id>`) from device configuration space.
@@ -3114,5 +3168,15 @@ mod sha256_tests {
             &hex(&sha256(&data)),
             b"d53eda7a637c99cc7fb566d96e9fa109bf15c478410a3f5eb4d4c4e26cd081f6"
         );
+    }
+
+    #[test]
+    fn host_net_status_layout() {
+        assert_eq!(core::mem::size_of::<HostNetPciDev>(), 24);
+        assert_eq!(core::mem::align_of::<HostNetPciDev>(), 8);
+        assert_eq!(core::mem::size_of::<HostNetStatus>(), 248);
+        assert_eq!(core::mem::align_of::<HostNetStatus>(), 8);
+        assert_eq!(HOST_NET_STATUS, 3);
+        assert_eq!(HW_NIC_R8125, 4);
     }
 }

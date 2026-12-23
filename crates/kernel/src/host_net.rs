@@ -10,10 +10,11 @@
 
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
-use hv_abi::Errno;
+use hv_abi::{Errno, HOST_NET_PCI_MAX, HostNetPciDev, HostNetStatus};
 use spin::Mutex;
+use virtio_modern::r8125::{is_ethernet_class, is_r8125_id, pci_rev_id, select_primary_bar};
 
 const VIRTIO_VENDOR: u32 = 0x1AF4;
 /// Legacy (transitional) `virtio-net` PCI device ID.
@@ -116,6 +117,10 @@ impl Queue {
 
 struct HostNet {
     io: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    rev: u8,
     mac: [u8; 6],
     rxq: Queue,
     txq: Queue,
@@ -135,10 +140,30 @@ struct HostNet {
 unsafe impl Send for HostNet {}
 
 static NIC: Mutex<Option<HostNet>> = Mutex::new(None);
+static PCI_ETH_DEVS: crate::smp::IrqSpinLock<([HostNetPciDev; HOST_NET_PCI_MAX], usize)> =
+    crate::smp::IrqSpinLock::new((
+        [HostNetPciDev {
+            bar: 0,
+            vendor: 0,
+            device: 0,
+            bus: 0,
+            dev: 0,
+            func: 0,
+            rev: 0,
+            bar_idx: 0,
+            bar_is_io: 0,
+            _pad: [0; 6],
+        }; HOST_NET_PCI_MAX],
+        0,
+    ));
+static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static TX_ERRORS: AtomicU64 = AtomicU64::new(0);
+static RX_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether an uplink NIC was found and initialised.
 pub fn present() -> bool {
-    crate::e1000e::present() || NIC.lock().is_some()
+    crate::e1000e::present() || crate::r8125::present() || NIC.lock().is_some()
 }
 
 /// The NIC's hardware MAC, read from the device config space at init.
@@ -146,14 +171,144 @@ pub fn mac() -> Option<[u8; 6]> {
     if let Some(m) = crate::e1000e::mac_addr() {
         return Some(m);
     }
+    if let Some(m) = crate::r8125::mac_addr() {
+        return Some(m);
+    }
     NIC.lock().as_ref().map(|n| n.mac)
+}
+
+/// Live host NIC status, packet counters, and discovered class `0x020000` PCI Ethernet devices.
+pub fn status() -> HostNetStatus {
+    let (pci_devs, pci_count) = *PCI_ETH_DEVS.lock();
+    let tx_packets = TX_PACKETS.load(Ordering::Relaxed);
+    let rx_packets = RX_PACKETS.load(Ordering::Relaxed);
+    let tx_errors = TX_ERRORS.load(Ordering::Relaxed);
+    let rx_errors = RX_ERRORS.load(Ordering::Relaxed) + crate::r8125::hw_rx_errors();
+
+    if let Some((bus, dev, func, vendor, device, rev)) = crate::e1000e::pci_loc() {
+        let link_up = crate::e1000e::link_up();
+        return HostNetStatus {
+            backend: hv_abi::HW_NIC_E1000E,
+            present: 1,
+            link_up: u8::from(link_up),
+            pci_count: pci_count as u8,
+            vendor,
+            device,
+            bus,
+            dev,
+            func,
+            rev,
+            mac: crate::e1000e::mac_addr().unwrap_or([0; 6]),
+            speed_mbps: if link_up { 1000 } else { 0 },
+            _pad: 0,
+            tx_packets,
+            rx_packets,
+            tx_errors,
+            rx_errors,
+            pci_devs,
+        };
+    }
+
+    if let Some(p) = crate::r8125::pci_dev() {
+        let (link_up, speed_mbps) = crate::r8125::link_status();
+        return HostNetStatus {
+            backend: hv_abi::HW_NIC_R8125,
+            present: 1,
+            link_up: u8::from(link_up),
+            pci_count: pci_count as u8,
+            vendor: p.vendor,
+            device: p.device,
+            bus: p.bus,
+            dev: p.dev,
+            func: p.func,
+            rev: p.rev,
+            mac: crate::r8125::mac_addr().unwrap_or([0; 6]),
+            speed_mbps,
+            _pad: 0,
+            tx_packets,
+            rx_packets,
+            tx_errors,
+            rx_errors,
+            pci_devs,
+        };
+    }
+
+    if let Some(n) = NIC.lock().as_ref() {
+        return HostNetStatus {
+            backend: hv_abi::HW_NIC_VIRTIO,
+            present: 1,
+            link_up: 1,
+            pci_count: pci_count as u8,
+            vendor: VIRTIO_VENDOR as u16,
+            device: VIRTIO_NET_DEVICE as u16,
+            bus: n.bus,
+            dev: n.dev,
+            func: n.func,
+            rev: n.rev,
+            mac: n.mac,
+            speed_mbps: 1000,
+            _pad: 0,
+            tx_packets,
+            rx_packets,
+            tx_errors,
+            rx_errors,
+            pci_devs,
+        };
+    }
+
+    let first_pci = if pci_count > 0 {
+        pci_devs[0]
+    } else {
+        HostNetPciDev::default()
+    };
+    HostNetStatus {
+        backend: if pci_count > 0 {
+            hv_abi::HW_NIC_PCI_OTHER
+        } else {
+            hv_abi::HW_NIC_NONE
+        },
+        present: 0,
+        link_up: 0,
+        pci_count: pci_count as u8,
+        vendor: first_pci.vendor,
+        device: first_pci.device,
+        bus: first_pci.bus,
+        dev: first_pci.dev,
+        func: first_pci.func,
+        rev: first_pci.rev,
+        mac: [0; 6],
+        speed_mbps: 0,
+        _pad: 0,
+        tx_packets,
+        rx_packets,
+        tx_errors,
+        rx_errors,
+        pci_devs,
+    }
 }
 
 /// Transmit one Ethernet frame (`14..=NET_FRAME_MAX` bytes).
 pub fn tx(frame: &[u8]) -> Result<u64, Errno> {
-    if crate::e1000e::present() {
-        return crate::e1000e::send_frame(frame);
+    let res = if crate::e1000e::present() {
+        crate::e1000e::send_frame(frame)
+    } else if crate::r8125::present() {
+        crate::r8125::send_frame(frame)
+    } else {
+        tx_virtio(frame)
+    };
+    match res {
+        Ok(v) => {
+            TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+            Ok(v)
+        }
+        Err(e) => {
+            TX_ERRORS.fetch_add(1, Ordering::Relaxed);
+            Err(e)
+        }
     }
+}
+
+fn tx_virtio(frame: &[u8]) -> Result<u64, Errno> {
     let mut g = NIC.lock();
     let n = g.as_mut().ok_or(Errno::NoSys)?;
     if !(14..=hv_abi::NET_FRAME_MAX).contains(&frame.len()) {
@@ -181,9 +336,27 @@ pub fn tx(frame: &[u8]) -> Result<u64, Errno> {
 
 /// Pop the oldest received frame into `out`; `NoEnt` when none is pending.
 pub fn rx(out: &mut [u8]) -> Result<usize, Errno> {
-    if crate::e1000e::present() {
-        return crate::e1000e::recv_frame(out).ok_or(Errno::NoEnt);
+    let res = if crate::e1000e::present() {
+        crate::e1000e::recv_frame(out).ok_or(Errno::NoEnt)
+    } else if crate::r8125::present() {
+        crate::r8125::recv_frame(out).ok_or(Errno::NoEnt)
+    } else {
+        rx_virtio(out)
+    };
+    match res {
+        Ok(n) => {
+            RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+            Ok(n)
+        }
+        Err(Errno::NoEnt) => Err(Errno::NoEnt),
+        Err(e) => {
+            RX_ERRORS.fetch_add(1, Ordering::Relaxed);
+            Err(e)
+        }
     }
+}
+
+fn rx_virtio(out: &mut [u8]) -> Result<usize, Errno> {
     let mut g = NIC.lock();
     let n = g.as_mut().ok_or(Errno::NoSys)?;
     let Some((id, len)) = n.rxq.pop_used() else {
@@ -231,9 +404,36 @@ impl HostNet {
     }
 }
 
-/// Find, initialise and stash the uplink NIC. Probes bare-metal PCIe `e1000e` first (card 29.1),
-/// falling back to legacy `virtio-net-pci` when no `e1000e` controller is present.
+/// Scan all host PCI/PCIe buses for class `0x020000` Ethernet controllers, log each one,
+/// and initialise the first supported uplink NIC (`e1000e` -> `r8125` -> `virtio-net-pci`).
 pub fn init(hhdm: u64) {
+    let mut devs = [HostNetPciDev::default(); HOST_NET_PCI_MAX];
+    let count = scan_pci_ethernet(&mut devs);
+    *PCI_ETH_DEVS.lock() = (devs, count);
+    if count == 0 {
+        arch_x86_64::serial_println!("[net] pci: none");
+    } else {
+        for d in &devs[..count] {
+            let kind = if d.bar_is_io != 0 { "io" } else { "mmio" };
+            arch_x86_64::serial_println!(
+                "[net] pci {:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} bar={:#x} (bar{} {})",
+                d.bus,
+                d.dev,
+                d.func,
+                d.vendor,
+                d.device,
+                d.rev,
+                d.bar,
+                d.bar_idx,
+                kind
+            );
+            crate::fb::early_log_args(format_args!(
+                "[net] pci {:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} bar={:#x}",
+                d.bus, d.dev, d.func, d.vendor, d.device, d.rev, d.bar
+            ));
+        }
+    }
+
     if crate::e1000e::init(hhdm) {
         if let Some(m) = crate::e1000e::mac_addr() {
             arch_x86_64::serial_println!(
@@ -248,6 +448,27 @@ pub fn init(hhdm: u64) {
         }
         return;
     }
+
+    for d in &devs[..count] {
+        if is_r8125_id(d.vendor, d.device) && crate::r8125::init_from_pci(hhdm, *d) {
+            if let Some(m) = crate::r8125::mac_addr() {
+                let (lu, speed) = crate::r8125::link_status();
+                arch_x86_64::serial_println!(
+                    "[host-net] backend=r8125 mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} speed={}M",
+                    m[0],
+                    m[1],
+                    m[2],
+                    m[3],
+                    m[4],
+                    m[5],
+                    if lu { "up" } else { "down" },
+                    speed
+                );
+            }
+            return;
+        }
+    }
+
     match probe(hhdm) {
         Some(nic) => {
             let m = nic.mac;
@@ -267,6 +488,59 @@ pub fn init(hhdm: u64) {
         }
         None => arch_x86_64::serial_println!("[host-net] no uplink virtio-net"),
     }
+}
+
+fn scan_pci_ethernet(out: &mut [HostNetPciDev; HOST_NET_PCI_MAX]) -> usize {
+    let (mcfg_base, start_bus, end_bus) = crate::pci::host_ecam_range();
+    let (min_bus, max_bus) = if mcfg_base != 0 {
+        (start_bus, end_bus)
+    } else {
+        (0, 255)
+    };
+    let mut n = 0usize;
+    for bus in min_bus..=max_bus {
+        for dev in 0..32u8 {
+            for func in 0..8u8 {
+                let id = crate::pci::host_cfg_read(bus, dev, func, 0x00);
+                if id == 0xFFFF_FFFF || (id & 0xFFFF) == 0xFFFF {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let class_reg = crate::pci::host_cfg_read(bus, dev, func, 0x08);
+                if is_ethernet_class(class_reg) && n < out.len() {
+                    let vendor = (id & 0xFFFF) as u16;
+                    let device = (id >> 16) as u16;
+                    let mut bars = [0u32; 6];
+                    for (i, slot) in bars.iter_mut().enumerate() {
+                        *slot = crate::pci::host_cfg_read(bus, dev, func, 0x10 + (i as u8) * 4);
+                    }
+                    let (bar, bar_idx, bar_is_io) = select_primary_bar(vendor, &bars);
+                    out[n] = HostNetPciDev {
+                        bar,
+                        vendor,
+                        device,
+                        bus,
+                        dev,
+                        func,
+                        rev: pci_rev_id(class_reg),
+                        bar_idx,
+                        bar_is_io: u8::from(bar_is_io),
+                        _pad: [0; 6],
+                    };
+                    n += 1;
+                }
+                if func == 0 {
+                    let hdr = (crate::pci::host_cfg_read(bus, dev, 0, 0x0C) >> 16) & 0xFF;
+                    if (hdr & 0x80) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    n
 }
 
 fn probe(hhdm: u64) -> Option<HostNet> {
@@ -350,8 +624,13 @@ fn probe(hhdm: u64) -> Option<HostNet> {
         STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK,
     );
     outw(io + REG_QUEUE_NOTIFY, RXQ);
+    let rev = (pci_read(dev, 0x08) & 0xFF) as u8;
     Some(HostNet {
         io,
+        bus: 0,
+        dev: dev as u8,
+        func: 0,
+        rev,
         mac,
         rxq,
         txq,

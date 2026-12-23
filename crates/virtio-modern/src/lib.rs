@@ -22,6 +22,7 @@ pub mod mmio;
 pub mod net;
 pub mod net_gw;
 pub mod qrexec;
+pub mod r8125;
 pub mod topbar;
 pub mod usb;
 pub mod vm_conf;

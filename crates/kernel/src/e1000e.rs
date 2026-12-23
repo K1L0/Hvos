@@ -111,6 +111,11 @@ const _: () = assert!(core::mem::size_of::<TxDesc>() == 16);
 
 struct E1000e {
     bar0_va: usize,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    device: u16,
+    rev: u8,
     mac: [u8; 6],
     rx_ring: *mut RxDesc,
     rx_bufs: *mut u8,
@@ -151,11 +156,17 @@ pub fn mac_addr() -> Option<[u8; 6]> {
 }
 
 /// Returns true if `STATUS.LU` (link up) is set on the controller.
-#[allow(dead_code)]
 pub fn link_up() -> bool {
     NIC.lock()
         .as_ref()
         .is_some_and(|n| n.rd32(REG_STATUS) & STATUS_LU != 0)
+}
+
+/// PCI location & VID:DID of the bound `e1000e` controller `(bus, dev, func, vendor, device, rev)`.
+pub fn pci_loc() -> Option<(u8, u8, u8, u16, u16, u8)> {
+    NIC.lock()
+        .as_ref()
+        .map(|n| (n.bus, n.dev, n.func, INTEL_VENDOR, n.device, n.rev))
 }
 
 /// Transmit one Ethernet frame (`14..=NET_FRAME_MAX` bytes) and wait for TX descriptor DD.
@@ -265,8 +276,14 @@ pub fn init(hhdm: u64) -> bool {
         return false;
     };
 
+    let rev = (pci_read(bus, dev, func, 0x08) & 0xFF) as u8;
     let mut nic = E1000e {
         bar0_va: (hhdm + bar0_pa) as usize,
+        bus,
+        dev,
+        func,
+        device: dev_id,
+        rev,
         mac: [0; 6],
         rx_ring: (hhdm + rx_ring_pa) as *mut RxDesc,
         rx_bufs: (hhdm + rx_bufs_pa) as *mut u8,

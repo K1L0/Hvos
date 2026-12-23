@@ -1291,3 +1291,14 @@ debug-exit port `0xF4` (`0x20`).
   - `host-ahci-probe --slot-write/--slot-verify` uses non-overlapping diagnostic LBA `32` (clear of LBA `0` `HVOSAHCI`, LBAs `1..=16` `HVOSCAT1` A/B, LBAs `24..=25` RW probe scratch, LBAs `43000..55288` CoW/`/home`, and `CATALOG_POOL_START_LBA = 528384`).
 - **New `Hc::DomSetDisk` op (dom0-only):**
   - `DISK_ATTACH_CATALOG_IMG = 28`: `rdi = dom_id`, `rdx = GPA of ImgOpReq` (`name`, `flags`: `IMG_OP_RW` requests writable binding on `PERSIST` entries, refused with `-EPERM` when entry is `RO` or host `safe_ro == 1`). Binds `VirtioBlk` (`/dev/vda`) directly to `[start_lba, start_lba + sector_count)` on the host disk with strict bounds enforcement, `VIRTIO_BLK_F_RO` + write rejection on RO windows, and zero RAM image copies. Returns `sector_count`.
+
+## Batch 57: Bare-Metal PCI Ethernet Probe, Realtek `r8125` (`10ec:8125`) Driver & `HOST_NET_STATUS`
+
+- **New `HwReport.nic_backend` code:** `HW_NIC_R8125 = 4` (keeps `HwReport` 128 bytes).
+- **New `Hc::HostNetIo` op (`HOST_NET_STATUS = 3`, dom0-only / `CAP_NET_DRV`):**
+  - Writes 248-byte `HostNetStatus` (`#[repr(C)]`, 8-byte aligned) to `buf_gpa` (`rsi`) and returns `0`. Always callable even when no supported host NIC is bound or link is down.
+  - Fields: `backend: u8`, `present: u8`, `link_up: u8`, `pci_count: u8`, `vendor: u16`, `device: u16`, `bus: u8`, `dev: u8`, `func: u8`, `rev: u8`, `mac: [u8; 6]`, `speed_mbps: u16`, `_pad: u32`, `tx_packets: u64`, `rx_packets: u64`, `tx_errors: u64`, `rx_errors: u64`, `pci_devs: [HostNetPciDev; 8]` (24 B each: `bar: u64`, `vendor: u16`, `device: u16`, `bus: u8`, `dev: u8`, `func: u8`, `rev: u8`, `bar_idx: u8`, `bar_is_io: u8`, `_pad: [u8; 6]`).
+- **Host NIC probe order & `dom0> net-status`:**
+  - `host_net::init` scans all host PCIe ECAM buses (`min_bus..=max_bus`, fallback `0..=255` CF8) for every class `0x020000` Ethernet controller and logs `[net] pci BB:DD.F vid:did=VVVV:DDDD rev=0xRR bar=0x... (barN mmio|io)` (or `[net] pci: none`).
+  - Driver binding order: Intel `e1000e` (`8086:10D3`/`100E`) -> Realtek `r8125` (`10ec:8125`, polling 32-entry RX/TX DMA rings on BAR2 MMIO, `IMR0_8125=0` + PCI `INTX_DISABLE`, `MISC.RXDV_GATED_EN` cleared) -> legacy `virtio-net-pci` (`1af4:1000`).
+  - `dom0` checks both `present != 0` and live `link_up != 0` via `HOST_NET_STATUS`, preserving automatic `[NET: OFF]; local/offline mode` fallback whenever no supported NIC is present or the Ethernet link is down.

@@ -637,22 +637,25 @@ pub fn hw_report() -> hv_abi::HwReport {
     let nvme_sectors = crate::nvme::sectors().unwrap_or(0);
     let nvme_safeguard_flags = crate::nvme::safeguard_status().unwrap_or(0);
 
-    let (nic_backend, nic_link_up, nic_mac) = if crate::e1000e::present() {
+    let net = crate::host_net::status();
+    let (nic_backend, nic_link_up, nic_mac, nic_loc) = if net.backend != hv_abi::HW_NIC_NONE {
         (
-            hv_abi::HW_NIC_E1000E,
-            u8::from(crate::e1000e::link_up()),
-            crate::e1000e::mac_addr().unwrap_or([0; 6]),
-        )
-    } else if crate::host_net::present() {
-        (
-            hv_abi::HW_NIC_VIRTIO,
-            1u8,
-            crate::host_net::mac().unwrap_or([0; 6]),
+            net.backend,
+            net.link_up,
+            net.mac,
+            PciDevLoc {
+                present: true,
+                bus: net.bus,
+                dev: net.dev,
+                func: net.func,
+                vendor: net.vendor,
+                device: net.device,
+            },
         )
     } else if nic_pci.present {
-        (hv_abi::HW_NIC_PCI_OTHER, 0u8, [0; 6])
+        (hv_abi::HW_NIC_PCI_OTHER, 0u8, [0; 6], nic_pci)
     } else {
-        (hv_abi::HW_NIC_NONE, 0u8, [0; 6])
+        (hv_abi::HW_NIC_NONE, 0u8, [0; 6], nic_pci)
     };
 
     hv_abi::HwReport {
@@ -678,11 +681,11 @@ pub fn hw_report() -> hv_abi::HwReport {
         nvme_sectors,
         nvme_safeguard_flags,
         nic_present: u8::from(nic_backend != hv_abi::HW_NIC_NONE),
-        nic_bus: nic_pci.bus,
-        nic_dev: nic_pci.dev,
-        nic_func: nic_pci.func,
-        nic_vendor: nic_pci.vendor,
-        nic_device: nic_pci.device,
+        nic_bus: nic_loc.bus,
+        nic_dev: nic_loc.dev,
+        nic_func: nic_loc.func,
+        nic_vendor: nic_loc.vendor,
+        nic_device: nic_loc.device,
         nic_mac,
         nic_link_up,
         nic_backend,
