@@ -15,6 +15,7 @@ pub const ZONE_DEV: u8 = 3;
 pub const ZONE_GUI: u8 = 4;
 
 pub const PROTO_ANY: u8 = 0;
+pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
 
@@ -41,6 +42,8 @@ pub enum FwSrc {
 pub struct FwRule {
     pub used: bool,
     pub builtin: bool,
+    /// True for dynamic DHCP-leased DNS rules managed by [`FwPolicy::set_leased_dns`].
+    pub dynamic_dns: bool,
     pub src: FwSrc,
     pub allow: bool,
     pub proto: u8,
@@ -53,6 +56,7 @@ impl FwRule {
     pub const EMPTY: Self = Self {
         used: false,
         builtin: false,
+        dynamic_dns: false,
         src: FwSrc::Zone(ZONE_WORK),
         allow: false,
         proto: PROTO_ANY,
@@ -155,14 +159,94 @@ impl FwPolicy {
             ] {
                 self.push_builtin(zone, false, PROTO_ANY, dst, prefix, 0);
             }
-            // External DNS and HTTP/HTTPS only.
+            // External DNS and HTTP/HTTPS baseline.
             self.push_builtin(zone, true, PROTO_UDP, [0; 4], 0, 53);
             self.push_builtin(zone, true, PROTO_TCP, [0; 4], 0, 53);
             self.push_builtin(zone, true, PROTO_TCP, [0; 4], 0, 80);
             self.push_builtin(zone, true, PROTO_TCP, [0; 4], 0, 443);
+            // Daily-driver per-zone defaults (evaluated after RFC1918 denies above).
+            match zone {
+                ZONE_GUI => {
+                    // Alt HTTP (e.g., speed tests) and NTP.
+                    self.push_builtin(zone, true, PROTO_TCP, [0; 4], 0, 8080);
+                    self.push_builtin(zone, true, PROTO_UDP, [0; 4], 0, 123);
+                }
+                ZONE_WORK | ZONE_DEV => {
+                    // NTP and external ICMP diagnostics.
+                    self.push_builtin(zone, true, PROTO_UDP, [0; 4], 0, 123);
+                    self.push_builtin(zone, true, PROTO_ICMP, [0; 4], 0, 0);
+                }
+                _ => {}
+            }
         }
         // `[VAULT]` is strictly air-gapped: explicit deny-all rule.
         self.push_builtin(ZONE_VAULT, false, PROTO_ANY, [0; 4], 0, 0);
+    }
+
+    /// Removes any previously inserted dynamic DHCP-leased DNS rules while preserving all
+    /// built-in and custom rules in order.
+    pub fn clear_leased_dns(&mut self) {
+        let mut write = 0usize;
+        for read in 0..self.count {
+            if !self.rules[read].dynamic_dns {
+                self.rules[write] = self.rules[read];
+                write += 1;
+            }
+        }
+        for slot in &mut self.rules[write..self.count] {
+            *slot = FwRule::EMPTY;
+        }
+        self.count = write;
+    }
+
+    /// Updates dynamic DHCP-leased DNS allow rules for `GUI`, `WORK`, `DEV`, and `DISP`.
+    ///
+    /// - Always removes any prior dynamic DNS rules first (no duplicates on lease renewal or
+    ///   `sys-net` restart).
+    /// - When `dns_ip` is unspecified (`0.0.0.0`), link-local (`169.254.0.0/16`), or already
+    ///   covered by the built-in `10.0.2.2/31` QEMU SLIRP exception, inserts nothing.
+    /// - Otherwise inserts `allow udp <dns_ip>/32 53` and `allow tcp <dns_ip>/32 53` ahead of
+    ///   the built-in RFC1918 deny rules for `GUI`, `WORK`, `DEV`, and `DISP`.
+    /// - Never adds any rule for `ZONE_VAULT`.
+    pub fn set_leased_dns(&mut self, dns_ip: [u8; 4]) -> usize {
+        self.clear_leased_dns();
+        if dns_ip == [0; 4]
+            || in_cidr(dns_ip, [10, 0, 2, 2], 31)
+            || in_cidr(dns_ip, [169, 254, 0, 0], 16)
+        {
+            return 0;
+        }
+        const ZONES: [u8; 4] = [ZONE_GUI, ZONE_WORK, ZONE_DEV, ZONE_DISP];
+        const PROTOS: [u8; 2] = [PROTO_UDP, PROTO_TCP];
+        let needed = ZONES.len() * PROTOS.len();
+        if self.count + needed > MAX_RULES {
+            return 0;
+        }
+        // Shift existing rules right so dynamic DNS rules sit ahead of built-in RFC1918 denies
+        // while custom (`!builtin`) rules still override everything in `check()`.
+        let old_count = self.count;
+        for i in (0..old_count).rev() {
+            self.rules[i + needed] = self.rules[i];
+        }
+        let mut idx = 0usize;
+        for zone in ZONES {
+            for proto in PROTOS {
+                self.rules[idx] = FwRule {
+                    used: true,
+                    builtin: true,
+                    dynamic_dns: true,
+                    src: FwSrc::Zone(zone),
+                    allow: true,
+                    proto,
+                    dst: dns_ip,
+                    prefix: 32,
+                    port: 53,
+                };
+                idx += 1;
+            }
+        }
+        self.count = old_count + needed;
+        needed
     }
 
     fn push_builtin(
@@ -180,6 +264,7 @@ impl FwPolicy {
         self.rules[self.count] = FwRule {
             used: true,
             builtin: true,
+            dynamic_dns: false,
             src: FwSrc::Zone(zone),
             allow,
             proto,
@@ -209,6 +294,7 @@ impl FwPolicy {
         self.rules[self.count] = FwRule {
             used: true,
             builtin: false,
+            dynamic_dns: false,
             src,
             allow,
             proto,
@@ -382,10 +468,12 @@ pub fn zone_name(zone: u8) -> &'static str {
     }
 }
 
-/// Parses `tcp` / `udp` / `any`.
+/// Parses `tcp` / `udp` / `icmp` / `any`.
 pub fn parse_proto(s: &str) -> Option<u8> {
     if s.eq_ignore_ascii_case("any") {
         Some(PROTO_ANY)
+    } else if s.eq_ignore_ascii_case("icmp") {
+        Some(PROTO_ICMP)
     } else if s.eq_ignore_ascii_case("tcp") {
         Some(PROTO_TCP)
     } else if s.eq_ignore_ascii_case("udp") {
@@ -397,6 +485,7 @@ pub fn parse_proto(s: &str) -> Option<u8> {
 
 pub fn proto_name(proto: u8) -> &'static str {
     match proto {
+        PROTO_ICMP => "icmp",
         PROTO_TCP => "tcp",
         PROTO_UDP => "udp",
         PROTO_ANY => "any",
@@ -525,13 +614,13 @@ mod tests {
                     .allow
             );
         }
-        assert_eq!(p.len(), 45);
+        assert_eq!(p.len(), 51);
     }
 
     #[test]
     fn zone_gui_dns_to_slirp_allowed_and_rfc1918_denied() {
         let p = FwPolicy::new();
-        assert_eq!(p.len(), 45);
+        assert_eq!(p.len(), 51);
         // `[1: GUI]` (`ZONE_GUI`) may query SLIRP DNS (`10.0.2.3:53` UDP/TCP) before the
         // `10.0.0.0/8` RFC1918 deny rule, matching `ZONE_WORK`.
         assert!(
@@ -672,5 +761,125 @@ mod tests {
         assert_eq!(proto, PROTO_TCP);
         assert_eq!(dst, [203, 0, 113, 10]);
         assert_eq!(port, 22);
+    }
+
+    #[test]
+    fn daily_driver_defaults_and_vault_airgap() {
+        let p = FwPolicy::new();
+        let ext = [93, 184, 216, 34];
+        let lan = [192, 168, 1, 50];
+
+        // GUI: allows external 8080/tcp and 123/udp, denies ICMP and all RFC1918.
+        assert!(p.check(ZONE_GUI, 2, &pkt(PROTO_TCP, ext, 8080)).allow);
+        assert!(p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, ext, 123)).allow);
+        assert!(!p.check(ZONE_GUI, 2, &pkt(PROTO_ICMP, ext, 0)).allow);
+        assert!(!p.check(ZONE_GUI, 2, &pkt(PROTO_TCP, lan, 8080)).allow);
+        assert!(!p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, lan, 123)).allow);
+
+        // WORK / DEV: allow external 123/udp and ICMP, deny 8080/tcp and all RFC1918.
+        for zone in [ZONE_WORK, ZONE_DEV] {
+            assert!(p.check(zone, 2, &pkt(PROTO_UDP, ext, 123)).allow);
+            assert!(p.check(zone, 2, &pkt(PROTO_ICMP, ext, 0)).allow);
+            assert!(!p.check(zone, 2, &pkt(PROTO_TCP, ext, 8080)).allow);
+            assert!(!p.check(zone, 2, &pkt(PROTO_UDP, lan, 123)).allow);
+            assert!(!p.check(zone, 2, &pkt(PROTO_ICMP, lan, 0)).allow);
+        }
+
+        // DISP: keeps baseline 53/80/443 only (no 8080, 123, or ICMP).
+        assert!(!p.check(ZONE_DISP, 2, &pkt(PROTO_TCP, ext, 8080)).allow);
+        assert!(!p.check(ZONE_DISP, 2, &pkt(PROTO_UDP, ext, 123)).allow);
+        assert!(!p.check(ZONE_DISP, 2, &pkt(PROTO_ICMP, ext, 0)).allow);
+
+        // VAULT: strictly denied on everything.
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_TCP, ext, 8080)).allow);
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_UDP, ext, 123)).allow);
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_ICMP, ext, 0)).allow);
+
+        assert_eq!(parse_proto("icmp"), Some(PROTO_ICMP));
+        assert_eq!(proto_name(PROTO_ICMP), "icmp");
+    }
+
+    #[test]
+    fn dynamic_leased_dns_allows_lan_dns_replaces_on_renewal_and_preserves_vault_airgap() {
+        let mut p = FwPolicy::new();
+        let base_len = p.len();
+
+        // Add a custom rule to ensure lease updates preserve operator overrides.
+        p.add(
+            FwSrc::Zone(ZONE_WORK),
+            true,
+            PROTO_TCP,
+            [203, 0, 113, 10],
+            32,
+            2222,
+        )
+        .unwrap();
+        let with_custom = p.len();
+        assert_eq!(with_custom, base_len + 1);
+
+        // SLIRP 10.0.2.3 is already covered by 10.0.2.2/31: no dynamic rules added.
+        assert_eq!(p.set_leased_dns([10, 0, 2, 3]), 0);
+        assert_eq!(p.len(), with_custom);
+
+        // Real-LAN DHCP lease returns RFC1918 DNS 192.168.1.1.
+        let dns1 = [192, 168, 1, 1];
+        assert_eq!(p.set_leased_dns(dns1), 8);
+        assert_eq!(p.len(), with_custom + 8);
+
+        for zone in [ZONE_GUI, ZONE_WORK, ZONE_DEV, ZONE_DISP] {
+            // Leased DNS UDP/TCP 53 is allowed ahead of RFC1918 deny.
+            assert!(p.check(zone, 2, &pkt(PROTO_UDP, dns1, 53)).allow);
+            assert!(p.check(zone, 2, &pkt(PROTO_TCP, dns1, 53)).allow);
+            // Non-DNS ports on the leased DNS IP remain denied.
+            assert!(!p.check(zone, 2, &pkt(PROTO_TCP, dns1, 80)).allow);
+            assert!(!p.check(zone, 2, &pkt(PROTO_TCP, dns1, 443)).allow);
+            assert!(!p.check(zone, 2, &pkt(PROTO_TCP, dns1, 22)).allow);
+            // Other RFC1918 IPs remain denied even on port 53.
+            assert!(
+                !p.check(zone, 2, &pkt(PROTO_UDP, [192, 168, 1, 2], 53))
+                    .allow
+            );
+            assert!(!p.check(zone, 2, &pkt(PROTO_UDP, [10, 1, 2, 3], 53)).allow);
+            assert!(
+                !p.check(zone, 2, &pkt(PROTO_TCP, [172, 16, 0, 1], 443))
+                    .allow
+            );
+        }
+
+        // VAULT remains strictly denied on leased DNS and all other IPs/ports.
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_UDP, dns1, 53)).allow);
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_TCP, dns1, 53)).allow);
+        assert!(
+            !p.check(ZONE_VAULT, 2, &pkt(PROTO_TCP, [1, 1, 1, 1], 443))
+                .allow
+        );
+
+        // Lease renewal / sys-net restart replaces old DNS without rule accumulation.
+        let dns2 = [192, 168, 76, 3];
+        assert_eq!(p.set_leased_dns(dns2), 8);
+        assert_eq!(p.len(), with_custom + 8);
+        // Repeating the same lease is idempotent (no duplicates).
+        assert_eq!(p.set_leased_dns(dns2), 8);
+        assert_eq!(p.len(), with_custom + 8);
+
+        for zone in [ZONE_GUI, ZONE_WORK, ZONE_DEV, ZONE_DISP] {
+            assert!(!p.check(zone, 2, &pkt(PROTO_UDP, dns1, 53)).allow);
+            assert!(!p.check(zone, 2, &pkt(PROTO_TCP, dns1, 53)).allow);
+            assert!(p.check(zone, 2, &pkt(PROTO_UDP, dns2, 53)).allow);
+            assert!(p.check(zone, 2, &pkt(PROTO_TCP, dns2, 53)).allow);
+            assert!(!p.check(zone, 2, &pkt(PROTO_TCP, dns2, 80)).allow);
+        }
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_UDP, dns2, 53)).allow);
+        assert!(!p.check(ZONE_VAULT, 2, &pkt(PROTO_TCP, dns2, 53)).allow);
+        // Operator custom rule survived lease updates.
+        assert!(
+            p.check(ZONE_WORK, 2, &pkt(PROTO_TCP, [203, 0, 113, 10], 2222))
+                .allow
+        );
+
+        // Returning to SLIRP 10.0.2.3 removes the dynamic rules cleanly.
+        assert_eq!(p.set_leased_dns([10, 0, 2, 3]), 0);
+        assert_eq!(p.len(), with_custom);
+        assert!(!p.check(ZONE_GUI, 2, &pkt(PROTO_UDP, dns2, 53)).allow);
     }
 }

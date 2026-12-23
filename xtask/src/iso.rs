@@ -3130,12 +3130,16 @@ EOF
         [ -s /tmp/doom.err ] && cat /tmp/doom.err
         sig=0
         [ "$rc" -gt 128 ] && sig=$((rc - 128))
-        doom_err=$(awk 'NF{line=$0} END{print line}' /tmp/doom.err 2>/dev/null | tr '\r\n' '  ')
+        doom_err=$(grep -E 'I_Error|Error:|error:|visplane|drawsegs|opening|Z_Malloc|Segmentation|Floating|Bus error|Illegal|Killed|Could not' /tmp/doom.err 2>/dev/null | tail -n 1 | tr '\r\n' '  ')
         if [ -z "$doom_err" ]; then
-          doom_err=$(dmesg 2>/dev/null | grep -E 'Out of memory|Killed process|segfault|general protection|traps:' | tail -n 1 | tr '\r\n' '  ')
+          doom_err=$(awk 'NF{line=$0} END{print line}' /tmp/doom.err 2>/dev/null | tr '\r\n' '  ')
+        fi
+        if [ -z "$doom_err" ]; then
+          doom_err=$(dmesg 2>/dev/null | grep -E 'Out of memory|Killed process|segfault|general protection|traps:|divide error|SIGSEGV|SIGFPE|SIGBUS|SIGILL|SIGABRT|Bus error|Floating point|Illegal instruction' | tail -n 1 | tr '\r\n' '  ')
         fi
         [ -z "$doom_err" ] && doom_err="none"
         echo "HVOS_DOOM_EXIT code=$rc sig=$sig mb=$doom_mb err=$doom_err"
+        sync 2>/dev/null || true
         exec poweroff -f
       fi
     fi

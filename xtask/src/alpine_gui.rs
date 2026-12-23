@@ -336,10 +336,15 @@ fi
 exec /bin/hvos-doom
 "#;
 
+/// Revision tag embedded in our patched static `fbdoom` binary so cached `fbdoom` and
+/// existing `gui-rootfs.ext4` / `xfce-rootfs.ext4` images automatically refresh when updated.
+const FBDOOM_REV_TAG: &str = "HVOS_FBDOOM_REV=59";
+
 /// Linux evdev keyboard backend for `fbDOOM` (`fbdoom/i_input_tty.c` replacement, card 32.2):
 /// reads `/dev/input/event0` non-blocking and maps `WASD`/arrows, `Ctrl` (fire), `Space` (use),
 /// `Enter` (menu), `Esc` (pause), `Shift` (run), `Tab` (map), and `1-7`/`Y`/`N` to Doom keys.
-const FBDOOM_EVDEV_INPUT_C: &str = r#"#include <fcntl.h>
+const FBDOOM_EVDEV_INPUT_C: &str = r#"#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
 #include "d_event.h"
@@ -356,6 +361,7 @@ struct hvos_input_event {
     unsigned short code;
     int value;
 };
+_Static_assert(sizeof(struct hvos_input_event) == 24, "linux x86_64 input_event is 24 bytes");
 
 static int map_evdev_key(unsigned short code) {
     switch (code) {
@@ -403,8 +409,22 @@ void I_InitInput(void) {
 void I_GetEvent(void) {
     struct hvos_input_event ev;
     if (evdev_fd < 0) return;
-    while (read(evdev_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-        if (ev.type != 1 || ev.value == 2) continue;
+    for (int i = 0; i < 128; i++) {
+        ssize_t n = read(evdev_fd, &ev, sizeof(ev));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                break;
+            }
+            close(evdev_fd);
+            evdev_fd = -1;
+            break;
+        }
+        if (n != (ssize_t)sizeof(ev)) {
+            break;
+        }
+        if (ev.type != 1 || (ev.value != 0 && ev.value != 1)) {
+            continue;
+        }
         int key = map_evdev_key(ev.code);
         if (key == 0) continue;
         event_t de;
@@ -559,7 +579,8 @@ pub fn ensure_gui_rootfs() -> Result<(), String> {
     if Path::new(GUI_ROOTFS_OUT).exists() {
         // Card 40.2: stage the daily-driver `.hvpkg` bundles even when the rootfs is already cached.
         crate::catalog::ensure_daily_driver_bundles()?;
-        return sync_cyber_druid_theme(GUI_ROOTFS_OUT);
+        sync_cyber_druid_theme(GUI_ROOTFS_OUT)?;
+        return sync_fbdoom_in_rootfs(GUI_ROOTFS_OUT);
     }
     let opts = AlpineGuiOpts {
         arch: "x86_64".to_string(),
@@ -583,6 +604,10 @@ pub fn run(args: &[String]) -> i32 {
     }
     if !opts.force && Path::new(GUI_ROOTFS_OUT).exists() {
         if let Err(e) = sync_cyber_druid_theme(GUI_ROOTFS_OUT) {
+            eprintln!("error: build-alpine-gui: {e}");
+            return 1;
+        }
+        if let Err(e) = sync_fbdoom_in_rootfs(GUI_ROOTFS_OUT) {
             eprintln!("error: build-alpine-gui: {e}");
             return 1;
         }
@@ -867,6 +892,18 @@ static int alsa_playing = 0;
 static boolean alsa_use_prefix = true;
 static hv_ch_t hv_ch[HV_MAX_CH];
 static int16_t mix_buf[HV_PERIOD_FRAMES * 2];
+static const char hvos_fbdoom_rev[] __attribute__((used)) = "HVOS_FBDOOM_REV=59";
+
+static void disable_alsa_stream(void) {
+    for (int c = 0; c < HV_MAX_CH; c++) {
+        hv_ch[c].active = 0;
+    }
+    if (alsa_fd >= 0) {
+        close(alsa_fd);
+        alsa_fd = -1;
+    }
+    alsa_playing = 0;
+}
 
 static void set_mask(struct snd_pcm_hw_params *p, int var, unsigned bit) {
     struct snd_mask *m = &p->masks[var - SNDRV_PCM_HW_PARAM_FIRST_MASK];
@@ -886,6 +923,7 @@ static void set_interval(struct snd_pcm_hw_params *p, int var, unsigned val) {
 
 static boolean I_ALSA_InitSound(boolean _use_sfx_prefix) {
     alsa_use_prefix = _use_sfx_prefix;
+    printf("I_ALSA_InitSound: %s\n", hvos_fbdoom_rev);
     memset(hv_ch, 0, sizeof(hv_ch));
     alsa_fd = open("/dev/snd/pcmC0D0p", O_RDWR | O_NONBLOCK);
     if (alsa_fd < 0) {
@@ -971,10 +1009,10 @@ static int I_ALSA_StartSound(sfxinfo_t *sfxinfo, int channel, int vol, int sep) 
         return -1;
     }
     int lump = sfxinfo->lumpnum;
-    if (lump < 0) {
+    if (lump < 0 || lump >= W_NumLumps()) {
         return -1;
     }
-    int lumplen = W_LumpLength(lump);
+    int lumplen = W_LumpLength((unsigned int)lump);
     if (lumplen <= 8) {
         return -1;
     }
@@ -991,6 +1029,7 @@ static int I_ALSA_StartSound(sfxinfo_t *sfxinfo, int channel, int vol, int sep) 
     if (count > avail) count = avail;
     if (count == 0) return -1;
     if ((((uint64_t)rate << 16) / HV_OUT_RATE) == 0) return -1;
+    hv_ch[channel].active = 0;
     hv_ch[channel].samples = data + 8;
     hv_ch[channel].len = count;
     hv_ch[channel].rate = rate;
@@ -1058,7 +1097,12 @@ static void I_ALSA_UpdateSound(void) {
     }
     snd_pcm_sframes_t delay = 0;
     if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_DELAY, &delay) < 0) {
-        if (errno == EPIPE || errno == ESTRPIPE) {
+        int err = errno;
+        if (err == ENODEV || err == EBADF || err == EIO) {
+            disable_alsa_stream();
+            return;
+        }
+        if (err == EPIPE || err == ESTRPIPE || err == EBADFD) {
             (void)ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
         }
         delay = 0;
@@ -1081,7 +1125,11 @@ static void I_ALSA_UpdateSound(void) {
         xf.frames = HV_PERIOD_FRAMES;
         if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) < 0) {
             int err = errno;
-            if (err == EPIPE || err == ESTRPIPE) {
+            if (err == ENODEV || err == EBADF || err == EIO) {
+                disable_alsa_stream();
+                break;
+            }
+            if (err == EPIPE || err == ESTRPIPE || err == EBADFD) {
                 if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_PREPARE, 0) == 0) {
                     xf.result = 0;
                     if (ioctl(alsa_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) >= 0) {
@@ -1135,10 +1183,291 @@ sound_module_t sound_alsa_module = {
 };
 "#;
 
+/// Hardened `/dev/fb0` video backend for `fbDOOM` (`fbdoom/i_video_fbdev.c` replacement):
+/// validates `FBIOGET_VSCREENINFO` + `FBIOGET_FSCREENINFO`, uses true `fix.line_length` row
+/// stride, fixes integer pixel/row centering (no odd-height half-scanline `lseek`), zero-fills
+/// letterbox margins, retries short/`EINTR` `write()` calls, and invokes `FBIOPAN_DISPLAY`.
+const FBDOOM_VIDEO_FBDEV_C: &str = r#"#include "config.h"
+#include "v_video.h"
+#include "m_argv.h"
+#include "d_event.h"
+#include "d_main.h"
+#include "i_video.h"
+#include "i_system.h"
+#include "z_zone.h"
+#include "tables.h"
+#include "doomkeys.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/fb.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+struct fb_var_screeninfo fb = {};
+static struct fb_fix_screeninfo fb_fix = {};
+int fb_scaling = 1;
+int usemouse = 0;
+int usegamma = 0;
+
+struct color {
+    uint32_t b:8;
+    uint32_t g:8;
+    uint32_t r:8;
+    uint32_t a:8;
+};
+
+static struct color colors[256];
+
+byte *I_VideoBuffer = NULL;
+byte *I_VideoBuffer_FB = NULL;
+
+int fd_fb = -1;
+int X_width;
+int X_height;
+boolean screensaver_mode = false;
+boolean screenvisible = false;
+float mouse_acceleration = 2.0f;
+int mouse_threshold = 10;
+
+static uint32_t fb_bpp = 4;
+static uint32_t fb_stride = 0;
+static size_t fb_buf_bytes = 0;
+static uint32_t fb_y_rows = 0;
+static uint32_t fb_x_off = 0;
+static uint32_t fb_x_end = 0;
+
+static void cmap_to_fb(uint8_t *out, const uint8_t *in, int in_pixels) {
+    uint32_t r_shift = fb.red.offset;
+    uint32_t g_shift = fb.green.offset;
+    uint32_t b_shift = fb.blue.offset;
+    uint32_t r_loss = (fb.red.length <= 8) ? (8 - fb.red.length) : 0;
+    uint32_t g_loss = (fb.green.length <= 8) ? (8 - fb.green.length) : 0;
+    uint32_t b_loss = (fb.blue.length <= 8) ? (8 - fb.blue.length) : 0;
+
+    for (int i = 0; i < in_pixels; i++) {
+        struct color c = colors[in[i]];
+        uint32_t pix = ((uint32_t)(c.r >> r_loss) << r_shift)
+                     | ((uint32_t)(c.g >> g_loss) << g_shift)
+                     | ((uint32_t)(c.b >> b_loss) << b_shift);
+        for (int k = 0; k < fb_scaling; k++) {
+            for (uint32_t j = 0; j < fb_bpp; j++) {
+                *out++ = (uint8_t)(pix >> (j * 8));
+            }
+        }
+    }
+}
+
+void I_InitGraphics(void) {
+    fd_fb = open("/dev/fb0", O_RDWR);
+    if (fd_fb < 0) {
+        fprintf(stderr, "I_InitGraphics: could not open /dev/fb0: %s\n", strerror(errno));
+        exit(1);
+    }
+    if (ioctl(fd_fb, FBIOGET_VSCREENINFO, &fb) < 0) {
+        fprintf(stderr, "I_InitGraphics: FBIOGET_VSCREENINFO failed: %s\n", strerror(errno));
+        exit(1);
+    }
+    if (ioctl(fd_fb, FBIOGET_FSCREENINFO, &fb_fix) < 0) {
+        memset(&fb_fix, 0, sizeof(fb_fix));
+    }
+    fb_bpp = fb.bits_per_pixel / 8;
+    if (fb_bpp < 2 || fb_bpp > 4 || fb.xres < SCREENWIDTH || fb.yres < SCREENHEIGHT) {
+        fprintf(stderr, "I_InitGraphics: unsupported fb mode %ux%u bpp=%u\n",
+                fb.xres, fb.yres, fb.bits_per_pixel);
+        exit(1);
+    }
+    uint32_t min_stride = fb.xres * fb_bpp;
+    fb_stride = (fb_fix.line_length >= min_stride) ? fb_fix.line_length : min_stride;
+
+    int i = M_CheckParmWithArgs("-scaling", 1);
+    if (i > 0) {
+        fb_scaling = atoi(myargv[i + 1]);
+    } else {
+        int sx = (int)(fb.xres / SCREENWIDTH);
+        int sy = (int)(fb.yres / SCREENHEIGHT);
+        fb_scaling = (sy < sx) ? sy : sx;
+    }
+    if (fb_scaling < 1) fb_scaling = 1;
+    while (fb_scaling > 1 &&
+           ((uint32_t)(SCREENWIDTH * fb_scaling) > fb.xres ||
+            (uint32_t)(SCREENHEIGHT * fb_scaling) > fb.yres)) {
+        fb_scaling--;
+    }
+
+    uint32_t drawn_w_bytes = (uint32_t)(SCREENWIDTH * fb_scaling) * fb_bpp;
+    uint32_t x_pad_px = (fb.xres - (uint32_t)(SCREENWIDTH * fb_scaling)) / 2;
+    fb_x_off = x_pad_px * fb_bpp;
+    fb_x_end = fb_stride - fb_x_off - drawn_w_bytes;
+    fb_y_rows = (fb.yres - (uint32_t)(SCREENHEIGHT * fb_scaling)) / 2;
+    fb_buf_bytes = (size_t)(SCREENHEIGHT * fb_scaling) * (size_t)fb_stride;
+
+    I_VideoBuffer = (byte *)Z_Malloc(SCREENWIDTH * SCREENHEIGHT, PU_STATIC, NULL);
+    I_VideoBuffer_FB = (byte *)calloc(1, fb_buf_bytes);
+    if (!I_VideoBuffer_FB) {
+        fprintf(stderr, "I_InitGraphics: calloc(%zu) failed\n", fb_buf_bytes);
+        exit(1);
+    }
+    screenvisible = true;
+
+    extern void I_InitInput(void);
+    I_InitInput();
+}
+
+void I_ShutdownGraphics(void) {
+    if (I_VideoBuffer_FB) {
+        free(I_VideoBuffer_FB);
+        I_VideoBuffer_FB = NULL;
+    }
+    if (fd_fb >= 0) {
+        close(fd_fb);
+        fd_fb = -1;
+    }
+    screenvisible = false;
+}
+
+void I_StartFrame(void) {}
+__attribute__((weak)) void I_GetEvent(void) {}
+__attribute__((weak)) void I_StartTic(void) { I_GetEvent(); }
+void I_UpdateNoBlit(void) {}
+
+void I_FinishUpdate(void) {
+    if (fd_fb < 0 || !I_VideoBuffer || !I_VideoBuffer_FB || fb_buf_bytes == 0) {
+        return;
+    }
+    const uint8_t *line_in = (const uint8_t *)I_VideoBuffer;
+    uint8_t *line_out = (uint8_t *)I_VideoBuffer_FB;
+
+    for (int y = 0; y < SCREENHEIGHT; y++) {
+        for (int s = 0; s < fb_scaling; s++) {
+            line_out += fb_x_off;
+            cmap_to_fb(line_out, line_in, SCREENWIDTH);
+            line_out += (size_t)(SCREENWIDTH * fb_scaling) * fb_bpp + fb_x_end;
+        }
+        line_in += SCREENWIDTH;
+    }
+
+    off_t seek_off = (off_t)fb_y_rows * (off_t)fb_stride;
+    if (lseek(fd_fb, seek_off, SEEK_SET) < 0) {
+        return;
+    }
+    size_t written = 0;
+    while (written < fb_buf_bytes) {
+        ssize_t n = write(fd_fb, I_VideoBuffer_FB + written, fb_buf_bytes - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        written += (size_t)n;
+    }
+    (void)ioctl(fd_fb, FBIOPAN_DISPLAY, &fb);
+}
+
+void I_ReadScreen(byte *scr) {
+    memcpy(scr, I_VideoBuffer, SCREENWIDTH * SCREENHEIGHT);
+}
+
+void I_SetPalette(byte *palette) {
+    for (int i = 0; i < 256; ++i) {
+        colors[i].a = 0;
+        colors[i].r = gammatable[usegamma][*palette++];
+        colors[i].g = gammatable[usegamma][*palette++];
+        colors[i].b = gammatable[usegamma][*palette++];
+    }
+}
+
+int I_GetPaletteIndex(int r, int g, int b) {
+    int best = 0;
+    int best_diff = INT_MAX;
+    for (int i = 0; i < 256; ++i) {
+        int dr = r - (int)colors[i].r;
+        int dg = g - (int)colors[i].g;
+        int db = b - (int)colors[i].b;
+        int diff = dr * dr + dg * dg + db * db;
+        if (diff < best_diff) {
+            best = i;
+            best_diff = diff;
+            if (diff == 0) break;
+        }
+    }
+    return best;
+}
+
+void I_BeginRead(void) {}
+void I_EndRead(void) {}
+void I_SetWindowTitle(char *title) { (void)title; }
+void I_GraphicsCheckCommandLine(void) {}
+void I_SetGrabMouseCallback(grabmouse_callback_t func) { (void)func; }
+void I_EnableLoadingDisk(void) {}
+void I_BindVideoVariables(void) {}
+void I_DisplayFPSDots(boolean dots_on) { (void)dots_on; }
+void I_CheckIsScreensaver(void) {}
+"#;
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn bin_has_fbdoom_rev(path: &str) -> bool {
+    fs::read(path)
+        .map(|b| bytes_contain(&b, FBDOOM_REV_TAG.as_bytes()))
+        .unwrap_or(false)
+}
+
+/// Sync the latest rebuilt static `fbdoom` binary into an existing ext4 rootfs image
+/// (`gui-rootfs.ext4` or `xfce-rootfs.ext4`) when its `/usr/bin/fbdoom` lacks `FBDOOM_REV_TAG`.
+pub fn sync_fbdoom_in_rootfs(img_path: &str) -> Result<(), String> {
+    if !Path::new(img_path).exists() {
+        return Ok(());
+    }
+    ensure_fbdoom_bin(false);
+    if !Path::new(FBDOOM_CACHE_BIN).exists() {
+        return Ok(());
+    }
+    let check = Command::new("debugfs")
+        .args(["-R", "cat /usr/bin/fbdoom", img_path])
+        .output();
+    if let Ok(out) = check
+        && out.status.success()
+        && bytes_contain(&out.stdout, FBDOOM_REV_TAG.as_bytes())
+    {
+        return Ok(());
+    }
+    let script_path = format!("{img_path}.fbdoom-sync.txt");
+    let script = format!(
+        "mkdir /usr\n\
+         mkdir /usr/bin\n\
+         rm /usr/bin/fbdoom\n\
+         write {FBDOOM_CACHE_BIN} /usr/bin/fbdoom\n\
+         set_inode_field /usr/bin/fbdoom mode 0100755\n"
+    );
+    fs::write(&script_path, &script).map_err(|e| format!("write {script_path}: {e}"))?;
+    let out = Command::new("debugfs")
+        .args(["-w", "-f", &script_path, img_path])
+        .output()
+        .map_err(|e| format!("failed to spawn debugfs: {e}"))?;
+    let _ = fs::remove_file(&script_path);
+    if !out.status.success() {
+        return Err(format!(
+            "debugfs failed syncing /usr/bin/fbdoom into {img_path}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    println!("build-alpine-gui: synced {FBDOOM_REV_TAG} into {img_path}");
+    Ok(())
+}
+
 /// Build and cache a static x86_64 `fbdoom` binary targeting `/dev/fb0` and `/dev/input/event0`
 /// from `maximevince/fbDOOM` (card 32.2, with direct ALSA `/dev/snd/pcmC0D0p` DMX mixer in 33.3).
 fn ensure_fbdoom_bin(force: bool) {
-    if !force && Path::new(FBDOOM_CACHE_BIN).exists() {
+    if !force && Path::new(FBDOOM_CACHE_BIN).exists() && bin_has_fbdoom_rev(FBDOOM_CACHE_BIN) {
         return;
     }
     let _ = fs::create_dir_all(GUI_CACHE_DIR);
@@ -1163,6 +1492,11 @@ fn ensure_fbdoom_bin(force: bool) {
     if fs::write(&alsa_c, FBDOOM_ALSA_SOUND_C).is_err() {
         return;
     }
+    // Hardened `/dev/fb0` video backend (line_length stride, clean centering, FBIOPAN_DISPLAY).
+    let video_c = format!("{fbdoom_dir}/i_video_fbdev.c");
+    if fs::write(&video_c, FBDOOM_VIDEO_FBDEV_C).is_err() {
+        return;
+    }
     let sound_c = format!("{fbdoom_dir}/i_sound.c");
     if let Ok(src) = fs::read_to_string(&sound_c)
         && !src.contains("sound_alsa_module")
@@ -1185,19 +1519,85 @@ fn ensure_fbdoom_bin(force: bool) {
         let patched = src.replace("i_sound.o", "i_sound.o i_sound_alsa.o");
         let _ = fs::write(&makefile, patched);
     }
-    // Ensure `i_video_fbdev.c` invokes `FBIOPAN_DISPLAY` after each frame `write()` so Linux
-    // `virtio_gpudrmfb` flushes `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` immediately (card 32.2).
-    let video_c = format!("{fbdoom_dir}/i_video_fbdev.c");
-    if let Ok(src) = fs::read_to_string(&video_c) {
-        if !src.contains("FBIOPAN_DISPLAY") {
-            let needle = "write(fd_fb, I_VideoBuffer_FB, (SCREENHEIGHT * fb_scaling * (fb.bits_per_pixel/8)) * fb.xres);";
-            let patched = src.replace(
-                needle,
-                &format!("{needle} ioctl(fd_fb, FBIOPAN_DISPLAY, &fb);"),
+    // Raise vanilla Chocolate Doom renderer/level static array limits so Freedoom 0.13.0
+    // (limit-removing map geometry) cannot overflow `visplanes`, `openings`, `drawsegs`,
+    // `vissprites`, or `linespeciallist` (and guard `R_CheckPlane` against OOB `.bss` writes).
+    let r_plane_c = format!("{fbdoom_dir}/r_plane.c");
+    if let Ok(src) = fs::read_to_string(&r_plane_c) {
+        let mut patched = src
+            .replace("#define MAXVISPLANES\t128", "#define MAXVISPLANES\t1024")
+            .replace(
+                "#define MAXOPENINGS\tSCREENWIDTH*64",
+                "#define MAXOPENINGS\tSCREENWIDTH*256",
             );
-            let _ = fs::write(&video_c, patched);
+        if !patched.contains("R_CheckPlane: no more visplanes") {
+            patched = patched.replace(
+                "    // make a new visplane\n    lastvisplane->height = pl->height;",
+                "    // make a new visplane\n    if (lastvisplane - visplanes >= MAXVISPLANES)\n        I_Error (\"R_CheckPlane: no more visplanes\");\n    lastvisplane->height = pl->height;",
+            );
         }
+        let _ = fs::write(&r_plane_c, patched);
     }
+    let r_defs_h = format!("{fbdoom_dir}/r_defs.h");
+    if let Ok(src) = fs::read_to_string(&r_defs_h) {
+        let patched = src.replace("#define MAXDRAWSEGS\t\t256", "#define MAXDRAWSEGS\t\t2048");
+        let _ = fs::write(&r_defs_h, patched);
+    }
+    let r_things_h = format!("{fbdoom_dir}/r_things.h");
+    if let Ok(src) = fs::read_to_string(&r_things_h) {
+        let patched = src.replace(
+            "#define MAXVISSPRITES  \t128",
+            "#define MAXVISSPRITES  \t1024",
+        );
+        let _ = fs::write(&r_things_h, patched);
+    }
+    let p_spec_c = format!("{fbdoom_dir}/p_spec.c");
+    if let Ok(src) = fs::read_to_string(&p_spec_c) {
+        let patched = src.replace(
+            "#define MAXLINEANIMS            64",
+            "#define MAXLINEANIMS            512",
+        );
+        let _ = fs::write(&p_spec_c, patched);
+    }
+    // Guard `S_AdjustSoundParams` against NULL `listener` or `source` (title/wipe/intermission).
+    let s_sound_c = format!("{fbdoom_dir}/s_sound.c");
+    if let Ok(src) = fs::read_to_string(&s_sound_c)
+        && !src.contains("if (!listener || !source)")
+    {
+        let patched = src.replace(
+            "    // calculate the distance to sound origin\n    //  and clip it if necessary\n    adx = abs(listener->x - source->x);",
+            "    if (!listener || !source) return 0;\n    // calculate the distance to sound origin\n    //  and clip it if necessary\n    adx = abs(listener->x - source->x);",
+        );
+        let _ = fs::write(&s_sound_c, patched);
+    }
+    // Fix `I_Quit` (must exit(0) instead of returning after freeing `I_VideoBuffer` -> SIGSEGV)
+    // and `I_Error` (must exit(1) immediately without running Zenity or spinning forever so
+    // `HVOS_DOOM_EXIT` surfaces the exact error line on bare-metal GOP).
+    let i_system_c = format!("{fbdoom_dir}/i_system.c");
+    if let Ok(src) = fs::read_to_string(&i_system_c) {
+        let mut patched = src;
+        if !patched.contains("/* hvos_i_quit_exit */") {
+            patched = patched.replace(
+                "#if ORIGCODE\n    SDL_Quit();\n\n    exit(0);\n#endif",
+                "#if ORIGCODE\n    SDL_Quit();\n#endif\n    /* hvos_i_quit_exit */\n    exit(0);",
+            );
+        }
+        if !patched.contains("/* hvos_i_error_exit */") {
+            patched = patched
+                .replace(
+                    "    exit_gui_popup = !M_ParmExists(\"-nogui\");",
+                    "    exit_gui_popup = false; /* hvos_i_error_exit */",
+                )
+                .replace(
+                    "#if ORIGCODE\n    SDL_Quit();\n\n    exit(-1);\n#else\n    while (true)\n    {\n    }\n#endif",
+                    "#if ORIGCODE\n    SDL_Quit();\n#endif\n    exit(1);",
+                );
+        }
+        let _ = fs::write(&i_system_c, patched);
+    }
+    let _ = Command::new("make")
+        .args(["-C", &fbdoom_dir, "clean"])
+        .status();
     let built = Command::new("make")
         .args([
             "-C",
@@ -1213,7 +1613,7 @@ fn ensure_fbdoom_bin(force: bool) {
         let _ = Command::new("chmod")
             .args(["+x", FBDOOM_CACHE_BIN])
             .status();
-        println!("build-alpine-gui: built static {FBDOOM_CACHE_BIN}");
+        println!("build-alpine-gui: built static {FBDOOM_CACHE_BIN} ({FBDOOM_REV_TAG})");
     }
 }
 
@@ -1532,7 +1932,8 @@ pub fn ensure_xfce_alsa(img_path: &str) -> Result<(), String> {
 /// Ensure `target/alpine-xfce/xfce-rootfs.ext4` exists, building it if missing (card 42.2).
 pub fn ensure_xfce_rootfs() -> Result<(), String> {
     if xfce_rootfs_present() {
-        return ensure_xfce_alsa(XFCE_ROOTFS_OUT);
+        ensure_xfce_alsa(XFCE_ROOTFS_OUT)?;
+        return sync_fbdoom_in_rootfs(XFCE_ROOTFS_OUT);
     }
     eprintln!("build-alpine-xfce: {XFCE_ROOTFS_OUT} missing; building it now (one-time, slow)");
     let opts = AlpineGuiOpts {
@@ -1558,6 +1959,10 @@ pub fn run_xfce(args: &[String]) -> i32 {
     }
     if !opts.force && xfce_rootfs_present() {
         if let Err(e) = ensure_xfce_alsa(XFCE_ROOTFS_OUT) {
+            eprintln!("error: build-alpine-xfce: {e}");
+            return 1;
+        }
+        if let Err(e) = sync_fbdoom_in_rootfs(XFCE_ROOTFS_OUT) {
             eprintln!("error: build-alpine-xfce: {e}");
             return 1;
         }

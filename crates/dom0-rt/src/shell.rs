@@ -2288,8 +2288,8 @@ const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "fw-rule",
-        usage: "fw-rule <list|add <zone|dom_id> <allow|deny> <tcp|udp|any> <dst_cidr|any> <port|any>|del <idx>|reset>",
-        help: "manage the default-deny per-zone sys-firewall egress policy (WORK/GUI/DEV: DNS+HTTP(S) external, DISP: DNS+HTTP(S) external & no RFC1918, VAULT air-gapped)",
+        usage: "fw-rule <list|add <zone|dom_id> <allow|deny> <tcp|udp|icmp|any> <dst_cidr|any> <port|any>|del <idx>|reset>",
+        help: "manage the default-deny per-zone sys-firewall egress policy (GUI: DNS+HTTP(S)+8080+NTP, WORK/DEV: DNS+HTTP(S)+NTP+ICMP, DISP: DNS+HTTP(S), auto leased DNS, VAULT air-gapped)",
     },
     CmdSpec {
         name: "sys-firewall-restart",
@@ -3793,6 +3793,7 @@ impl NetFabric {
             return Err(CmdError::Msg("sys-net: NIC reported a multicast MAC"));
         }
         self.sw.configure_uplink_l3(lease.ip, lease.dns);
+        fw_policy().set_leased_dns(lease.dns);
         self.uplink = true;
         self.sysnet_budget = SYSNET_POLL_WINDOW;
         for port in 0..net_gw::SWITCH_PORTS {
@@ -11612,6 +11613,7 @@ impl Dom0Backend {
                 (0, lease)
             };
             let sn = slot.as_ref().unwrap();
+            fw_policy().set_leased_dns(lease.dns);
             let mut reattached = 0usize;
             if let Some(sess) = (&mut *(&raw mut SHELL_TABS)).as_mut() {
                 sess.attach_sysnet(sn, &lease, &mut self.next_ref)?;
@@ -11684,7 +11686,7 @@ impl Dom0Backend {
                 };
                 let proto = firewall::parse_proto(proto).ok_or(CmdError::Usage)?;
                 let (dst, prefix) = firewall::parse_cidr(cidr).ok_or(CmdError::Usage)?;
-                let port = if *port == "any" {
+                let port = if *port == "any" || (*port == "0" && proto == firewall::PROTO_ICMP) {
                     0u16
                 } else {
                     let p: u16 = port.parse().map_err(|_| CmdError::Usage)?;
@@ -11708,7 +11710,13 @@ impl Dom0Backend {
 
     fn fw_rule_write(out: &mut dyn Write, idx: usize, r: &firewall::FwRule) {
         let act = if r.allow { "allow" } else { "deny" };
-        let kind = if r.builtin { "default" } else { "custom" };
+        let kind = if r.dynamic_dns {
+            "dhcp-dns"
+        } else if r.builtin {
+            "default"
+        } else {
+            "custom"
+        };
         let _ = write!(out, "  {idx}: ");
         match r.src {
             firewall::FwSrc::Zone(z) => {
@@ -13146,6 +13154,7 @@ impl Dom0Backend {
                 ));
             }
             sw.configure_uplink_l3(lease.ip, lease.dns);
+            fw_policy().set_leased_dns(lease.dns);
             let mut rx = [0u8; NET_FRAME_MAX];
             let mut relay = [0u8; NET_FRAME_MAX];
 
@@ -13350,6 +13359,7 @@ impl Dom0Backend {
                 ));
             }
             sw.configure_uplink_l3(lease.ip, lease.dns);
+            fw_policy().set_leased_dns(lease.dns);
             let mut rx = [0u8; NET_FRAME_MAX];
             let mut relay = [0u8; NET_FRAME_MAX];
             let mut counts = [0u32; 4]; // allowed, denied, relayed, relay_failed
@@ -25282,6 +25292,13 @@ impl Dom0Backend {
             // Wait for fbDOOM to start rendering (>50000 pixels).
             while slices < 4000 {
                 if Self::is_dying(d_doom as i64)? {
+                    let mut dbuf = [0u8; 256];
+                    let dlen = Self::dom_diag(d_doom, &mut dbuf);
+                    if dlen > 0
+                        && let Ok(s) = core::str::from_utf8(&dbuf[..dlen])
+                    {
+                        let _ = writeln!(out, "[fbdoom-soak] early exit d{d_doom}: {s}");
+                    }
                     return Err(CmdError::Msg(
                         "vm-fbdoom-soak-test: fbdoom exited before rendering Freedoom",
                     ));
@@ -25352,6 +25369,14 @@ impl Dom0Backend {
 
             while slices < SOAK_SLICES {
                 if Self::is_dying(d_doom as i64)? {
+                    let mut dbuf = [0u8; 256];
+                    let dlen = Self::dom_diag(d_doom, &mut dbuf);
+                    if dlen > 0
+                        && let Ok(s) = core::str::from_utf8(&dbuf[..dlen])
+                    {
+                        let _ =
+                            writeln!(out, "[fbdoom-soak] died at slice {slices} d{d_doom}: {s}");
+                    }
                     return Err(CmdError::Msg(
                         "vm-fbdoom-soak-test: fbdoom died during soak",
                     ));
