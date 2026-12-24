@@ -1876,6 +1876,10 @@ pub const HOST_NET_STATUS: u64 = 3;
 /// `Hc::HostNetIo` op: write a [`HostNetRxDiag`] snapshot (live controller RX register readback,
 /// RX descriptor `opts1` words, and hardware RX error count) to `rsi` and return `0`.
 pub const HOST_NET_RX_DIAG: u64 = 4;
+/// `Hc::HostNetIo` op: discard any stale buffered RX descriptors on the active host NIC, verify
+/// receiver enable / MAC filter registers, clear overflow status latches, and return the number
+/// of recycled descriptors (`0..`).
+pub const HOST_NET_RX_FLUSH: u64 = 5;
 
 /// Maximum number of host PCI class `0x020000` Ethernet controllers recorded in [`HostNetStatus`].
 pub const HOST_NET_PCI_MAX: usize = 8;

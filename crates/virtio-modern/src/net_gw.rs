@@ -3110,6 +3110,96 @@ pub fn extract_http_status_line(payload: &[u8]) -> Option<&[u8]> {
     Some(&payload[..end])
 }
 
+/// Returns `true` when non-zero IPv4 `a` and `b` share the same subnet under `mask`.
+#[inline]
+pub const fn same_ipv4_subnet(a: [u8; 4], b: [u8; 4], mask: [u8; 4]) -> bool {
+    if mask[0] == 0 && mask[1] == 0 && mask[2] == 0 && mask[3] == 0 {
+        return false;
+    }
+    (a[0] & mask[0]) == (b[0] & mask[0])
+        && (a[1] & mask[1]) == (b[1] & mask[1])
+        && (a[2] & mask[2]) == (b[2] & mask[2])
+        && (a[3] & mask[3]) == (b[3] & mask[3])
+}
+
+/// Build a 60-byte broadcast Ethernet ARP `who-has target_ip tell src_ip` request frame.
+pub fn build_diag_arp_request(
+    src_mac: [u8; 6],
+    src_ip: [u8; 4],
+    target_ip: [u8; 4],
+    out: &mut [u8],
+) -> Option<usize> {
+    if out.len() < ETH_MIN {
+        return None;
+    }
+    out[..ETH_MIN].fill(0);
+    out[0..6].copy_from_slice(&[0xFF; 6]);
+    out[6..12].copy_from_slice(&src_mac);
+    out[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+    let a = &mut out[ETH_HLEN..];
+    a[0..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+    a[8..14].copy_from_slice(&src_mac);
+    a[14..18].copy_from_slice(&src_ip);
+    a[24..28].copy_from_slice(&target_ip);
+    Some(ETH_MIN)
+}
+
+/// Parse an Ethernet ARP reply (`op == 2`) from `target_ip` and return its 6-byte sender MAC.
+pub fn parse_diag_arp_reply(frame: &[u8], target_ip: [u8; 4]) -> Option<[u8; 6]> {
+    if frame.len() < ETH_HLEN + 28 || frame[12..14] != ETHERTYPE_ARP.to_be_bytes() {
+        return None;
+    }
+    let a = &frame[ETH_HLEN..];
+    if a[0..8] != [0, 1, 8, 0, 6, 4, 0, 2] || a[14..18] != target_ip {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(&a[8..14]);
+    if (mac[0] & 1) != 0 || mac == [0; 6] {
+        return None;
+    }
+    Some(mac)
+}
+
+/// If `frame` is an ARP request (`op == 1`) asking for `local_ip`, build a 60-byte unicast ARP
+/// reply (`local_ip is-at local_mac`) into `out` so routers / on-link DNS servers can resolve our
+/// leased IP while `NetSwitch` is paused at the `dom0>` prompt (`net-diag`).
+pub fn maybe_build_diag_arp_reply(
+    frame: &[u8],
+    local_mac: [u8; 6],
+    local_ip: [u8; 4],
+    out: &mut [u8],
+) -> Option<usize> {
+    if frame.len() < ETH_HLEN + 28
+        || out.len() < ETH_MIN
+        || frame[12..14] != ETHERTYPE_ARP.to_be_bytes()
+    {
+        return None;
+    }
+    let req = &frame[ETH_HLEN..];
+    if req[0..8] != [0, 1, 8, 0, 6, 4, 0, 1] || req[24..28] != local_ip {
+        return None;
+    }
+    let mut sha = [0u8; 6];
+    sha.copy_from_slice(&req[8..14]);
+    if (sha[0] & 1) != 0 || sha == [0; 6] {
+        return None;
+    }
+    let mut spa = [0u8; 4];
+    spa.copy_from_slice(&req[14..18]);
+    out[..ETH_MIN].fill(0);
+    out[0..6].copy_from_slice(&sha);
+    out[6..12].copy_from_slice(&local_mac);
+    out[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+    let rep = &mut out[ETH_HLEN..];
+    rep[0..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+    rep[8..14].copy_from_slice(&local_mac);
+    rep[14..18].copy_from_slice(&local_ip);
+    rep[18..24].copy_from_slice(&sha);
+    rep[24..28].copy_from_slice(&spa);
+    Some(ETH_MIN)
+}
+
 #[cfg(test)]
 mod async_pump_tests {
     use super::*;
@@ -3183,6 +3273,39 @@ mod async_pump_tests {
         assert_eq!(
             extract_http_status_line(&t[tr.payload_off..tr.payload_off + tr.payload_len]),
             Some(&b"HTTP/1.1 200 OK"[..])
+        );
+
+        // Subnet check + ARP request/reply helpers for `dom0> net-diag`.
+        assert!(same_ipv4_subnet(
+            [192, 168, 1, 64],
+            [192, 168, 1, 2],
+            [255, 255, 255, 0]
+        ));
+        assert!(!same_ipv4_subnet(
+            [192, 168, 1, 64],
+            [1, 1, 1, 1],
+            [255, 255, 255, 0]
+        ));
+        let mut arp_req_buf = [0u8; 64];
+        let alen = build_diag_arp_request(
+            [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            [192, 168, 1, 64],
+            [192, 168, 1, 1],
+            &mut arp_req_buf,
+        )
+        .unwrap();
+        assert_eq!(alen, 60);
+        let mut arp_rep_buf = [0u8; 64];
+        let rlen = maybe_build_diag_arp_reply(
+            &arp_req_buf[..alen],
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+            [192, 168, 1, 1],
+            &mut arp_rep_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_diag_arp_reply(&arp_rep_buf[..rlen], [192, 168, 1, 1]),
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
         );
     }
 

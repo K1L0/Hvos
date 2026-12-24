@@ -26,7 +26,7 @@ const DHCP_OFFER: u8 = 2;
 const DHCP_REQUEST: u8 = 3;
 const DHCP_ACK: u8 = 5;
 
-const DHCP_ATTEMPTS: usize = 3;
+const DHCP_ATTEMPTS: usize = 4;
 const DHCP_WAIT_MS: u64 = 1_500;
 const ARP_ATTEMPTS: usize = 3;
 const ARP_WAIT_MS: u64 = 1_000;
@@ -106,13 +106,21 @@ impl DhcpClient {
         let mut rx = [0u8; NET_FRAME_MAX];
         let tsc_khz = Self::tsc_khz();
 
-        // 1. DHCPDISCOVER -> DHCPOFFER (instant on SLIRP; up to 3 * 1.5s on real home routers).
+        // Drain any stale pre-existing LAN / detached-session RX backlog from `sys-net` and the
+        // host NIC RX ring before transmitting `DHCPDISCOVER` so `r8125` starts un-throttled.
+        if let Err(e) = sys_net.drain_stale_rx() {
+            return (Err(e), diag);
+        }
+
+        // 1. DHCPDISCOVER -> DHCPOFFER (instant on SLIRP; up to 4 * 1.5s on real home routers).
         let mut offer = None;
         for attempt in 0..DHCP_ATTEMPTS {
             let secs = (attempt as u16).saturating_mul(2);
             let dlen = self.build_discover(secs, &mut tx);
-            if sys_net.tx_frame(&tx[..dlen]) {
-                diag.tx_dhcp = diag.tx_dhcp.saturating_add(1);
+            match sys_net.tx_frame_retry(&tx[..dlen]) {
+                Ok(true) => diag.tx_dhcp = diag.tx_dhcp.saturating_add(1),
+                Ok(false) => {}
+                Err(e) => return (Err(e), diag),
             }
             let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(DHCP_WAIT_MS));
             let mut steps = 0u32;
@@ -149,8 +157,10 @@ impl DhcpClient {
         for attempt in 0..DHCP_ATTEMPTS {
             let secs = (attempt as u16).saturating_mul(2);
             let rlen = self.build_request(&offer, secs, &mut tx);
-            if sys_net.tx_frame(&tx[..rlen]) {
-                diag.tx_dhcp = diag.tx_dhcp.saturating_add(1);
+            match sys_net.tx_frame_retry(&tx[..rlen]) {
+                Ok(true) => diag.tx_dhcp = diag.tx_dhcp.saturating_add(1),
+                Ok(false) => {}
+                Err(e) => return (Err(e), diag),
             }
             let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(DHCP_WAIT_MS));
             let mut steps = 0u32;
@@ -207,8 +217,10 @@ impl DhcpClient {
         let alen = self.build_arp_request(lease.ip, lease.gateway, &mut tx);
         let mut gw_mac = None;
         for _ in 0..ARP_ATTEMPTS {
-            if sys_net.tx_frame(&tx[..alen]) {
-                diag.tx_arp = diag.tx_arp.saturating_add(1);
+            match sys_net.tx_frame_retry(&tx[..alen]) {
+                Ok(true) => diag.tx_arp = diag.tx_arp.saturating_add(1),
+                Ok(false) => {}
+                Err(e) => return (Err(e), diag),
             }
             let deadline = Self::rdtsc().wrapping_add(tsc_khz.saturating_mul(ARP_WAIT_MS));
             let mut steps = 0u32;

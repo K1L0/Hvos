@@ -353,6 +353,28 @@ fn tx_virtio(frame: &[u8]) -> Result<u64, Errno> {
     Ok(0)
 }
 
+/// Discard stale buffered RX frames and ensure the active NIC receiver stays armed
+/// (`HOST_NET_RX_FLUSH = 5`).
+pub fn flush_rx() -> u32 {
+    if crate::r8125::present() {
+        return crate::r8125::flush_and_rearm_rx();
+    }
+    let mut scratch = [0u8; hv_abi::NET_FRAME_MAX];
+    let mut drained = 0u32;
+    for _ in 0..128 {
+        let got = if crate::e1000e::present() {
+            crate::e1000e::recv_frame(&mut scratch).is_some()
+        } else {
+            rx_virtio(&mut scratch).is_ok()
+        };
+        if !got {
+            break;
+        }
+        drained += 1;
+    }
+    drained
+}
+
 /// Pop the oldest received frame into `out`; `NoEnt` when none is pending.
 pub fn rx(out: &mut [u8]) -> Result<usize, Errno> {
     let res = if crate::e1000e::present() {

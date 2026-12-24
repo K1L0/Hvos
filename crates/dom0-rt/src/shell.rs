@@ -387,6 +387,7 @@ impl NetStageRing {
     fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
+        self.lens = [0; NET_STAGE_CAP];
     }
 
     #[inline]
@@ -4786,8 +4787,28 @@ impl NetFabric {
                 Dom0Backend::net_push(ids[to], frame)
             })?;
         }
+        // Top up `rx_stage` with any remaining frames still sitting in `sys-net` Ring A so
+        // `sys_net.rx_pending()` never blocks the follow-up Core 1 `kick_async()` below.
+        if *uplink {
+            for _ in 0..UPLINK_RX_BURST {
+                if rx_stage.is_full() || !sys_net.rx_pending() {
+                    break;
+                }
+                let Some(n) = sys_net.rx_frame(&mut relay_buf) else {
+                    break;
+                };
+                if rx_stage.push(&relay_buf[..n]) {
+                    async_pump.rx_frames += 1;
+                    rx_seen = true;
+                    any_io = true;
+                }
+            }
+        }
 
         // 5. Kick Core 1 service domains asynchronously (zero `DomUnpause`, no double-submit).
+        //    Keep Core 1 `sys-net` polling alive even when `sysnet_budget == 0` so `r8125` RX
+        //    descriptors stay continuously drained during idle desktop periods and unsolicited
+        //    LAN ARP / >500ms remote replies arrive with zero multi-second buffering.
         let tx_pending = !tx_stage.is_empty();
         if sn_work || fw_work || vpn_work || rx_seen || tx_pending {
             *sysnet_budget = SYSNET_POLL_WINDOW;
@@ -4806,14 +4827,18 @@ impl NetFabric {
                 }
             }
         }
-        if *uplink && *sysnet_budget > 0 {
-            let rem = *sysnet_budget;
-            *sysnet_budget = rem - 1;
-            let should_step = sn_work
-                || rx_seen
-                || tx_pending
-                || rem > SYSNET_POLL_WINDOW.saturating_sub(SYSNET_ASYNC_IMMEDIATE_TICKS)
-                || rem % SYSNET_ASYNC_TAIL_STRIDE == 0;
+        if *uplink {
+            let should_step = if *sysnet_budget > 0 {
+                let rem = *sysnet_budget;
+                *sysnet_budget = rem - 1;
+                sn_work
+                    || rx_seen
+                    || tx_pending
+                    || rem > SYSNET_POLL_WINDOW.saturating_sub(SYSNET_ASYNC_IMMEDIATE_TICKS)
+                    || rem % SYSNET_ASYNC_TAIL_STRIDE == 0
+            } else {
+                !rx_stage.is_full()
+            };
             if should_step && (sn_work || !sys_net.rx_pending()) && sys_net.kick_async()? {
                 async_pump.kicks_sn += 1;
             }
@@ -8137,6 +8162,8 @@ impl Dom0Backend {
             *xid_ptr = (*xid_ptr).wrapping_add(1);
             if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut() {
                 ds.sess.wait_svc_idle();
+            } else {
+                clear_net_stage();
             }
             (
                 *xid_ptr,
@@ -8321,6 +8348,8 @@ impl Dom0Backend {
             *xid_ptr = (*xid_ptr).wrapping_add(1);
             if let Some(ds) = (*(&raw mut DESKTOP_SESSION)).as_mut() {
                 ds.sess.wait_svc_idle();
+            } else {
+                clear_net_stage();
             }
             let dl = (*(&raw const DESKTOP_SESSION))
                 .as_ref()
@@ -8517,13 +8546,57 @@ impl Dom0Backend {
                 let _ = writeln!(out, "net-diag: probe=skipped(offline)");
                 return Ok(());
             };
+            // Drain any stale RX packets accumulated while detached at `dom0>` so `r8125` and
+            // `sys-net` Ring A start empty and un-throttled before sending the DNS query.
+            let _ = sn.drain_stale_rx()?;
             let tsc_khz = sysinfo()
                 .map(|s| s.tsc_khz)
                 .unwrap_or(2_500_000)
                 .max(100_000);
             let dns_ip = if l.dns != [0; 4] { l.dns } else { [1, 1, 1, 1] };
             let mut tx = [0u8; 256];
+            let mut arp_tx = [0u8; 64];
             let mut rx = [0u8; NET_FRAME_MAX];
+            // Resolve on-link DNS server MAC when `dns_ip` sits on the leased subnet at an IP
+            // distinct from `l.gateway` (e.g. local LAN Pi-hole / SLIRP `.3`), falling back to
+            // `l.gateway_mac`. Also answer incoming ARP who-has for `l.ip` while `NetSwitch` is
+            // paused at `dom0>`.
+            let mut dns_dst_mac = l.gateway_mac;
+            if dns_ip != l.gateway
+                && net_gw::same_ipv4_subnet(l.ip, dns_ip, l.mask)
+                && let Some(alen) =
+                    net_gw::build_diag_arp_request(sn.mac, l.ip, dns_ip, &mut arp_tx)
+            {
+                let mut found_mac = None;
+                for _ in 0..2u8 {
+                    let _ = sn.tx_frame_retry(&arp_tx[..alen])?;
+                    let dl = Self::host_tsc().wrapping_add(tsc_khz.saturating_mul(250));
+                    while (Self::host_tsc().wrapping_sub(dl) as i64) < 0 {
+                        sn.step()?;
+                        while let Some(n) = sn.rx_frame(&mut rx) {
+                            if let Some(m) = net_gw::parse_diag_arp_reply(&rx[..n], dns_ip) {
+                                found_mac = Some(m);
+                                break;
+                            }
+                            if let Some(rlen) = net_gw::maybe_build_diag_arp_reply(
+                                &rx[..n],
+                                sn.mac,
+                                l.ip,
+                                &mut arp_tx,
+                            ) {
+                                let _ = sn.tx_frame_retry(&arp_tx[..rlen])?;
+                            }
+                        }
+                        if found_mac.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some(m) = found_mac {
+                        dns_dst_mac = m;
+                        break;
+                    }
+                }
+            }
             let dns_sport = 53100u16.wrapping_add((xid & 0xFF) as u16);
             let dns_txid = (xid & 0xFFFF) as u16;
             let mut resolved_ip: Option<[u8; 4]> = None;
@@ -8531,7 +8604,7 @@ impl Dom0Backend {
             let dns_t0 = Self::host_tsc();
             if let Some(qlen) = net_gw::build_diag_dns_query(
                 sn.mac,
-                l.gateway_mac,
+                dns_dst_mac,
                 l.ip,
                 dns_ip,
                 dns_sport,
@@ -8539,16 +8612,30 @@ impl Dom0Backend {
                 "example.com",
                 &mut tx,
             ) {
-                let _ = sn.tx_frame(&tx[..qlen]);
-                let dl = dns_t0.wrapping_add(tsc_khz.saturating_mul(1_500));
-                while (Self::host_tsc().wrapping_sub(dl) as i64) < 0 {
-                    sn.step()?;
-                    while let Some(n) = sn.rx_frame(&mut rx) {
-                        if let Some(rep) =
-                            net_gw::parse_diag_dns_reply(&rx[..n], dns_ip, dns_sport, dns_txid)
-                        {
-                            dns_rcode = Some(rep.rcode);
-                            resolved_ip = rep.answer_ip;
+                for _ in 0..2u8 {
+                    let _ = sn.tx_frame_retry(&tx[..qlen])?;
+                    let dl = Self::host_tsc().wrapping_add(tsc_khz.saturating_mul(750));
+                    while (Self::host_tsc().wrapping_sub(dl) as i64) < 0 {
+                        sn.step()?;
+                        while let Some(n) = sn.rx_frame(&mut rx) {
+                            if let Some(rlen) = net_gw::maybe_build_diag_arp_reply(
+                                &rx[..n],
+                                sn.mac,
+                                l.ip,
+                                &mut arp_tx,
+                            ) {
+                                let _ = sn.tx_frame_retry(&arp_tx[..rlen])?;
+                                continue;
+                            }
+                            if let Some(rep) =
+                                net_gw::parse_diag_dns_reply(&rx[..n], dns_ip, dns_sport, dns_txid)
+                            {
+                                dns_rcode = Some(rep.rcode);
+                                resolved_ip = rep.answer_ip;
+                                break;
+                            }
+                        }
+                        if dns_rcode.is_some() {
                             break;
                         }
                     }
@@ -8563,6 +8650,7 @@ impl Dom0Backend {
             let mut http_len = 0usize;
             let mut http_ms = 0u64;
             if let Some(dst_ip) = resolved_ip {
+                while sn.rx_frame(&mut rx).is_some() {}
                 let http_t0 = Self::host_tsc();
                 let tcp_sport = 44100u16.wrapping_add((xid & 0xFF) as u16);
                 let mut seq = 0x5850_0001u32.wrapping_add(xid);
@@ -8579,13 +8667,22 @@ impl Dom0Backend {
                     &[],
                     &mut tx,
                 ) {
-                    let _ = sn.tx_frame(&tx[..slen]);
+                    let _ = sn.tx_frame_retry(&tx[..slen])?;
                     let dl = http_t0.wrapping_add(tsc_khz.saturating_mul(1_500));
                     let mut established = false;
                     let mut peer_seq = 0u32;
                     while (Self::host_tsc().wrapping_sub(dl) as i64) < 0 && http_len == 0 {
                         sn.step()?;
                         while let Some(n) = sn.rx_frame(&mut rx) {
+                            if let Some(rlen) = net_gw::maybe_build_diag_arp_reply(
+                                &rx[..n],
+                                sn.mac,
+                                l.ip,
+                                &mut arp_tx,
+                            ) {
+                                let _ = sn.tx_frame_retry(&arp_tx[..rlen])?;
+                                continue;
+                            }
                             let Some(seg) =
                                 net_gw::parse_diag_tcp_frame(&rx[..n], dst_ip, 80, tcp_sport)
                             else {
@@ -12438,6 +12535,8 @@ impl Dom0Backend {
             } else {
                 if let Some(sess) = (*(&raw mut SHELL_TABS)).as_mut() {
                     sess.wait_svc_idle();
+                } else {
+                    clear_net_stage();
                 }
                 let grant_ref = self.next_ref;
                 let slot = &mut *(&raw mut SHELL_SYSNET);
@@ -12623,6 +12722,7 @@ impl Dom0Backend {
                     }
                 }
             } else {
+                clear_net_stage();
                 let slot = &mut *(&raw mut SHELL_FIREWALL);
                 if let Some(fw) = slot.as_mut() {
                     match fw.restart(grant_ref) {
@@ -28910,6 +29010,7 @@ impl TabSession {
             first_err = Some(e);
         }
         self.live_lease = None;
+        clear_net_stage();
         if let Some(sn) = self.sys_net.take()
             && let Err(e) = sn.stop()
             && first_err.is_none()
@@ -28998,6 +29099,7 @@ impl TabSession {
             return Err(CmdError::Msg("no host NIC or link down ([NET: OFF])"));
         }
         if self.sys_net.is_none() {
+            clear_net_stage();
             // Stop any lingering shell-level `sys-net` first so `FOREIGN_GPA` cannot collide (`-EEXIST`).
             let _ = Dom0Backend::stop_shell_sysnet();
             let grant_net = *next_ref;

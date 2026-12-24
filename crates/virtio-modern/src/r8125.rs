@@ -437,6 +437,28 @@ pub const fn decode_rx_opts1(opts1: u32, buf_size: usize) -> RxStatus {
     RxStatus::Frame(frame_len)
 }
 
+/// Find the oldest completed (`DESC_OWN == 0`) RX descriptor slot starting at `rx_cur`.
+///
+/// When `opts1_ring[rx_cur]` already has `DESC_OWN == 0`, returns `Some(rx_cur)` immediately.
+/// If `rx_cur` is still owned by hardware (`DESC_OWN != 0`) while a contiguous arc `[A..=B]` of
+/// completed descriptors exists elsewhere in the circular ring (for example if RTL8125B's
+/// 8-descriptor prefetch / `RDU` recovery resumed at `A != rx_cur`), scanning forward from
+/// `rx_cur` across the `DESC_OWN != 0` complement is guaranteed to hit `A` (the oldest unread
+/// frame in FIFO order) first. Returns `None` when all `DESC_COUNT` descriptors are pending.
+#[inline]
+pub const fn find_ready_rx_slot(opts1_ring: &[u32; DESC_COUNT], rx_cur: usize) -> Option<usize> {
+    let start = rx_cur % DESC_COUNT;
+    let mut step = 0usize;
+    while step < DESC_COUNT {
+        let idx = (start + step) % DESC_COUNT;
+        if (opts1_ring[idx] & DESC_OWN) == 0 {
+            return Some(idx);
+        }
+        step += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +632,48 @@ mod tests {
         assert!(should_log_rx_err(8));
         assert!(!should_log_rx_err(9));
         assert!(should_log_rx_err(64));
+    }
+
+    #[test]
+    fn find_ready_rx_slot_heals_skipped_descriptors_and_wraps_fifo_at_64() {
+        assert_eq!(DESC_COUNT, 64);
+
+        // 1. All 64 descriptors owned by hardware -> None.
+        let mut ring = [DESC_OWN | (BUF_SIZE as u32); DESC_COUNT];
+        ring[DESC_COUNT - 1] |= DESC_EOR;
+        for cur in [0usize, 7, 31, 63] {
+            assert_eq!(find_ready_rx_slot(&ring, cur), None);
+        }
+
+        // 2. Normal in-sync completion at `rx_cur` -> returns `rx_cur` immediately.
+        let mut r_sync = ring;
+        r_sync[63] = DESC_EOR | DESC_FS | DESC_LS | 64;
+        r_sync[0] = DESC_FS | DESC_LS | 64;
+        assert_eq!(find_ready_rx_slot(&r_sync, 63), Some(63));
+
+        // 3. 8-descriptor prefetch / RDU skip: `rx_cur = 24` still `DESC_OWN`, hardware wrote
+        //    7 replies into `32..=38` -> must locate oldest slot `32` immediately without waiting
+        //    for all 64 slots to wrap back to `24`.
+        let mut r_skip = ring;
+        for slot in 32..=38 {
+            r_skip[slot] = DESC_FS | DESC_LS | 102;
+        }
+        assert_eq!(find_ready_rx_slot(&r_skip, 24), Some(32));
+
+        // 4. Contiguous completed arc wrapping across `63 -> 0` (`[60..=63, 0..=2]`) while
+        //    `rx_cur` sits anywhere in the `DESC_OWN` complement (`3..=59`) -> must always return
+        //    the oldest slot `60` first so draining proceeds in strict FIFO order `60..63, 0..2`.
+        let mut r_wrap = ring;
+        for &slot in &[60usize, 61, 62, 63, 0, 1, 2] {
+            let eor = if slot + 1 == DESC_COUNT { DESC_EOR } else { 0 };
+            r_wrap[slot] = eor | DESC_FS | DESC_LS | 102;
+        }
+        for cur in [3usize, 8, 32, 59] {
+            assert_eq!(find_ready_rx_slot(&r_wrap, cur), Some(60));
+        }
+
+        // 5. Full 64-descriptor ring (`OWN == 0` everywhere) -> starts right at `rx_cur`.
+        let r_full = [DESC_FS | DESC_LS | 64; DESC_COUNT];
+        assert_eq!(find_ready_rx_slot(&r_full, 19), Some(19));
     }
 }

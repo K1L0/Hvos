@@ -1559,6 +1559,7 @@ fn host_net_io(hhdm: u64, dom: &mut Domain) -> HvResult {
                 .map_err(|_| Errno::Fault)?;
             Ok(n as u64)
         }
+        hv_abi::HOST_NET_RX_FLUSH => Ok(u64::from(crate::host_net::flush_rx())),
         _ => Err(Errno::Inval),
     }
 }

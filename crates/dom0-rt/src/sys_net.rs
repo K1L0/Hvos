@@ -76,6 +76,13 @@ sys_net_drv_start:
     vmmcall
     cmp rax, 6
     jne .Ldie
+    # 2b. Flush stale NIC RX descriptors & confirm RxEnable/MAC filter (`HOST_NET_RX_FLUSH = 5`)
+    # before sending MAC / entering `.Lloop` so `sys-net-restart` starts with a clean ring.
+    mov eax, 37                 # Hc::HostNetIo
+    mov edi, 5                  # HOST_NET_RX_FLUSH = 5
+    xor esi, esi
+    xor edx, edx
+    vmmcall
     # Write 6-byte MAC as first message into Ring A (0x80000)
     mov rdi, 0x81000
     mov esi, 6
@@ -417,6 +424,38 @@ impl NetVmSession {
             return false;
         };
         ring_b.try_send(frame).is_ok()
+    }
+
+    /// Enqueue `frame` into Ring B (`dom0 -> sys-net`), stepping `sys-net` once if Ring B is
+    /// momentarily full so diagnostic/DHCP control frames are never silently dropped.
+    pub fn tx_frame_retry(&self, frame: &[u8]) -> Result<bool, CmdError> {
+        if self.tx_frame(frame) {
+            return Ok(true);
+        }
+        self.step()?;
+        Ok(self.tx_frame(frame))
+    }
+
+    /// Drain any stale buffered RX frames from `sys-net`'s `hvchan` Ring A and the underlying
+    /// host NIC RX ring before starting a synchronous `dom0>` probe (`DhcpClient` / `net-diag`).
+    pub fn drain_stale_rx(&self) -> Result<u32, CmdError> {
+        let mut scratch = [0u8; hv_abi::NET_FRAME_MAX];
+        let mut drained = 0u32;
+        while self.rx_frame(&mut scratch).is_some() {
+            drained = drained.saturating_add(1);
+        }
+        for _ in 0..64 {
+            self.step()?;
+            let mut got = false;
+            while self.rx_frame(&mut scratch).is_some() {
+                drained = drained.saturating_add(1);
+                got = true;
+            }
+            if !got {
+                break;
+            }
+        }
+        Ok(drained)
     }
 
     pub fn rx_frame(&self, buf: &mut [u8]) -> Option<usize> {

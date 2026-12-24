@@ -17,8 +17,8 @@ use hv_abi::{Errno, HW_NIC_R8125, HostNetPciDev, HostNetRxDiag};
 use virtio_modern::r8125::{
     BUF_SIZE, CFG1_PM_EN, CFG2_CLKREQ_EN, CFG5_ASPM_EN, CFG9346_LOCK, CFG9346_UNLOCK, CMD_RESET,
     CMD_RX_ENB, CMD_TX_ENB, DESC_COUNT, DESC_EOR, DESC_OWN, Desc, ISR0_RX_ACK_MASK,
-    ISR0_RX_OVERFLOW_MASK, MCU_LINK_LIST_RDY, MCU_NOW_IS_OOB, MISC_RXDV_GATED_EN, MTPS_DEFAULT,
-    OCP_FIFO_INIT_1, OCP_FIFO_INIT_1_VAL, OCP_FIFO_INIT_2, OCP_FIFO_INIT_2_VAL, OCP_FIFO_INIT_3,
+    MCU_LINK_LIST_RDY, MCU_NOW_IS_OOB, MISC_RXDV_GATED_EN, MTPS_DEFAULT, OCP_FIFO_INIT_1,
+    OCP_FIFO_INIT_1_VAL, OCP_FIFO_INIT_2, OCP_FIFO_INIT_2_VAL, OCP_FIFO_INIT_3,
     OCP_FIFO_INIT_3_VAL, OCP_L12_CTRL, OCP_L12_MASK, OCP_LL_SHARE_FIFO, OCP_LL_SHARE_FIFO_DIS,
     OCP_TX_DESC_FMT, OCP_TX_DESC_FMT_NEW, OCP_UPS_CTRL, OCP_UPS_EN, REG_382_8125, REG_382_8125_VAL,
     REG_CFG9346, REG_CHIP_CMD, REG_CONFIG1, REG_CONFIG2, REG_CONFIG5, REG_CPLUS_CMD, REG_IDR0,
@@ -27,9 +27,9 @@ use virtio_modern::r8125::{
     REG_Q_NUM_CTRL_8125, REG_RDSAR_HI, REG_RDSAR_LO, REG_RSS_CTRL_8125, REG_RX_CONFIG,
     REG_RX_MAX_SIZE, REG_THPDS_HI, REG_THPDS_LO, REG_TNPDS_HI, REG_TNPDS_LO, REG_TPPOLL_8125,
     REG_TX_CONFIG, RxStatus, TPPOLL_NPQ_8125, TXCFG_EMPTY, TXCFG_HWREV_MASK, decode_mac,
-    decode_phy_status, decode_rx_opts1, is_r8125_id, mac_is_valid, ocp_read_cmd, ocp_write_cmd,
-    rx_arm_opts1, rx_config_base_val, rx_config_val, should_log_rx_err, should_log_tx_err,
-    tx_config_val, tx_opts1, tx_pad_len,
+    decode_phy_status, decode_rx_opts1, find_ready_rx_slot, is_r8125_id, mac_is_valid,
+    ocp_read_cmd, ocp_write_cmd, rx_arm_opts1, rx_config_base_val, rx_config_val,
+    should_log_rx_err, should_log_tx_err, tx_config_val, tx_opts1, tx_pad_len,
 };
 
 use crate::smp::IrqSpinLock;
@@ -49,7 +49,6 @@ struct R8125 {
     rx_bufs: *mut u8,
     rx_bufs_pa: u64,
     rx_cur: usize,
-    rx_empty_polls: u32,
     tx_ring: *mut Desc,
     tx_bufs: *mut u8,
     tx_bufs_pa: u64,
@@ -278,24 +277,44 @@ pub fn send_frame(frame: &[u8]) -> Result<u64, Errno> {
 pub fn recv_frame(buf: &mut [u8]) -> Option<usize> {
     let mut g = NIC.lock();
     let n = g.as_mut()?;
+    // Non-posted PCIe MMIO read flushes any upstream posted DMA descriptor/payload writes from
+    // the RTL8125 endpoint across the AM5 chipset / root complex before inspecting WB RAM.
+    let mut last_isr = n.rd32(REG_ISR0_8125);
     let mut rearmed = false;
     for _ in 0..DESC_COUNT {
-        let idx = n.rx_cur;
+        let mut idx = n.rx_cur;
         // SAFETY: `idx < DESC_COUNT` and `rx_ring` / `rx_bufs` are owned DMA buffers of `R8125`.
         unsafe {
+            let mut opts1 = read_volatile(&raw const (*n.rx_ring.add(idx)).opts1);
+            if (opts1 & DESC_OWN) != 0 {
+                // Fast WB-RAM scan across all 64 descriptors (<40 ns) to self-heal immediately
+                // if RTL8125B's 8-descriptor prefetch / RDU recovery skipped ahead of `rx_cur`.
+                let mut ring_opts1 = [DESC_OWN; DESC_COUNT];
+                for (slot, dst) in ring_opts1.iter_mut().enumerate() {
+                    *dst = read_volatile(&raw const (*n.rx_ring.add(slot)).opts1);
+                }
+                if let Some(ready_idx) = find_ready_rx_slot(&ring_opts1, idx) {
+                    last_isr = n.rd32(REG_ISR0_8125);
+                    fence(Ordering::SeqCst);
+                    let recheck_cur = read_volatile(&raw const (*n.rx_ring.add(idx)).opts1);
+                    if (recheck_cur & DESC_OWN) == 0 {
+                        opts1 = recheck_cur;
+                    } else {
+                        n.rx_cur = ready_idx;
+                        idx = ready_idx;
+                        opts1 = read_volatile(&raw const (*n.rx_ring.add(idx)).opts1);
+                    }
+                }
+            }
             let desc = n.rx_ring.add(idx);
-            let opts1 = read_volatile(&raw const (*desc).opts1);
             match decode_rx_opts1(opts1, BUF_SIZE) {
                 RxStatus::Pending => {
-                    n.rx_empty_polls = n.rx_empty_polls.wrapping_add(1);
-                    if rearmed || (n.rx_empty_polls & 0x1F) == 0 {
-                        let isr = n.rd32(REG_ISR0_8125);
-                        if rearmed || (isr & ISR0_RX_OVERFLOW_MASK) != 0 {
-                            let ack = isr & ISR0_RX_ACK_MASK;
-                            if ack != 0 {
-                                n.wr32(REG_ISR0_8125, ack);
-                            }
-                        }
+                    if rearmed {
+                        last_isr = n.rd32(REG_ISR0_8125);
+                    }
+                    let ack = last_isr & ISR0_RX_ACK_MASK;
+                    if ack != 0 {
+                        n.wr32(REG_ISR0_8125, ack);
                     }
                     return None;
                 }
@@ -326,25 +345,82 @@ pub fn recv_frame(buf: &mut [u8]) -> Option<usize> {
                     core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), copy_len);
                     rearm_rx_desc(desc, n.rx_bufs_pa, idx);
                     n.rx_cur = (idx + 1) % DESC_COUNT;
-                    n.rx_empty_polls = 0;
-                    if rearmed {
-                        let isr = n.rd32(REG_ISR0_8125) & ISR0_RX_OVERFLOW_MASK;
-                        if isr != 0 {
-                            n.wr32(REG_ISR0_8125, isr);
-                        }
+                    // Unconditionally acknowledge ROK|RER|RDU|FOVW after re-arming so an RX
+                    // ring-full pause (`RDU`/`FOVW`) resumes immediately on the first freed slot.
+                    let ack = n.rd32(REG_ISR0_8125) & ISR0_RX_ACK_MASK;
+                    if ack != 0 {
+                        n.wr32(REG_ISR0_8125, ack);
                     }
                     return Some(copy_len);
                 }
             }
         }
     }
-    if rearmed {
-        let ack = n.rd32(REG_ISR0_8125) & ISR0_RX_ACK_MASK;
-        if ack != 0 {
-            n.wr32(REG_ISR0_8125, ack);
-        }
+    let ack = n.rd32(REG_ISR0_8125) & ISR0_RX_ACK_MASK;
+    if ack != 0 {
+        n.wr32(REG_ISR0_8125, ack);
     }
     None
+}
+
+/// Discard any stale buffered RX frames, confirm `RxEnable` + unicast/broadcast MAC filter +
+/// `MISC.!RXDV_GATED_EN` are active, clear `ISR0_8125` overflow latches, and leave `rx_cur`
+/// synchronized with the controller's live RX descriptor index (`HOST_NET_RX_FLUSH = 5`).
+pub fn flush_and_rearm_rx() -> u32 {
+    let mut g = NIC.lock();
+    let Some(n) = g.as_mut() else {
+        return 0;
+    };
+    let live_mac = decode_mac(n.rd32(REG_IDR0), n.rd32(REG_IDR4));
+    if live_mac != n.mac {
+        n.wr8(REG_CFG9346, CFG9346_UNLOCK);
+        let idr0 = u32::from_le_bytes([n.mac[0], n.mac[1], n.mac[2], n.mac[3]]);
+        let idr4 = u32::from_le_bytes([n.mac[4], n.mac[5], 0, 0]);
+        n.wr32(REG_IDR0, idr0);
+        n.wr32(REG_IDR4, idr4);
+        n.wr8(REG_CFG9346, CFG9346_LOCK);
+        let _ = n.rd8(REG_CFG9346);
+    }
+    let cmd = n.rd8(REG_CHIP_CMD);
+    if (cmd & (CMD_TX_ENB | CMD_RX_ENB)) != (CMD_TX_ENB | CMD_RX_ENB) {
+        n.wr8(REG_CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
+        let _ = n.rd8(REG_CHIP_CMD);
+    }
+    let want_rcr = rx_config_val();
+    if n.rd32(REG_RX_CONFIG) != want_rcr {
+        n.wr32(REG_RX_CONFIG, want_rcr);
+        let _ = n.rd32(REG_RX_CONFIG);
+    }
+    let misc = n.rd32(REG_MISC);
+    if (misc & MISC_RXDV_GATED_EN) != 0 {
+        n.wr32(REG_MISC, misc & !MISC_RXDV_GATED_EN);
+        let _ = n.rd32(REG_MISC);
+    }
+
+    let _ = n.rd32(REG_ISR0_8125);
+    fence(Ordering::SeqCst);
+    let mut drained = 0u32;
+    for _ in 0..DESC_COUNT {
+        // SAFETY: `rx_ring` holds `DESC_COUNT` owned DMA descriptors.
+        unsafe {
+            let mut ring_opts1 = [DESC_OWN; DESC_COUNT];
+            for (slot, dst) in ring_opts1.iter_mut().enumerate() {
+                *dst = read_volatile(&raw const (*n.rx_ring.add(slot)).opts1);
+            }
+            let Some(ready_idx) = find_ready_rx_slot(&ring_opts1, n.rx_cur) else {
+                break;
+            };
+            rearm_rx_desc(n.rx_ring.add(ready_idx), n.rx_bufs_pa, ready_idx);
+            n.rx_cur = (ready_idx + 1) % DESC_COUNT;
+            drained += 1;
+        }
+    }
+    let ack = n.rd32(REG_ISR0_8125) & ISR0_RX_ACK_MASK;
+    if ack != 0 {
+        n.wr32(REG_ISR0_8125, ack);
+        let _ = n.rd32(REG_ISR0_8125);
+    }
+    drained
 }
 
 /// Re-arm RX descriptor `idx` for hardware ownership (`addr` + `opts2` written before `DESC_OWN`).
@@ -536,7 +612,6 @@ pub fn init_from_pci(hhdm: u64, dev: HostNetPciDev) -> bool {
         rx_bufs: (hhdm + rx_bufs_pa) as *mut u8,
         rx_bufs_pa,
         rx_cur: 0,
-        rx_empty_polls: 0,
         tx_ring: (hhdm + tx_ring_pa) as *mut Desc,
         tx_bufs: (hhdm + tx_bufs_pa) as *mut u8,
         tx_bufs_pa,
