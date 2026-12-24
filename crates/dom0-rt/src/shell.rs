@@ -8833,12 +8833,17 @@ impl Dom0Backend {
                 return Err(hc_err(Hc::DomSetDisk, u64::from(FOCUS_NONE), r));
             }
         };
+        let n = usize::from(st.pci_count).min(st.pci_devs.len());
         let drv = Self::audio_drv_name(st.backend);
         if st.backend == AUDIO_BACKEND_HDA {
             let pkind = Self::audio_pin_name(st.pin_dev);
+            let active_idx = st.pci_devs[..n]
+                .iter()
+                .position(|d| d.bus == st.bus && d.dev == st.dev && d.func == st.func);
+            let idx_val = active_idx.map(|i| i as i32).unwrap_or(-1);
             let _ = writeln!(
                 out,
-                "audio-status: drv=hda bdf={:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} codec={} id={:#010x} dac={} pin={}({}) routes={} fmt={:#06x} run={} mute={} lpib={} frames_submitted={} bytes={} muted_bg_bytes={} corb_err={} submits={}",
+                "audio-status: drv=hda idx={idx_val} bdf={:02x}:{:02x}.{} vid:did={:04x}:{:04x} rev={:#04x} codec={} id={:#010x} dac={} pin={}({}) routes={} fmt={:#06x} run={} mute={} lpib={} frames_submitted={} bytes={} muted_bg_bytes={} corb_err={} submits={}",
                 st.bus,
                 st.dev,
                 st.func,
@@ -8892,7 +8897,6 @@ impl Dom0Backend {
                 st.dma_submits,
             );
         }
-        let n = usize::from(st.pci_count).min(st.pci_devs.len());
         if n == 0 {
             let _ = writeln!(out, "hda-pci: none");
         } else {

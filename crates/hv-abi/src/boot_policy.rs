@@ -62,6 +62,68 @@ pub struct BootFlags {
     /// `hvos_fb_scale=auto|1|2|3`: integer scaling applied when flushing the `eff_w x eff_h`
     /// shadow buffer to a larger physical GOP surface (default `Auto`).
     pub fb_scale: FbScalePref,
+    /// `hvos_hda_bdf=<bb:dd.f>`: explicit host HDA controller PCI BDF override (hex,
+    /// case-insensitive, e.g. `01:00.1`, `0c:00.1`, `0c:00.6`). Overrides `hvos_hda_idx=`.
+    pub hda_bdf: Option<(u8, u8, u8)>,
+    /// `hvos_hda_idx=<n>`: 0-based index in PCI scan order of class `0x040300` controllers.
+    pub hda_idx: Option<usize>,
+}
+
+/// Resolved host HDA controller selection from boot flags and discovered PCI BDFs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdaSelectPlan {
+    /// Use the default priority ranking (analog onboard first, GPU HDMI fallback).
+    Default,
+    /// Try the explicitly requested controller index first (fall back to default on failure).
+    Preferred(usize),
+    /// Explicit `hvos_hda_bdf=` did not match any discovered `0x040300` controller.
+    BdfNotFound((u8, u8, u8)),
+    /// Explicit `hvos_hda_idx=` was out of range for the discovered `0x040300` controllers.
+    IdxOutOfRange(usize),
+}
+
+/// Parse a PCI BDF string `<bb:dd.f>` (hex, case-insensitive; `bus <= 0xFF`, `dev <= 0x1F`,
+/// `func <= 7`).
+pub fn parse_hda_bdf(val: &str) -> Option<(u8, u8, u8)> {
+    let colon = val.find(':')?;
+    let dot = val[colon + 1..].find('.')? + colon + 1;
+    let bus_s = &val[..colon];
+    let dev_s = &val[colon + 1..dot];
+    let func_s = &val[dot + 1..];
+    if bus_s.is_empty()
+        || bus_s.len() > 2
+        || dev_s.is_empty()
+        || dev_s.len() > 2
+        || func_s.len() != 1
+    {
+        return None;
+    }
+    let bus = u8::from_str_radix(bus_s, 16).ok()?;
+    let dev = u8::from_str_radix(dev_s, 16).ok()?;
+    let func = u8::from_str_radix(func_s, 16).ok()?;
+    if dev <= 0x1F && func <= 7 {
+        Some((bus, dev, func))
+    } else {
+        None
+    }
+}
+
+/// Resolve host HDA controller selection order from `flags` and discovered `(bus, dev, func)`
+/// tuples in PCI scan order. Precedence: `hvos_hda_bdf=` overrides `hvos_hda_idx=`.
+pub fn resolve_hda_select(flags: BootFlags, bdfs: &[(u8, u8, u8)]) -> HdaSelectPlan {
+    if let Some(target) = flags.hda_bdf {
+        if let Some(idx) = bdfs.iter().position(|&b| b == target) {
+            return HdaSelectPlan::Preferred(idx);
+        }
+        return HdaSelectPlan::BdfNotFound(target);
+    }
+    if let Some(idx) = flags.hda_idx {
+        if idx < bdfs.len() {
+            return HdaSelectPlan::Preferred(idx);
+        }
+        return HdaSelectPlan::IdxOutOfRange(idx);
+    }
+    HdaSelectPlan::Default
 }
 
 /// Default effective framebuffer cap applied on bare metal (`hypervisor=false`) when UEFI hands
@@ -195,19 +257,29 @@ impl BootFlags {
                 "hvos_fb_scale=2" => f.fb_scale = FbScalePref::Fixed(2),
                 "hvos_fb_scale=3" => f.fb_scale = FbScalePref::Fixed(3),
                 _ => {
-                    let fb_val = tok
-                        .strip_prefix("hvos_fb_max=")
-                        .or_else(|| tok.strip_prefix("hvos_fb_cap="));
-                    if let Some(val) = fb_val {
-                        match val {
-                            "0" | "off" | "none" | "native" => {
-                                f.fb_max = None;
-                                f.fb_native = true;
-                            }
-                            _ => {
-                                if let Some(dims) = parse_fb_dims(val) {
-                                    f.fb_max = Some(dims);
-                                    f.fb_native = false;
+                    if let Some(val) = tok.strip_prefix("hvos_hda_bdf=") {
+                        if let Some(bdf) = parse_hda_bdf(val) {
+                            f.hda_bdf = Some(bdf);
+                        }
+                    } else if let Some(val) = tok.strip_prefix("hvos_hda_idx=") {
+                        if let Ok(idx) = val.parse::<usize>() {
+                            f.hda_idx = Some(idx);
+                        }
+                    } else {
+                        let fb_val = tok
+                            .strip_prefix("hvos_fb_max=")
+                            .or_else(|| tok.strip_prefix("hvos_fb_cap="));
+                        if let Some(val) = fb_val {
+                            match val {
+                                "0" | "off" | "none" | "native" => {
+                                    f.fb_max = None;
+                                    f.fb_native = true;
+                                }
+                                _ => {
+                                    if let Some(dims) = parse_fb_dims(val) {
+                                        f.fb_max = Some(dims);
+                                        f.fb_native = false;
+                                    }
                                 }
                             }
                         }
@@ -694,6 +766,70 @@ mod tests {
                 dst_x: 0,
                 dst_y: 0
             }
+        );
+    }
+
+    #[test]
+    fn hda_boot_flags_parse_and_precedence() {
+        // Valid lowercase & uppercase hex BDFs.
+        assert_eq!(parse_hda_bdf("01:00.1"), Some((0x01, 0x00, 1)));
+        assert_eq!(parse_hda_bdf("0c:00.1"), Some((0x0C, 0x00, 1)));
+        assert_eq!(parse_hda_bdf("0C:00.6"), Some((0x0C, 0x00, 6)));
+        assert_eq!(parse_hda_bdf("ff:1F.7"), Some((0xFF, 0x1F, 7)));
+
+        // Invalid BDFs rejected cleanly.
+        assert_eq!(parse_hda_bdf("01:20.0"), None); // dev > 0x1F
+        assert_eq!(parse_hda_bdf("01:00.8"), None); // func > 7
+        assert_eq!(parse_hda_bdf("0100.1"), None);
+        assert_eq!(parse_hda_bdf("01:00"), None);
+        assert_eq!(parse_hda_bdf("zz:00.1"), None);
+        assert_eq!(parse_hda_bdf(""), None);
+
+        let bdfs = [(0x01, 0x00, 1), (0x0C, 0x00, 1), (0x0C, 0x00, 6)];
+
+        // Neither set -> Default.
+        let f_def = BootFlags::parse("hvos_no_nvme=1 hvos_safe_ro=1");
+        assert_eq!(f_def.hda_bdf, None);
+        assert_eq!(f_def.hda_idx, None);
+        assert_eq!(resolve_hda_select(f_def, &bdfs), HdaSelectPlan::Default);
+
+        // Index only -> Preferred(idx).
+        let f_idx = BootFlags::parse("hvos_hda_idx=1");
+        assert_eq!(f_idx.hda_idx, Some(1));
+        assert_eq!(
+            resolve_hda_select(f_idx, &bdfs),
+            HdaSelectPlan::Preferred(1)
+        );
+
+        // Out-of-range index -> IdxOutOfRange.
+        let f_oor = BootFlags::parse("hvos_hda_idx=5");
+        assert_eq!(
+            resolve_hda_select(f_oor, &bdfs),
+            HdaSelectPlan::IdxOutOfRange(5)
+        );
+
+        // Precedence: hvos_hda_bdf= overrides hvos_hda_idx=.
+        let f_both = BootFlags::parse("hvos_hda_idx=2 hvos_hda_bdf=01:00.1");
+        assert_eq!(f_both.hda_bdf, Some((0x01, 0x00, 1)));
+        assert_eq!(f_both.hda_idx, Some(2));
+        assert_eq!(
+            resolve_hda_select(f_both, &bdfs),
+            HdaSelectPlan::Preferred(0)
+        );
+
+        // Missing BDF -> BdfNotFound (still overrides idx so fallback logs clearly).
+        let f_miss = BootFlags::parse("hvos_hda_idx=1 hvos_hda_bdf=0a:00.0");
+        assert_eq!(
+            resolve_hda_select(f_miss, &bdfs),
+            HdaSelectPlan::BdfNotFound((0x0A, 0x00, 0))
+        );
+
+        // Invalid BDF token ignored cleanly, falling back to valid idx if present.
+        let f_bad = BootFlags::parse("hvos_hda_bdf=bad hvos_hda_idx=2");
+        assert_eq!(f_bad.hda_bdf, None);
+        assert_eq!(
+            resolve_hda_select(f_bad, &bdfs),
+            HdaSelectPlan::Preferred(2)
         );
     }
 }

@@ -84,6 +84,7 @@ pub const SILENCE_GUARD_BYTES: usize = SLOT_BYTES;
 // HDA codec verb codes.
 pub const VERB_GET_PARAM: u16 = 0xF00;
 pub const VERB_GET_CONN_LIST: u16 = 0xF02;
+pub const VERB_GET_PIN_SENSE: u16 = 0xF09;
 pub const VERB_GET_CONFIG_DEFAULT: u16 = 0xF1C;
 pub const VERB_SET_CONN_SELECT: u16 = 0x701;
 pub const VERB_SET_POWER_STATE: u16 = 0x705;
@@ -127,7 +128,13 @@ pub const PIN_CTL_HP_EN: u8 = 1 << 7;
 // Pin capability bits (`PARAM_PIN_CAP`).
 pub const PIN_CAP_OUT: u32 = 1 << 4;
 pub const PIN_CAP_HP: u32 = 1 << 3;
+pub const PIN_CAP_HDMI: u32 = 1 << 7;
 pub const PIN_CAP_EAPD: u32 = 1 << 16;
+pub const PIN_CAP_DP: u32 = 1 << 24;
+
+// Pin Sense bits (`VERB_GET_PIN_SENSE`).
+pub const PIN_SENSE_PRESENCE: u32 = 1 << 31;
+pub const PIN_SENSE_ELD_VALID: u32 = 1 << 30;
 
 // EAPD/BTL bit (`VERB_SET_EAPD_BTL`).
 pub const EAPD_ENABLE: u8 = 1 << 1;
@@ -256,6 +263,31 @@ pub const fn verb_get_param(codec: u8, nid: u8, param: u8) -> u32 {
 }
 
 #[inline]
+pub const fn verb_get_pin_sense(codec: u8, nid: u8) -> u32 {
+    verb_12(codec, nid, VERB_GET_PIN_SENSE, 0x00)
+}
+
+/// True when a `VERB_GET_PIN_SENSE` response reports an attached sink (Presence Detect).
+#[inline]
+pub const fn pin_sense_presence(raw: u32) -> bool {
+    (raw & PIN_SENSE_PRESENCE) != 0
+}
+
+/// True when a `VERB_GET_PIN_SENSE` response reports a valid HDMI/DP ELD descriptor.
+#[inline]
+pub const fn pin_sense_eld_valid(raw: u32) -> bool {
+    (raw & PIN_SENSE_ELD_VALID) != 0
+}
+
+/// True when a pin widget is a digital / HDMI / DisplayPort output pin.
+#[inline]
+pub const fn is_digital_pin(pin_cap: u32, pin_dev: u8) -> bool {
+    pin_dev == PIN_DEV_DIG_OTHER_OUT
+        || pin_dev == PIN_DEV_SPDIF_OUT
+        || (pin_cap & (PIN_CAP_HDMI | PIN_CAP_DP)) != 0
+}
+
+#[inline]
 pub const fn verb_set_power_d0(codec: u8, nid: u8) -> u32 {
     verb_12(codec, nid, VERB_SET_POWER_STATE, 0x00)
 }
@@ -368,6 +400,9 @@ pub const fn output_pin_rank(pin_cap: u32, cfg_def: u32) -> Option<(u8, u8)> {
         PIN_DEV_SPEAKER => 2,
         PIN_DEV_DIG_OTHER_OUT => 3,
         PIN_DEV_SPDIF_OUT => 4,
+        _ if (pin_cap & (PIN_CAP_HDMI | PIN_CAP_DP)) != 0 => {
+            return Some((3, PIN_DEV_DIG_OTHER_OUT));
+        }
         _ => return None,
     };
     Some((rank, dev))
@@ -486,5 +521,25 @@ mod tests {
 
         assert_eq!(cyclic_buffered(4096, 0, DMA_BYTES), 4096);
         assert_eq!(cyclic_buffered(1024, DMA_BYTES - 1024, DMA_BYTES), 2048);
+    }
+
+    #[test]
+    fn hdmi_pin_sense_and_digital_detection() {
+        assert_eq!(verb_get_pin_sense(0, 0x05), 0x005F_0900);
+        assert!(pin_sense_presence(PIN_SENSE_PRESENCE));
+        assert!(!pin_sense_presence(0));
+        assert!(pin_sense_eld_valid(PIN_SENSE_ELD_VALID));
+        assert!(!pin_sense_eld_valid(PIN_SENSE_PRESENCE));
+        assert!(is_digital_pin(
+            PIN_CAP_OUT | PIN_CAP_HDMI,
+            PIN_DEV_DIG_OTHER_OUT
+        ));
+        assert!(is_digital_pin(PIN_CAP_OUT | PIN_CAP_DP, 0x0F));
+        assert!(!is_digital_pin(PIN_CAP_OUT, PIN_DEV_LINE_OUT));
+        // Pin with HDMI/DP capability bit accepted even if default dev code is non-standard.
+        assert_eq!(
+            output_pin_rank(PIN_CAP_OUT | PIN_CAP_HDMI, 0x0F << 20),
+            Some((3, PIN_DEV_DIG_OTHER_OUT))
+        );
     }
 }

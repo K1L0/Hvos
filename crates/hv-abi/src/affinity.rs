@@ -45,7 +45,11 @@ pub fn classify_role(dom_id: u32, name: &str) -> CoreRole {
     }
 }
 
-/// Static asymmetric core-partition layout resolved once from the online SVM-capable CPU count.
+/// Maximum logical CPUs tracked in an SMT-aware guest pool table.
+pub const MAX_TOPOLOGY_CPUS: usize = 64;
+
+/// Static asymmetric core-partition layout resolved once from the online SVM-capable CPU count
+/// and (when available) physical-core SMT topology (`core_keys`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CorePartition {
     /// Total online SVM-capable CPUs (`>= 1`).
@@ -60,12 +64,18 @@ pub struct CorePartition {
     pub guest_count: u32,
     /// `true` when `online_cpus >= 4` (full 3-tier asymmetric isolation).
     pub asymmetric: bool,
+    /// Optional SMT-aware ordered guest CPU list (distinct physical cores not shared with `dom0`
+    /// or `service_cpu`, in strictly increasing logical CPU order). When `guest_pool_len == 0`,
+    /// guest CPUs are the contiguous range `guest_first..guest_first + guest_count`.
+    guest_pool: [u32; MAX_TOPOLOGY_CPUS],
+    guest_pool_len: usize,
 }
 
 impl CorePartition {
     /// Resolve the deterministic static core partition for `online_cpus`.
     pub const fn for_cpus(online_cpus: u32) -> Self {
         let n = if online_cpus == 0 { 1 } else { online_cpus };
+        let empty_pool = [0u32; MAX_TOPOLOGY_CPUS];
         match n {
             1 => Self {
                 online_cpus: 1,
@@ -74,6 +84,8 @@ impl CorePartition {
                 guest_first: 0,
                 guest_count: 1,
                 asymmetric: false,
+                guest_pool: empty_pool,
+                guest_pool_len: 0,
             },
             2 => Self {
                 online_cpus: 2,
@@ -82,6 +94,8 @@ impl CorePartition {
                 guest_first: 1,
                 guest_count: 1,
                 asymmetric: false,
+                guest_pool: empty_pool,
+                guest_pool_len: 0,
             },
             3 => Self {
                 online_cpus: 3,
@@ -90,6 +104,8 @@ impl CorePartition {
                 guest_first: 2,
                 guest_count: 1,
                 asymmetric: false,
+                guest_pool: empty_pool,
+                guest_pool_len: 0,
             },
             _ => Self {
                 online_cpus: n,
@@ -98,13 +114,80 @@ impl CorePartition {
                 guest_first: 2,
                 guest_count: n - 2,
                 asymmetric: true,
+                guest_pool: empty_pool,
+                guest_pool_len: 0,
             },
         }
     }
 
+    /// Resolve an SMT-aware static core partition from `online_cpus` and per-CPU physical core
+    /// keys (`core_keys[cpu]`).
+    ///
+    /// - For `online_cpus <= 4` (including QEMU CI `-smp 4`), preserves [`CorePartition::for_cpus`]
+    ///   verbatim (`dom0=0`, `svc=1`, `guests=2..=3`).
+    /// - For `online_cpus > 4` (e.g. Ryzen 9 7900X 12C/24T), places `service_cpu` on a physical
+    ///   core distinct from `dom0` (Core 0), and populates the guest pool with one primary thread
+    ///   per distinct remaining physical core in strictly increasing logical CPU order so multi-
+    ///   vCPU guests (`[1: GUI]` 4 vCPUs) never share physical cores with `dom0`, `sys-net`, or
+    ///   their own sibling vCPUs.
+    pub fn for_topology(online_cpus: u32, core_keys: &[u32]) -> Self {
+        let mut p = Self::for_cpus(online_cpus);
+        let n = (online_cpus as usize).min(MAX_TOPOLOGY_CPUS);
+        if online_cpus <= 4 || core_keys.len() < n {
+            return p;
+        }
+        let k_dom0 = core_keys[0];
+        let mut svc_cpu = 1u32;
+        for (c, &k) in core_keys[..n].iter().enumerate().skip(1) {
+            if k != k_dom0 {
+                svc_cpu = c as u32;
+                break;
+            }
+        }
+        let k_svc = core_keys[svc_cpu as usize];
+        let mut pool = [0u32; MAX_TOPOLOGY_CPUS];
+        let mut seen_keys = [0u32; MAX_TOPOLOGY_CPUS];
+        let mut len = 0usize;
+
+        // Pass 1: one logical thread per distinct physical core not used by `dom0` or `service`.
+        for (c, &k) in core_keys[..n].iter().enumerate().skip(1) {
+            if c as u32 == svc_cpu || k == k_dom0 || k == k_svc {
+                continue;
+            }
+            if seen_keys[..len].contains(&k) {
+                continue;
+            }
+            pool[len] = c as u32;
+            seen_keys[len] = k;
+            len += 1;
+        }
+        if len >= 2 {
+            p.service_cpu = svc_cpu;
+            p.guest_first = pool[0];
+            p.guest_count = len as u32;
+            p.guest_pool = pool;
+            p.guest_pool_len = len;
+        }
+        p
+    }
+
     /// Last physical CPU in the guest pool (inclusive).
     pub const fn guest_last(&self) -> u32 {
-        self.guest_first + self.guest_count - 1
+        if self.guest_pool_len > 0 {
+            self.guest_pool[self.guest_pool_len - 1]
+        } else {
+            self.guest_first + self.guest_count - 1
+        }
+    }
+
+    /// Logical CPU ID at position `idx` inside the guest pool.
+    #[inline]
+    pub const fn guest_cpu_at(&self, idx: u32) -> u32 {
+        if self.guest_pool_len > 0 {
+            self.guest_pool[(idx as usize) % self.guest_pool_len]
+        } else {
+            self.guest_first + (idx % self.guest_count)
+        }
     }
 
     /// Mode label for `[smp] pin layout:` serial logs.
@@ -142,19 +225,19 @@ impl CorePartition {
             CoreRole::Guest => {
                 let vcpus = count as u32;
                 if vcpus == 1 {
-                    out[0] = self.guest_first + (guest_slot % self.guest_count);
+                    out[0] = self.guest_cpu_at(guest_slot);
                 } else if self.guest_count >= vcpus {
-                    // Contiguous non-overlapping monotonic span: cpu(vcpu 0) < cpu(vcpu 1) < ...
-                    // Guarantees a strict DAG wait-for order across concurrent multi-vCPU guests.
+                    // Contiguous non-overlapping monotonic span in the guest pool:
+                    // `cpu(vcpu 0) < cpu(vcpu 1) < ...` guarantees a strict DAG wait-for order.
                     let blocks = self.guest_count / vcpus;
-                    let base = self.guest_first + (guest_slot % blocks) * vcpus;
+                    let base = (guest_slot % blocks) * vcpus;
                     for (i, slot) in out.iter_mut().take(count).enumerate() {
-                        *slot = base + i as u32;
+                        *slot = self.guest_cpu_at(base + i as u32);
                     }
                 } else {
                     // Fewer guest cores than vCPUs: pin all vCPUs to one guest core so `run_to_end`
                     // uses its single-core round-robin fallback with zero self-wait deadlock.
-                    let base = self.guest_first + (guest_slot % self.guest_count);
+                    let base = self.guest_cpu_at(guest_slot);
                     for slot in out.iter_mut().take(count) {
                         *slot = base;
                     }
@@ -296,5 +379,53 @@ mod tests {
         assert_eq!(p3.assign_vcpus(CoreRole::Guest, 2, 0, &mut out), 2);
         assert_eq!(&out[..2], &[2, 2]);
         assert!(!p3.can_run_ap_parallel(out[0], &out[1..2]));
+    }
+
+    #[test]
+    fn smt_topology_spreads_gui_vcpus_across_distinct_physical_cores() {
+        let mut out = [0u32; MAX_VCPUS_PER_DOM as usize];
+
+        // Case 1: Interleaved 12C/24T Ryzen 9 7900X MADT: [0,0, 1,1, 2,2, ..., 11,11].
+        let mut interleaved = [0u32; 24];
+        for i in 0..24 {
+            interleaved[i] = (i / 2) as u32;
+        }
+        let p_int = CorePartition::for_topology(24, &interleaved);
+        assert_eq!(p_int.dom0_cpu, 0); // core 0
+        assert_eq!(p_int.service_cpu, 2); // core 1 (never shares core 0 with dom0)
+        assert_eq!(p_int.guest_count, 10); // cores 2..11 (10 distinct physical cores)
+        assert_eq!(p_int.assign_vcpus(CoreRole::Guest, 4, 0, &mut out), 4);
+        assert_eq!(&out[..4], &[4, 6, 8, 10]); // 4 distinct physical cores, strictly monotonic
+        assert!(p_int.can_run_ap_parallel(out[0], &out[1..4]));
+        // Zero physical-core overlap with dom0 (core 0) or service (core 1).
+        for &c in &out[..4] {
+            assert_ne!(
+                interleaved[c as usize],
+                interleaved[p_int.dom0_cpu as usize]
+            );
+            assert_ne!(
+                interleaved[c as usize],
+                interleaved[p_int.service_cpu as usize]
+            );
+        }
+
+        // Case 2: Split 12C/24T MADT: [0..11, 0..11].
+        let mut split = [0u32; 24];
+        for i in 0..24 {
+            split[i] = (i % 12) as u32;
+        }
+        let p_spl = CorePartition::for_topology(24, &split);
+        assert_eq!(p_spl.dom0_cpu, 0);
+        assert_eq!(p_spl.service_cpu, 1);
+        assert_eq!(p_spl.guest_count, 10);
+        assert_eq!(p_spl.assign_vcpus(CoreRole::Guest, 4, 0, &mut out), 4);
+        assert_eq!(&out[..4], &[2, 3, 4, 5]);
+        assert!(p_spl.can_run_ap_parallel(out[0], &out[1..4]));
+
+        // Case 3: QEMU CI -smp 4 remains 100% unchanged regardless of core_keys.
+        let q4 = CorePartition::for_topology(4, &[0, 0, 1, 1]);
+        assert_eq!(q4, CorePartition::for_cpus(4));
+        assert_eq!(q4.assign_vcpus(CoreRole::Guest, 2, 0, &mut out), 2);
+        assert_eq!(&out[..2], &[2, 3]);
     }
 }

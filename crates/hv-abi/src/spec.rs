@@ -187,9 +187,9 @@ pub fn find_smt_conflicts(
     let dom0_idx = part.dom0_cpu as usize;
     let svc_idx = part.service_cpu as usize;
     let mut n = 0usize;
-    let mut g = part.guest_first;
-    let last = part.guest_last();
-    while g <= last {
+    let mut slot = 0u32;
+    while slot < part.guest_count {
+        let g = part.guest_cpu_at(slot);
         let g_idx = g as usize;
         if g_idx < core_keys.len() {
             let g_core = core_keys[g_idx];
@@ -220,7 +220,7 @@ pub fn find_smt_conflicts(
                 }
             }
         }
-        g += 1;
+        slot += 1;
     }
     n
 }

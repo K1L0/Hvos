@@ -13,6 +13,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
+use hv_abi::boot_policy::{HdaSelectPlan, resolve_hda_select};
 use hv_abi::{HOST_AUDIO_PCI_MAX, HostAudioPciDev};
 use virtio_modern::hda::{
     BDL_ENTRIES, BdlEntry, CORBCTL_RUN, CORBRP_RST, DMA_BYTES, FMT_48KHZ_16BIT_STEREO,
@@ -26,8 +27,9 @@ use virtio_modern::hda::{
     SD_CTL_RUN, SD_CTL_SRST, SD_FMT, SD_LPIB, SD_LVI, SD_STS, SD_STS_CLEAR, SILENCE_GUARD_BYTES,
     SLOT_BYTES, VERB_GET_CONFIG_DEFAULT, VERB_GET_CONN_LIST, WTYPE_AUDIO_MIX, WTYPE_AUDIO_OUT,
     WTYPE_AUDIO_SEL, WTYPE_PIN_COMPLEX, controller_probe_rank, cyclic_buffered, decode_gcap,
-    decode_node_count, is_hda_class, output_pin_rank, output_sd_ctl, output_stream_base,
-    pin_dev_name, safe_amp_gain, select_ring_size, verb_12, verb_get_param, verb_set_amp_in,
+    decode_node_count, is_digital_pin, is_hda_class, output_pin_rank, output_sd_ctl,
+    output_stream_base, pin_dev_name, pin_sense_eld_valid, pin_sense_presence, safe_amp_gain,
+    select_ring_size, verb_12, verb_get_param, verb_get_pin_sense, verb_set_amp_in,
     verb_set_amp_out, verb_set_conn_select, verb_set_conv_fmt, verb_set_digi_enable, verb_set_eapd,
     verb_set_pin_ctl, verb_set_power_d0, verb_set_stream_chan, widget_is_digital, widget_type,
 };
@@ -83,6 +85,9 @@ struct OutputRoute {
     pin_cap: u32,
     pin_conn_idx: u8,
     pin_conn_len: usize,
+    pin_digital: bool,
+    pin_pres: bool,
+    pin_eld: bool,
     mid_nid: Option<u8>,
     mid_wtype: u8,
     mid_conn_idx: u8,
@@ -219,13 +224,80 @@ pub fn scan_pci() -> usize {
     count
 }
 
-/// Probe discovered class `0x040300` HDA controllers in priority order (onboard Intel/AMD analog
-/// first, GPU HDMI fallback) and return the first cleanly initialized polling output controller.
+fn log_discovered_controllers(devs: &[HostAudioPciDev], count: usize) {
+    for (i, d) in devs[..count].iter().enumerate() {
+        arch_x86_64::serial_println!(
+            "[hda]   candidate idx={} bdf={:02x}:{:02x}.{} vid:did={:04x}:{:04x}",
+            i,
+            d.bus,
+            d.dev,
+            d.func,
+            d.vendor,
+            d.device
+        );
+    }
+}
+
+/// Probe discovered class `0x040300` HDA controllers honoring `hvos_hda_bdf=` (highest precedence)
+/// and `hvos_hda_idx=`, falling back safely to default priority order (onboard Intel/AMD analog
+/// first, GPU HDMI fallback) if the requested controller is missing or has no usable output route.
 pub fn init_first(hhdm: u64) -> Option<HdaHw> {
     let (devs, count) = *PCI_HDA_DEVS.lock();
     if count == 0 {
         return None;
     }
+    let flags = crate::boot::boot_flags();
+    let mut bdfs = [(0u8, 0u8, 0u8); HOST_AUDIO_PCI_MAX];
+    for (i, d) in devs[..count].iter().enumerate() {
+        bdfs[i] = (d.bus, d.dev, d.func);
+    }
+    let mut skip_idx: Option<usize> = None;
+    match resolve_hda_select(flags, &bdfs[..count]) {
+        HdaSelectPlan::Preferred(req_idx) => {
+            let d = devs[req_idx];
+            arch_x86_64::serial_println!(
+                "[hda] cmdline override selected idx={} bdf={:02x}:{:02x}.{} vid:did={:04x}:{:04x}",
+                req_idx,
+                d.bus,
+                d.dev,
+                d.func,
+                d.vendor,
+                d.device
+            );
+            if let Some(hw) = init_one(hhdm, d) {
+                return Some(hw);
+            }
+            arch_x86_64::serial_println!(
+                "[hda] WARN: requested controller idx={} ({:02x}:{:02x}.{}) had no usable output route; falling back to default order:",
+                req_idx,
+                d.bus,
+                d.dev,
+                d.func
+            );
+            log_discovered_controllers(&devs, count);
+            skip_idx = Some(req_idx);
+        }
+        HdaSelectPlan::BdfNotFound((b, d, f)) => {
+            arch_x86_64::serial_println!(
+                "[hda] WARN: requested hvos_hda_bdf={:02x}:{:02x}.{} not found among {} class 0x040300 controllers; falling back:",
+                b,
+                d,
+                f,
+                count
+            );
+            log_discovered_controllers(&devs, count);
+        }
+        HdaSelectPlan::IdxOutOfRange(idx) => {
+            arch_x86_64::serial_println!(
+                "[hda] WARN: requested hvos_hda_idx={} out of range (discovered={}); falling back:",
+                idx,
+                count
+            );
+            log_discovered_controllers(&devs, count);
+        }
+        HdaSelectPlan::Default => {}
+    }
+
     // Stable insertion sort of indices `0..count` by `controller_probe_rank`.
     let mut order = [0usize; HOST_AUDIO_PCI_MAX];
     for (i, slot) in order.iter_mut().enumerate().take(count) {
@@ -246,6 +318,9 @@ pub fn init_first(hhdm: u64) -> Option<HdaHw> {
         order[j] = key;
     }
     for &idx in &order[..count] {
+        if skip_idx == Some(idx) {
+            continue;
+        }
         if let Some(hw) = init_one(hhdm, devs[idx]) {
             return Some(hw);
         }
@@ -783,7 +858,7 @@ fn init_one(hhdm: u64, dev: HostAudioPciDev) -> Option<HdaHw> {
     hw.program_output_stream();
 
     arch_x86_64::serial_println!(
-        "[hda] ready {:02x}:{:02x}.{} vid:did={:04x}:{:04x} codec={} id={:#010x} dac={} pin={} ({}) routes={} sd={:#x} rate=48000 ch=2",
+        "[hda] ready {:02x}:{:02x}.{} vid:did={:04x}:{:04x} codec={} id={:#010x} dac={} pin={} ({}) routes={} digital={} pres={} eld={} eapd={} sd={:#x} rate=48000 ch=2",
         dev.bus,
         dev.dev,
         dev.func,
@@ -795,8 +870,22 @@ fn init_one(hhdm: u64, dev: HostAudioPciDev) -> Option<HdaHw> {
         primary.pin_nid,
         pin_dev_name(primary.pin_dev),
         routes_configured,
+        u8::from(primary.pin_digital),
+        u8::from(primary.pin_pres),
+        u8::from(primary.pin_eld),
+        u8::from((primary.pin_cap & PIN_CAP_EAPD) != 0),
         sd_base
     );
+    if primary.pin_digital && !primary.pin_pres && !primary.pin_eld {
+        arch_x86_64::serial_println!(
+            "[hda] hdmi note: {:02x}:{:02x}.{} codec={} pin={} reports no active ELD/sink connected (pres=0 eld=0)",
+            dev.bus,
+            dev.dev,
+            dev.func,
+            codec_addr,
+            primary.pin_nid
+        );
+    }
     crate::fb::early_log_args(format_args!(
         "[hda] {:02x}:{:02x}.{} codec={} dac={} pin={} ({}) routes={}",
         dev.bus,
@@ -941,6 +1030,13 @@ fn configure_first_output_codec(
                 let Some((rank, pin_dev)) = output_pin_rank(w.pin_cap, w.cfg_def) else {
                     continue;
                 };
+                let pin_digital = is_digital_pin(w.pin_cap, pin_dev);
+                let (pin_pres, pin_eld) = if pin_digital {
+                    let sense = bus.send_verb(verb_get_pin_sense(codec, w.nid)).unwrap_or(0);
+                    (pin_sense_presence(sense), pin_sense_eld_valid(sense))
+                } else {
+                    (false, false)
+                };
                 let mut found: Option<OutputRoute> = None;
                 // Pass 1: direct connection from Pin to Audio Output DAC.
                 for (ci, &src_nid) in w.conns[..w.conn_len].iter().enumerate() {
@@ -954,6 +1050,9 @@ fn configure_first_output_codec(
                             pin_cap: w.pin_cap,
                             pin_conn_idx: ci as u8,
                             pin_conn_len: w.conn_len,
+                            pin_digital,
+                            pin_pres,
+                            pin_eld,
                             mid_nid: None,
                             mid_wtype: 0,
                             mid_conn_idx: 0,
@@ -982,6 +1081,9 @@ fn configure_first_output_codec(
                                         pin_cap: w.pin_cap,
                                         pin_conn_idx: ci as u8,
                                         pin_conn_len: w.conn_len,
+                                        pin_digital,
+                                        pin_pres,
+                                        pin_eld,
                                         mid_nid: Some(mid.nid),
                                         mid_wtype: mid.wtype,
                                         mid_conn_idx: mci as u8,
@@ -1008,11 +1110,13 @@ fn configure_first_output_codec(
                 continue;
             }
 
-            // Sort discovered routes by `rank` (Line-Out -> HP -> Speaker -> HDMI -> SPDIF).
+            // Sort discovered routes by `(rank, !eld, !pres)` so analog stays preferred on
+            // analog codecs while HDMI/DP codecs prioritize pins with an active sink/ELD.
+            let route_key = |r: OutputRoute| (r.rank, !r.pin_eld, !r.pin_pres);
             for i in 1..n_routes {
                 let key = routes[i].unwrap();
                 let mut j = i;
-                while j > 0 && routes[j - 1].unwrap().rank > key.rank {
+                while j > 0 && route_key(routes[j - 1].unwrap()) > route_key(key) {
                     routes[j] = routes[j - 1];
                     j -= 1;
                 }

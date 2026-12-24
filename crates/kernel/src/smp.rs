@@ -507,6 +507,9 @@ pub fn init(hhdm: u64, rsdp_addr: Option<u64>) {
     ));
 }
 
+static ACTIVE_PARTITION: IrqSpinLock<Option<hv_abi::affinity::CorePartition>> =
+    IrqSpinLock::new(None);
+
 /// Record BSP's SVM host-save region and ASID capabilities once `hv::phase2` enables SVM,
 /// resolve the static asymmetric core partition, and log the layout (card 47.2).
 pub fn register_bsp_svm(hsave_pa: u64, max_asids: u32, flush_by_asid: bool) {
@@ -521,7 +524,13 @@ pub fn register_bsp_svm(hsave_pa: u64, max_asids: u32, flush_by_asid: bool) {
         .count()
         .max(1) as u32;
     PIN_SVM_CPUS.store(svm_cpus, Ordering::Release);
-    let part = hv_abi::affinity::CorePartition::for_cpus(svm_cpus);
+    let mut core_keys = [0u32; MAX_CPUS];
+    let n = (svm_cpus as usize).min(MAX_CPUS);
+    for (dst, cpu) in core_keys[..n].iter_mut().zip(PER_CPU[..n].iter()) {
+        *dst = cpu.core_key.load(Ordering::Relaxed);
+    }
+    let part = hv_abi::affinity::CorePartition::for_topology(svm_cpus, &core_keys[..n]);
+    *ACTIVE_PARTITION.lock() = Some(part);
     arch_x86_64::serial_println!(
         "[smp] pin layout: mode={} cpus={} dom0={} svc={} guests={}..={}",
         part.mode_str(),
@@ -540,16 +549,14 @@ pub fn register_bsp_svm(hsave_pa: u64, max_asids: u32, flush_by_asid: bool) {
         part.guest_first,
         part.guest_last()
     ));
-    let mut core_keys = [0u32; MAX_CPUS];
-    let n = (svm_cpus as usize).min(MAX_CPUS);
-    for (dst, cpu) in core_keys[..n].iter_mut().zip(PER_CPU[..n].iter()) {
-        *dst = cpu.core_key.load(Ordering::Relaxed);
-    }
     crate::sec::check_smt_partition(&part, &core_keys[..n]);
 }
 
 /// Active static core-pinning partition resolved from the contiguous online SVM-capable CPUs.
 pub fn partition() -> hv_abi::affinity::CorePartition {
+    if let Some(p) = *ACTIVE_PARTITION.lock() {
+        return p;
+    }
     hv_abi::affinity::CorePartition::for_cpus(PIN_SVM_CPUS.load(Ordering::Acquire))
 }
 

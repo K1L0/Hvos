@@ -1055,6 +1055,10 @@ pub struct VirtioGpu {
     pub g2d: Gpu2d,
     /// Scanout size advertised by `GET_DISPLAY_INFO` (card 23.0; default 1280x800).
     display: (u32, u32),
+    /// Host TSC of the most recent synchronous host-FB blit, used to coalesce rapid >60 Hz
+    /// video/animation flush bursts into `g2d.dirty` so `HidBridge` and `pump_net_async` are
+    /// never starved by 4K 3x WC VRAM copies.
+    last_blit_tsc: u64,
 }
 
 impl VirtioGpu {
@@ -1065,6 +1069,7 @@ impl VirtioGpu {
             queues: [const { None }; 2],
             g2d: Gpu2d::new(),
             display: (gpu::DISPLAY_WIDTH, gpu::DISPLAY_HEIGHT),
+            last_blit_tsc: 0,
         }
     }
 
@@ -1082,6 +1087,7 @@ impl VirtioGpu {
         self.isr = 0;
         self.queues = [const { None }; 2];
         self.g2d.reset();
+        self.last_blit_tsc = 0;
     }
 
     /// Read `size` bytes at BAR offset `off`.
@@ -1184,15 +1190,31 @@ impl VirtioGpu {
             let is_info = cmd_ty == gpu::CMD_GET_DISPLAY_INFO;
             let is_flush = cmd_ty == gpu2d::CMD_RESOURCE_FLUSH;
             let (dw, dh) = self.display;
+            let now_tsc = if is_flush {
+                arch_x86_64::cpu::rdtsc()
+            } else {
+                0
+            };
+            // Cap synchronous host-FB blits to ~60 Hz (16 ms) after the initial 32 boot/test
+            // flushes so rapid 720p30/60 video or WebRender bursts coalesce into `g2d.dirty`
+            // without starving `HidBridge::pump_host` or `pump_net_async`.
+            let min_blit_gap = u64::from(crate::cpuid::tsc_khz().max(100_000)).saturating_mul(16);
+            let paced_coalesce = is_flush
+                && g2d.stats.flushes >= 32
+                && self.last_blit_tsc != 0
+                && now_tsc.saturating_sub(self.last_blit_tsc) < min_blit_gap;
             let rlen = if is_info {
                 gpu::handle_ctrl_sized(&req, &mut resp, dw, dh)
-            } else if is_flush && blitted_this_kick >= 1 {
-                // Coalesce burst flushes within a single notify into `g2d.dirty` so at most one
-                // synchronous host-fb blit runs per notify (card 47.1); the compositor drains
-                // the coalesced union on its tick.
+            } else if is_flush && (blitted_this_kick >= 1 || paced_coalesce) {
+                // Coalesce burst flushes within a single notify or within the 16 ms (~60 Hz)
+                // frame budget into `g2d.dirty`; the compositor drains the coalesced dirty-rect
+                // union on its tick.
                 g2d.coalesce_flush(&req, &mut resp)
             } else if gpu2d::ctrl_uses_host_fb(cmd_ty) {
                 blitted_this_kick += 1;
+                if is_flush {
+                    self.last_blit_tsc = now_tsc;
+                }
                 crate::fb::yield_to_graphics();
                 // Card 47.1: the pixel copy runs with host interrupts enabled so the LAPIC
                 // timer is not masked across a full-viewport blit. Only this domain's
