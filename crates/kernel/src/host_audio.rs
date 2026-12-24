@@ -634,7 +634,7 @@ pub fn host_audio_pump(doms: &mut [crate::domain::Domain], focused_dom_id: u32) 
         if is_focused && d.virtio.snd.is_running() {
             focused_active = true;
         }
-        loop {
+        for _ in 0..32 {
             let n = d.virtio.snd.drain_pcm(&mut buf);
             if n == 0 {
                 break;

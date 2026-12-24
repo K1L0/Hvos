@@ -23,9 +23,9 @@ const MAX_LINUX_CMDLINE: u64 = 1024;
 const MAX_LINUX_DISK: u64 = 12 * 1024 * 1024;
 /// Largest virtio-blk capacity a `LinuxLoadReq` may ask for (`disk_cap_mib`).
 const MAX_LINUX_DISK_CAP_MIB: u32 = 128;
-/// Up to 1 GiB (matches `PD_MAX_ENTRIES = 512` * 2 MiB in `linux_loader.rs`): a Linux guest needs
-/// one contiguous extent so its virtio devices can see all RAM.
-const MAX_MEM_PAGES: u64 = 262_144;
+/// Up to 3 GiB (strictly below the 32-bit PCI MMIO hole at `0xFE00_0000`, keeping E820 at 3
+/// entries): a Linux guest needs one contiguous extent so its virtio devices can see all RAM.
+const MAX_MEM_PAGES: u64 = 786_432;
 /// Free frames that must remain beyond the requested RAM (tables, VMCB, IOPM, MSRPM, margin).
 const CREATE_MARGIN_FRAMES: u64 = 64;
 
@@ -1982,7 +1982,9 @@ fn dom_create(hhdm: u64, dom: &mut Domain) -> HvResult {
         .map_or(0, |a| a.free_frames());
     let mut t = TABLE.lock();
     // The caller is not in the table while it runs but is live too.
-    if t.doms.len() + 1 >= MAX_LIVE_DOMAINS || free < pages + CREATE_MARGIN_FRAMES {
+    // Reserve enough frames for 4K NPT page tables (`pages / 512`) plus VMCB/IOPM/MSRPM margin.
+    let npt_margin = (pages / 512) + CREATE_MARGIN_FRAMES;
+    if t.doms.len() + 1 >= MAX_LIVE_DOMAINS || free < pages + npt_margin {
         return Err(Errno::NoMem);
     }
     let id = t.next_id;

@@ -16,8 +16,14 @@ const MAX_CMDLINE: usize = 4096;
 const PT_P_RW: u64 = 0x3;
 /// Page-table flags: present | writable | page size (2 MiB leaf).
 const PT_P_RW_PS: u64 = 0x83;
-/// Most 2 MiB identity pages the guest page directory (one 4 KiB page) can hold (0..1 GiB).
+/// Most 2 MiB identity pages one 4 KiB guest page directory can hold (1 GiB).
 const PD_MAX_ENTRIES: u64 = 512;
+/// Second 4 KiB identity page directory (1..2 GiB), placed in the unused page right below the
+/// initial stack (`0x6000..0x6FF0`).
+const GUEST_PD1_GPA: u64 = GUEST_PD_GPA + 0x1000;
+/// Maximum Linux guest RAM supported below the 32-bit PCI MMIO hole (`0xFE00_0000`), keeping the
+/// 3-entry E820 layout intact (3 GiB = 786,432 4 KiB pages).
+const MAX_LINUX_GUEST_RAM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
 fn err(e: Errno) -> i64 {
     e as i64
@@ -121,12 +127,13 @@ pub fn load_linux_guest(
 ) -> Result<(), i64> {
     dom.pci.set_linux_irq_lines();
     let hhdm = crate::hv::KernelFrames.phys_to_virt(0) as u64;
-    // At least 64 MiB; a domain created with more RAM (card 24.0, Alpine: 192 MiB) keeps all of it.
+    // At least 64 MiB; a domain created with more RAM (up to 3 GiB, below PCI BAR4 0xFE00_0000)
+    // keeps all of it.
     let ram = dom
         .extents
         .total_bytes()
         .max(LINUX_GUEST_RAM_BYTES as u64)
-        .min(PD_MAX_ENTRIES << 21);
+        .min(MAX_LINUX_GUEST_RAM_BYTES);
 
     // Validate everything before touching the domain.
     let parsed = linux_boot::parse_bzimage(bzimage).map_err(|_| err(Errno::Inval))?;
@@ -173,7 +180,8 @@ pub fn load_linux_guest(
     gdt[24..32].copy_from_slice(&0x00CF_9200_0000_FFFFu64.to_le_bytes());
     put(dom, hhdm, GUEST_GDT_GPA, &gdt)?;
 
-    // Identity page tables: PML4 -> PDPT -> PD (one 2 MiB page per 2 MiB of guest RAM).
+    // Identity page tables: PML4 -> PDPT -> PD0 (0..1 GiB) and optional PD1 (1..2 GiB).
+    // Linux decompresses in low memory (< 1 GiB) and builds its full direct map from E820.
     put(
         dom,
         hhdm,
@@ -186,13 +194,28 @@ pub fn load_linux_guest(
         GUEST_PDPT_GPA,
         &(GUEST_PD_GPA | PT_P_RW).to_le_bytes(),
     )?;
-    let pd_entries = ram.div_ceil(1 << 21);
+    let total_2m = ram.div_ceil(1 << 21);
+    let pd0_entries = total_2m.min(PD_MAX_ENTRIES);
     let mut pd = [0u8; (PD_MAX_ENTRIES * 8) as usize];
-    for i in 0..pd_entries {
+    for i in 0..pd0_entries {
         let e = (i << 21) | PT_P_RW_PS;
         pd[(i * 8) as usize..(i * 8 + 8) as usize].copy_from_slice(&e.to_le_bytes());
     }
-    put(dom, hhdm, GUEST_PD_GPA, &pd[..(pd_entries * 8) as usize])?;
+    put(dom, hhdm, GUEST_PD_GPA, &pd[..(pd0_entries * 8) as usize])?;
+    if total_2m > PD_MAX_ENTRIES {
+        put(
+            dom,
+            hhdm,
+            GUEST_PDPT_GPA + 8,
+            &(GUEST_PD1_GPA | PT_P_RW).to_le_bytes(),
+        )?;
+        let pd1_entries = (total_2m - PD_MAX_ENTRIES).min(PD_MAX_ENTRIES);
+        for i in 0..pd1_entries {
+            let e = ((PD_MAX_ENTRIES + i) << 21) | PT_P_RW_PS;
+            pd[(i * 8) as usize..(i * 8 + 8) as usize].copy_from_slice(&e.to_le_bytes());
+        }
+        put(dom, hhdm, GUEST_PD1_GPA, &pd[..(pd1_entries * 8) as usize])?;
+    }
 
     // boot_params.
     // SAFETY: BootParams is plain-old-data; all-zero is a valid value.

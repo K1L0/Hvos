@@ -1873,6 +1873,28 @@ Terminal=false
 Categories=Network;WebBrowser;
 ";
 
+/// Software-only `virtio-gpu` default preferences installed into
+/// `/usr/lib/firefox-esr/defaults/pref/hvos-virtio.js` inside `xfce-rootfs.ext4` so Firefox ESR
+/// avoids AV1/hardware-assumed decoding, caps content processes, and disables eager autoplay/prefetch.
+pub const XFCE_FIREFOX_PREFS: &str = r#"// hvOS software-only virtio-gpu Firefox ESR defaults
+pref("browser.preferences.defaultPerformanceSettings.enabled", false);
+pref("dom.ipc.processCount", 2);
+pref("dom.ipc.processCount.webIsolated", 1);
+pref("media.av1.enabled", false);
+pref("layers.acceleration.disabled", true);
+pref("gfx.webrender.software", true);
+pref("gfx.webrender.all", false);
+pref("media.hardware-video-decoding.enabled", false);
+pref("media.autoplay.default", 5);
+pref("media.autoplay.blocking_policy", 2);
+pref("network.prefetch-next", false);
+pref("network.dns.disablePrefetch", true);
+pref("browser.cache.disk.enable", false);
+pref("browser.cache.memory.capacity", 65536);
+pref("general.smoothScroll", false);
+pref("toolkit.cosmeticAnimations.enabled", false);
+"#;
+
 /// True when `target/alpine-xfce/xfce-rootfs.ext4` exists.
 pub fn xfce_rootfs_present() -> bool {
     Path::new(XFCE_ROOTFS_OUT).exists()
@@ -1929,10 +1951,49 @@ pub fn ensure_xfce_alsa(img_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Idempotently install `/usr/lib/firefox-esr/defaults/pref/hvos-virtio.js` into a cached
+/// `xfce-rootfs.ext4` via `debugfs` so software-only `virtio-gpu` Firefox prefs always apply.
+pub fn ensure_xfce_firefox_prefs(img_path: &str) -> Result<(), String> {
+    if !Path::new(img_path).exists() {
+        return Ok(());
+    }
+    if !ext4_has_path(img_path, "/usr/lib/firefox-esr/defaults/pref") {
+        return Ok(());
+    }
+    let tmp = format!("{img_path}.hvos-virtio.js");
+    fs::write(&tmp, XFCE_FIREFOX_PREFS).map_err(|e| format!("failed to write {tmp}: {e}"))?;
+    let _ = Command::new("debugfs")
+        .args([
+            "-w",
+            "-R",
+            "rm /usr/lib/firefox-esr/defaults/pref/hvos-virtio.js",
+            img_path,
+        ])
+        .output();
+    let out = Command::new("debugfs")
+        .args([
+            "-w",
+            "-R",
+            &format!("write {tmp} /usr/lib/firefox-esr/defaults/pref/hvos-virtio.js"),
+            img_path,
+        ])
+        .output()
+        .map_err(|e| format!("failed to spawn debugfs: {e}"))?;
+    let _ = fs::remove_file(&tmp);
+    if !out.status.success() {
+        return Err(format!(
+            "debugfs failed to patch /usr/lib/firefox-esr/defaults/pref/hvos-virtio.js into {img_path}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
 /// Ensure `target/alpine-xfce/xfce-rootfs.ext4` exists, building it if missing (card 42.2).
 pub fn ensure_xfce_rootfs() -> Result<(), String> {
     if xfce_rootfs_present() {
         ensure_xfce_alsa(XFCE_ROOTFS_OUT)?;
+        ensure_xfce_firefox_prefs(XFCE_ROOTFS_OUT)?;
         return sync_fbdoom_in_rootfs(XFCE_ROOTFS_OUT);
     }
     eprintln!("build-alpine-xfce: {XFCE_ROOTFS_OUT} missing; building it now (one-time, slow)");
@@ -1959,6 +2020,10 @@ pub fn run_xfce(args: &[String]) -> i32 {
     }
     if !opts.force && xfce_rootfs_present() {
         if let Err(e) = ensure_xfce_alsa(XFCE_ROOTFS_OUT) {
+            eprintln!("error: build-alpine-xfce: {e}");
+            return 1;
+        }
+        if let Err(e) = ensure_xfce_firefox_prefs(XFCE_ROOTFS_OUT) {
             eprintln!("error: build-alpine-xfce: {e}");
             return 1;
         }
@@ -2088,6 +2153,11 @@ fn build_xfce_rootfs(opts: &AlpineGuiOpts) -> Result<(), String> {
         "nameserver 10.0.2.3\n",
     )
     .map_err(|e| format!("failed to write resolv.conf: {e}"))?;
+    // Install global Firefox ESR software-only virtio-gpu defaults inside the staged rootfs.
+    let ff_pref_dir = format!("{stage_dir}/usr/lib/firefox-esr/defaults/pref");
+    fs::create_dir_all(&ff_pref_dir).map_err(|e| format!("failed to create {ff_pref_dir}: {e}"))?;
+    fs::write(format!("{ff_pref_dir}/hvos-virtio.js"), XFCE_FIREFOX_PREFS)
+        .map_err(|e| format!("failed to write hvos-virtio.js: {e}"))?;
     stage_xfce_skel(&format!("{stage_dir}{XFCE_SKEL_DIR}"))?;
     fs::write(
         format!("{stage_dir}/etc/hvos-xfce-packages.txt"),
@@ -2646,5 +2716,14 @@ mod tests {
         assert!(ASOUND_CONF.contains("defaults.pcm.card 0"));
         assert!(ASOUND_CONF.contains("defaults.ctl.card 0"));
         assert!(ASOUND_CONF.contains("hw:0,0"));
+    }
+
+    #[test]
+    fn xfce_firefox_software_prefs_configured() {
+        assert!(XFCE_FIREFOX_PREFS.contains("media.av1.enabled\", false"));
+        assert!(XFCE_FIREFOX_PREFS.contains("layers.acceleration.disabled\", true"));
+        assert!(XFCE_FIREFOX_PREFS.contains("gfx.webrender.software\", true"));
+        assert!(XFCE_FIREFOX_PREFS.contains("dom.ipc.processCount\", 2"));
+        assert!(XFCE_FIREFOX_PREFS.contains("media.autoplay.default\", 5"));
     }
 }

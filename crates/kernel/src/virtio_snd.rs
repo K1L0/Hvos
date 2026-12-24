@@ -186,11 +186,19 @@ impl VirtioSnd {
         // (`(period_frames * 1_000_000) / rate_hz` us) so Linux's `elapsed_period` workqueue
         // tracks real-time audio cadence without starving or wrapping `hw_ptr`.
         let min_gap = self.period_gap_tsc();
-        if self.last_tx_tsc != 0 && now.saturating_sub(self.last_tx_tsc) < min_gap {
+        let elapsed = now.saturating_sub(self.last_tx_tsc);
+        if self.last_tx_tsc != 0 && elapsed < min_gap {
             return false;
         }
+        // Catch up by at most 2 periods if a host/guest stall delayed ticks, preventing TX backlog
+        // without wrapping ALSA's `hw_ptr` modulo `buffer_bytes`.
+        let max_chains = if self.last_tx_tsc != 0 && elapsed >= min_gap.saturating_mul(2) {
+            2
+        } else {
+            1
+        };
         if let Some(mut txq) = self.queues[VQ_TX].take() {
-            let d = self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
+            let d = self.service_tx(&mut txq, ram, max_chains, dom_id, vcpu_id);
             self.queues[VQ_TX] = Some(txq);
             if d {
                 self.last_tx_tsc = now;
@@ -199,7 +207,7 @@ impl VirtioSnd {
             }
         }
         if let Some(mut txq) = self.legacy_regs.queues[VQ_TX].take() {
-            let d = self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
+            let d = self.service_tx(&mut txq, ram, max_chains, dom_id, vcpu_id);
             self.legacy_regs.queues[VQ_TX] = Some(txq);
             if d {
                 self.last_tx_tsc = now;
@@ -359,14 +367,18 @@ impl VirtioSnd {
                         } else {
                             false
                         };
-                        if self.state == PcmState::Running
-                            && let Some(mut txq) = self.queues[VQ_TX].take()
-                        {
-                            let tx_done = self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
-                            if tx_done {
-                                self.last_tx_tsc = rdtsc();
+                        if let Some(mut txq) = self.queues[VQ_TX].take() {
+                            if self.state == PcmState::Running {
+                                let tx_done = self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
+                                if tx_done {
+                                    self.last_tx_tsc = rdtsc();
+                                }
+                                d |= tx_done;
+                            } else {
+                                // On PCM_STOP / PCM_RELEASE / PCM_PREPARE, immediately complete all
+                                // in-flight TX buffers so Linux `virtsnd_pcm_sync_stop` never hangs.
+                                d |= self.drain_pending_tx(&mut txq, ram);
                             }
-                            d |= tx_done;
                             self.queues[VQ_TX] = Some(txq);
                         }
                         d
@@ -436,10 +448,12 @@ impl VirtioSnd {
                         } else {
                             false
                         };
-                        if self.state == PcmState::Running
-                            && let Some(mut txq) = self.legacy_regs.queues[VQ_TX].take()
-                        {
-                            d |= self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
+                        if let Some(mut txq) = self.legacy_regs.queues[VQ_TX].take() {
+                            if self.state == PcmState::Running {
+                                d |= self.service_tx(&mut txq, ram, 1, dom_id, vcpu_id);
+                            } else {
+                                d |= self.drain_pending_tx(&mut txq, ram);
+                            }
                             self.legacy_regs.queues[VQ_TX] = Some(txq);
                         }
                         d
@@ -468,10 +482,14 @@ impl VirtioSnd {
         }
     }
 
-    /// Drain all pending requests on `queue 0` (`control`).
+    /// Drain up to 64 pending requests on `queue 0` (`control`).
     fn service_control(&mut self, vq: &mut SplitVirtqueue, ram: &GuestRam) -> bool {
         let mut done = false;
-        while let Some(chain) = next_chain(vq, ram) {
+        let mut processed = 0usize;
+        while processed < 64
+            && let Some(chain) = next_chain(vq, ram)
+        {
+            processed += 1;
             let mut req = [0u8; 64];
             let mut req_len = 0usize;
             for &(addr, len, writable) in &chain.segs {
@@ -677,8 +695,40 @@ impl VirtioSnd {
         self.state = target;
         if matches!(target, PcmState::Stopped | PcmState::Idle) {
             self.last_tx_tsc = 0;
+            self.ring_head = 0;
+            self.ring_tail = 0;
+            self.ring_len = 0;
         }
         VIRTIO_SND_S_OK
+    }
+
+    /// Immediately complete all in-flight TX buffers on `queue 2` (`tx`) without copying stale
+    /// audio, bounded to 256 chains so a stopped/released stream never hangs Linux's
+    /// `virtsnd_pcm_sync_stop()` wait loop.
+    fn drain_pending_tx(&mut self, vq: &mut SplitVirtqueue, ram: &GuestRam) -> bool {
+        let mut done = false;
+        let mut processed = 0usize;
+        let mut status = [0u8; 8];
+        status[0..4].copy_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
+        while processed < 256
+            && let Some(chain) = next_chain(vq, ram)
+        {
+            processed += 1;
+            let mut written = 0usize;
+            for &(addr, len, writable) in &chain.segs {
+                if !writable || written >= status.len() {
+                    continue;
+                }
+                let put = (len as usize).min(status.len() - written);
+                if put > 0 && ram.write(addr, &status[written..written + put]).is_some() {
+                    written += put;
+                }
+            }
+            if vq.push_used(ram, chain.head, written as u32).is_some() {
+                done = true;
+            }
+        }
+        done
     }
 
     /// Drain up to `max_chains` pending playback buffers on `queue 2` (`tx`), strip the 4-byte

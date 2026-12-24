@@ -1149,7 +1149,11 @@ impl VirtioGpu {
         };
         let mut done = false;
         let mut blitted_this_kick = 0u32;
-        while let Some(chain) = next_chain(vq, ram) {
+        let mut processed = 0usize;
+        while processed < 64
+            && let Some(chain) = next_chain(vq, ram)
+        {
+            processed += 1;
             // Concatenate the device-readable segments (header + payload, bounded; the
             // largest legal request is ATTACH_BACKING with `MAX_BACKING_ENTRIES` entries).
             let mut req: Vec<u8> = Vec::new();

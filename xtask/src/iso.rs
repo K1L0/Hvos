@@ -2682,14 +2682,25 @@ case " $(cat /proc/cmdline) " in
     # clean writable tmpfs on `/home/user` (uid/gid 1000) so `$HOME/.mozilla`, `$HOME/.cache`, and
     # `/tmp/ff-profile` always have full POSIX locking/mmap for Firefox ESR SQLite + NSS
     # (`cert9.db`/`key4.db`) with zero stale `.parentlock`/`lock` files or `SEC_ERROR_LIBRARY_FAILURE`.
-    mkdir -p /home/user 2>/dev/null || true
-    mount -t tmpfs -o mode=0700,uid=1000,gid=1000,size=256M tmpfs /home/user 2>/dev/null || true
+    mkdir -p /home/user /dev/shm 2>/dev/null || true
+    mount -t tmpfs -o mode=1777,size=256M tmpfs /dev/shm 2>/dev/null || true
+    mount -t tmpfs -o mode=0700,uid=1000,gid=1000,size=512M tmpfs /home/user 2>/dev/null || true
     mkdir -p /home/user/.config /home/user/.mozilla /home/user/.cache /home/user/.local/share /tmp/ff-profile /tmp/run-1000 /tmp/.X11-unix /run/dbus /var/log /var/lib/dbus /var/cache 2>/dev/null || true
     cat <<'EOF' > /tmp/ff-profile/user.js
 user_pref("browser.preferences.defaultPerformanceSettings.enabled", false);
-user_pref("dom.ipc.processCount", 1);
+user_pref("dom.ipc.processCount", 2);
 user_pref("dom.ipc.processCount.webIsolated", 1);
+user_pref("media.av1.enabled", false);
+user_pref("layers.acceleration.disabled", true);
+user_pref("gfx.webrender.software", true);
+user_pref("gfx.webrender.all", false);
+user_pref("media.hardware-video-decoding.enabled", false);
+user_pref("media.autoplay.default", 5);
+user_pref("media.autoplay.blocking_policy", 2);
+user_pref("network.prefetch-next", false);
+user_pref("network.dns.disablePrefetch", true);
 user_pref("browser.cache.disk.enable", false);
+user_pref("browser.cache.memory.capacity", 65536);
 user_pref("general.smoothScroll", false);
 user_pref("toolkit.cosmeticAnimations.enabled", false);
 EOF

@@ -15038,10 +15038,23 @@ impl Dom0Backend {
     ) -> Result<(), CmdError> {
         use super::tabs::{TrustZone, ViewMode};
         let tag = if xfce { "alpine-xfce" } else { "alpine-gui" };
+        // Scale `[1: GUI]` XFCE resources from host headroom: 2048 MiB / 4 vCPUs on bare-metal
+        // hosts (>= 3000 MiB free RAM, >= 6 CPUs so `guest_count >= 4`), staying at 1024 MiB /
+        // 2 vCPUs on tighter QEMU setups (e.g. `gate-47.0.sh` `-smp 4 -m 1536M`).
+        let (xfce_ram_mib, xfce_vcpus) = if xfce {
+            let (free_pages, nr_cpus) = sysinfo()
+                .map(|s| (s.pool_free_pages, s.nr_cpus))
+                .unwrap_or((0, 2));
+            let ram = if free_pages >= 768_000 { 2048 } else { 1024 };
+            let vcpus = if nr_cpus >= 6 { 4 } else { 2 };
+            (ram, vcpus)
+        } else {
+            (0, 0)
+        };
         let _ = match (xfce, lay.font2) {
             (true, _) => writeln!(
                 out,
-                "{tag}: starting Tab 1 [GUI] XFCE4 (1024 MiB, 2 vCPUs) + Tab 2 [WORK] (256 MiB)..."
+                "{tag}: starting Tab 1 [GUI] XFCE4 ({xfce_ram_mib} MiB, {xfce_vcpus} vCPUs) + Tab 2 [WORK] (256 MiB)..."
             ),
             (false, true) => writeln!(
                 out,
@@ -15152,14 +15165,15 @@ impl Dom0Backend {
             (LINUX_CMDLINE_GUI_OPENBOX_LIVE, TrustZone::Vault)
         };
         let built = (|| -> Result<(i64, i64), CmdError> {
-            let gui_ram_mib = if xfce { Some(1024) } else { None };
+            let gui_ram_mib = if xfce { Some(xfce_ram_mib) } else { None };
+            let gui_vcpus = if xfce { Some(xfce_vcpus) } else { None };
             let (_i1, d1, _p1) = sess.tab_open_custom_budget_diag(
                 TrustZone::GuiWork,
                 true,
                 Some(tab1_cmd),
                 tab_mode,
                 gui_ram_mib,
-                None,
+                gui_vcpus,
                 &mut Some(&mut *out),
             )?;
             let (_i2, d2, _p2) = sess.tab_open_custom_budget_diag(
@@ -15331,6 +15345,9 @@ impl Dom0Backend {
                                     record_dead_tab(slot, &tab, out);
                                 }
                                 hid_active |= br.pump_host()?;
+                                if br.exit {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -28657,7 +28674,13 @@ impl TabSession {
         });
         let ram_mib = ram_mib_override.unwrap_or_else(|| zone.guest_ram_mib());
         let vcpus = vcpus_override.unwrap_or_else(|| zone.guest_vcpus());
-        let need_alpine_pages = if ram_mib >= 1024 { 384_000 } else { 54_000 };
+        let need_alpine_pages = if ram_mib >= 2048 {
+            u64::from(ram_mib) * 256 + 64_000
+        } else if ram_mib >= 1024 {
+            384_000
+        } else {
+            54_000
+        };
         let use_alpine = (!self.lightweight_disk || is_gui_profile)
             && (cmdline_override.is_none() || is_gui_profile)
             && {
@@ -29740,7 +29763,7 @@ impl HidBridge {
     /// Returns `true` if at least one HID byte was consumed.
     fn pump_host(&mut self) -> Result<bool, CmdError> {
         let mut got = false;
-        for _ in 0..64 {
+        for _ in 0..256 {
             if self.exit {
                 return Ok(got);
             }
